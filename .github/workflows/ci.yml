@@ -42,7 +42,7 @@ jobs:
           workspaces: |
             1-bootstrap
             5-messaging
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: 4-interface/ui/package.json
       - uses: actions/setup-node@v7
@@ -114,7 +114,7 @@ jobs:
         run: python3 0-knowledge/_meta/build.py --check
       - name: LXMF sidecar offline tests
         run: sh 6-transport/sidecars/lxmf-sidecar/run-tests.sh
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: 4-interface/ui/package.json
       - uses: actions/setup-node@v7
