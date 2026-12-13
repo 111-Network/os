@@ -185,6 +185,14 @@ Neither is copyleft, so the section 7 rule still holds for Layer 7. The ntfy ser
 
 None is copyleft and none is new, so the section 7 rule still holds for Layer 8's direct edges.
 
+**Layer 9 additions (direct edge only; `9-evolution/README.md` §12.1, §1 rule 5; D35, D39).** No new lockfile entry: one crate already linked into `111` through `mesh111` (the Layer 5 additions above) becomes a direct dependency of `node111` at the same pin, the line asking for exactly `mesh111`'s selection, so no crate, feature or build script is added and the counts above are unchanged (231 third-party crate versions in the `111` musl closure before and after). Read from `1-bootstrap/Cargo.lock` and the crate in the local cargo registry on 2026-12-13; sign-off row "Layer 9 additions" under "Dependency policy" in `1-bootstrap/TASKS.md`.
+
+| Component | Version in `1-bootstrap/Cargo.lock` | License | Notes |
+|---|---|---|---|
+| `ciborium` (now also a direct dependency of `node111`) | 0.2.2 | Apache-2.0 | Default features (`std`), `mesh111`'s selection; `ciborium-io` and `ciborium-ll` 0.2.2 stay transitive. The `AGENT_OP` delegation map, deterministic CBOR (RFC 8949 §4.2.1; Layer 9 §12.1) |
+
+It is not copyleft and not new, so the section 7 rule still holds for Layer 9's direct edge.
+
 **Fonts** (`4-interface/FONTS.md`, self-hosted woff2, byte-for-byte copies; four files): Geist Mono and Geist Pixel Line (SIL OFL 1.1, Copyright 2023 Vercel with
 basement.studio) and Silkscreen 400 and 700 (SIL OFL 1.1, Copyright 2001 The Silkscreen Project Authors). OFL texts ship next to the files and in `dist/fonts/`.
 
