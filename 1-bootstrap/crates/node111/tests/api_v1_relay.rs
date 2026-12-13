@@ -4,10 +4,13 @@
 //!
 //! - chat stream translation byte-exact, with upstream chunk boundaries that
 //!   split a JSON line and a UTF-8 sequence; error mid-stream; upstream drop;
-//!   client disconnect cancels the upstream turn
+//!   a client disconnect leaves the upstream turn draining to its end or the
+//!   stream deadline (Layer 8 row D5, §2.3 rule 4: the relay task owns it)
 //! - pre-stream failures as problem+json: 503 model down, 422/400
 //!   normalization, agent absent / connection refused
-//! - `stream:false`, history, status, task pass-through (+ 409 needs hub)
+//! - `stream:false`, status, task pass-through (+ 409 needs hub); history is
+//!   the node-state store's since Layer 8 row D5 (no store runs in this test
+//!   process: 503 `store_unavailable`; the store side is relay.rs's own tests)
 //! - events subscriber: replay dedupe across a forced reconnect, `agent` and
 //!   `proposal` frames on the bus
 //! - proposals list/get/decision (200/409/404/400)
@@ -566,7 +569,7 @@ async fn chat_stream_translates_byte_exact() {
     assert_eq!(up.header("content-type"), Some("application/json"));
     assert_eq!(
         serde_json::from_str::<Value>(&up.body).unwrap(),
-        json!({"conversation_id": "conv-1", "message": "hello", "stream": true})
+        json!({"conversation_id": "conv-1", "message": "hello", "stream": true, "history": []})
     );
 }
 
@@ -591,9 +594,14 @@ async fn chat_stream_error_mid_stream_and_upstream_drop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn chat_client_disconnect_cancels_upstream() {
+async fn chat_client_disconnect_drains_upstream() {
     let stub = spawn_stub();
     let n = running(&stub).await;
+    // the relay's whole-stream deadline, short here; the stub's turn runs 10 s
+    n.api.insert_ext(Arc::new(RelayConfig {
+        stream_timeout: Duration::from_secs(2),
+        ..relay_config()
+    }));
     let mut conn = TcpStream::connect(("127.0.0.1", n.port)).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -611,12 +619,22 @@ async fn chat_client_disconnect_cancels_upstream() {
         seen.extend_from_slice(&buf[..k]);
     }
     assert!(!stub.cancelled.load(Ordering::SeqCst));
+    let turn = Instant::now();
     drop(conn);
-    let start = Instant::now();
+    // no browser reads, and the relay task still drains the upstream turn
+    // (Layer 8 §2.3 rule 4: saved at `done` whether or not a browser reads)
+    while turn.elapsed() < Duration::from_secs(1) {
+        assert!(
+            !stub.cancelled.load(Ordering::SeqCst),
+            "the upstream turn was cut when the browser left"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // ... until its existing deadline, which ends it
     while !stub.cancelled.load(Ordering::SeqCst) {
         assert!(
-            start.elapsed() < Duration::from_secs(8),
-            "upstream turn was not cancelled"
+            turn.elapsed() < Duration::from_secs(8),
+            "the upstream turn outlived the relay's stream deadline"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -690,8 +708,10 @@ async fn agent_absent_or_refusing_is_agent_unavailable() {
         let n = node(state, Some(stub.port)).await;
         chat(n.port, "hello").problem(503, "agent_unavailable");
         get(n.port, "/api/v1/agent/status").problem(503, "agent_unavailable");
+        // history is the store's, never the agent's (Layer 8 row D5); no
+        // store runs in this process
         get(n.port, "/api/v1/chat/history?conversation_id=conv-1")
-            .problem(503, "agent_unavailable");
+            .problem(503, "store_unavailable");
         post(n.port, "/api/v1/agent/task", r#"{"kind":"diagnose"}"#)
             .problem(503, "agent_unavailable");
     }
@@ -724,12 +744,16 @@ async fn history_status_task_pass_through() {
     let stub = spawn_stub();
     let n = running(&stub).await;
 
-    let r = get(n.port, "/api/v1/chat/history?conversation_id=conv-1");
-    assert_eq!(r.status, 200, "{}", r.body);
-    let h = r.json();
-    assert_eq!(h["conversation_id"], "conv-1");
-    assert_eq!(h["messages"].as_array().unwrap().len(), 4);
-    assert_eq!(h["messages"][1]["content"], Value::Null);
+    // history is answered from the node-state store, never relayed (Layer 8
+    // row D5); with no store in this process: 503, and the agent never asked
+    get(n.port, "/api/v1/chat/history?conversation_id=conv-1").problem(503, "store_unavailable");
+    assert!(
+        !stub
+            .requests()
+            .iter()
+            .any(|q| q.path.starts_with("/v1/chat/history")),
+        "history is never relayed to the agent"
+    );
     get(n.port, "/api/v1/chat/history").problem(400, "bad_request");
     get(n.port, "/api/v1/chat/history?conversation_id=a.b").problem(400, "bad_request");
 
