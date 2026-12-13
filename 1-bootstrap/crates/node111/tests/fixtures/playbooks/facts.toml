@@ -1,0 +1,573 @@
+# The facts cases (9-evolution/README.md §5.1 T0, §6.2 the predicates' reads, §6.3 "One fixture
+# directory": facts in, the checks that hold and the causes out): row D5's, read by node111's
+# tests/heal_playbooks.rs (the tests named `eval_*`) through its T0 evaluator,
+# src/daemon/heal/playbook/eval.rs. The grammar's accept and reject cases are cases.toml.
+#
+# Each [[case]] evaluates one accept playbook of this folder (`playbook`, a file cases.toml lists with
+# the verdict "accept") for an incident whose subject is `subject` (default: the [match] subject; the
+# one "@subject" names) over the facts under [case.facts], and names what comes out:
+#   holds      the check ids that hold, in the playbook's order (every other check is false)
+#   satisfied  the cause ids satisfied (all their `when` checks hold), in the playbook's order
+#   log_only   the satisfied causes satisfied by log_contains leaves alone (default none): a check
+#              holds through log text alone when no leaf that is not log_contains stands in the
+#              witness of its value (`all` that holds: every operand; `any` that holds: a holding
+#              one; `all` that fails: a failing one; `any` that fails: every operand; `not`: its
+#              operand's), and a cause when none of its `when` checks has such a leaf
+#   diagnosis  the one satisfied cause: T0's diagnosis, by t0 (absent when T1 chooses)
+#   t1_enum    T1's enum: the satisfied causes when several were, the playbook's causes plus
+#              "unknown" when none was; [] when T0 diagnosed
+#   per_mille  every cause's checks_satisfied: per mille of its `when` checks that held, rounded
+#              down (§5.3)
+#   files      every cause's filing: its action's name, or "advise" when it is not satisfied, or
+#              when it was satisfied by log text alone and its action is neither advise nor escalate
+#              (§6.2, §7.3 rule 5)
+#
+# The facts. Anything absent is something this node lacks, and the predicate reading it evaluates
+# false (§6.2); combinators then apply as written (`not` of it holds):
+#   incident_count   the open incident's count (default 0)
+#   daemon_health    "ok" or "error": the health struct 111d holds
+#   agent            the services probe's last answer for the agent: an HTTP status (200 reads ok,
+#                    any other error), or "unreachable" (error)
+#   unclean_exit     §3.3's run marker as the start found it: true for clean: false
+#   release          the running release, a calver
+#   disk             { free, total } bytes: the fabric's statvfs figure (total 0: no figure)
+#   components       { <component id> = <enabled> } for each installed component
+#   roots            the roots this node has, of "state", "run", "data" (default all three)
+#   files            "<root>/<rel>" paths that exist
+#   services         { <service id> = "<reason code>" } for each row the registry publishes
+#   [case.facts.child.<service id>]  a child this node supervises:
+#     state          "running" (default), "backoff", "degraded" or "stopped": its state watch
+#     exit           { code = <n> } or { signal = <n> }: its last exit (absent: none yet)
+#     seq            its exit count (default 1 with an exit, 0 without)
+#     restarts_in_window  the exits the crash-loop window holds (default 0; §3.2)
+#     log            its sanitised log tail, oldest line first (absent: no log)
+#     log_fill       { lines, bytes }: that many lines of that many "." after `log`, newer than it
+schema = 1
+
+# ---------------------------------------------------------------- §6.2's example block
+
+[[case]]
+name = "spec-held-degraded"
+playbook = "accept-spec-example.md"
+holds = ["degraded"]
+satisfied = ["held_degraded"]
+diagnosis = "held_degraded"
+t1_enum = []
+per_mille = { held_degraded = 1000, out_of_memory = 0 }
+files = { held_degraded = "service.restart", out_of_memory = "advise" }
+[case.facts.child.model]
+state = "degraded"
+exit = { code = 1 }
+seq = 5
+restarts_in_window = 5
+
+[[case]]
+name = "spec-out-of-memory"
+playbook = "accept-spec-example.md"
+holds = ["oom"]
+satisfied = ["out_of_memory"]
+diagnosis = "out_of_memory"
+t1_enum = []
+per_mille = { held_degraded = 0, out_of_memory = 1000 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { signal = 9 }
+log = ["llama_model_load: loading model", "llama_model_load: failed to allocate buffer"]
+
+[[case]]
+# G21 (9): two causes satisfied, the enum is those two
+name = "spec-both"
+playbook = "accept-spec-example.md"
+holds = ["degraded", "oom"]
+satisfied = ["held_degraded", "out_of_memory"]
+t1_enum = ["held_degraded", "out_of_memory"]
+per_mille = { held_degraded = 1000, out_of_memory = 1000 }
+files = { held_degraded = "service.restart", out_of_memory = "advise" }
+[case.facts.child.model]
+state = "degraded"
+exit = { signal = 9 }
+restarts_in_window = 5
+log = ["failed to allocate 4096 MiB"]
+
+[[case]]
+# G21 (9): none satisfied, the enum is the playbook's causes plus unknown
+name = "spec-none"
+playbook = "accept-spec-example.md"
+holds = []
+satisfied = []
+t1_enum = ["held_degraded", "out_of_memory", "unknown"]
+per_mille = { held_degraded = 0, out_of_memory = 0 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { code = 0 }
+log = ["model loaded", "listening on 127.0.0.1:11181"]
+
+[[case]]
+# the literal 101 lines back: out of the last 100
+name = "spec-literal-past-100-lines"
+playbook = "accept-spec-example.md"
+holds = []
+satisfied = []
+t1_enum = ["held_degraded", "out_of_memory", "unknown"]
+per_mille = { held_degraded = 0, out_of_memory = 0 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { signal = 9 }
+log = ["failed to allocate"]
+log_fill = { lines = 100, bytes = 10 }
+
+[[case]]
+# the literal 100 lines back: in
+name = "spec-literal-100-lines-back"
+playbook = "accept-spec-example.md"
+holds = ["oom"]
+satisfied = ["out_of_memory"]
+diagnosis = "out_of_memory"
+t1_enum = []
+per_mille = { held_degraded = 0, out_of_memory = 1000 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { signal = 9 }
+log = ["failed to allocate"]
+log_fill = { lines = 99, bytes = 10 }
+
+[[case]]
+# 82 newer lines of 100 B and their newlines are 8,282 B: past the 8 KiB
+name = "spec-literal-past-8-kib"
+playbook = "accept-spec-example.md"
+holds = []
+satisfied = []
+t1_enum = ["held_degraded", "out_of_memory", "unknown"]
+per_mille = { held_degraded = 0, out_of_memory = 0 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { signal = 9 }
+log = ["failed to allocate"]
+log_fill = { lines = 82, bytes = 100 }
+
+[[case]]
+# 79 newer lines of 100 B are 7,979 B: the literal's line is inside the 8 KiB
+name = "spec-literal-inside-8-kib"
+playbook = "accept-spec-example.md"
+holds = ["oom"]
+satisfied = ["out_of_memory"]
+diagnosis = "out_of_memory"
+t1_enum = []
+per_mille = { held_degraded = 0, out_of_memory = 1000 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { signal = 9 }
+log = ["failed to allocate"]
+log_fill = { lines = 79, bytes = 100 }
+
+[[case]]
+# a model this node does not supervise: every read of it is false
+name = "spec-no-model"
+playbook = "accept-spec-example.md"
+holds = []
+satisfied = []
+t1_enum = ["held_degraded", "out_of_memory", "unknown"]
+per_mille = { held_degraded = 0, out_of_memory = 0 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts]
+incident_count = 7
+
+# ---------------------------------------------------------------- the twelve predicates
+
+[[case]]
+name = "every-predicate-holds"
+playbook = "accept-every-predicate.md"
+holds = ["state", "reason", "restarts", "count", "exit", "health", "file", "log", "disk", "unclean", "component", "release"]
+satisfied = ["crash_loop", "no_disk", "old_release", "logged"]
+log_only = ["logged"]
+t1_enum = ["crash_loop", "no_disk", "old_release", "logged"]
+per_mille = { crash_loop = 1000, no_disk = 1000, old_release = 1000, logged = 1000 }
+files = { crash_loop = "service.restart", no_disk = "advise", old_release = "escalate", logged = "advise" }
+[case.facts]
+incident_count = 2
+agent = "unreachable"
+unclean_exit = true
+release = "2026.11.16"
+disk = { free = 4, total = 100 }
+components = { deltachat = false }
+files = ["state/heal/inbox"]
+services = { model = "health_unreachable" }
+[case.facts.child.model]
+state = "backoff"
+exit = { code = 1 }
+restarts_in_window = 3
+log = ["ggml: out of memory"]
+
+[[case]]
+# a node that lacks every fact: every predicate is false, `component_enabled {is: false}` too
+name = "every-predicate-lacking"
+playbook = "accept-every-predicate.md"
+holds = []
+satisfied = []
+t1_enum = ["crash_loop", "no_disk", "old_release", "logged", "unknown"]
+per_mille = { crash_loop = 0, no_disk = 0, old_release = 0, logged = 0 }
+files = { crash_loop = "advise", no_disk = "advise", old_release = "advise", logged = "advise" }
+[case.facts]
+roots = []
+
+[[case]]
+# restarts_at_least reads restarts_in_window: 2 in the window, though 40 exits and a count of 50;
+# a 200 reads ok, a disk at its 5 % is not below it, the component enabled is not `is = false`
+name = "every-predicate-window"
+playbook = "accept-every-predicate.md"
+holds = ["state", "count", "exit", "unclean", "release"]
+satisfied = []
+t1_enum = ["crash_loop", "no_disk", "old_release", "logged", "unknown"]
+per_mille = { crash_loop = 666, no_disk = 0, old_release = 500, logged = 0 }
+files = { crash_loop = "advise", no_disk = "advise", old_release = "advise", logged = "advise" }
+[case.facts]
+incident_count = 50
+agent = 200
+daemon_health = "error"
+unclean_exit = true
+release = "2027.01.02"
+disk = { free = 5, total = 100 }
+components = { deltachat = true }
+files = ["state/heal/run", "data/heal/inbox"]
+services = { model = "healthy", agent = "health_unreachable" }
+[case.facts.child.model]
+state = "backoff"
+exit = { code = 1 }
+seq = 40
+restarts_in_window = 2
+log = ["memory is fine"]
+[case.facts.child.agent]
+log = ["out of memory"]
+
+# ---------------------------------------------------------------- log text alone (§6.2, §7.3 rule 5)
+
+[[case]]
+# G21 (9): a cause satisfied by log_contains leaves alone files advise, here as T0's diagnosis
+name = "log-alone-files-advise"
+playbook = "accept-log-or-state.md"
+holds = ["either"]
+satisfied = ["restart_it"]
+log_only = ["restart_it"]
+diagnosis = "restart_it"
+t1_enum = []
+per_mille = { restart_it = 1000, ask_human = 0 }
+files = { restart_it = "advise", ask_human = "advise" }
+[case.facts.child.model]
+exit = { code = 134 }
+restarts_in_window = 1
+log = ["llama: failed to allocate buffer"]
+
+[[case]]
+# the same check held through the degraded child: the restart stands
+name = "log-and-state"
+playbook = "accept-log-or-state.md"
+holds = ["either"]
+satisfied = ["restart_it"]
+diagnosis = "restart_it"
+t1_enum = []
+per_mille = { restart_it = 1000, ask_human = 0 }
+files = { restart_it = "service.restart", ask_human = "advise" }
+[case.facts.child.model]
+state = "degraded"
+exit = { code = 134 }
+restarts_in_window = 4
+log = ["llama: failed to allocate buffer"]
+
+[[case]]
+# two causes on log text alone: T1 chooses, and either files advise
+name = "log-alone-both"
+playbook = "accept-log-or-state.md"
+holds = ["either", "looping"]
+satisfied = ["restart_it", "ask_human"]
+log_only = ["restart_it", "ask_human"]
+t1_enum = ["restart_it", "ask_human"]
+per_mille = { restart_it = 1000, ask_human = 1000 }
+files = { restart_it = "advise", ask_human = "advise" }
+[case.facts.child.model]
+restarts_in_window = 4
+log = ["failed to allocate", "out of memory"]
+
+[[case]]
+# the "@subject" check held through restarts_in_window: the human step stands
+name = "restarts-ground-the-step"
+playbook = "accept-log-or-state.md"
+holds = ["looping"]
+satisfied = ["ask_human"]
+diagnosis = "ask_human"
+t1_enum = []
+per_mille = { restart_it = 0, ask_human = 1000 }
+files = { restart_it = "advise", ask_human = "human_step" }
+[case.facts.child.model]
+restarts_in_window = 5
+log = []
+
+[[case]]
+# escalate and advise stand on log text (the grammar's log_only rule exempts them)
+name = "advise-and-escalate-on-log"
+playbook = "accept-advise-on-log.md"
+holds = ["in_use"]
+satisfied = ["other_listener", "look_closer"]
+log_only = ["other_listener", "look_closer"]
+t1_enum = ["other_listener", "look_closer"]
+per_mille = { other_listener = 1000, look_closer = 1000 }
+files = { other_listener = "advise", look_closer = "escalate" }
+[case.facts]
+services = { meshtastic = "port_busy" }
+[case.facts.child.meshtastic]
+log = ["meshmud: bind 0.0.0.0:4403: address already in use"]
+
+[[case]]
+# no log on this node: the literal is not found
+name = "advise-on-log-no-log"
+playbook = "accept-advise-on-log.md"
+holds = []
+satisfied = []
+t1_enum = ["other_listener", "look_closer", "unknown"]
+per_mille = { other_listener = 0, look_closer = 0 }
+files = { other_listener = "advise", look_closer = "advise" }
+[case.facts]
+services = { meshtastic = "port_busy" }
+[case.facts.child.meshtastic]
+state = "backoff"
+
+# ---------------------------------------------------------------- the other accept playbooks
+
+[[case]]
+name = "any-component-repeats"
+playbook = "accept-any-component.md"
+subject = "deltachat"
+holds = ["repeats"]
+satisfied = ["keeps_exiting"]
+diagnosis = "keeps_exiting"
+t1_enum = []
+per_mille = { keeps_exiting = 1000 }
+files = { keeps_exiting = "advise" }
+[case.facts]
+incident_count = 3
+
+[[case]]
+name = "any-component-first"
+playbook = "accept-any-component.md"
+subject = "deltachat"
+holds = []
+satisfied = []
+t1_enum = ["keeps_exiting", "unknown"]
+per_mille = { keeps_exiting = 0 }
+files = { keeps_exiting = "advise" }
+[case.facts]
+incident_count = 1
+
+[[case]]
+name = "settings-store-full"
+playbook = "accept-settings.md"
+holds = ["full"]
+satisfied = ["custody_quota"]
+diagnosis = "custody_quota"
+t1_enum = []
+per_mille = { custody_quota = 1000, hub_off = 500 }
+files = { custody_quota = "settings.set", hub_off = "advise" }
+[case.facts]
+services = { fabric = "store_full" }
+disk = { free = 50, total = 100 }
+
+[[case]]
+name = "settings-store-full-low-disk"
+playbook = "accept-settings.md"
+holds = ["full", "low_disk"]
+satisfied = ["custody_quota", "hub_off"]
+t1_enum = ["custody_quota", "hub_off"]
+per_mille = { custody_quota = 1000, hub_off = 1000 }
+files = { custody_quota = "settings.set", hub_off = "settings.set" }
+[case.facts]
+services = { fabric = "store_full" }
+disk = { free = 9, total = 100 }
+
+[[case]]
+# no statvfs figure (a total of 0): disk_free_below is false
+name = "settings-no-disk-figure"
+playbook = "accept-settings.md"
+holds = ["full"]
+satisfied = ["custody_quota"]
+diagnosis = "custody_quota"
+t1_enum = []
+per_mille = { custody_quota = 1000, hub_off = 500 }
+files = { custody_quota = "settings.set", hub_off = "advise" }
+[case.facts]
+services = { fabric = "store_full" }
+disk = { free = 5, total = 0 }
+
+[[case]]
+name = "subject-held-degraded"
+playbook = "accept-subject-bound.md"
+holds = ["held"]
+satisfied = ["held_degraded"]
+diagnosis = "held_degraded"
+t1_enum = []
+per_mille = { held_degraded = 1000, out_of_memory = 0 }
+files = { held_degraded = "service.restart", out_of_memory = "advise" }
+[case.facts.child.model]
+state = "degraded"
+exit = { code = 1 }
+restarts_in_window = 5
+
+[[case]]
+# killed and the literal: out_of_memory; four restarts in the window are not the five `held` needs
+name = "subject-killed"
+playbook = "accept-subject-bound.md"
+holds = ["killed", "oom"]
+satisfied = ["out_of_memory"]
+diagnosis = "out_of_memory"
+t1_enum = []
+per_mille = { held_degraded = 0, out_of_memory = 1000 }
+files = { held_degraded = "advise", out_of_memory = "advise" }
+[case.facts.child.model]
+exit = { signal = 9 }
+seq = 9
+restarts_in_window = 4
+log = ["failed to allocate"]
+
+[[case]]
+name = "transport-down-bridge-on"
+playbook = "accept-transport-actions.md"
+holds = ["down", "bridge_on"]
+satisfied = ["shared_instance", "region", "bridge"]
+t1_enum = ["shared_instance", "region", "bridge"]
+per_mille = { shared_instance = 1000, region = 1000, bridge = 1000 }
+files = { shared_instance = "rns.posture.set", region = "radio.region.set", bridge = "component.disable" }
+[case.facts]
+components = { lxmf = true }
+[case.facts.child.transport]
+state = "backoff"
+exit = { code = 1 }
+
+[[case]]
+# lxmf not installed: bridge_on is false
+name = "transport-down-no-bridge"
+playbook = "accept-transport-actions.md"
+holds = ["down"]
+satisfied = ["shared_instance", "region"]
+t1_enum = ["shared_instance", "region"]
+per_mille = { shared_instance = 1000, region = 1000, bridge = 500 }
+files = { shared_instance = "rns.posture.set", region = "radio.region.set", bridge = "advise" }
+[case.facts.child.transport]
+state = "backoff"
+exit = { code = 1 }
+
+[[case]]
+name = "limits-deep-alone"
+playbook = "accept-limits.md"
+holds = ["deep"]
+satisfied = []
+t1_enum = ["both", "unknown"]
+per_mille = { both = 500 }
+files = { both = "advise" }
+[case.facts]
+unclean_exit = false
+incident_count = 1
+
+[[case]]
+name = "limits-wide-alone"
+playbook = "accept-limits.md"
+holds = ["wide"]
+satisfied = []
+t1_enum = ["both", "unknown"]
+per_mille = { both = 500 }
+files = { both = "advise" }
+[case.facts]
+unclean_exit = true
+
+[[case]]
+name = "human-step-witness-absent"
+playbook = "accept-human-step.md"
+holds = ["open"]
+satisfied = ["no_witness"]
+diagnosis = "no_witness"
+t1_enum = []
+per_mille = { no_witness = 1000 }
+files = { no_witness = "human_step" }
+[case.facts]
+incident_count = 1
+
+[[case]]
+name = "service-reason-subject"
+playbook = "accept-service-reason-subject.md"
+holds = ["failed"]
+satisfied = ["payload_damaged"]
+diagnosis = "payload_damaged"
+t1_enum = []
+per_mille = { payload_damaged = 1000 }
+files = { payload_damaged = "human_step" }
+[case.facts]
+services = { kb = "verify_failed" }
+
+[[case]]
+name = "service-reason-other-code"
+playbook = "accept-service-reason-subject.md"
+holds = []
+satisfied = []
+t1_enum = ["payload_damaged", "unknown"]
+per_mille = { payload_damaged = 0 }
+files = { payload_damaged = "advise" }
+[case.facts]
+services = { kb = "kb_absent" }
+
+# ---------------------------------------------------------------- the daemon's own facts
+
+[[case]]
+name = "start-unclean-with-witness"
+playbook = "accept-start-facts.md"
+holds = ["unclean", "inbox", "old", "kiwix_on"]
+satisfied = ["crashed", "heavy"]
+t1_enum = ["crashed", "heavy"]
+per_mille = { crashed = 1000, sick = 0, stale = 500, heavy = 1000 }
+files = { crashed = "advise", sick = "advise", stale = "advise", heavy = "component.disable" }
+[case.facts]
+unclean_exit = true
+daemon_health = "ok"
+release = "2026.11.16"
+components = { kiwix = true }
+files = ["state/heal/inbox"]
+
+[[case]]
+# no run root on this node: the pid path is not read there; a dev build (no calver) reads `old`,
+# `not` of a read this node lacks
+name = "start-no-run-root-dev-build"
+playbook = "accept-start-facts.md"
+holds = ["unhealthy", "old"]
+satisfied = ["sick"]
+diagnosis = "sick"
+t1_enum = []
+per_mille = { crashed = 0, sick = 1000, stale = 500, heavy = 0 }
+files = { crashed = "advise", sick = "escalate", stale = "advise", heavy = "advise" }
+[case.facts]
+unclean_exit = false
+daemon_health = "error"
+roots = ["state", "data"]
+files = ["run/111d.pid"]
+components = { kiwix = false }
+
+[[case]]
+name = "start-stale-release"
+playbook = "accept-start-facts.md"
+holds = ["pid", "old"]
+satisfied = ["stale"]
+diagnosis = "stale"
+t1_enum = []
+per_mille = { crashed = 0, sick = 0, stale = 1000, heavy = 0 }
+files = { crashed = "advise", sick = "advise", stale = "advise", heavy = "advise" }
+[case.facts]
+daemon_health = "ok"
+release = "2026.11.30.2"
+files = ["run/111d.pid", "data/heal/inbox"]
+
+[[case]]
+name = "start-current-release"
+playbook = "accept-start-facts.md"
+holds = ["pid"]
+satisfied = []
+t1_enum = ["crashed", "sick", "stale", "heavy", "unknown"]
+per_mille = { crashed = 0, sick = 0, stale = 500, heavy = 0 }
+files = { crashed = "advise", sick = "advise", stale = "advise", heavy = "advise" }
+[case.facts]
+release = "2026.12.01"
+files = ["run/111d.pid"]
