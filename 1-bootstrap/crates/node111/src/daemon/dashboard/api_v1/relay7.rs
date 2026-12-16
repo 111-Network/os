@@ -1280,6 +1280,17 @@ struct Frames {
 
 static FRAMES: OnceLock<Frames> = OnceLock::new();
 
+/// Clears `running` when dropped: a build task dropped part-way (its runtime shut down, or the
+/// build panicked) or before its first poll leaves it clear, so a later [`Frames::schedule`]
+/// starts a task again.
+struct Unstick(&'static AtomicBool);
+
+impl Drop for Unstick {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Frames {
     fn upgrade(&self) -> Option<(Arc<ApiState>, Arc<FabricHandle>)> {
         let b = self.bound.lock().unwrap_or_else(|p| p.into_inner());
@@ -1310,18 +1321,16 @@ impl Frames {
             self.running.store(false, Ordering::SeqCst);
             return;
         };
-        rt.spawn(self.run());
+        // a task dropped before its first poll (its runtime shut down) never runs `run`'s own
+        // guard: this one clears `running` then; once polled, `run` keeps the flag itself
+        let unpolled = Unstick(&self.running);
+        rt.spawn(async move {
+            std::mem::forget(unpolled);
+            self.run().await
+        });
     }
 
     async fn run(&'static self) {
-        /// Clears `running` if the build is dropped part-way (its runtime shut down, or the
-        /// build panicked), so a later [`Frames::schedule`] starts a task again.
-        struct Unstick(&'static AtomicBool);
-        impl Drop for Unstick {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
         loop {
             self.dirty.store(false, Ordering::SeqCst);
             let force = self.force.swap(false, Ordering::SeqCst);
@@ -1618,6 +1627,25 @@ pub async fn apply_relay(api: &ApiState, prepared: PreparedRelay) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build task its runtime drops before the task's first poll leaves `running` clear, so
+    /// the next change still schedules a build (CI, 2026-12-16: the next test's first frame
+    /// never came while a stale `true` made every `schedule` return early).
+    #[test]
+    fn a_build_dropped_before_its_first_poll_unsticks_running() {
+        let f: &'static Frames = Box::leak(Box::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // the spawned task is queued, never polled: block_on returns as the block ends
+        rt.block_on(async { f.schedule(false) });
+        assert!(f.dirty.load(Ordering::SeqCst));
+        drop(rt);
+        assert!(
+            !f.running.load(Ordering::SeqCst),
+            "a task dropped unpolled left `running` set"
+        );
+    }
     use crate::daemon::relay::settings::MeteredMatch;
 
     fn hub() -> NodeFacts {
