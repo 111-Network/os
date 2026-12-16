@@ -1,6 +1,7 @@
 # The playbook cases (9-evolution/README.md §6.2, §6.3 "One fixture directory"): grammar v1's accept
 # and reject cases, read by node111's tests/heal_playbooks.rs (row D4) and by
-# `0-knowledge/_meta/build.py --selftest` (row K1); never in the payload. Row D5 adds the facts cases.
+# `0-knowledge/_meta/build.py --selftest` (row K1); never in the payload. Row D5's facts cases, the T0
+# evaluator's (facts in, the checks that hold and the causes out), are `facts.toml` beside this file.
 #
 # One [[case]] per .md file of this folder: `file`; `verdict`, "accept" or "reject"; for an accept,
 # `renders`, the filename its [match] renders (§6.1, N06); for a reject, `rule`, the one rule it
@@ -82,6 +83,11 @@ verdict = "accept"
 renders = "repair-model-child-exit.md"
 
 [[case]]
+file = "accept-log-or-state.md"
+verdict = "accept"
+renders = "repair-model-child-exit.md"
+
+[[case]]
 file = "accept-other-fences.md"
 verdict = "accept"
 renders = "repair-model-child-exit.md"
@@ -100,6 +106,11 @@ renders = "repair-fabric-store-full.md"
 file = "accept-spec-example.md"
 verdict = "accept"
 renders = "repair-model-child-exit.md"
+
+[[case]]
+file = "accept-start-facts.md"
+verdict = "accept"
+renders = "repair-111d-unclean-exit.md"
 
 [[case]]
 file = "accept-subject-bound.md"

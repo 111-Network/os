@@ -104,6 +104,14 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 rusqlite = { version = "=0.40.2", features = ["bundled-sqlcipher-vendored-openssl"] }
 bao-tree = "=0.16.1"
 blake3 = "=1.8.7"
+# Layer 9 L5 (os/9-evolution/README.md §12.1, §1 rule 5; D35, D39; sign-off: the
+# "Layer 9 additions" line under "Dependency policy" in os/1-bootstrap/TASKS.md):
+# the `AGENT_OP` delegation map, deterministic CBOR (RFC 8949 §4.2.1) encoded and
+# decoded in `daemon/heal/delegate/cbor.rs`. The `blake2` precedent above: already
+# in the graph through mesh111 at this exact pin, and the line asks for exactly
+# mesh111's selection (the default features, `std`), so no crate, feature or
+# build script is added (+0 crates).
+ciborium = "=0.2.2"
 
 [features]
 default = ["mdns"]

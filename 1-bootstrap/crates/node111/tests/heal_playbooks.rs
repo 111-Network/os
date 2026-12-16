@@ -36,15 +36,43 @@
 //!   rendering `repair-model-child-exit.md`, no parsed playbook held after the last incident
 //!   closes, and the held `[match]` table's size (§21 memory, printed);
 //! - every file under `0-knowledge/playbooks/` loads (vacuous until row K3).
+//!
+//! Row D5 (§5.1 T0; §6.2 the predicates' reads, "Evaluating a predicate makes no request", "a
+//! predicate reading something this node lacks evaluates false", the run-time rule on log text;
+//! §7.3 rule 5; §24 C7, D21, D29; G21 (9) and (11)'s unit halves), the tests named `eval_*`
+//! (`cargo test -p node111 --test heal_playbooks eval`):
+//! - every case of `tests/fixtures/playbooks/facts.toml` (facts in, the checks that hold and the
+//!   causes out): each check's value, the satisfied causes, those satisfied by log text alone,
+//!   T0's diagnosis or T1's enum, each cause's `checks_satisfied` and what it files, the same
+//!   through the loader's held playbook, with every `file_exists` and `log_contains` leaf read
+//!   exactly once;
+//! - every predicate evaluated through a `Facts` that panics on any read beyond the leaf's own,
+//!   the one `metadata()` call and the tail read included; `restarts_at_least` reads
+//!   `restarts_in_window`; the evaluator's source names no file, socket, process, task, clock or
+//!   static (no request, no spawned child, no ring of past transitions);
+//! - G21 (9): two causes satisfied make T1's enum those two, none make it the playbook's causes
+//!   plus `unknown`, and a cause satisfied by `log_contains` leaves alone files `advise`;
+//! - an evaluation allocates its result and nothing else (a counting allocator).
 
-use node111::daemon::heal::action::{Action, Ref, Supervised, SUBJECT};
+use mesh111::store::DiskSpace;
+use node111::calver::Calver;
+use node111::daemon::heal::action::{Action, Ref, SubjectField, Supervised, SUBJECT};
+use node111::daemon::heal::playbook::eval::{
+    self, AgentProbe, CauseValue, CheckValue, Evaluation, Facts, Files, Verdict, TAIL_BYTES,
+    TAIL_LINES,
+};
 use node111::daemon::heal::playbook::grammar::{
-    self, Predicate, Refusal, Rule, Severity, MAX_BLOCK_BYTES, MAX_DEPTH, MAX_LEAVES,
+    self, FileRoot, Playbook, Predicate, Refusal, Rule, Severity, MAX_BLOCK_BYTES, MAX_DEPTH,
+    MAX_LEAVES,
 };
 use node111::daemon::heal::playbook::{Held, Library, LoadState, Opened};
 use node111::daemon::heal::vocab::{self, VocabRow, ANY, CHILD_EXIT, ROWS};
+use node111::daemon::health::HealthStatus;
 use node111::daemon::services::{catalogue, Kind, ServiceId};
+use node111::daemon::supervise::{ChildState, ExitFacts};
 use serde::Deserialize;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -1988,4 +2016,1137 @@ fn grammar_a_refusal_names_its_grammar_and_the_release() {
     assert!(r
         .reason("dev")
         .starts_with("unsupported grammar ?, needs release newer than this one (checks_block: "));
+}
+
+// ---------------------------------------------------------------- the T0 evaluator (row D5)
+
+/// Counts this thread's allocations while armed: row D5 adds no allocation beyond the parsed
+/// playbook and its result.
+struct Counting;
+
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+fn note_alloc(bytes: usize) {
+    if ARMED.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOCATED.try_with(|a| {
+            let (n, b) = a.get();
+            a.set((n + 1, b + bytes));
+        });
+    }
+}
+
+// SAFETY: every call is forwarded to the system allocator unchanged; the counters are
+// const-initialised thread-locals without a destructor (no allocation on access).
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        note_alloc(layout.size());
+        // SAFETY: forwarded with the caller's layout.
+        unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: `ptr` came from the system allocator with this layout.
+        unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        note_alloc(layout.size());
+        // SAFETY: forwarded with the caller's layout.
+        unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        note_alloc(new);
+        // SAFETY: `ptr` came from the system allocator with this layout.
+        unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, new) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// `f`'s value, and the allocations it made on this thread and their bytes.
+fn allocations<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    ALLOCATED.with(|a| a.set((0, 0)));
+    ARMED.with(|a| a.set(true));
+    let r = f();
+    ARMED.with(|a| a.set(false));
+    let (n, bytes) = ALLOCATED.with(Cell::get);
+    (r, n, bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FactsCases {
+    schema: u32,
+    case: Vec<FactsCase>,
+}
+
+/// One case of `facts.toml` (its header names every key).
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct FactsCase {
+    name: String,
+    playbook: String,
+    subject: Option<String>,
+    holds: Vec<String>,
+    satisfied: Vec<String>,
+    #[serde(default)]
+    log_only: Vec<String>,
+    diagnosis: Option<String>,
+    t1_enum: Vec<String>,
+    per_mille: BTreeMap<String, u16>,
+    files: BTreeMap<String, String>,
+    #[serde(default)]
+    facts: FactsIn,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
+struct FactsIn {
+    #[serde(default)]
+    incident_count: u64,
+    daemon_health: Option<String>,
+    agent: Option<toml::Value>,
+    unclean_exit: Option<bool>,
+    release: Option<String>,
+    disk: Option<DiskIn>,
+    #[serde(default)]
+    components: BTreeMap<String, bool>,
+    roots: Option<Vec<String>>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    services: BTreeMap<String, String>,
+    #[serde(default)]
+    child: BTreeMap<String, ChildIn>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct DiskIn {
+    free: u64,
+    total: u64,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct ChildIn {
+    state: Option<String>,
+    exit: Option<ExitIn>,
+    seq: Option<u64>,
+    #[serde(default)]
+    restarts_in_window: u32,
+    log: Option<Vec<String>>,
+    log_fill: Option<FillIn>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct ExitIn {
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct FillIn {
+    lines: usize,
+    bytes: usize,
+}
+
+fn facts_cases() -> Vec<FactsCase> {
+    let path = fixtures_dir().join("facts.toml");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let cases: FactsCases =
+        toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(cases.schema, 1);
+    cases.case
+}
+
+/// A node's facts held in memory, as a facts case gives them: no read allocates, and none
+/// touches a file.
+#[derive(Debug, Default)]
+struct NodeFacts {
+    count: u64,
+    daemon: Option<HealthStatus>,
+    agent: Option<AgentProbe>,
+    unclean: Option<bool>,
+    release: Option<Calver>,
+    disk: Option<DiskSpace>,
+    components: BTreeMap<String, bool>,
+    roots: Vec<FileRoot>,
+    files: Vec<(FileRoot, String)>,
+    services: BTreeMap<String, String>,
+    children: BTreeMap<String, Child>,
+}
+
+/// A child this node supervises.
+#[derive(Debug)]
+struct Child {
+    state: ChildState,
+    exit: ExitFacts,
+    log: Option<Vec<String>>,
+}
+
+const ROOTS: [(&str, FileRoot); 3] = [
+    ("state", FileRoot::State),
+    ("run", FileRoot::Run),
+    ("data", FileRoot::Data),
+];
+
+fn root_of(name: &str) -> FileRoot {
+    ROOTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("no root {name:?}"))
+}
+
+impl NodeFacts {
+    fn of(f: &FactsIn) -> NodeFacts {
+        let children = f
+            .child
+            .iter()
+            .map(|(id, c)| {
+                assert!(ServiceId::parse(id).is_some(), "child {id:?}");
+                let state = match c.state.as_deref().unwrap_or("running") {
+                    "running" => ChildState::Running,
+                    "backoff" => ChildState::Backoff,
+                    "degraded" => ChildState::Degraded,
+                    "stopped" => ChildState::Stopped,
+                    other => panic!("child state {other:?}"),
+                };
+                let exit = match &c.exit {
+                    None => ExitFacts {
+                        seq: c.seq.unwrap_or(0),
+                        restarts_in_window: c.restarts_in_window,
+                        ..ExitFacts::default()
+                    },
+                    Some(e) => {
+                        assert!(
+                            e.code.is_some() != e.signal.is_some(),
+                            "{id}: code or signal"
+                        );
+                        ExitFacts {
+                            seq: c.seq.unwrap_or(1),
+                            code: e.code,
+                            signal: e.signal,
+                            requested: false,
+                            restarts_in_window: c.restarts_in_window,
+                        }
+                    }
+                };
+                assert!(
+                    c.log.is_some() || c.log_fill.is_none(),
+                    "{id}: a fill needs a log"
+                );
+                let log = c.log.clone().map(|mut lines| {
+                    if let Some(fill) = &c.log_fill {
+                        lines.extend((0..fill.lines).map(|_| ".".repeat(fill.bytes)));
+                    }
+                    lines
+                });
+                (id.clone(), Child { state, exit, log })
+            })
+            .collect();
+        NodeFacts {
+            count: f.incident_count,
+            daemon: f.daemon_health.as_deref().map(|h| match h {
+                "ok" => HealthStatus::Ok,
+                "error" => HealthStatus::Error,
+                other => panic!("daemon_health {other:?}"),
+            }),
+            agent: f.agent.as_ref().map(|a| match a {
+                toml::Value::Integer(code) => AgentProbe::Status(u16::try_from(*code).unwrap()),
+                toml::Value::String(s) if s == "unreachable" => AgentProbe::Unreachable,
+                other => panic!("agent {other:?}"),
+            }),
+            unclean: f.unclean_exit,
+            release: f.release.as_deref().map(|r| r.parse().expect("a calver")),
+            disk: f.disk.as_ref().map(|d| DiskSpace {
+                free: d.free,
+                total: d.total,
+            }),
+            components: f.components.clone(),
+            roots: match &f.roots {
+                Some(names) => names.iter().map(|n| root_of(n)).collect(),
+                None => ROOTS.iter().map(|(_, r)| *r).collect(),
+            },
+            files: f
+                .files
+                .iter()
+                .map(|p| {
+                    let (root, rel) = p.split_once('/').expect("<root>/<rel>");
+                    (root_of(root), rel.to_string())
+                })
+                .collect(),
+            services: f.services.clone(),
+            children,
+        }
+    }
+}
+
+impl Facts for NodeFacts {
+    fn child_state(&self, id: ServiceId) -> Option<ChildState> {
+        self.children.get(id.as_str()).map(|c| c.state)
+    }
+    fn exit_facts(&self, id: ServiceId) -> Option<ExitFacts> {
+        self.children.get(id.as_str()).map(|c| c.exit)
+    }
+    fn service_reason(&self, id: ServiceId) -> Option<&str> {
+        self.services.get(id.as_str()).map(String::as_str)
+    }
+    fn incident_count(&self) -> u64 {
+        self.count
+    }
+    fn daemon_health(&self) -> Option<HealthStatus> {
+        self.daemon
+    }
+    fn agent_probe(&self) -> Option<AgentProbe> {
+        self.agent
+    }
+    fn file_exists(&self, root: FileRoot, rel: &str) -> Option<bool> {
+        self.roots
+            .contains(&root)
+            .then(|| self.files.iter().any(|(r, p)| *r == root && p == rel))
+    }
+    fn log_tail(&self, id: ServiceId) -> Option<Cow<'_, [String]>> {
+        self.children
+            .get(id.as_str())?
+            .log
+            .as_deref()
+            .map(Cow::Borrowed)
+    }
+    fn disk_space(&self) -> Option<DiskSpace> {
+        self.disk
+    }
+    fn unclean_exit(&self) -> Option<bool> {
+        self.unclean
+    }
+    fn component_enabled(&self, id: &str) -> Option<bool> {
+        self.components.get(id).copied()
+    }
+    fn release(&self) -> Option<Calver> {
+        self.release
+    }
+}
+
+/// Every read a [`Facts`] offers, by its method's name.
+const READS: [&str; 12] = [
+    "child_state",
+    "exit_facts",
+    "service_reason",
+    "incident_count",
+    "daemon_health",
+    "agent_probe",
+    "file_exists",
+    "log_tail",
+    "disk_space",
+    "unclean_exit",
+    "component_enabled",
+    "release",
+];
+
+/// A [`Facts`] that answers from a node's facts and panics on any read the evaluation may not make
+/// (G21 (11)'s unit half): a read `allow` does not name, a `file_exists` (the one `metadata()`
+/// call of a `file_exists` leaf) past `metadata`, a `log_tail` past `tails` or a second one of
+/// the same child (§6.2 "one file tail": one tail read a child a run, however many
+/// `log_contains` leaves name it). Every read is recorded.
+struct Strict<'a> {
+    node: &'a NodeFacts,
+    allow: &'a [&'a str],
+    metadata: usize,
+    tails: usize,
+    reads: RefCell<Vec<&'static str>>,
+    tailed: RefCell<BTreeSet<&'static str>>,
+}
+
+impl<'a> Strict<'a> {
+    fn new(node: &'a NodeFacts, allow: &'a [&'a str], metadata: usize, tails: usize) -> Self {
+        Strict {
+            node,
+            allow,
+            metadata,
+            tails,
+            reads: RefCell::default(),
+            tailed: RefCell::default(),
+        }
+    }
+
+    fn read(&self, name: &'static str) {
+        assert!(
+            self.allow.contains(&name),
+            "a read the evaluation may not make: {name}"
+        );
+        let mut reads = self.reads.borrow_mut();
+        reads.push(name);
+        let n = reads.iter().filter(|r| **r == name).count();
+        match name {
+            "file_exists" => assert!(
+                n <= self.metadata,
+                "metadata() call {n} of {}",
+                self.metadata
+            ),
+            "log_tail" => assert!(n <= self.tails, "tail read {n} of {}", self.tails),
+            _ => {}
+        }
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.reads.borrow().iter().filter(|r| **r == name).count()
+    }
+}
+
+impl Facts for Strict<'_> {
+    fn child_state(&self, id: ServiceId) -> Option<ChildState> {
+        self.read("child_state");
+        self.node.child_state(id)
+    }
+    fn exit_facts(&self, id: ServiceId) -> Option<ExitFacts> {
+        self.read("exit_facts");
+        self.node.exit_facts(id)
+    }
+    fn service_reason(&self, id: ServiceId) -> Option<&str> {
+        self.read("service_reason");
+        self.node.service_reason(id)
+    }
+    fn incident_count(&self) -> u64 {
+        self.read("incident_count");
+        self.node.incident_count()
+    }
+    fn daemon_health(&self) -> Option<HealthStatus> {
+        self.read("daemon_health");
+        self.node.daemon_health()
+    }
+    fn agent_probe(&self) -> Option<AgentProbe> {
+        self.read("agent_probe");
+        self.node.agent_probe()
+    }
+    fn file_exists(&self, root: FileRoot, rel: &str) -> Option<bool> {
+        self.read("file_exists");
+        self.node.file_exists(root, rel)
+    }
+    fn log_tail(&self, id: ServiceId) -> Option<Cow<'_, [String]>> {
+        self.read("log_tail");
+        assert!(
+            self.tailed.borrow_mut().insert(id.as_str()),
+            "a second tail read of {} in one run",
+            id.as_str()
+        );
+        self.node.log_tail(id)
+    }
+    fn disk_space(&self) -> Option<DiskSpace> {
+        self.read("disk_space");
+        self.node.disk_space()
+    }
+    fn unclean_exit(&self) -> Option<bool> {
+        self.read("unclean_exit");
+        self.node.unclean_exit()
+    }
+    fn component_enabled(&self, id: &str) -> Option<bool> {
+        self.read("component_enabled");
+        self.node.component_enabled(id)
+    }
+    fn release(&self) -> Option<Calver> {
+        self.read("release");
+        self.node.release()
+    }
+}
+
+/// The leaves of `p` named `name`.
+fn leaves_named(p: &Playbook, name: &str) -> usize {
+    let mut n = 0;
+    for c in &p.checks {
+        c.test
+            .for_each_leaf(&mut |l| n += usize::from(l.name() == name));
+    }
+    n
+}
+
+/// The children whose tail the `log_contains` leaves of `p` read for an incident on `subject`:
+/// each once a run, however many leaves name it.
+fn tail_children(p: &Playbook, subject: &str) -> BTreeSet<&'static str> {
+    let mut ids = BTreeSet::new();
+    for c in &p.checks {
+        c.test.for_each_leaf(&mut |l| {
+            if let Predicate::LogContains { id, .. } = l {
+                let child = match id {
+                    Ref::Id(s) => Some(s.0),
+                    Ref::Subject => Supervised::parse(subject).map(|s| s.0),
+                };
+                ids.extend(child.map(ServiceId::as_str));
+            }
+        });
+    }
+    ids
+}
+
+/// What an evaluation says, in a facts case's terms.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    holds: Vec<String>,
+    satisfied: Vec<String>,
+    log_only: Vec<String>,
+    diagnosis: Option<String>,
+    t1_enum: Vec<String>,
+    per_mille: BTreeMap<String, u16>,
+    files: BTreeMap<String, String>,
+}
+
+impl Outcome {
+    fn of(e: &Evaluation) -> Outcome {
+        Outcome {
+            holds: e
+                .checks()
+                .filter(|(_, v)| v.holds)
+                .map(|(id, _)| id.to_string())
+                .collect(),
+            satisfied: e.satisfied().map(|c| c.id.clone()).collect(),
+            log_only: e
+                .causes()
+                .filter(|(_, v)| v.log_only)
+                .map(|(c, _)| c.id.clone())
+                .collect(),
+            diagnosis: match e.verdict() {
+                Verdict::Diagnosed(c) => Some(c.id.clone()),
+                Verdict::Several | Verdict::NoCause => None,
+            },
+            t1_enum: e.t1_enum().into_iter().map(String::from).collect(),
+            per_mille: e
+                .causes()
+                .map(|(c, v)| (c.id.clone(), v.checks_satisfied))
+                .collect(),
+            files: e
+                .causes()
+                .map(|(c, _)| {
+                    (
+                        c.id.clone(),
+                        e.files(&c.id).expect("its cause").name().into(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn want(case: &FactsCase) -> Outcome {
+        Outcome {
+            holds: case.holds.clone(),
+            satisfied: case.satisfied.clone(),
+            log_only: case.log_only.clone(),
+            diagnosis: case.diagnosis.clone(),
+            t1_enum: case.t1_enum.clone(),
+            per_mille: case.per_mille.clone(),
+            files: case.files.clone(),
+        }
+    }
+}
+
+/// A facts case's playbook: an accept case of `cases.toml`, parsed.
+fn facts_playbook(case: &FactsCase, accepts: &BTreeSet<String>) -> (Playbook, String) {
+    assert!(
+        accepts.contains(&case.playbook),
+        "{}: {} is no accept case of cases.toml",
+        case.name,
+        case.playbook
+    );
+    let text = fixture(&case.playbook);
+    let p = grammar::parse_document(&text).unwrap_or_else(|r| panic!("{}: {r}", case.playbook));
+    (p, text)
+}
+
+#[test]
+fn eval_every_facts_case() {
+    // §6.2's window is the log route's 100 lines (`N/services/log.rs`), and 8 KiB of them
+    assert_eq!(TAIL_LINES, node111::daemon::services::log::DEFAULT_LINES);
+    assert_eq!(TAIL_BYTES, 8 * 1024);
+
+    let accepts: BTreeSet<String> = cases()
+        .into_iter()
+        .filter(|c| c.verdict == "accept")
+        .map(|c| c.file)
+        .collect();
+    let cases = facts_cases();
+    let mut names = BTreeSet::new();
+    let mut predicates = BTreeSet::new();
+    let mut wrong: Vec<String> = Vec::new();
+    // log_contains leaves served from a tail their run had already read
+    let mut shared_tails = 0usize;
+    for case in &cases {
+        assert!(names.insert(case.name.as_str()), "{} twice", case.name);
+        let (p, text) = facts_playbook(case, &accepts);
+        for c in &p.checks {
+            c.test.for_each_leaf(&mut |l| {
+                predicates.insert(l.name());
+            });
+        }
+        let subject = case.subject.as_deref().unwrap_or(p.key.subject);
+        let node = NodeFacts::of(&case.facts);
+
+        // every leaf read once: one metadata() call per file_exists leaf, one read per other
+        // leaf, and one tail read per child the log_contains leaves name (§6.2 "one file tail")
+        let (metadata, logs, tails) = (
+            leaves_named(&p, "file_exists"),
+            leaves_named(&p, "log_contains"),
+            tail_children(&p, subject).len(),
+        );
+        let strict = Strict::new(&node, &READS, metadata, tails);
+        let e = eval::evaluate(&p, subject, &strict);
+        assert_eq!(strict.count("file_exists"), metadata, "{}", case.name);
+        assert_eq!(strict.count("log_tail"), tails, "{}", case.name);
+        assert_eq!(
+            strict.reads.borrow().len() - tails,
+            p.leaves() - logs,
+            "{}",
+            case.name
+        );
+        shared_tails += logs - tails;
+
+        let got = Outcome::of(&e);
+        let want = Outcome::want(case);
+        if got != want {
+            wrong.push(format!("{}:\n want {want:?}\n  got {got:?}", case.name));
+            continue;
+        }
+
+        // the T0 result the incident records (row D6): each check's word, the satisfied causes,
+        // the others ruled out, the playbook's severity
+        let t0 = e
+            .t0_result()
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        let words: Vec<(String, String)> = t0
+            .checks
+            .iter()
+            .map(|c| (c.check_id().to_string(), c.result().to_string()))
+            .collect();
+        let expect: Vec<(String, String)> = p
+            .checks
+            .iter()
+            .map(|c| {
+                let word = if case.holds.contains(&c.id) {
+                    "true"
+                } else {
+                    "false"
+                };
+                (c.id.clone(), word.to_string())
+            })
+            .collect();
+        assert_eq!(words, expect, "{}", case.name);
+        assert_eq!(t0.satisfied, case.satisfied, "{}", case.name);
+        let ruled_out: Vec<&String> = p
+            .causes
+            .iter()
+            .map(|c| &c.id)
+            .filter(|id| !case.satisfied.contains(id))
+            .collect();
+        assert_eq!(
+            t0.ruled_out.iter().collect::<Vec<_>>(),
+            ruled_out,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            t0.severity.map(|s| format!("{s:?}").to_lowercase()),
+            Some(p.severity.as_str().to_string()),
+            "{}",
+            case.name
+        );
+
+        // the same through the loader: the playbook held while the incident is open, its
+        // subject the incident's
+        let name = p.filename();
+        let (_tmp, lib) = library_of(&[(name.as_str(), text.as_str())]);
+        let h = held(lib.open(p.key.layer, subject, p.key.reason));
+        assert_eq!(h.subject(), subject);
+        assert_eq!(
+            eval::evaluate_held(&h, &node),
+            eval::evaluate(&p, subject, &node),
+            "{}",
+            case.name
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // the twelve predicates are each read in some case
+    let twelve: BTreeSet<&str> = grammar::PREDICATES.into_iter().collect();
+    assert_eq!(predicates, twelve);
+    assert!(cases.len() >= 30, "{} facts cases", cases.len());
+    assert!(
+        shared_tails > 0,
+        "some case has two log_contains leaves on one child"
+    );
+    eprintln!("note: {} facts cases", cases.len());
+}
+
+/// A playbook of one check `c` testing `test` (a `[3, model, child_exit]` playbook) and one
+/// `advise` cause on it.
+fn one_check(test: &str) -> Playbook {
+    let block = format!(
+        "schema = 1\n[match]\nlayer = 3\nsubject = \"model\"\nreason = \"child_exit\"\n\
+         [[check]]\nid = \"c\"\ntest = {test}\n[[cause]]\nid = \"k\"\nwhen = [\"c\"]\n\
+         action = {{ action = \"advise\", text = \"x\" }}\n"
+    );
+    grammar::parse_block(&block).unwrap_or_else(|r| panic!("{r}\n{block}"))
+}
+
+/// A node whose every fact is there and makes every leaf of
+/// [`eval_every_predicate_reads_only_its_fact`] hold.
+fn full_node() -> NodeFacts {
+    let mut children = BTreeMap::new();
+    children.insert(
+        "model".to_string(),
+        Child {
+            state: ChildState::Running,
+            exit: ExitFacts {
+                seq: 7,
+                code: Some(1),
+                signal: None,
+                requested: false,
+                restarts_in_window: 2,
+            },
+            log: Some(vec!["one line".into(), "a literal x".into()]),
+        },
+    );
+    NodeFacts {
+        count: 2,
+        daemon: Some(HealthStatus::Ok),
+        agent: Some(AgentProbe::Status(200)),
+        unclean: Some(true),
+        release: Some("2026.11.16".parse().unwrap()),
+        disk: Some(DiskSpace {
+            free: 4,
+            total: 100,
+        }),
+        components: [("kiwix".to_string(), true)].into_iter().collect(),
+        roots: ROOTS.iter().map(|(_, r)| *r).collect(),
+        files: vec![(FileRoot::State, "heal/run".into())],
+        services: [("model".to_string(), "health_error".to_string())]
+            .into_iter()
+            .collect(),
+        children,
+    }
+}
+
+#[test]
+fn eval_every_predicate_reads_only_its_fact() {
+    // G21 (11)'s unit half: every predicate evaluated through a Facts that panics on any read
+    // beyond the leaf's own; the one metadata() call and the tail read at most once each
+    let node = full_node();
+    let leaves = [
+        (
+            "{ p = \"service_state\", id = \"model\", is = \"running\" }",
+            "child_state",
+        ),
+        (
+            "{ p = \"service_reason\", id = \"model\", is = \"health_error\" }",
+            "service_reason",
+        ),
+        (
+            "{ p = \"restarts_at_least\", id = \"model\", n = 2 }",
+            "exit_facts",
+        ),
+        (
+            "{ p = \"incident_count_at_least\", n = 2 }",
+            "incident_count",
+        ),
+        (
+            "{ p = \"exit_is\", id = \"model\", code = 1 }",
+            "exit_facts",
+        ),
+        (
+            "{ p = \"health_is\", of = \"daemon\", is = \"ok\" }",
+            "daemon_health",
+        ),
+        (
+            "{ p = \"health_is\", of = \"agent\", is = \"ok\" }",
+            "agent_probe",
+        ),
+        (
+            "{ p = \"file_exists\", root = \"state\", rel = \"heal/run\" }",
+            "file_exists",
+        ),
+        (
+            "{ p = \"log_contains\", id = \"@subject\", literal = \"literal x\" }",
+            "log_tail",
+        ),
+        ("{ p = \"disk_free_below\", percent = 5 }", "disk_space"),
+        ("{ p = \"unclean_exit\" }", "unclean_exit"),
+        (
+            "{ p = \"component_enabled\", id = \"kiwix\", is = true }",
+            "component_enabled",
+        ),
+        (
+            "{ p = \"release_at_least\", calver = \"2026.11.16\" }",
+            "release",
+        ),
+    ];
+    let mut named = BTreeSet::new();
+    for (test, read) in leaves {
+        let p = one_check(test);
+        named.insert(p.checks[0].test.name());
+        let strict = Strict::new(&node, std::slice::from_ref(&read), 1, 1);
+        let e = eval::evaluate(&p, "model", &strict);
+        assert!(e.check("c").unwrap().holds, "{test}");
+        assert_eq!(*strict.reads.borrow(), [read], "{test}: its one read");
+    }
+    let twelve: BTreeSet<&str> = grammar::PREDICATES.into_iter().collect();
+    assert_eq!(named, twelve);
+
+    // a second metadata() call or tail read would panic: two leaves, two of each, and a budget
+    // of one fails the run
+    let p = one_check(
+        "{ p = \"all\", of = [{ p = \"file_exists\", root = \"run\", rel = \"a\" }, \
+         { p = \"file_exists\", root = \"run\", rel = \"b\" }] }",
+    );
+    let strict = Strict::new(&node, &READS, 1, 1);
+    let twice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eval::evaluate(&p, "model", &strict);
+    }));
+    assert!(
+        twice.is_err(),
+        "the budget panics on a second metadata() call"
+    );
+    let strict = Strict::new(&node, &READS, 2, 0);
+    eval::evaluate(&p, "model", &strict);
+    assert_eq!(strict.count("file_exists"), 2, "one call per leaf");
+}
+
+/// A node's facts whose child log grows between two reads: each tail read returns
+/// `<child> snapshot <n>`, `n` the reads made before it; every read is counted, by child.
+struct Growing {
+    reads: RefCell<Vec<&'static str>>,
+}
+
+impl Facts for Growing {
+    fn child_state(&self, _: ServiceId) -> Option<ChildState> {
+        None
+    }
+    fn exit_facts(&self, _: ServiceId) -> Option<ExitFacts> {
+        None
+    }
+    fn service_reason(&self, _: ServiceId) -> Option<&str> {
+        None
+    }
+    fn incident_count(&self) -> u64 {
+        0
+    }
+    fn daemon_health(&self) -> Option<HealthStatus> {
+        None
+    }
+    fn agent_probe(&self) -> Option<AgentProbe> {
+        None
+    }
+    fn file_exists(&self, _: FileRoot, _: &str) -> Option<bool> {
+        None
+    }
+    fn log_tail(&self, id: ServiceId) -> Option<Cow<'_, [String]>> {
+        let mut reads = self.reads.borrow_mut();
+        let line = format!("{} snapshot {}", id.as_str(), reads.len());
+        reads.push(id.as_str());
+        Some(Cow::Owned(vec![line]))
+    }
+    fn disk_space(&self) -> Option<DiskSpace> {
+        None
+    }
+    fn unclean_exit(&self) -> Option<bool> {
+        None
+    }
+    fn component_enabled(&self, _: &str) -> Option<bool> {
+        None
+    }
+    fn release(&self) -> Option<Calver> {
+        None
+    }
+}
+
+#[test]
+fn eval_one_tail_read_per_child_a_run() {
+    // §6.2 "one file tail": however many log_contains leaves name a child (by its id or by
+    // `@subject`), its tail is read once a run and every such leaf matches the lines of that one
+    // read, so one run's checks rest on one snapshot of each log; another child's tail is its
+    // own read; the next run reads afresh
+    let p = grammar::parse_block(
+        "schema = 1\n[match]\nlayer = 3\nsubject = \"model\"\nreason = \"child_exit\"\n\
+         [[check]]\nid = \"first\"\n\
+         test = { p = \"log_contains\", id = \"model\", literal = \"model snapshot 0\" }\n\
+         [[check]]\nid = \"again\"\n\
+         test = { p = \"log_contains\", id = \"@subject\", literal = \"model snapshot 0\" }\n\
+         [[check]]\nid = \"both\"\ntest = { p = \"all\", of = [\
+         { p = \"log_contains\", id = \"model\", literal = \"snapshot 0\" }, \
+         { p = \"log_contains\", id = \"agent\", literal = \"agent snapshot 1\" }] }\n\
+         [[check]]\nid = \"agent_again\"\n\
+         test = { p = \"log_contains\", id = \"agent\", literal = \"agent snapshot 1\" }\n\
+         [[cause]]\nid = \"k\"\nwhen = [\"first\", \"again\", \"both\", \"agent_again\"]\n\
+         action = { action = \"advise\", text = \"x\" }\n",
+    )
+    .unwrap_or_else(|r| panic!("{r}"));
+    assert_eq!(leaves_named(&p, "log_contains"), 5);
+    let growing = Growing {
+        reads: RefCell::default(),
+    };
+    let e = eval::evaluate(&p, "model", &growing);
+    assert_eq!(
+        *growing.reads.borrow(),
+        ["model", "agent"],
+        "one read a child"
+    );
+    for id in ["first", "again", "both", "agent_again"] {
+        assert!(e.check(id).unwrap().holds, "{id}: the run's one snapshot");
+    }
+    assert_eq!(e.verdict(), Verdict::Diagnosed(&p.causes[0]));
+    // the next run reads each child afresh: nothing is held between runs
+    let e = eval::evaluate(&p, "model", &growing);
+    assert_eq!(growing.reads.borrow().len(), 4);
+    assert!(!e.check("first").unwrap().holds, "the log grew: snapshot 2");
+    // a subject that names no supervised child reads no tail for `@subject`
+    let growing = Growing {
+        reads: RefCell::default(),
+    };
+    eval::evaluate(&p, "kb", &growing);
+    assert_eq!(*growing.reads.borrow(), ["model", "agent"]);
+}
+
+#[test]
+fn eval_restarts_at_least_reads_restarts_in_window() {
+    // §3.2, §24 D29: the window the back-off schedule holds, never `seq` (every exit since the
+    // spawn) nor the incident's count; `within_events` is refused by the grammar (row D4)
+    let mut node = full_node();
+    node.count = 100;
+    if let Some(c) = node.children.get_mut("model") {
+        c.exit.seq = 100;
+        c.exit.restarts_in_window = 2;
+    }
+    for (n, holds) in [(1, true), (2, true), (3, false), (100, false)] {
+        let p = one_check(&format!(
+            "{{ p = \"restarts_at_least\", id = \"model\", n = {n} }}"
+        ));
+        let strict = Strict::new(&node, &["exit_facts"], 0, 0);
+        let e = eval::evaluate(&p, "model", &strict);
+        assert_eq!(e.check("c").unwrap().holds, holds, "n = {n}");
+    }
+}
+
+#[test]
+fn eval_g21_9_the_t1_enum_and_log_text_alone() {
+    let model = |state, exit: ExitFacts, log: &[&str]| NodeFacts {
+        children: [(
+            "model".to_string(),
+            Child {
+                state,
+                exit,
+                log: Some(log.iter().map(|l| l.to_string()).collect()),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..NodeFacts::default()
+    };
+    let killed = ExitFacts {
+        seq: 5,
+        signal: Some(9),
+        restarts_in_window: 5,
+        ..ExitFacts::default()
+    };
+
+    // two causes satisfied: T1's enum is those two
+    let p = grammar::parse_document(&fixture("accept-spec-example.md")).unwrap();
+    let both = model(ChildState::Degraded, killed, &["failed to allocate"]);
+    let e = eval::evaluate(&p, "model", &both);
+    assert_eq!(e.verdict(), Verdict::Several);
+    assert_eq!(e.t1_enum(), ["held_degraded", "out_of_memory"]);
+    // none: the playbook's causes plus `unknown`
+    let e = eval::evaluate(&p, "model", &NodeFacts::default());
+    assert_eq!(e.verdict(), Verdict::NoCause);
+    assert_eq!(e.t1_enum(), ["held_degraded", "out_of_memory", "unknown"]);
+    // a cause whose checks are not all satisfied (T1's pick, `model_only`) files advise only
+    assert_eq!(e.files("held_degraded"), Some(Files::Advise));
+    // one: T0's diagnosis, no T1 enum
+    let one = model(ChildState::Degraded, ExitFacts::default(), &[]);
+    let e = eval::evaluate(&p, "model", &one);
+    match e.verdict() {
+        Verdict::Diagnosed(c) => assert_eq!(c.id, "held_degraded"),
+        other => panic!("{other:?}"),
+    }
+    assert!(e.t1_enum().is_empty());
+
+    // a cause satisfied by log_contains leaves alone files advise: its check held through its
+    // log leaf, the degraded leaf false
+    let p = grammar::parse_document(&fixture("accept-log-or-state.md")).unwrap();
+    let logged = model(
+        ChildState::Running,
+        ExitFacts::default(),
+        &["failed to allocate"],
+    );
+    let e = eval::evaluate(&p, "model", &logged);
+    assert_eq!(
+        e.check("either"),
+        Some(CheckValue {
+            holds: true,
+            grounded: false
+        })
+    );
+    match e.verdict() {
+        Verdict::Diagnosed(c) => assert_eq!(c.id, "restart_it"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        e.cause("restart_it"),
+        Some(CauseValue {
+            satisfied: true,
+            log_only: true,
+            checks_satisfied: 1000
+        })
+    ));
+    assert_eq!(e.files("restart_it"), Some(Files::Advise));
+    // the same check held through the degraded child: the restart stands
+    let degraded = model(
+        ChildState::Degraded,
+        ExitFacts::default(),
+        &["failed to allocate"],
+    );
+    let e = eval::evaluate(&p, "model", &degraded);
+    assert!(matches!(
+        e.files("restart_it"),
+        Some(Files::Action(Action::ServiceRestart {
+            service_id: Ref::Subject
+        }))
+    ));
+}
+
+#[test]
+fn eval_the_evaluator_names_no_io_and_keeps_no_state() {
+    // §6.2 "Evaluating a predicate makes no request (no HTTP, no socket, no child spawned)"
+    // and "no ring of past transitions is kept": the evaluator reaches the node only through
+    // `Facts`; its code (comments and literals masked, its tests left out) names no file,
+    // socket, process, thread, task, clock, lock or static
+    let path = manifest_dir().join("src/daemon/heal/playbook/eval.rs");
+    let raw =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let code = raw.split(TESTS_START).next().unwrap_or_default();
+    let text = mask(code);
+    let mut found: Vec<String> = Vec::new();
+    for word in [
+        "std::fs",
+        "std::net",
+        "std::process",
+        "std::thread",
+        "std::io",
+        "std::os",
+        "std::time",
+        "std::sync",
+        "std::cell",
+        "std::env",
+        "tokio",
+        "libc",
+        "nix",
+        "reqwest",
+        "hyper",
+        "File",
+        "OpenOptions",
+        "TcpStream",
+        "UdpSocket",
+        "UnixStream",
+        "Command",
+        "spawn",
+        "spawn_blocking",
+        "sleep",
+        "interval",
+        "Instant",
+        "SystemTime",
+        "thread_local",
+        "Mutex",
+        "RwLock",
+        "OnceLock",
+        "OnceCell",
+        "LazyLock",
+        "Cell",
+        "RefCell",
+        "VecDeque",
+        "log",
+        "probe",
+    ] {
+        if word_indices(&text, word).next().is_some() {
+            found.push(word.to_string());
+        }
+    }
+    if text.contains("Atomic") {
+        found.push("Atomic".into());
+    }
+    // a `static` item (a lifetime `'static` is no item)
+    for i in word_indices(&text, "static") {
+        if !text[..i].ends_with('\'') {
+            found.push(format!("static at byte {i}"));
+        }
+    }
+    // the imports: types and pure functions of these modules only
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("use "))
+    {
+        let path = &line["use ".len()..];
+        let ok = [
+            "crate::calver::",
+            "crate::daemon::health::",
+            "crate::daemon::heal::",
+            "crate::daemon::services::{",
+            "crate::daemon::supervise::{",
+            "mesh111::store::DiskSpace",
+            "std::borrow::Cow",
+        ]
+        .iter()
+        .any(|p| path.starts_with(p));
+        if !ok {
+            found.push(format!("use {path}"));
+        }
+    }
+    assert!(found.is_empty(), "eval.rs names: {found:?}");
+    assert!(
+        code.contains("pub trait Facts"),
+        "the scan read the evaluator"
+    );
+
+    // the same facts, the same result, whatever ran before: nothing is held between runs
+    let p = grammar::parse_document(&fixture("accept-every-predicate.md")).unwrap();
+    let full = full_node();
+    let empty = NodeFacts::default();
+    let first = eval::evaluate(&p, "model", &full);
+    let other = eval::evaluate(&p, "model", &empty);
+    assert_ne!(first, other);
+    assert_eq!(eval::evaluate(&p, "model", &full), first);
+}
+
+#[test]
+fn eval_allocates_its_result_and_nothing_else() {
+    // row D5's "never adds an allocation beyond the parsed playbook and its result": two
+    // vectors sized to the playbook's checks and causes, over facts whose reads allocate
+    // nothing
+    let accepts: BTreeSet<String> = cases()
+        .into_iter()
+        .filter(|c| c.verdict == "accept")
+        .map(|c| c.file)
+        .collect();
+    let mut most = 0usize;
+    for case in facts_cases() {
+        let (p, _) = facts_playbook(&case, &accepts);
+        let node = NodeFacts::of(&case.facts);
+        let subject = case.subject.as_deref().unwrap_or(p.key.subject);
+        let (e, n, bytes) = allocations(|| eval::evaluate(&p, subject, &node));
+        let result = p.checks.len() * std::mem::size_of::<CheckValue>()
+            + p.causes.len() * std::mem::size_of::<CauseValue>();
+        assert!(
+            n <= 2 && bytes <= result,
+            "{}: {n} allocations, {bytes} B; the result is {result} B",
+            case.name
+        );
+        assert_eq!(e.checks().count(), p.checks.len());
+        most = most.max(bytes);
+    }
+    // the counter sees an allocation when there is one
+    let (v, n, _) = allocations(|| vec![0u8; 3]);
+    assert_eq!((v.len(), n), (3, 1));
+    eprintln!("note: an evaluation allocates its result only, at most {most} B in these cases");
 }
