@@ -185,7 +185,7 @@ impl BatchId {
             return None;
         }
         let mut out = [0u8; 16];
-        for (byte, pair) in out.iter_mut().zip(hex.chunks_exact(2)) {
+        for (byte, pair) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
             *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
         }
         Some(BatchId(out))
