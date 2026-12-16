@@ -1,0 +1,1620 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs
+index 87a4ce7..1c10cf2 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs
+@@ -105,11 +105,18 @@
+ //! journaled only as `task.done` — the proposal file is read and published as
+ //! `event: proposal` (`{id,title,kind,created_at,decision}`), unless the frame
+ //! predates this subscriber (replayed history after a daemon restart).
++//!
++//! The spool's hand-off (Layer 8 §2.4 rule 2, row D6; `state::spool`): the file
++//! a `proposal.written` or a terminal task event (`task.done`, `task.failed`,
++//! `task.orphaned`, `task.refused`) names is ingested into the node-state store
++//! and unlinked, after the `proposal` frame read it and never gated on the
++//! freshness test above; every (re)subscription sweeps the spool first.
+ 
+ use super::proposals;
+ use super::{ApiRouter, ApiState, Problem};
+ use crate::daemon::intelligence::{ChildDisplay, AGENT_URL};
+ use crate::daemon::state::service::{stream_of, Class, InUse, Ops, ServiceError, StateService};
++use crate::daemon::state::spool;
+ use crate::daemon::state::{Durability, Hold, StateError};
+ use crate::util::http_async::{self, Target};
+ use axum::body::{Body, Bytes};
+@@ -1576,6 +1583,14 @@ fn on_agent_frame(
+             None => eprintln!("111 relay: {kind} names proposal {pid:?}, but it is unreadable"),
+         }
+     }
++    // Layer 8 §2.4 rule 2 (row D6): the spool's one hand-off rule. The file the
++    // event names goes into the node-state store, after the frame above read
++    // it, never gated on `is_fresh`.
++    if spool::hands_over(kind) {
++        if let Some(svc) = state_service(api) {
++            spool::on_event(&svc, &api.layout.root, kind, v.get("detail"));
++        }
++    }
+ }
+ 
+ /// One subscription until upstream closes (`Ok`) or fails. `connected` is set
+@@ -1603,6 +1618,12 @@ async fn events_session(
+         return Err(format!("unexpected answer {}", resp.status.as_u16()));
+     }
+     *connected = true;
++    // Layer 8 §2.4 rule 2 (row D6): every (re)subscription sweeps the spool, so
++    // a file whose event was missed (the replay holds only the last
++    // [`UPSTREAM_REPLAY`]) is taken whatever its time.
++    if let Some(svc) = state_service(api) {
++        spool::sweep_with(&svc, &api.layout.root);
++    }
+     let mut sse = SseReader::default();
+     let mut first = true;
+     loop {
+@@ -2922,4 +2943,226 @@ mod tests {
+             close();
+         }
+     }
++
++    // ------------------------------------------------ Layer 8 §2.4 rule 2: the spool (row D6)
++
++    /// A `111d` API over `svc` with no agent dialed: the events hook's tests drive it directly.
++    fn spool_node(svc: &StateService) -> (Arc<ApiState>, tempfile::TempDir) {
++        let dir = tempfile::tempdir().unwrap();
++        let layout = DaemonLayout {
++            root: dir.path().to_path_buf(),
++            etc: dir.path().join("etc"),
++        };
++        let mut dash = DashboardState::new("2026.12.13");
++        dash.intelligence.agent = ChildDisplay::Running;
++        let api = ApiState::new(Arc::new(RwLock::new(dash)), ApiConfig::new(layout, false));
++        api.insert_ext(svc.clone());
++        (api, dir)
++    }
++
++    /// The agent's spool write (§2.4 rule 1): a `.tmp-` file renamed into place.
++    fn spool_file(root: &std::path::Path, dir: &str, id: &str, body: &Value) {
++        let dir = root.join(dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let tmp = dir.join(format!(".tmp-{id}"));
++        std::fs::write(&tmp, serde_json::to_vec(body).unwrap()).unwrap();
++        std::fs::rename(&tmp, dir.join(format!("{id}.json"))).unwrap();
++    }
++
++    fn spool_proposal(root: &std::path::Path, id: &str, created_at: &str) {
++        spool_file(
++            root,
++            spool::PROPOSALS_DIR,
++            id,
++            &json!({"schema": 1, "id": id, "node_id": null, "task_id": null, "kind": "chat",
++                "title": format!("t {id}"), "body": "b", "created_at": created_at}),
++        );
++    }
++
++    fn spool_task(root: &std::path::Path, id: &str, state: &str, proposal_id: Option<&str>) {
++        spool_file(
++            root,
++            spool::TASKS_DIR,
++            id,
++            &json!({"schema": 1, "id": id, "kind": "diagnose", "refs": [], "note": null,
++                "state": state, "proposal_id": proposal_id,
++                "created_at": "2001-01-01T00:00:00Z", "finished_at": "2001-01-01T00:01:00Z"}),
++        );
++    }
++
++    fn published(api: &ApiState) -> Vec<(String, Value)> {
++        api.events
++            .subscribe(Some(api.events.base()))
++            .replay
++            .iter()
++            .map(|f| (f.event.clone(), serde_json::from_str(&f.data).unwrap()))
++            .collect()
++    }
++
++    /// G13 (4): the events hook hands the file an event names to the store, never gated on
++    /// `is_fresh`: a frame from long before the subscriber started (a replay after a restart)
++    /// raises no `proposal` frame and still hands its task and proposal over; a fresh
++    /// `proposal.written` raises its frame (read before the ingest) and is ingested.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn an_agent_event_hands_its_file_over_whatever_its_age() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path(), true);
++        let (api, dir) = spool_node(&svc);
++        let root = dir.path();
++        spool_proposal(root, "prop-old", "2001-01-01T00:00:00Z");
++        spool_task(root, "task-old", "done", Some("prop-old"));
++        spool_task(root, "task-orphan", "failed", None);
++        let now = OffsetDateTime::now_utc();
++        let started = now;
++        let mut dedupe = Dedupe::default();
++        let mut first = true;
++        let frame = |seq: u64, ts: &str, kind: &str, detail: Value| {
++            json!({"schema": 1, "seq": seq, "ts": ts, "kind": kind, "detail": detail}).to_string()
++        };
++        on_agent_frame(
++            &api,
++            &frame(
++                1,
++                "2001-01-01T00:02:00Z",
++                "task.done",
++                json!({"task_id": "task-old", "kind": "diagnose", "proposal_id": "prop-old"}),
++            ),
++            &mut dedupe,
++            &mut first,
++            started,
++        );
++        on_agent_frame(
++            &api,
++            &frame(
++                2,
++                "2001-01-01T00:03:00Z",
++                "task.orphaned",
++                json!({"task_id": "task-orphan", "kind": "diagnose"}),
++            ),
++            &mut dedupe,
++            &mut first,
++            started,
++        );
++        assert!(
++            published(&api).iter().all(|(e, _)| e == "agent"),
++            "a replayed frame raises no proposal frame"
++        );
++        assert_eq!(
++            svc.get(spool::TASKS_NS, "task-old").unwrap().unwrap().state,
++            "done"
++        );
++        assert_eq!(
++            svc.get(spool::TASKS_NS, "task-orphan")
++                .unwrap()
++                .unwrap()
++                .state,
++            "failed"
++        );
++        assert_eq!(
++            svc.get("agent/proposals", "prop-old")
++                .unwrap()
++                .unwrap()
++                .state,
++            spool::UNDECIDED
++        );
++
++        let ts = now
++            .format(&time::format_description::well_known::Rfc3339)
++            .unwrap();
++        spool_proposal(root, "prop-new", &ts);
++        on_agent_frame(
++            &api,
++            &frame(
++                3,
++                &ts,
++                "proposal.written",
++                json!({"proposal_id": "prop-new", "kind": "chat", "title": "t prop-new"}),
++            ),
++            &mut dedupe,
++            &mut first,
++            started,
++        );
++        let frames = published(&api);
++        let proposal_frames: Vec<&Value> = frames
++            .iter()
++            .filter(|(e, _)| e == "proposal")
++            .map(|(_, d)| d)
++            .collect();
++        assert_eq!(proposal_frames.len(), 1, "{frames:?}");
++        assert_eq!(proposal_frames[0]["id"], "prop-new");
++        assert!(svc.get("agent/proposals", "prop-new").unwrap().is_some());
++        for d in [spool::PROPOSALS_DIR, spool::TASKS_DIR] {
++            assert_eq!(std::fs::read_dir(root.join(d)).unwrap().count(), 0, "{d}");
++        }
++    }
++
++    /// G13 (4): every (re)subscription sweeps the spool once the stream head arrived: a file whose
++    /// event was missed is ingested whatever its time, before the replay is read.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn every_subscription_sweeps_the_spool() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path(), true);
++        let (api, dir) = spool_node(&svc);
++        let root = dir.path();
++        spool_proposal(root, "prop-missed", "2001-01-01T00:00:00Z");
++        spool_task(root, "task-missed", "refused", None);
++        spool_task(root, "task-running", "running", None);
++        // one agent events connection: the stream head, nothing more, then the close
++        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let server = std::thread::spawn(move || {
++            let (mut conn, _) = listener.accept().unwrap();
++            let mut head = Vec::new();
++            let mut byte = [0u8; 1];
++            while !head.ends_with(b"\r\n\r\n") {
++                if conn.read(&mut byte).unwrap_or(0) == 0 {
++                    break;
++                }
++                head.push(byte[0]);
++            }
++            let _ = conn.write_all(
++                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
++                  content-length: 0\r\nconnection: close\r\n\r\n",
++            );
++            String::from_utf8_lossy(&head).into_owned()
++        });
++        let target = Target::parse(&format!("http://127.0.0.1:{port}")).unwrap();
++        let cfg = config(&api);
++        let mut dedupe = Dedupe::default();
++        let mut connected = false;
++        let outcome = events_session(
++            &api,
++            &target,
++            &cfg,
++            &mut dedupe,
++            OffsetDateTime::now_utc(),
++            &mut connected,
++        )
++        .await;
++        let head = server.join().unwrap();
++        assert!(head.starts_with("GET /v1/agent/events "), "{head}");
++        assert_eq!(outcome, Ok(()));
++        assert!(connected);
++        assert!(svc.get("agent/proposals", "prop-missed").unwrap().is_some());
++        assert_eq!(
++            svc.get(spool::TASKS_NS, "task-missed")
++                .unwrap()
++                .unwrap()
++                .state,
++            "refused"
++        );
++        assert_eq!(svc.get(spool::TASKS_NS, "task-running").unwrap(), None);
++        let left: Vec<String> = std::fs::read_dir(root.join(spool::TASKS_DIR))
++            .unwrap()
++            .flatten()
++            .map(|e| e.file_name().to_string_lossy().into_owned())
++            .collect();
++        assert_eq!(left, ["task-running.json"]);
++        assert_eq!(
++            std::fs::read_dir(root.join(spool::PROPOSALS_DIR))
++                .unwrap()
++                .count(),
++            0
++        );
++    }
+ }
+diff --git a/1-bootstrap/crates/node111/src/daemon/state/spool.rs b/1-bootstrap/crates/node111/src/daemon/state/spool.rs
+index cd4de70..944bdcf 100644
+--- a/1-bootstrap/crates/node111/src/daemon/state/spool.rs
++++ b/1-bootstrap/crates/node111/src/daemon/state/spool.rs
+@@ -1,15 +1,1326 @@
+-//! Layer 8 (§2.4 rules 2 to 4 and 6; §2.2 rule 8): T0 stub; filled by row D6.
++//! Layer 8 (`os/8-storage/README.md` §2.4 rules 2 to 4 and 6; §2.2 rule 8; §4.5 `full`; row D6):
++//! the proposal and task spool, one hand-off rule.
+ //!
+-//! The proposal and task spool's one hand-off rule: `111d` ingests a proposal on `proposal.written`
+-//! and a task on every terminal task event, never gated on the relay's freshness test, and sweeps
+-//! `agent/proposals/` and `agent/tasks/` (two `readdir`, no timer) at daemon start ([`sweep`], from
+-//! `state::start`), at every (re)subscription to the agent's events and before the proposals routes
+-//! answer. Only `<valid id>.json`, never a `.tmp-` name; parsed with the untrusted-file reader,
+-//! inserted by id, committed `FULL`, then unlinked; a file that does not parse stays and is
+-//! counted. With the store unavailable nothing is ingested and the files stay.
+-#![allow(dead_code)]
++//! **The spool** (§2.1, §2.4 rule 1): the agent holds no key, so it writes each proposal to
++//! `agent/proposals/<id>.json` and each task to `agent/tasks/<id>.json`, atomically (a
++//! `.tmp-<anything>` in the same directory, `fsync`, `rename`), and `111d` takes them into its
++//! encrypted node-state store. A file is plaintext on flash from the agent's rename until it is
++//! taken (§2.4 rule 6): sub-second while the relay is subscribed to the agent's events, otherwise
++//! until the next sweep.
++//!
++//! **When a file is taken** (§2.4 rule 2): on its event ([`on_event`], the relay's events hook,
++//! `N/dashboard/api_v1/relay.rs`): a proposal on `proposal.written`, a task on every terminal task
++//! event (`task.done`, `task.failed`, `task.orphaned`, `task.refused`), `task.done`'s proposal
++//! with it; never gated on the relay's wall-clock freshness test (`is_fresh`), so an event the
++//! relay replays from before its start hands its file over too. And by a sweep ([`sweep_with`]:
++//! one `readdir` of each directory, no timer) at the named moments only: daemon start ([`sweep`],
++//! from `state::start`, after the J2 fold and the legacy import), every (re)subscription to the
++//! agent's events (the relay replays only the last 50, so an event missed while unsubscribed is
++//! made good whatever its timestamp), and before `GET /api/v1/proposals`, `GET
++//! /api/v1/proposals/{id}` and the decision route answer (row D7 calls it), so a file whose event
++//! was missed, or one a harness seeded with no agent running, is ingested and listed.
++//!
++//! **How** (each take): only `<valid id>.json` ([`spool_id`]), never a `.tmp-` name; read as
++//! untrusted bytes with the proposals route's rules (a regular file, never a link, at most
++//! [`MAX_FILE`], 1 MiB, `N/dashboard/api_v1/proposals.rs`; sizes before the parse); parsed
++//! ([`check`]): a proposal as the route parses it (an object, every field the route reads, its `id`
++//! the file's name; its `kind` left to the route, which answers an unknown one `502`), a task as an
++//! object whose `id` is the file's name and whose `state` is the agent's. Then J9's spool
++//! [`ingest`](StateService::ingest): the record inserted by id (`INSERT OR IGNORE`) in one
++//! transaction committed `synchronous = FULL`, its body the file's bytes as the agent wrote them,
++//! its state [`UNDECIDED`] for a proposal (row D7 sets it decided when its decision completes) or
++//! the task's own; and only then the file unlinked, if it is still the file that was read (its
++//! device and inode). A crash between the commit and the unlink leaves the file, and its next take
++//! finds the id in the store, writes nothing and unlinks it ([`Taken::Repeated`]).
++//!
++//! **What stays** (§2.4 rules 3 and 4): a `running` task stays in `tasks/` (its terminal event, or
++//! the next sweep that finds it finished, takes it); a file that does not parse (or that is no
++//! regular file, a link, larger than [`MAX_FILE`], a task in a state this release does not know)
++//! is never ingested and never deleted, and is counted for the Storage page's
++//! `unreadable_agent_files` notice ([`unreadable`], row D14's); it is logged once, by its name and
++//! the parser's line and column, never its content.
++//!
++//! **`full`** (§4.5): the ingest is written whatever the class's state, `full` included, as a
++//! decision is, so a new proposal is never left plaintext and unlisted. **The store unavailable**
++//! (§2.2 rule 8): nothing is ingested and every file stays: a store closed for the run (no key, a
++//! newer schema, a damaged file) is never asked and nothing is read; an open or a write that fails
++//! ends the sweep at that file, the files from there on untouched, for the next moment.
++//!
++//! **Never adds** (§1 rule 2): a timer, a watcher, a sweep beyond the named moments, a write while
++//! the spool is empty (a sweep of an empty spool is two `readdir`: the store is not opened). The
++//! only memory is the unreadable files' names per node root (at most [`MAX_REMEMBERED`]).
+ 
++use super::service::{StateService, PROPOSALS_NS, SPOOL};
+ use crate::daemon::DaemonLayout;
++use serde::Deserialize;
++use serde_json::Value;
++use std::collections::BTreeMap;
++use std::ffi::OsStr;
++use std::fmt;
++use std::fs;
++use std::io::{self, Read};
++use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
++
++/// The proposals' spool directory under the node root (§2.1; `N/dashboard/api_v1/proposals.rs`).
++pub const PROPOSALS_DIR: &str = "agent/proposals";
++/// The tasks' spool directory under the node root (§2.1).
++pub const TASKS_DIR: &str = "agent/tasks";
++/// The tasks' namespace in the node-state store (§2.2 rule 5).
++pub const TASKS_NS: &str = SPOOL[1];
++/// The largest spool file read: the proposals route's untrusted-file cap (1 MiB,
++/// `N/dashboard/api_v1/proposals.rs`), equal to J9's largest body, so every file read fits one
++/// record. A larger file is unreadable, its bytes never read.
++pub const MAX_FILE: u64 = 1 << 20;
++/// A proposal's state from its ingest until its decision completes (§4.4: "never an undecided
++/// proposal"); row D7 sets it decided.
++pub const UNDECIDED: &str = "undecided";
++/// A task the agent is still running (`A/src/store.rs` `TaskState`): it stays in `tasks/`
++/// (§2.4 rule 3).
++pub const RUNNING: &str = "running";
++/// The agent's finished task states (`A/src/store.rs` `TaskState`; an orphan is marked `failed`,
++/// `A/src/tasks.rs`): a task in one of them is ingested with it. A state outside these and
++/// [`RUNNING`] is a newer agent's this release cannot read: the file stays, counted.
++pub const FINISHED: [&str; 3] = ["done", "failed", "refused"];
++/// The agent's temp-file prefix (§2.4 rule 1): never a spool file.
++pub const TMP_PREFIX: &str = ".tmp-";
++/// The agent events that hand a spool file over (§2.4 rule 2): a proposal on `proposal.written`,
++/// a task on every terminal task event (`A/src/tasks.rs`).
++pub const HANDS_OVER: [&str; 5] = [
++    "proposal.written",
++    "task.done",
++    "task.failed",
++    "task.orphaned",
++    "task.refused",
++];
++
++/// The most unreadable file names remembered per node root; a sweep counts the rest
++/// ([`unreadable`]) without their names.
++pub const MAX_REMEMBERED: usize = 1024;
++
++/// The two kinds of spool file (§2.4 rule 2).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub enum Kind {
++    /// `agent/proposals/<id>.json`, into [`PROPOSALS_NS`].
++    Proposal,
++    /// `agent/tasks/<id>.json`, into [`TASKS_NS`].
++    Task,
++}
++
++impl Kind {
++    /// Both kinds, in the order a sweep reads their directories.
++    pub const ALL: [Kind; 2] = [Kind::Proposal, Kind::Task];
++
++    /// The spool directory under the node root.
++    pub fn dir(self) -> &'static str {
++        match self {
++            Kind::Proposal => PROPOSALS_DIR,
++            Kind::Task => TASKS_DIR,
++        }
++    }
++
++    /// The store namespace it is ingested into.
++    pub fn ns(self) -> &'static str {
++        match self {
++            Kind::Proposal => PROPOSALS_NS,
++            Kind::Task => TASKS_NS,
++        }
++    }
++
++    /// `<root>/<dir>/<id>.json`.
++    pub fn path(self, root: &Path, id: &str) -> PathBuf {
++        root.join(self.dir()).join(format!("{id}.json"))
++    }
++}
++
++impl fmt::Display for Kind {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(match self {
++            Kind::Proposal => "proposal",
++            Kind::Task => "task",
++        })
++    }
++}
++
++/// Why a spool file is not ingested and stays (§2.4 rule 4): display text naming no content.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Unreadable(pub String);
++
++impl fmt::Display for Unreadable {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(&self.0)
++    }
++}
++
++/// What one take of a spool file came to.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Taken {
++    /// No such file: taken already, or never written.
++    Absent,
++    /// Ingested now with this `seq`, committed `FULL`, then unlinked.
++    Ingested(i64),
++    /// The store held its id already (a crash between commit and unlink, or a second take of the
++    /// same file): nothing written, the file unlinked.
++    Repeated,
++    /// A `running` task: it stays in `tasks/` (§2.4 rule 3).
++    Running,
++    /// It does not parse: it stays, counted (§2.4 rule 4).
++    Unreadable(Unreadable),
++    /// The store did not take it (unavailable, or a write that failed): it stays, and so does
++    /// every file after it in a sweep.
++    Kept(String),
++}
++
++/// What one sweep ([`sweep_with`]) did.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Swept {
++    /// Files ingested now, each then unlinked.
++    pub ingested: u64,
++    /// Files whose id the store held already, unlinked with nothing written.
++    pub repeated: u64,
++    /// Running tasks left in `tasks/`.
++    pub running: u64,
++    /// Files that do not parse, left and counted.
++    pub unreadable: u64,
++    /// The store did not take a file (unavailable, or a failed write): the sweep stopped there and
++    /// the files stay; with the store closed for the run nothing was read.
++    pub store_failed: bool,
++}
++
++/// A spool file's stamp from its `fstat`: device, inode, size and change time. A file the agent
++/// replaced (a rename: a new inode) or one changed in place (a new size or change time) reads anew;
++/// the unlink checks the device and inode only.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Stamp {
++    dev: u64,
++    ino: u64,
++    len: u64,
++    ctime: (i64, i64),
++}
++
++impl Stamp {
++    fn of(m: &fs::Metadata) -> Stamp {
++        Stamp {
++            dev: m.dev(),
++            ino: m.ino(),
++            len: m.len(),
++            ctime: (m.ctime(), m.ctime_nsec()),
++        }
++    }
++}
++
++/// What the spool remembers per node root: the unreadable files it found (§2.4 rule 4), each with
++/// the stamp it was read at, so a sweep reads an unchanged one no more than its `fstat`.
++#[derive(Debug, Default)]
++struct Seen {
++    /// Their kinds and ids, and their stamps (`None`: nothing to stamp, a link), at most
++    /// [`MAX_REMEMBERED`].
++    unread: BTreeMap<(Kind, String), Option<Stamp>>,
++    /// Those the last whole sweep counted beyond [`MAX_REMEMBERED`].
++    beyond: u64,
++}
++
++impl Seen {
++    fn count(&self) -> u64 {
++        u64::try_from(self.unread.len())
++            .unwrap_or(u64::MAX)
++            .saturating_add(self.beyond)
++    }
++
++    /// The stamp (`kind`, `id`) was found unreadable at, if it was.
++    fn stamp_of(&self, kind: Kind, id: &str) -> Option<Stamp> {
++        self.unread.get(&(kind, id.to_string())).copied().flatten()
++    }
++
++    /// Remember (`kind`, `id`) unreadable at `stamp`; whether it is new (logged once).
++    fn note(&mut self, kind: Kind, id: &str, stamp: Option<Stamp>) -> bool {
++        let key = (kind, id.to_string());
++        if let Some(known) = self.unread.get_mut(&key) {
++            *known = stamp;
++            return false;
++        }
++        if self.unread.len() < MAX_REMEMBERED {
++            self.unread.insert(key, stamp);
++        }
++        true
++    }
++
++    fn forget(&mut self, kind: Kind, id: &str) {
++        self.unread.remove(&(kind, id.to_string()));
++    }
++}
++
++/// The spool of one node root (one in the daemon; tests use many).
++#[derive(Debug, Default)]
++struct Spool {
++    /// Taken by every sweep and event of the root, off the runtime's workers: a sweep, an event and
++    /// a route's sweep never take the same file at once.
++    seen: Mutex<Seen>,
++    /// [`Seen::count`] after the last sweep or event, read without waiting on one.
++    count: AtomicU64,
++}
++
++static SPOOLS: Mutex<BTreeMap<PathBuf, Arc<Spool>>> = Mutex::new(BTreeMap::new());
++
++fn spool_of(root: &Path) -> Arc<Spool> {
++    let mut all = SPOOLS.lock().unwrap_or_else(PoisonError::into_inner);
++    Arc::clone(all.entry(root.to_path_buf()).or_default())
++}
++
++fn lock(s: &Mutex<Seen>) -> MutexGuard<'_, Seen> {
++    s.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The unreadable agent files under `root` the spool found (§2.4 rule 4: the Storage page's
++/// `unreadable_agent_files` notice, row D14's): as of the last sweep, with the events since. Reads
++/// nothing on disk and waits on no sweep.
++pub fn unreadable(root: &Path) -> u64 {
++    spool_of(root).count.load(SeqCst)
++}
++
++/// The id of a spool file name (§2.4 rule 2): `<valid id>.json`, never a `.tmp-` name; `None` for
++/// any other name.
++pub fn spool_id(name: &OsStr) -> Option<&str> {
++    let name = name.to_str()?;
++    if name.starts_with(TMP_PREFIX) {
++        return None;
++    }
++    let id = name.strip_suffix(".json")?;
++    super::service::valid_id(id).then_some(id)
++}
++
++/// A proposal as the proposals route reads it (`N/dashboard/api_v1/proposals.rs` `ProposalFile`):
++/// every field it needs, extra ones ignored (additive evolution).
++#[derive(Deserialize)]
++#[allow(dead_code)] // the fields are parsed to check the shape; the bytes are what is stored
++struct ProposalFile {
++    #[serde(default = "schema_one")]
++    schema: u32,
++    id: String,
++    #[serde(default)]
++    node_id: Option<String>,
++    #[serde(default)]
++    task_id: Option<String>,
++    kind: String,
++    title: String,
++    body: String,
++    created_at: String,
++}
++
++fn schema_one() -> u32 {
++    1
++}
++
++/// What 111d reads of a task (`A/src/store.rs` `Task`): its id, its state and its proposal; the
++/// rest is stored as the agent wrote it.
++#[derive(Deserialize)]
++#[allow(dead_code)] // parsed to check the shape
++struct TaskFile {
++    id: String,
++    state: String,
++    #[serde(default)]
++    proposal_id: Option<String>,
++}
++
++/// Parse a spool file's bytes (§2.4 rule 2): the state its record takes, or why it does not parse
++/// (§2.4 rule 4). A proposal must parse as the proposals route parses it, as one JSON object whose
++/// `id` is `id`; a task as one JSON object whose `id` is `id` and whose `state` is the agent's:
++/// [`RUNNING`] (the caller leaves it) or one of [`FINISHED`]. The row D8 legacy import reads the
++/// same files.
++pub fn check(kind: Kind, id: &str, bytes: &[u8]) -> Result<&'static str, Unreadable> {
++    // one object: a struct also deserializes from an array, which no agent writes
++    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
++        return Err(Unreadable("not a JSON object".into()));
++    }
++    let named = |found: &str| {
++        if found == id {
++            Ok(())
++        } else {
++            Err(Unreadable("its id does not match its file name".into()))
++        }
++    };
++    match kind {
++        Kind::Proposal => {
++            let p: ProposalFile = serde_json::from_slice(bytes).map_err(parse_error)?;
++            named(&p.id)?;
++            Ok(UNDECIDED)
++        }
++        Kind::Task => {
++            let t: TaskFile = serde_json::from_slice(bytes).map_err(parse_error)?;
++            named(&t.id)?;
++            if t.state == RUNNING {
++                return Ok(RUNNING);
++            }
++            FINISHED
++                .iter()
++                .find(|s| **s == t.state)
++                .copied()
++                .ok_or_else(|| Unreadable("a task state this release does not know".into()))
++        }
++    }
++}
++
++/// The parser's verdict, by class, line and column: never the content it read.
++fn parse_error(e: serde_json::Error) -> Unreadable {
++    use serde_json::error::Category;
++    let what = match e.classify() {
++        Category::Io => "unreadable",
++        Category::Syntax => "not JSON",
++        Category::Data => "not the agent's shape",
++        Category::Eof => "cut short",
++    };
++    Unreadable(format!("{what} (line {}, column {})", e.line(), e.column()))
++}
++
++/// Why a file found unreadable and unchanged since is still unreadable (it was not read again).
++const UNCHANGED: &str = "unchanged since it was found unreadable";
++
++/// What opening a spool file found.
++enum Opened {
++    /// No such file.
++    Absent,
++    /// The file found unreadable before, unchanged since (its [`Stamp`]): not read again.
++    Unchanged,
++    /// Its bytes, and its stamp.
++    Read(Vec<u8>, Stamp),
++}
++
++/// The file at `path`, read as untrusted bytes with the proposals route's rules: a regular file,
++/// never a link (opened `O_NOFOLLOW`, never waited on: `O_NONBLOCK`), at most [`MAX_FILE`] (from
++/// its `fstat`, before a byte is read); not read when its stamp is `known`'s, a file found
++/// unreadable and unchanged since. Why it is unreadable, with its stamp when it has one.
++fn read_untrusted(
++    path: &Path,
++    known: Option<Stamp>,
++) -> Result<Opened, (Unreadable, Option<Stamp>)> {
++    let unreadable = |why: String, stamp: Option<Stamp>| Err((Unreadable(why), stamp));
++    let file = match fs::OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
++        .open(path)
++    {
++        Ok(f) => f,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Opened::Absent),
++        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
++            return unreadable("a symbolic link".into(), None)
++        }
++        Err(e) => return unreadable(format!("it does not open ({})", e.kind()), None),
++    };
++    let meta = match file.metadata() {
++        Ok(m) => m,
++        Err(e) => return unreadable(format!("no status ({})", e.kind()), None),
++    };
++    let stamp = Stamp::of(&meta);
++    if known == Some(stamp) {
++        return Ok(Opened::Unchanged);
++    }
++    if !meta.file_type().is_file() {
++        return unreadable("not a regular file".into(), Some(stamp));
++    }
++    if meta.len() > MAX_FILE {
++        return unreadable(format!("larger than {MAX_FILE} bytes"), Some(stamp));
++    }
++    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
++    if let Err(e) = file.take(MAX_FILE + 1).read_to_end(&mut bytes) {
++        return unreadable(format!("a read failed ({})", e.kind()), Some(stamp));
++    }
++    if bytes.len() as u64 > MAX_FILE {
++        return unreadable(format!("larger than {MAX_FILE} bytes"), Some(stamp));
++    }
++    Ok(Opened::Read(bytes, stamp))
++}
++
++/// Unlink `path` when it is still the file that was read (`read`'s device and inode): a file
++/// renamed over it since is left for its own take. A failed unlink leaves the file, which the next
++/// take finds in the store ([`Taken::Repeated`]).
++fn unlink_read(path: &Path, read: Stamp) {
++    match fs::symlink_metadata(path) {
++        Ok(m) if (m.dev(), m.ino()) == (read.dev, read.ino) => {
++            if let Err(e) = fs::remove_file(path) {
++                if e.kind() != io::ErrorKind::NotFound {
++                    eprintln!(
++                        "111 spool: {} was ingested and stays until the next sweep: {}",
++                        path.display(),
++                        e.kind()
++                    );
++                }
++            }
++        }
++        _ => {}
++    }
++}
++
++/// Take one spool file (§2.4 rules 2 to 4): read, parse, ingest by id `FULL`, then unlink; see
++/// [`Taken`] for what stays. `known`: the stamp it was found unreadable at, so an unchanged one is
++/// not read again. Also the stamp it was read at. `id` must be a valid id (checked again here: a
++/// path is built from it).
++fn take(
++    svc: &StateService,
++    root: &Path,
++    kind: Kind,
++    id: &str,
++    known: Option<Stamp>,
++) -> (Taken, Option<Stamp>) {
++    if !super::service::valid_id(id) {
++        return (Taken::Absent, None);
++    }
++    let path = kind.path(root, id);
++    let (bytes, stamp) = match read_untrusted(&path, known) {
++        Ok(Opened::Read(bytes, stamp)) => (bytes, stamp),
++        Ok(Opened::Absent) => return (Taken::Absent, None),
++        Ok(Opened::Unchanged) => {
++            let why = Unreadable(UNCHANGED.into());
++            return (Taken::Unreadable(why), known);
++        }
++        Err((why, stamp)) => return (Taken::Unreadable(why), stamp),
++    };
++    let state = match check(kind, id, &bytes) {
++        Ok(RUNNING) => return (Taken::Running, Some(stamp)),
++        Ok(state) => state,
++        Err(why) => return (Taken::Unreadable(why), Some(stamp)),
++    };
++    let taken = match svc.ingest(kind.ns(), id, state, &bytes) {
++        Ok(Some(seq)) => {
++            unlink_read(&path, stamp);
++            Taken::Ingested(seq)
++        }
++        Ok(None) => {
++            unlink_read(&path, stamp);
++            Taken::Repeated
++        }
++        Err(e) => Taken::Kept(e.to_string()),
++    };
++    (taken, Some(stamp))
++}
++
++/// Whether the store is closed for the run (§2.2 rule 8: no key, a newer schema, a damaged file):
++/// nothing is read then. A failure a later use may not meet is retried by the first ingest.
++fn closed_for_the_run(svc: &StateService) -> bool {
++    svc.store().unavailable().is_some_and(|r| r.is_sticky())
++}
++
++/// Take (`kind`, `id`) and note what it came to in `seen` (an unreadable file remembered at its
++/// stamp and logged once, by its name and why, never its content; any other forgotten).
++fn take_noted(svc: &StateService, root: &Path, seen: &mut Seen, kind: Kind, id: &str) -> Taken {
++    let (taken, stamp) = take(svc, root, kind, id, seen.stamp_of(kind, id));
++    match &taken {
++        Taken::Unreadable(why) => {
++            if seen.note(kind, id, stamp) {
++                eprintln!(
++                    "111 spool: {} stays unread: {why}",
++                    kind.path(root, id).display()
++                );
++            }
++        }
++        Taken::Ingested(_) | Taken::Repeated | Taken::Absent | Taken::Running => {
++            seen.forget(kind, id);
++        }
++        Taken::Kept(_) => {}
++    }
++    taken
++}
++
++/// The spool sweep at daemon start (§2.4 rule 2; T0's order in `state::start`: after the J2 fold
++/// and the legacy import, before the daemon serves), into the daemon's store
++/// ([`StateService::current`]); no store started, nothing.
++pub fn sweep(layout: &DaemonLayout) {
++    if let Some(svc) = StateService::current() {
++        sweep_with(&svc, &layout.root);
++    }
++}
++
++/// One sweep of the spool under `root` into `svc`'s store (§2.4 rule 2): one `readdir` of
++/// `agent/proposals/`, then one of `agent/tasks/`, each `<valid id>.json` taken (read, parsed,
++/// ingested, unlinked). The moments that call it are the named ones only: daemon start
++/// ([`sweep`]), every (re)subscription to the agent's events (the relay's hook), and before the
++/// proposals routes answer (row D7). The store closed for the run: nothing is read; a file the
++/// store does not take ends the sweep there (§2.2 rule 8). The unreadable count ([`unreadable`])
++/// becomes what this sweep found; a sweep that stopped early only adds what it found and forgets
++/// what it took. An unreadable file unchanged since a sweep found it costs its `fstat` only.
++pub fn sweep_with(svc: &StateService, root: &Path) -> Swept {
++    let mut out = Swept::default();
++    if closed_for_the_run(svc) {
++        out.store_failed = true;
++        return out;
++    }
++    let spool = spool_of(root);
++    blocking(|| {
++        let mut seen = lock(&spool.seen);
++        let mut found = Seen::default();
++        'dirs: for kind in Kind::ALL {
++            let dir = root.join(kind.dir());
++            let entries = match fs::read_dir(&dir) {
++                Ok(rd) => rd,
++                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
++                Err(e) => {
++                    eprintln!("111 spool: {} unread: {}", dir.display(), e.kind());
++                    continue;
++                }
++            };
++            for entry in entries.flatten() {
++                let name = entry.file_name();
++                let Some(id) = spool_id(&name) else { continue };
++                match take_noted(svc, root, &mut seen, kind, id) {
++                    Taken::Ingested(_) => out.ingested += 1,
++                    Taken::Repeated => out.repeated += 1,
++                    Taken::Running => out.running += 1,
++                    Taken::Unreadable(_) => {
++                        out.unreadable += 1;
++                        found.note(kind, id, seen.stamp_of(kind, id));
++                    }
++                    Taken::Absent => {}
++                    Taken::Kept(e) => {
++                        eprintln!(
++                            "111 spool: the store did not take {}; it and the files after it \
++                             stay: {e}",
++                            kind.path(root, id).display()
++                        );
++                        out.store_failed = true;
++                        break 'dirs;
++                    }
++                }
++            }
++        }
++        if !out.store_failed {
++            let remembered = u64::try_from(found.unread.len()).unwrap_or(u64::MAX);
++            found.beyond = out.unreadable.saturating_sub(remembered);
++            *seen = found;
++        }
++        spool.count.store(seen.count(), SeqCst);
++    });
++    out
++}
++
++/// Whether an agent event of `kind` hands a spool file over ([`HANDS_OVER`]).
++pub fn hands_over(kind: &str) -> bool {
++    HANDS_OVER.contains(&kind)
++}
++
++/// The relay's events hook (§2.4 rule 2): the spool file an agent event names, taken. A proposal
++/// on `proposal.written`; a task on every terminal task event (`task.done`, `task.failed`,
++/// `task.orphaned`, `task.refused`), and `task.done`'s proposal first (a task's proposal is
++/// journaled only as `task.done`). Never gated on the event's time. Other kinds, and ids that are
++/// not valid, take nothing. What each named file came to, in order.
++pub fn on_event(
++    svc: &StateService,
++    root: &Path,
++    kind: &str,
++    detail: Option<&Value>,
++) -> Vec<(Kind, String, Taken)> {
++    let named = |key: &str| {
++        detail
++            .and_then(|d| d.get(key))
++            .and_then(Value::as_str)
++            .filter(|id| super::service::valid_id(id))
++            .map(str::to_string)
++    };
++    let wanted: Vec<(Kind, String)> = match kind {
++        "proposal.written" => named("proposal_id")
++            .map(|id| (Kind::Proposal, id))
++            .into_iter()
++            .collect(),
++        "task.done" | "task.failed" | "task.orphaned" | "task.refused" => {
++            let proposal = named("proposal_id").map(|id| (Kind::Proposal, id));
++            let task = named("task_id").map(|id| (Kind::Task, id));
++            proposal.into_iter().chain(task).collect()
++        }
++        _ => Vec::new(),
++    };
++    if wanted.is_empty() || closed_for_the_run(svc) {
++        return Vec::new();
++    }
++    let spool = spool_of(root);
++    blocking(|| {
++        let mut seen = lock(&spool.seen);
++        let mut out = Vec::with_capacity(wanted.len());
++        for (k, id) in wanted {
++            let taken = take_noted(svc, root, &mut seen, k, &id);
++            let kept = matches!(taken, Taken::Kept(_));
++            if let Taken::Kept(e) = &taken {
++                eprintln!(
++                    "111 spool: the store did not take {}; it stays: {e}",
++                    k.path(root, &id).display()
++                );
++            }
++            out.push((k, id, taken));
++            if kept {
++                break;
++            }
++        }
++        spool.count.store(seen.count(), SeqCst);
++        out
++    })
++}
++
++/// Runs `f`, which waits on the disk, without holding a runtime worker (the store's own rule,
++/// `state/mod.rs`): under `block_in_place` on a worker of a multi-thread runtime, in place anywhere
++/// else (a current-thread runtime, the blocking pool, a plain thread).
++fn blocking<R>(f: impl FnOnce() -> R) -> R {
++    use tokio::runtime::{Handle, RuntimeFlavor};
++    match Handle::try_current() {
++        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
++        _ => f(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::service::{Class, ServiceError};
++    use super::super::{db_path, NodeState};
++    use super::*;
++    use mesh111::keys::ModeS;
++    use serde_json::json;
++    use std::io::Write;
++    use std::os::unix::fs::symlink;
++    use zeroize::Zeroizing;
++
++    fn keys() -> ModeS {
++        ModeS::new(Zeroizing::new([6u8; 32]), [6 ^ 0x5a; 32])
++    }
++
++    /// The store under `root`, keyed (a new handle per call: a daemon start).
++    fn service(root: &Path) -> StateService {
++        StateService::of(Arc::new(NodeState::new(root, &keys())))
++    }
++
++    fn proposal(id: &str, created_at: &str) -> Vec<u8> {
++        serde_json::to_vec_pretty(&json!({
++            "schema": 1, "id": id, "node_id": null, "task_id": null, "kind": "chat",
++            "title": format!("title of {id}"), "body": "## Summary\nDo it.",
++            "created_at": created_at,
++        }))
++        .unwrap()
++    }
++
++    fn task(id: &str, state: &str, proposal_id: Option<&str>) -> Vec<u8> {
++        serde_json::to_vec_pretty(&json!({
++            "schema": 1, "id": id, "kind": "diagnose", "refs": [], "note": null, "state": state,
++            "proposal_id": proposal_id, "created_at": "2026-12-13T10:00:00Z",
++            "finished_at": (state != RUNNING).then_some("2026-12-13T10:01:00Z"),
++        }))
++        .unwrap()
++    }
++
++    /// The agent's write (§2.4 rule 1): a `.tmp-` file, then a rename.
++    fn spool(root: &Path, kind: Kind, id: &str, bytes: &[u8]) -> PathBuf {
++        let dir = root.join(kind.dir());
++        fs::create_dir_all(&dir).unwrap();
++        let tmp = dir.join(format!("{TMP_PREFIX}{id}"));
++        fs::write(&tmp, bytes).unwrap();
++        let path = kind.path(root, id);
++        fs::rename(&tmp, &path).unwrap();
++        path
++    }
++
++    fn stored(svc: &StateService, kind: Kind, id: &str) -> Option<(String, Vec<u8>)> {
++        svc.get(kind.ns(), id).unwrap().map(|r| (r.state, r.body))
++    }
++
++    fn files(root: &Path, kind: Kind) -> Vec<String> {
++        let mut names: Vec<String> = match fs::read_dir(root.join(kind.dir())) {
++            Ok(rd) => rd
++                .flatten()
++                .map(|e| e.file_name().to_string_lossy().into_owned())
++                .collect(),
++            Err(_) => Vec::new(),
++        };
++        names.sort();
++        names
++    }
++
++    /// G13 (4): a proposal is ingested on `proposal.written`, its body the file as the agent wrote
++    /// it, its state undecided, committed, then the file unlinked; an event names nothing else.
++    #[test]
++    fn a_proposal_is_ingested_on_its_event() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let bytes = proposal("prop-a", "2026-12-13T10:00:00Z");
++        let path = spool(t.path(), Kind::Proposal, "prop-a", &bytes);
++        let other = spool(t.path(), Kind::Proposal, "prop-b", &proposal("prop-b", "x"));
++
++        let detail = json!({"proposal_id": "prop-a", "kind": "chat", "title": "t"});
++        let out = on_event(&svc, t.path(), "proposal.written", Some(&detail));
++        assert!(
++            matches!(out.as_slice(), [(Kind::Proposal, id, Taken::Ingested(_))] if id == "prop-a"),
++            "{out:?}"
++        );
++        assert_eq!(
++            stored(&svc, Kind::Proposal, "prop-a"),
++            Some((UNDECIDED.to_string(), bytes))
++        );
++        assert!(!path.exists(), "unlinked after the commit");
++        // the event named one file: the other waits for its own event or a sweep
++        assert!(other.exists());
++        assert_eq!(stored(&svc, Kind::Proposal, "prop-b"), None);
++        // a second event for the same id finds no file and writes nothing
++        let again = on_event(&svc, t.path(), "proposal.written", Some(&detail));
++        assert!(
++            matches!(again.as_slice(), [(_, _, Taken::Absent)]),
++            "{again:?}"
++        );
++        // kinds that hand nothing over, and ids that are not ids, take nothing
++        for (kind, detail) in [
++            ("chat.turn", json!({"proposal_id": "prop-b"})),
++            ("task.started", json!({"task_id": "prop-b"})),
++            ("proposal.written", json!({"proposal_id": "../prop-b"})),
++            ("proposal.written", json!({"proposal_id": 7})),
++            ("proposal.written", json!({})),
++        ] {
++            assert!(on_event(&svc, t.path(), kind, Some(&detail)).is_empty());
++        }
++        assert!(on_event(&svc, t.path(), "proposal.written", None).is_empty());
++        assert!(other.exists());
++    }
++
++    /// G13 (4): every terminal task event hands its task over, `task.done` its proposal first;
++    /// failed and orphaned tasks (an orphan is marked `failed`) are ingested in their state.
++    #[test]
++    fn terminal_task_events_hand_their_tasks_over() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        spool(t.path(), Kind::Proposal, "prop-t", &proposal("prop-t", "x"));
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-done",
++            &task("task-done", "done", Some("prop-t")),
++        );
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-f",
++            &task("task-f", "failed", None),
++        );
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-o",
++            &task("task-o", "failed", None),
++        );
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-r",
++            &task("task-r", "refused", None),
++        );
++
++        let done = json!({"task_id": "task-done", "kind": "diagnose", "proposal_id": "prop-t"});
++        let out = on_event(&svc, t.path(), "task.done", Some(&done));
++        let order: Vec<(Kind, &str)> = out.iter().map(|(k, id, _)| (*k, id.as_str())).collect();
++        assert_eq!(
++            order,
++            [(Kind::Proposal, "prop-t"), (Kind::Task, "task-done")]
++        );
++        assert!(out.iter().all(|(_, _, t)| matches!(t, Taken::Ingested(_))));
++        for (kind, id) in [
++            ("task.failed", "task-f"),
++            ("task.orphaned", "task-o"),
++            ("task.refused", "task-r"),
++        ] {
++            let out = on_event(&svc, t.path(), kind, Some(&json!({"task_id": id})));
++            assert!(
++                matches!(out.as_slice(), [(Kind::Task, _, Taken::Ingested(_))]),
++                "{kind}: {out:?}"
++            );
++        }
++        assert_eq!(stored(&svc, Kind::Proposal, "prop-t").unwrap().0, UNDECIDED);
++        for (id, state) in [
++            ("task-done", "done"),
++            ("task-f", "failed"),
++            ("task-o", "failed"),
++            ("task-r", "refused"),
++        ] {
++            let (s, body) = stored(&svc, Kind::Task, id).unwrap();
++            assert_eq!(s, state, "{id}");
++            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["id"], id);
++        }
++        assert!(files(t.path(), Kind::Task).is_empty());
++        assert!(files(t.path(), Kind::Proposal).is_empty());
++    }
++
++    /// G13 (4), §2.4 rule 3: a `running` task stays in `tasks/`, on its event and on a sweep; once
++    /// the agent rewrote it finished, the next sweep takes it.
++    #[test]
++    fn a_running_task_stays() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let path = spool(
++            t.path(),
++            Kind::Task,
++            "task-1",
++            &task("task-1", RUNNING, None),
++        );
++        let out = on_event(
++            &svc,
++            t.path(),
++            "task.orphaned",
++            Some(&json!({"task_id": "task-1"})),
++        );
++        assert!(
++            matches!(out.as_slice(), [(_, _, Taken::Running)]),
++            "{out:?}"
++        );
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!((swept.running, swept.ingested), (1, 0));
++        assert!(path.exists());
++        assert_eq!(stored(&svc, Kind::Task, "task-1"), None);
++        assert_eq!(unreadable(t.path()), 0, "a running task is not unreadable");
++
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-1",
++            &task("task-1", "done", None),
++        );
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!((swept.running, swept.ingested), (0, 1));
++        assert!(!path.exists());
++        assert_eq!(stored(&svc, Kind::Task, "task-1").unwrap().0, "done");
++    }
++
++    /// G13 (4): the start-up sweep after a kill between the agent's write and the ingest takes the
++    /// file; a kill between the commit and the unlink repeats harmlessly (the record unchanged).
++    #[test]
++    fn the_start_sweep_takes_what_a_kill_left() {
++        let t = tempfile::tempdir().unwrap();
++        // the first run: the agent wrote two files, then 111d was killed before either event
++        {
++            let svc = service(t.path());
++            spool(t.path(), Kind::Proposal, "prop-k", &proposal("prop-k", "x"));
++            spool(
++                t.path(),
++                Kind::Task,
++                "task-k",
++                &task("task-k", "done", None),
++            );
++            // and one whose ingest committed before the kill, its file still there
++            let bytes = proposal("prop-c", "x");
++            assert!(svc
++                .ingest(PROPOSALS_NS, "prop-c", UNDECIDED, &bytes)
++                .unwrap()
++                .is_some());
++            spool(t.path(), Kind::Proposal, "prop-c", &bytes);
++        }
++        // the next start, a new handle on the same root
++        let svc = service(t.path());
++        let before = svc.get(PROPOSALS_NS, "prop-c").unwrap().unwrap().seq;
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!(
++            swept,
++            Swept {
++                ingested: 2,
++                repeated: 1,
++                ..Swept::default()
++            }
++        );
++        assert!(files(t.path(), Kind::Proposal).is_empty());
++        assert!(files(t.path(), Kind::Task).is_empty());
++        assert!(stored(&svc, Kind::Proposal, "prop-k").is_some());
++        assert!(stored(&svc, Kind::Task, "task-k").is_some());
++        assert_eq!(
++            svc.get(PROPOSALS_NS, "prop-c").unwrap().unwrap().seq,
++            before,
++            "the repeat wrote nothing"
++        );
++    }
++
++    /// G13 (4): a `.tmp-` file is never ingested (nor counted), and no other name is a spool file.
++    #[test]
++    fn a_tmp_file_is_never_ingested() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let dir = t.path().join(PROPOSALS_DIR);
++        fs::create_dir_all(&dir).unwrap();
++        let names = [
++            ".tmp-prop-x",
++            ".tmp-prop-x.json",
++            "prop-x.json.tmp",
++            "prop.x.json",
++            "prop-x.JSON",
++            "README",
++        ];
++        for name in names {
++            fs::write(dir.join(name), proposal("prop-x", "x")).unwrap();
++        }
++        assert_eq!(spool_id(OsStr::new(".tmp-prop-x.json")), None);
++        assert_eq!(spool_id(OsStr::new("prop-x.json")), Some("prop-x"));
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!(swept, Swept::default());
++        assert_eq!(files(t.path(), Kind::Proposal).len(), names.len());
++        assert_eq!(stored(&svc, Kind::Proposal, "prop-x"), None);
++        assert_eq!(unreadable(t.path()), 0);
++        assert!(
++            !db_path(t.path()).exists(),
++            "nothing to take opened nothing"
++        );
++    }
++
++    /// G13 (4), §2.4 rule 4: a file that does not parse is never ingested and never deleted, and
++    /// is counted; once the agent replaced it, the next sweep takes it and the count drops.
++    #[test]
++    fn an_unparsable_file_stays_and_is_counted() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let p = |id: &str, bytes: &[u8]| spool(t.path(), Kind::Proposal, id, bytes);
++        p("prop-garbage", b"{oops");
++        p("prop-misnamed", &proposal("prop-other", "x"));
++        p(
++            "prop-array",
++            br#"["prop-array", null, null, "chat", "t", "b", "x"]"#,
++        );
++        p("prop-short", br#"{"id": "prop-short", "kind": "chat"}"#);
++        p(
++            "prop-trailing",
++            &[proposal("prop-trailing", "x"), b" {}".to_vec()].concat(),
++        );
++        let mut big = proposal("prop-big", "x");
++        big.truncate(big.len() - 1);
++        big.extend_from_slice(format!(", \"pad\": \"{}\"}}", "p".repeat(1 << 20)).as_bytes());
++        p("prop-big", &big);
++        // a link to a good file is never followed
++        let good = t.path().join("elsewhere.json");
++        fs::write(&good, proposal("prop-link", "x")).unwrap();
++        symlink(&good, t.path().join(PROPOSALS_DIR).join("prop-link.json")).unwrap();
++        // a task in a state this release does not know, and one with no state
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-new",
++            &task("task-new", "paused", None),
++        );
++        spool(t.path(), Kind::Task, "task-bare", br#"{"id": "task-bare"}"#);
++        let before = [files(t.path(), Kind::Proposal), files(t.path(), Kind::Task)];
++
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!(
++            swept,
++            Swept {
++                unreadable: 9,
++                ..Swept::default()
++            }
++        );
++        assert_eq!(unreadable(t.path()), 9);
++        assert_eq!(
++            [files(t.path(), Kind::Proposal), files(t.path(), Kind::Task)],
++            before,
++            "never deleted"
++        );
++        assert!(
++            !db_path(t.path()).exists(),
++            "nothing ingested: the store never opened"
++        );
++        // an event naming one does not count it twice
++        on_event(
++            &svc,
++            t.path(),
++            "proposal.written",
++            Some(&json!({"proposal_id": "prop-garbage"})),
++        );
++        assert_eq!(unreadable(t.path()), 9);
++
++        // the agent rewrote one whole; another went away
++        p("prop-garbage", &proposal("prop-garbage", "x"));
++        fs::remove_file(t.path().join(PROPOSALS_DIR).join("prop-short.json")).unwrap();
++        let out = on_event(
++            &svc,
++            t.path(),
++            "proposal.written",
++            Some(&json!({"proposal_id": "prop-garbage"})),
++        );
++        assert!(
++            matches!(out.as_slice(), [(_, _, Taken::Ingested(_))]),
++            "{out:?}"
++        );
++        assert_eq!(unreadable(t.path()), 8);
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!(swept.unreadable, 7);
++        assert_eq!(unreadable(t.path()), 7);
++        assert!(good.exists());
++    }
++
++    /// G13 (4): a missed event is made good at the resubscription's sweep whatever its time: a
++    /// proposal from long before this daemon started, its event never seen.
++    #[test]
++    fn a_missed_event_is_taken_at_the_resubscription() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        spool(
++            t.path(),
++            Kind::Proposal,
++            "prop-old",
++            &proposal("prop-old", "2001-01-01T00:00:00Z"),
++        );
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-old",
++            &task("task-old", "failed", None),
++        );
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!(swept.ingested, 2);
++        assert!(stored(&svc, Kind::Proposal, "prop-old").is_some());
++        assert!(stored(&svc, Kind::Task, "task-old").is_some());
++    }
++
++    /// G13 (4): a file seeded with no agent running (`6-transport/verify/bridge.sh`) is in the
++    /// store once the sweep the proposals routes run before answering has run (row D7 calls it).
++    #[test]
++    fn a_seeded_file_is_in_the_store_before_the_proposals_routes_answer() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let bytes = proposal("prop-seeded", "2026-12-13T10:00:00Z");
++        spool(t.path(), Kind::Proposal, "prop-seeded", &bytes);
++        assert_eq!(stored(&svc, Kind::Proposal, "prop-seeded"), None);
++        sweep_with(&svc, t.path());
++        assert_eq!(
++            stored(&svc, Kind::Proposal, "prop-seeded"),
++            Some((UNDECIDED.to_string(), bytes))
++        );
++    }
++
++    /// G13 (15), §4.5: the spool is written whatever the class's state: `full` stops a `put`, not
++    /// an ingest.
++    #[test]
++    fn a_full_class_still_ingests() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        svc.set_full(Class::Agent, true);
++        assert!(matches!(
++            svc.put("agent/conversations", "c", "chat", b"{}"),
++            Err(ServiceError::Full(Class::Agent))
++        ));
++        spool(t.path(), Kind::Proposal, "prop-f", &proposal("prop-f", "x"));
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-f",
++            &task("task-f", "done", Some("prop-f")),
++        );
++        let out = on_event(
++            &svc,
++            t.path(),
++            "task.done",
++            Some(&json!({"task_id": "task-f", "proposal_id": "prop-f"})),
++        );
++        assert_eq!(out.len(), 2);
++        assert!(
++            out.iter().all(|(_, _, t)| matches!(t, Taken::Ingested(_))),
++            "{out:?}"
++        );
++        spool(t.path(), Kind::Proposal, "prop-g", &proposal("prop-g", "x"));
++        assert_eq!(sweep_with(&svc, t.path()).ingested, 1);
++        assert!(svc.is_full(Class::Agent));
++        assert!(files(t.path(), Kind::Proposal).is_empty());
++    }
++
++    /// G13 (16), §2.2 rule 8: with the store unavailable nothing is ingested and the files stay:
++    /// closed for the run (no key), nothing is even read; an open that fails (here `node/` is a
++    /// file) ends the sweep at its first file.
++    #[test]
++    fn the_files_stay_while_the_store_is_unavailable() {
++        let t = tempfile::tempdir().unwrap();
++        let p = spool(t.path(), Kind::Proposal, "prop-u", &proposal("prop-u", "x"));
++        spool(
++            t.path(),
++            Kind::Task,
++            "task-u",
++            &task("task-u", "done", None),
++        );
++        spool(t.path(), Kind::Proposal, "prop-bad", b"{oops");
++
++        let nokey = StateService::of(Arc::new(NodeState::without_key(t.path(), "no identity")));
++        let swept = sweep_with(&nokey, t.path());
++        assert_eq!(
++            swept,
++            Swept {
++                store_failed: true,
++                ..Swept::default()
++            }
++        );
++        let out = on_event(
++            &nokey,
++            t.path(),
++            "proposal.written",
++            Some(&json!({"proposal_id": "prop-u"})),
++        );
++        assert!(out.is_empty());
++        assert_eq!(unreadable(t.path()), 0, "nothing was read");
++
++        // a store whose open fails for this use: `node/` is not a directory
++        fs::write(t.path().join(super::super::DIR), b"").unwrap();
++        let broken = service(t.path());
++        let out = on_event(
++            &broken,
++            t.path(),
++            "proposal.written",
++            Some(&json!({"proposal_id": "prop-u"})),
++        );
++        assert!(
++            matches!(out.as_slice(), [(_, _, Taken::Kept(_))]),
++            "{out:?}"
++        );
++        let swept = sweep_with(&broken, t.path());
++        assert!(swept.store_failed);
++        assert_eq!(swept.ingested + swept.repeated, 0);
++        assert!(p.exists());
++        assert_eq!(files(t.path(), Kind::Task), ["task-u.json"]);
++        assert_eq!(files(t.path(), Kind::Proposal).len(), 2);
++
++        // the store back: everything is taken
++        fs::remove_file(t.path().join(super::super::DIR)).unwrap();
++        let svc = service(t.path());
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!((swept.ingested, swept.unreadable), (2, 1));
++        assert_eq!(files(t.path(), Kind::Proposal), ["prop-bad.json"]);
++    }
++
++    /// Never adds a write while the spool is empty: a sweep of an empty (or absent) spool, and an
++    /// event whose file is gone, open nothing.
++    #[test]
++    fn an_empty_spool_opens_nothing() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        assert_eq!(sweep_with(&svc, t.path()), Swept::default());
++        fs::create_dir_all(t.path().join(PROPOSALS_DIR)).unwrap();
++        fs::create_dir_all(t.path().join(TASKS_DIR)).unwrap();
++        assert_eq!(sweep_with(&svc, t.path()), Swept::default());
++        let out = on_event(
++            &svc,
++            t.path(),
++            "task.done",
++            Some(&json!({"task_id": "task-z", "proposal_id": "prop-z"})),
++        );
++        assert!(out.iter().all(|(_, _, t)| *t == Taken::Absent), "{out:?}");
++        assert!(!svc.store().is_open());
++        assert!(!db_path(t.path()).exists());
++    }
++
++    /// The unlink removes only the file that was read: one renamed over it after the read stays.
++    #[test]
++    fn only_the_file_that_was_read_is_unlinked() {
++        let t = tempfile::tempdir().unwrap();
++        let path = spool(t.path(), Kind::Proposal, "prop-r", &proposal("prop-r", "x"));
++        let read = Stamp::of(&fs::metadata(&path).unwrap());
++        // the agent renames a new file over it (a new inode)
++        spool(t.path(), Kind::Proposal, "prop-r", &proposal("prop-r", "y"));
++        unlink_read(&path, read);
++        assert!(path.exists());
++        unlink_read(&path, Stamp::of(&fs::metadata(&path).unwrap()));
++        assert!(!path.exists());
++    }
++
++    /// A file found unreadable is not read again while it is unchanged (its `fstat` only): a
++    /// change in place or a rename over it reads anew.
++    #[test]
++    fn an_unchanged_unreadable_file_is_not_read_again() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let path = spool(t.path(), Kind::Proposal, "prop-u", b"{oops");
++        assert_eq!(sweep_with(&svc, t.path()).unreadable, 1);
++        let known = {
++            let spool = spool_of(t.path());
++            let seen = lock(&spool.seen);
++            seen.stamp_of(Kind::Proposal, "prop-u")
++        };
++        assert_eq!(known, Some(Stamp::of(&fs::metadata(&path).unwrap())));
++        let unchanged = Taken::Unreadable(Unreadable(UNCHANGED.into()));
++        assert_eq!(
++            take(&svc, t.path(), Kind::Proposal, "prop-u", known).0,
++            unchanged
++        );
++        assert_eq!(sweep_with(&svc, t.path()).unreadable, 1);
++        assert_eq!(unreadable(t.path()), 1);
++        // changed in place: read again (still not JSON)
++        fs::OpenOptions::new()
++            .append(true)
++            .open(&path)
++            .unwrap()
++            .write_all(b" more")
++            .unwrap();
++        let (taken, _) = take(&svc, t.path(), Kind::Proposal, "prop-u", known);
++        assert!(
++            matches!(&taken, Taken::Unreadable(why) if why.0 != UNCHANGED),
++            "{taken:?}"
++        );
++        // replaced whole by the agent: taken at the next sweep
++        spool(t.path(), Kind::Proposal, "prop-u", &proposal("prop-u", "x"));
++        assert_eq!(sweep_with(&svc, t.path()).ingested, 1);
++        assert_eq!(unreadable(t.path()), 0);
++    }
+ 
+-/// The spool sweep at daemon start (§2.4 rule 2). T0: returns at once; no directory is read.
+-pub fn sweep(_layout: &DaemonLayout) {}
++    /// The cost of a take (§2.8: the WAL a `FULL` ingest writes; a sweep's time): printed, not
++    /// asserted. `cargo test -p node111 --lib state::spool::tests::measure -- --ignored
++    /// --nocapture`.
++    #[test]
++    #[ignore = "a measurement"]
++    fn measure_a_take() {
++        use super::super::companion;
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let wal = || {
++            fs::metadata(companion(&db_path(t.path()), "-wal"))
++                .map(|m| m.len())
++                .unwrap_or(0)
++        };
++        let body = |id: &str, n: usize| {
++            let mut v: Value = serde_json::from_slice(&proposal(id, "x")).unwrap();
++            v["body"] = json!("b".repeat(n));
++            serde_json::to_vec(&v).unwrap()
++        };
++        spool(
++            t.path(),
++            Kind::Proposal,
++            "prop-first",
++            &body("prop-first", 2000),
++        );
++        let start = std::time::Instant::now();
++        sweep_with(&svc, t.path());
++        println!(
++            "measure: the first take (open, migrate, a 2 KB proposal, FULL): {:?}, WAL {} B",
++            start.elapsed(),
++            wal()
++        );
++        svc.store().on_pass();
++        svc.store().on_pass();
++        assert!(!svc.store().is_open());
++        spool(
++            t.path(),
++            Kind::Proposal,
++            "prop-next",
++            &body("prop-next", 2000),
++        );
++        let start = std::time::Instant::now();
++        sweep_with(&svc, t.path());
++        println!(
++            "measure: a take on a closed store (open, a 2 KB proposal, FULL): {:?}, WAL {} B",
++            start.elapsed(),
++            wal()
++        );
++        let before = wal();
++        let detail = json!({"proposal_id": "prop-ev"});
++        spool(t.path(), Kind::Proposal, "prop-ev", &body("prop-ev", 2000));
++        let start = std::time::Instant::now();
++        on_event(&svc, t.path(), "proposal.written", Some(&detail));
++        println!(
++            "measure: a take on its event, the store open (a 2 KB proposal, FULL): {:?}, WAL +{} B",
++            start.elapsed(),
++            wal().saturating_sub(before)
++        );
++        for i in 0..100 {
++            let id = format!("prop-{i}");
++            spool(t.path(), Kind::Proposal, &id, &body(&id, 2000));
++        }
++        let start = std::time::Instant::now();
++        let swept = sweep_with(&svc, t.path());
++        println!(
++            "measure: a sweep of 100 proposals of 2 KB: {:?} ({} ingested)",
++            start.elapsed(),
++            swept.ingested
++        );
++        let start = std::time::Instant::now();
++        sweep_with(&svc, t.path());
++        println!("measure: a sweep of the empty spool: {:?}", start.elapsed());
++    }
++}
