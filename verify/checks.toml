@@ -94,7 +94,8 @@ rerun_cost = "fast, ~5 s"
 strength = "C"
 needs = ["python3"]
 
-# The validator's golden-fixture suite; run by no hook and no CI job until this catalog (N5).
+# The validator's golden-fixture suite (needs PyYAML); run by no hook and no CI job until this catalog (N5). It, and the three
+# vector legs below, were each seen green through this catalog and red on one flipped fixture or vector byte (N5).
 [[check]]
 id = "l0.kb.selftest"
 kind = "unit"
@@ -104,7 +105,7 @@ layers = [0]
 seams = ["L0-L1:index-gate"]
 timeout_s = 300
 env = { PYTHONDONTWRITEBYTECODE = "1" }
-rerun_cost = "fast, ~5 s"
+rerun_cost = "fast, ~1 s"
 strength = "C"
 needs = ["python3"]
 
@@ -133,7 +134,7 @@ tier = "fast"
 layers = [2]
 seams = ["L2-L5:test-vectors"]
 timeout_s = 300
-rerun_cost = "fast, ~10 s"
+rerun_cost = "fast, ~1 s"
 strength = "I"
 needs = ["python3"]
 
@@ -160,7 +161,7 @@ layers = [2]
 seams = ["L2-L5:test-vectors"]
 adapter = "table"
 timeout_s = 600
-rerun_cost = "fast, ~30 s"
+rerun_cost = "fast, ~3 s"
 strength = "I"
 needs = ["bash", "cc", "sha256sum"]
 
