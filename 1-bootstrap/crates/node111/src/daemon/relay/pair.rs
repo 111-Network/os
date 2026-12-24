@@ -16,8 +16,8 @@
 //!   one §4.6 allows (`carrier` ⇒ `peer`; `leaf`, `gateway` ⇒ `tcp`), else
 //!   `409 pair_role_mismatch` and nothing is recorded ([`pick_refusal`], [`role_via_refusal`]).
 //! - **The warning** (§4.6 step 6, D30 Q21; §4.1 rule 4): when TLS-RPK cannot be negotiated (the
-//!   far bundle carries no link key), the pair is not marked `lan`, and the address the two hubs
-//!   meet at is not private, the scan answers `409 consent_required` with `consent.action =
+//!   far bundle carries no link key), the pair is not marked `lan`, and the far bundle shows no
+//!   private address ([`needs_pair_plain`]), the scan answers `409 consent_required` with `consent.action =
 //!   pair_plain`, the subject the far NodeId and [`PAIR_PLAIN_WARNING`] verbatim; the repeat with
 //!   `accept_warning` = its SHA-256 records the hash with the pair ([`PairLink::warning_hash`]);
 //!   refusing pairs nothing. A `lan = true` pair runs plain with no consent (§4.1 rule 1). The
@@ -349,10 +349,11 @@ pub fn pair_plain_hash_hex() -> String {
 
 /// §4.6 step 6, §4.1 rule 4: the pair would run plain over a non-private address. TLS cannot be
 /// negotiated when the far bundle carries no link key; `lan` is the owner's mark (plain by
-/// choice, no warning); `meet` is the address the two hubs meet at (the far bundle's, else the
-/// one this hub shows), and an unknown one is not shown to be private.
-pub fn needs_pair_plain(far_spki: Option<LinkSpki>, lan: bool, meet: Option<SocketAddr>) -> bool {
-    far_spki.is_none() && !lan && !meet.is_some_and(|a| is_private(a.ip()))
+/// choice, no warning); `far` is the address the far bundle carries, and an absent one is not
+/// shown to be private: this hub's own private address says nothing of where the far hub is (a
+/// port forward brings its link in from anywhere).
+pub fn needs_pair_plain(far_spki: Option<LinkSpki>, lan: bool, far: Option<SocketAddr>) -> bool {
+    far_spki.is_none() && !lan && !far.is_some_and(|a| is_private(a.ip()))
 }
 
 /// The `consent` member of the `pair_plain` round trip (contract `ConsentRequired`):
@@ -704,7 +705,7 @@ pub async fn pair_within(
     }
     let own = h.offer_address().await;
     let meet = bundle.address.or(own);
-    let warning_hash = if needs_pair_plain(bundle.link_spki, pick.lan, meet) {
+    let warning_hash = if needs_pair_plain(bundle.link_spki, pick.lan, bundle.address) {
         match pick.accept_warning.as_deref() {
             Some(x) if x == pair_plain_hash_hex() => Some(pair_plain_hash()),
             _ => return Err(PairRefusal::Consent(pair_plain_problem(&far))),
@@ -1224,7 +1225,7 @@ mod tests {
         let cgnat: SocketAddr = "100.64.0.9:11183".parse().unwrap();
         // no link key, not marked, public: the warning
         assert!(needs_pair_plain(None, false, Some(public)));
-        // an unknown meeting address is not shown to be private
+        // a bundle with no address does not show the far hub to be private
         assert!(needs_pair_plain(None, false, None));
         // TLS can run, the owner marked it a LAN or tunnel, or the address is private
         assert!(!needs_pair_plain(Some(spki(3)), false, Some(public)));

@@ -447,6 +447,11 @@ fn test_config(layout: &DaemonLayout, hub: bool) -> FabricConfig {
 }
 
 async fn node(hub: bool) -> Node {
+    node_with(hub, |_| {}).await
+}
+
+/// [`node`] with a last edit of its fabric's configuration.
+async fn node_with(hub: bool, edit: impl FnOnce(&mut FabricConfig)) -> Node {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("state")).unwrap();
     let layout = DaemonLayout {
@@ -459,7 +464,9 @@ async fn node(hub: bool) -> Node {
     let dash: SharedState = Arc::new(RwLock::new(DashboardState::new("2026.11.11")));
     dash.write().unwrap().node_id = Some(hex);
     let api = ApiState::new(dash, ApiConfig::new(layout.clone(), false));
-    let fabric = fabric::start(test_config(&layout, hub), Some(identity), &api).await;
+    let mut cfg = test_config(&layout, hub);
+    edit(&mut cfg);
+    let fabric = fabric::start(cfg, Some(identity), &api).await;
     assert!(fabric.running(), "{:?}", fabric.down_reason());
     api.insert_ext(Arc::clone(&fabric));
     // the daemon's one housekeeping interval, spawned where `daemon/mod.rs` spawns it
@@ -849,6 +856,54 @@ async fn the_warning_round_trip_keeps_its_hash_with_the_pair() {
     assert_eq!(a.unpair(&b.id).status, 204);
     assert!(a.link(&b.id).is_none());
     assert!(a.records().await.is_empty());
+}
+
+/// Integrated review (V10), carrier 3: a bundle with neither a link key nor an address says
+/// nothing about where the far hub is. This hub's own private address does not show it to be on
+/// the LAN (a port forward brings its link in from anywhere), so the warning is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_with_no_key_and_no_address_asks_the_warning() {
+    let a = node_with(true, |c| {
+        c.listen = "0.0.0.0:0".parse().unwrap();
+        c.offer_host = Some("192.168.1.10".parse().unwrap());
+    })
+    .await;
+    let b = node(true).await;
+    let own = a.fabric.offer_address().await.expect("a listens");
+    assert!(
+        tls::is_private(own.ip()),
+        "a shows a private address: {own}"
+    );
+    let bundle = PairBundle {
+        address: None,
+        link_spki: None,
+        ..PairBundle::parse(&b.offer("peer", "tcp")).unwrap()
+    }
+    .text();
+    let body = json!({"bundle": bundle, "role": "peer", "via": "tcp"});
+    let r = a.pair(body.clone());
+    r.problem(409, "consent_required");
+    assert_eq!(r.json()["consent"]["action"], "pair_plain");
+    assert!(a.table().is_empty() && a.records().await.is_empty());
+    assert!(!a.has_link_key());
+    // accepted: the text's hash goes with the pair
+    let mut yes = body.clone();
+    yes["accept_warning"] = json!(pair_plain_hash_hex());
+    let r = a.pair(yes);
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(
+        a.link(&b.id).expect("the half").warning_hash,
+        Some(pair_plain_hash())
+    );
+    assert_eq!(a.unpair(&b.id).status, 204);
+    // the owner's `lan` mark is the other way: plain by choice, no warning
+    let mut lan = body;
+    lan["lan"] = json!(true);
+    let r = a.pair(lan);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let l = a.link(&b.id).expect("the half");
+    assert!(l.lan && l.warning_hash.is_none());
+    assert_eq!(a.unpair(&b.id).status, 204);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
