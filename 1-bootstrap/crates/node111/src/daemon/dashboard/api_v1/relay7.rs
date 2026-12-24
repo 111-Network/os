@@ -706,6 +706,14 @@ pub fn plan(pre: &RelaySettings, p: &RelayPatch, cx: &NodeFacts) -> Result<Relay
         )
         .into());
     }
+    // §14 rule 6: a token is typed for one server; without one the first server set would drop it
+    if matches!(p.token, Some(Some(_))) && next.ntfy_server().is_none() {
+        return Err(bad_request(
+            "carrier.token belongs to one server and none is set: write carrier.server first, or \
+             both together.",
+        )
+        .into());
+    }
     // the refusals
     if p.gateway_enabled == Some(true) && !cx.hub {
         return Err(needs_hub("Turning the gateway on").into());

@@ -78,6 +78,9 @@ export const MODE_HELP: Record<"5A" | "5B", string> = {
 export const TOKEN_CLEAR_NOTE = "This server address starts with http://, so the access token is sent in clear across your local network. Use https:// when the server has it.";
 export const isPlainHttp = (server: string): boolean => /^http:\/\//i.test(server.trim());
 
+/** §14 rule 6: the node forgets the stored token when the server's scheme, host or port changes, so it never reaches another server. */
+export const TOKEN_SERVER_NOTE = "The stored access token is for this server only. If you save a different one, type its access token again under Access.";
+
 /** A write-only secret: only whether one is stored is ever shown. */
 export const secretState = (s: { set: boolean } | undefined): string => (s?.set === true ? "set" : "not set");
 

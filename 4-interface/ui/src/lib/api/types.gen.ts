@@ -3251,10 +3251,11 @@ export interface components {
             carrier?: {
                 /** @enum {string} */
                 kind?: "none" | "ntfy";
+                /** @description another scheme, host or port, or null, also clears the stored `token`: it is sent only to the server it was typed for */
                 server?: string | null;
                 /** @enum {string} */
                 mode?: "5A" | "5B";
-                /** @description write-only */
+                /** @description write-only; with `server` in one patch, the new server's; refused (400) while no server is set */
                 token?: string | null;
                 /** @description write-only; 32 B base32 */
                 topic_secret?: string | null;

@@ -56,6 +56,7 @@ import {
   problemDetail,
   settlePick,
   TOKEN_CLEAR_NOTE,
+  TOKEN_SERVER_NOTE,
   typeSecret,
   UPDATE_FROM_COMMAND,
   withMetered,
@@ -336,6 +337,26 @@ describe("secrets are write-only (no value is ever on the page)", () => {
     await runConsent((hash) => patchSettings(b.mock.relay, NTFY, hash), person().ask);
     await apiStore.refreshRelay();
     expect(page()).not.toContain(TOKEN_CLEAR_NOTE);
+  });
+
+  it("a stored token is for its server only: the form says so, and a new server reads `not set`", async () => {
+    const r = (await load("hub")).mock.relay;
+    const save = (carrier: RelaySettingsPatch["carrier"]) => runConsent((hash) => patchSettings(r, { carrier }, hash), person().ask);
+    await save({ ...NTFY.carrier, token: SECRET_TOKEN });
+    await apiStore.refreshRelay();
+    expect(page()).toContain(TOKEN_SERVER_NOTE);
+    await save({ kind: "ntfy", server: `${SERVER}/sub` });
+    expect((await r.status()).carrier.token).toEqual({ set: true });
+    await save({ kind: "ntfy", server: "https://other.example" });
+    expect((await r.status()).carrier.token).toEqual({ set: false });
+    await apiStore.refreshRelay();
+    expect(page()).not.toContain(TOKEN_SERVER_NOTE);
+    await save({ kind: "ntfy", server: SERVER, token: SECRET_TOKEN });
+    expect((await r.status()).carrier.token).toEqual({ set: true });
+    // with no server there is none it could be for: refused, never kept for the next one
+    await save({ kind: "none" });
+    await expect(patchSettings(r, PATCH.secret("token", SECRET_TOKEN))).rejects.toThrow();
+    expect((await r.status()).carrier.token).toEqual({ set: false });
   });
 });
 
@@ -673,9 +694,9 @@ describe("every write goes through one helper that runs the consent round trip (
   it("a failure shows the node's words and leaves the control idle again (no secret in any state)", async () => {
     const a = await load("healthy");
     const t = harness(a);
-    const r = await t.go(WRITES.patch(PATCH.secret("token", SECRET_TOKEN)), { done: "Access token saved.", errorText: problemDetail });
+    const r = await t.go(WRITES.patch(PATCH.secret("topic_secret", SECRET_TOPIC)), { done: "Topic secret saved.", errorText: problemDetail });
     expect(r.ok).toBe(true);
-    expect(JSON.stringify(t.states)).not.toContain(SECRET_TOKEN);
+    expect(JSON.stringify(t.states)).not.toContain(SECRET_TOPIC);
     const bad = harness(a);
     const f = await bad.go(WRITES.patch(PATCH.carrier("ntfy", "ftp://nope", "5A")));
     expect(f.ok).toBe(false);

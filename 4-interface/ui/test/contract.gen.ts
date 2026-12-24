@@ -2569,9 +2569,17 @@ export const schemas: Record<string, JsonSchema> = {
         "type": "object",
         "properties": {
           "kind": {"type":"string","enum":["none","ntfy"]},
-          "server": {"type":["string","null"],"maxLength":512},
+          "server": {
+            "type": ["string","null"],
+            "maxLength": 512,
+            "description": "another scheme, host or port, or null, also clears the stored `token`: it is sent only to the server it was typed for"
+          },
           "mode": {"type":"string","enum":["5A","5B"]},
-          "token": {"type":["string","null"],"maxLength":512,"description":"write-only"},
+          "token": {
+            "type": ["string","null"],
+            "maxLength": 512,
+            "description": "write-only; with `server` in one patch, the new server's; refused (400) while no server is set"
+          },
           "topic_secret": {"type":["string","null"],"maxLength":64,"description":"write-only; 32 B base32"}
         }
       },

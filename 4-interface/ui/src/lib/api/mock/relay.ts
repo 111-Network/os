@@ -267,6 +267,7 @@ export function createRelayMock(deps: RelayMockDeps, opts: RelayMockOptions = {}
         if (!turningOn && accept !== undefined && !ownsHash && !otherHash && s.carrier.consent_hash !== hashNow) throw consent("carrier_enable", `ntfy:${next.server}`, text, next.metered.length > 0 ? ["metered"] : []);
         if (turningOn || ownsHash) s.carrier.consent_hash = hashNow;
       }
+      if (patch.carrier?.token && !next.server) throw problem(400, "bad_request", "The request was refused.", "carrier.token belongs to one server and none is set: write carrier.server first, or both together.");
       if (patch.discovery?.public_gateway_bit === true && !s.discovery.public_gateway_bit && needConsent(accept, gatewayBitHash, GATEWAY_BIT_TEXT)) throw consent("gateway_bit", "public_gateway_bit", GATEWAY_BIT_TEXT);
       if (patch.origin?.serve === true && !s.origin.serve && needConsent(accept, originHash, ORIGIN_SERVE_TEXT)) throw consent("origin_serve", "origin.serve", ORIGIN_SERVE_TEXT);
 
@@ -275,7 +276,10 @@ export function createRelayMock(deps: RelayMockDeps, opts: RelayMockOptions = {}
       if (patch.gateway?.termux_poll_min !== undefined) s.gateway.termux_poll_min = patch.gateway.termux_poll_min;
       if (patch.carrier) {
         s.carrier.kind = next.kind;
+        const before = s.carrier.server;
         s.carrier.server = next.kind === "none" ? null : next.server;
+        // the token was typed for one server: another scheme, host or port (or none) forgets it (§14 rule 6)
+        if (s.carrier.server === null || before === null || new URL(s.carrier.server).origin !== new URL(before).origin) s.carrier.token = { set: false };
         if (patch.carrier.mode) s.carrier.mode = patch.carrier.mode;
         if (patch.carrier.token !== undefined) s.carrier.token = { set: patch.carrier.token !== null && patch.carrier.token !== "" };
         if (patch.carrier.topic_secret !== undefined) s.carrier.topic_secret = { set: patch.carrier.topic_secret !== null && patch.carrier.topic_secret !== "" };

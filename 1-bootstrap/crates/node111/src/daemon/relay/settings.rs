@@ -479,9 +479,17 @@ impl RelaySettings {
         self.ntfy_server.as_deref()
     }
     /// Set `carrier.ntfy.server`: `https://`, or `http://` to a private, loopback or link-local IP
-    /// literal (or `localhost`) only; `None` clears it.
+    /// literal (or `localhost`) only; `None` clears it. The stored token was typed for one server
+    /// and is never sent to another (§14 rule 6): a new scheme, host or port, or `None`, clears
+    /// it (a path does not), so a write that sets both sets the server first.
     pub fn set_ntfy_server(&mut self, url: Option<&str>) -> Result<(), SettingsError> {
-        self.ntfy_server = url.map(check_server).transpose()?;
+        let next = url.map(check_server).transpose()?;
+        let origin = |s: &Option<String>| s.as_deref().and_then(server_origin);
+        let now = origin(&next);
+        if now.is_none() || now != origin(&self.ntfy_server) {
+            self.ntfy_token = None;
+        }
+        self.ntfy_server = next;
         Ok(())
     }
     /// Is `carrier.ntfy.server` an `http://` URL (the token then crosses that LAN in clear, S12)?
@@ -886,6 +894,15 @@ fn check_server(url: &str) -> Result<String, SettingsError> {
         _ => return Err(SettingsError::BadServer),
     }
     Ok(url.trim_end_matches('/').to_string())
+}
+
+/// Who answers at a checked server URL: its scheme, host and port, the scheme's default filled in.
+fn server_origin(url: &str) -> Option<(String, String, u16)> {
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let host = uri.host()?.to_ascii_lowercase();
+    let default = if scheme == "https" { 443 } else { 80 };
+    Some((scheme, host, uri.port_u16().unwrap_or(default)))
 }
 
 fn is_private_host(host: &str) -> bool {
@@ -1816,6 +1833,53 @@ mod tests {
         );
         s.set_ntfy_server(None).unwrap();
         assert_eq!(s.ntfy_server(), None);
+    }
+
+    /// §14 rule 6: the token typed for one server never goes to another. A new scheme, host or
+    /// port, or no server, forgets it; a path does not.
+    #[test]
+    fn a_new_server_forgets_the_token() {
+        let at = |server: &str| {
+            let mut s = RelaySettings::default();
+            s.set_ntfy_server(Some(server)).unwrap();
+            s.set_ntfy_token(Some(Zeroizing::new("tk_owner".into())))
+                .unwrap();
+            s
+        };
+        let home = "https://ntfy.example.org/base";
+        for other in [
+            "https://evil.example.org/base",
+            "https://ntfy.example.org.evil.example/base",
+            "https://ntfy.example.org:8443/base",
+            "http://192.168.1.66:8080",
+        ] {
+            let mut s = at(home);
+            s.set_ntfy_server(Some(other)).unwrap();
+            assert!(s.ntfy_token().is_none(), "{other}");
+        }
+        // the same address in clear is another server
+        let mut s = at("https://192.168.1.4:8443");
+        s.set_ntfy_server(Some("http://192.168.1.4:8443")).unwrap();
+        assert!(s.ntfy_token().is_none());
+        // through no server: the token does not wait for the next one
+        let mut s = at(home);
+        s.set_ntfy_server(None).unwrap();
+        assert!(s.ntfy_token().is_none());
+        // the same server written another way, or under another path, keeps it
+        for same in [
+            "https://ntfy.example.org",
+            "https://ntfy.example.org/base/",
+            "https://NTFY.example.org:443/other",
+        ] {
+            let mut s = at(home);
+            s.set_ntfy_server(Some(same)).unwrap();
+            assert!(s.ntfy_token().is_some(), "{same}");
+        }
+        // a refused URL changes nothing
+        let mut s = at(home);
+        assert!(s.set_ntfy_server(Some("ftp://x.example")).is_err());
+        assert!(s.ntfy_token().is_some());
+        assert_eq!(s.ntfy_server(), Some(home));
     }
 
     #[test]

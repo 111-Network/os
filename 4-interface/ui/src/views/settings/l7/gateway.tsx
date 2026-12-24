@@ -15,7 +15,7 @@ import { PeerText } from "../../services/shared";
 import { FEEDBACK, Row } from "../row";
 import { useRelayCall, type RelayCall } from "./actions";
 import { CallOutput } from "./call-view";
-import { EMPTY_SECRET, GATEWAY_HELP, HUB_ONLY_TEXT, isPlainHttp, MODE_HELP, PATCH, SECRET_HELP, secretState, TOKEN_CLEAR_NOTE, typeSecret, type SecretDraft } from "./model";
+import { EMPTY_SECRET, GATEWAY_HELP, HUB_ONLY_TEXT, isPlainHttp, MODE_HELP, PATCH, SECRET_HELP, secretState, TOKEN_CLEAR_NOTE, TOKEN_SERVER_NOTE, typeSecret, type SecretDraft } from "./model";
 
 const LABEL = "font-mono text-[10px] uppercase tracking-widest text-muted-foreground";
 
@@ -114,6 +114,11 @@ function CarrierForm({ relay, call, gated }: { relay: RelayStatus; call: RelayCa
             {clear ? (
               <p role="note" className={`text-foreground ${FEEDBACK}`} data-testid="token-clear-note">
                 {TOKEN_CLEAR_NOTE}
+              </p>
+            ) : null}
+            {c.token.set ? (
+              <p className={`max-w-prose text-muted-foreground ${FEEDBACK}`} data-testid="token-server-note">
+                {TOKEN_SERVER_NOTE}
               </p>
             ) : null}
           </div>
