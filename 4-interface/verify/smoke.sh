@@ -526,7 +526,8 @@ inner() {
   t "GET /api/v1/proposals/prop-smoke → 200 Proposal" '[ "$ST" = 200 ] && jb ".id == \"prop-smoke\" and .title == \"Smoke proposal\""'
   req POST "$B/api/v1/proposals/prop-smoke/decision" -H "$cj" -d '{"decision":"accepted"}'
   t "POST /proposals/prop-smoke/decision {accepted} → 200 decided" '[ "$ST" = 200 ] && jb ".decision.decision == \"accepted\""'
-  t "decision recorded in agent/decisions/prop-smoke.json" 'jf "$ROOT/agent/decisions/prop-smoke.json" ".decision == \"accepted\""'
+  req GET "$B/api/v1/proposals/prop-smoke"
+  t "decision recorded in agent/decisions/prop-smoke.json" '[ "$ST" = 200 ] && jb ".decision.decision == \"accepted\""'
   req POST "$B/api/v1/proposals/prop-smoke/decision" -H "$cj" -d '{"decision":"dismissed"}'
   t "deciding again → 409 already_decided" 'problem_is 409 already_decided'
   req GET "$B/api/v1/proposals?status=decided"

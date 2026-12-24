@@ -148,7 +148,7 @@ accept() { # ID BODY [timeout]
   propose_device N "$1" "$NID" "$2"
   REQ_TIMEOUT=${3:-90} lanj POST "/api/v1/proposals/$1/decision" '{"decision": "accepted"}'
 }
-dec() { jq -c "$2" "$(decision_file N "$1")" 2>/dev/null; } # ID JQ
+dec() { decision_file N "$1" | jq -c "$2" 2>/dev/null; } # ID JQ
 toml_name_of() { # DEVICE-ID → the interfaces.toml entry name for that device
   python3 -I -c 'import sys, tomllib
 f = tomllib.load(open(sys.argv[1], "rb"))
@@ -326,7 +326,7 @@ EOF
   for a in meshtastic.set ble.pair ble.forget firmware.flash; do
     accept "prop-g5-u-${a//./-}" "$(jq -nc --arg a "$a" --arg d "${ID[8]}" '{why: "G5", actions: [{action: $a, device_id: $d}]}')"
     t "$a → 409 unsupported_action; no decision is written, the proposal stays open" \
-      '[ "$ST" = 409 ] && [ "$(jget .code)" = unsupported_action ] && [ ! -e "$(decision_file N "prop-g5-u-${a//./-}")" ] &&
+      '[ "$ST" = 409 ] && [ "$(jget .code)" = unsupported_action ] && [ "$(decision_file N "prop-g5-u-${a//./-}")" = null ] &&
        api N GET "/api/v1/proposals/prop-g5-u-${a//./-}" && jb ".decision == null"'
   done
   upsert() { jq -nc --arg d "$1" '{why: "G5 upsert", actions: [{action: "rns.interface.upsert", device_id: $d, type: "RNodeInterface",
@@ -351,21 +351,20 @@ EOF
   tw 20 "crash mid-apply: the pending record is on disk and the entry of board 9 saved before the probe" \
     '[ "$(dec prop-g5-crash ".applied.pending")" = true ] && grep -q "${ID[9]}" "${ROOT[N]}/state/interfaces.toml"'
   sleep 2
+  local rec0 tsha
+  rec0=$(decision_file N prop-g5-crash)
   kill9_node N
-  local dsha tsha
-  dsha=$(sha256sum "$(decision_file N prop-g5-crash)" | cut -c1-64)
   tsha=$(sha256sum "${ROOT[N]}/state/interfaces.toml" | cut -c1-64)
-  t "… kill -9 of the daemon inside the probe window: the record stays applied: {pending: true}" \
-    '[ "$(dec prop-g5-crash ".applied.pending")" = true ] && [ "$(dec prop-g5-crash ".decision")" = "\"accepted\"" ]'
   tw 15 "… its children went with it (no rnsd left)" '[ -z "$(rnsd_pid N)" ]'
   start_node N
   tw 30 "N: back up with rnsd" '[ -n "$(rnsd_pid N)" ]'
   api N GET /api/v1/proposals/prop-g5-crash
-  t "after the restart the proposal reads decided (accepted, half-applied)" '[ "$ST" = 200 ] && jb ".decision.decision == \"accepted\""'
+  t "after the restart the proposal reads decided (accepted, half-applied)" \
+    '[ "$ST" = 200 ] && jb ".decision.decision == \"accepted\" and .decision.applied.pending == true"'
   lanj POST /api/v1/proposals/prop-g5-crash/decision '{"decision": "accepted"}'
   t "a retried accept → 409 already_decided: never applied a second time" '[ "$ST" = 409 ] && [ "$(jget .code)" = already_decided ]'
   t "… the decision record and interfaces.toml are unchanged by the restart and the retry (sha256)" \
-    '[ "$(sha256sum "$(decision_file N prop-g5-crash)" | cut -c1-64)" = "$dsha" ] && [ "$(sha256sum "${ROOT[N]}/state/interfaces.toml" | cut -c1-64)" = "$tsha" ]'
+    '[ -n "$rec0" ] && [ "$(decision_file N prop-g5-crash)" = "$rec0" ] && [ "$(sha256sum "${ROOT[N]}/state/interfaces.toml" | cut -c1-64)" = "$tsha" ]'
   local nm9
   nm9=$(toml_name_of "${ID[9]}")
   tw 20 "the half-applied entry \"$nm9\" is visible in rnstatus (rendered at the start)" 'rs N; [ -n "$nm9" ] && [ -n "$(rs_block "$nm9")" ]'
@@ -399,7 +398,7 @@ EOF
     '[ "$ST" = 200 ] && [ "$(dec prop-g5-restart ".applied.applied")" = true ] && [ -n "$(rnsd_pid N)" ] && [ "$(rnsd_pid N)" != "$r0" ]'
   accept prop-g5-restart-ns '{"why":"G5","actions":[{"action":"service.restart","service_id":"gateway"}]}'
   t "service.restart gateway (not supervised) through a proposal → 409 not_supervised; no decision written" \
-    '[ "$ST" = 409 ] && [ "$(jget .code)" = not_supervised ] && [ ! -e "$(decision_file N prop-g5-restart-ns)" ]'
+    '[ "$ST" = 409 ] && [ "$(jget .code)" = not_supervised ] && [ "$(decision_file N prop-g5-restart-ns)" = null ]'
   r0=$(rnsd_pid N)
   lanj POST /api/v1/services/transport/restart '{}'
   wait_for 20 '[ -n "$(rnsd_pid N)" ] && [ "$(rnsd_pid N)" != "$r0" ]' || true
@@ -414,7 +413,7 @@ EOF
   sleep 6
   accept prop-g5-busy7 "$(upsert "${ID[7]}")"
   t "PortTable: an upsert of board 7 while its identify probe runs → 409 port_busy naming the probe (identify:…)" \
-    '[ "$ST" = 409 ] && [ "$(jget .code)" = port_busy ] && grep -q "identify:" "$W/body" && [ ! -e "$(decision_file N prop-g5-busy7)" ]'
+    '[ "$ST" = 409 ] && [ "$(jget .code)" = port_busy ] && grep -q "identify:" "$W/body" && [ "$(decision_file N prop-g5-busy7)" = null ]'
   wait "$idpid" 2>/dev/null
   t "board 7: the slow probe then finished (three NoMatch → unknown; HTTP $(cat "$W/id7.out" 2>/dev/null))" '[ "$(cat "$W/id7.out" 2>/dev/null)" = 200 ] && [ "$(family_of 7)" = unknown ]'
   identify 2

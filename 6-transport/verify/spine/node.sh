@@ -236,4 +236,8 @@ propose_device() { # NODE ID NODEID BODYJSON TITLE
     '{schema: 1, id: $id, node_id: $nid, task_id: null, kind: "device", title: $t, body: $b, created_at: "2026-10-20T00:00:00Z"}' \
     >"$dir/.$id.tmp" && mv "$dir/.$id.tmp" "$dir/$id.json"
 }
-decision_file() { printf '%s' "${ROOT[$1]}/agent/decisions/$2.json"; } # NODE ID
+# the decision record as the node-state store holds it (Layer 8 §2.4 rule 5), read through GET /proposals/{id}: one line of
+# JSON, `null` while the proposal is open, nothing when the route does not answer 200; $ST and $W/body stay as they were
+decision_file() { # NODE ID
+  nx "$1" curl -sf --max-time 10 "$DAPI/api/v1/proposals/$2" 2>/dev/null | jq -c '.decision' 2>/dev/null
+}
