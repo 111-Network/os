@@ -3,6 +3,8 @@
 //! the probation journal + monotonic floor. Re-verifies manifest minisig + tarball
 //! pin, and promotes a tree IT extracted itself — the daemon's staged tree is only
 //! a hint; node111→root trust never flows through daemon-writable content (D12).
+//! What it reads there is a regular file of bounded size under `state/staging/<ver>/`,
+//! opened without following a link or waiting on a FIFO (`util::fs::read_regular`).
 //! The extracted tree is checked against its own `share/payload.manifest` and then
 //! against the manifest's Layer 5 pins (`ChannelManifest::verify_layer5_tree`).
 //!
@@ -27,9 +29,11 @@ use crate::daemon::updater::MANIFEST_PUBKEY;
 use crate::daemon::DaemonLayout;
 use crate::floor::Floor;
 use crate::install::layout;
-use crate::manifest::ChannelManifest;
+use crate::manifest::{ChannelManifest, MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
 use crate::probation::{Journal, PROBATION_SECS};
+use crate::util::fs::{fd_path, open_dir_nofollow, read_regular};
 use crate::util::run::Runner;
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -156,11 +160,15 @@ pub fn prune_releases(
     Ok(removed)
 }
 
-fn read_json(path: &Path) -> anyhow::Result<Option<serde_json::Value>> {
-    match std::fs::read(path) {
-        Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
+/// Longest request file the daemon may leave (a version, two hashes' worth of text and a path).
+const REQUEST_MAX: u64 = 8 * 1024;
+
+/// A request `node111` left in `state/`, if any.
+fn read_request(path: &Path) -> anyhow::Result<Option<serde_json::Value>> {
+    match read_regular(path, REQUEST_MAX) {
+        Ok((b, _)) => Ok(Some(serde_json::from_slice(&b)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(e).with_context(|| format!("request refused: {}", path.display())),
     }
 }
 
@@ -204,17 +212,34 @@ fn handle_update_request(
     report: &mut HelperReport,
 ) -> anyhow::Result<()> {
     let req_path = layout.state_dir().join("update-request.json");
-    let Some(req) = read_json(&req_path)? else {
+    let Some(req) = read_request(&req_path)? else {
         return Ok(());
     };
     let version = req["version"].as_str().unwrap_or("").to_string();
-    let staged = PathBuf::from(req["staged_path"].as_str().unwrap_or(""));
+    // Every producer (the daemon's check, `111 update --from`) stages into `state/staging/<version>/`:
+    // root reads there and nowhere else, and follows no link on the way.
+    let staging = layout.state_dir().join("staging");
+    anyhow::ensure!(
+        canonical(&version).is_some()
+            && Path::new(req["staged_path"].as_str().unwrap_or("")) == staging.join(&version),
+        "request refused: it does not name state/staging/<version>"
+    );
+    let staging = open_dir_nofollow(&staging).context("state/staging unreadable")?;
+    let bundle = open_dir_nofollow(&fd_path(&staging).join(&version))
+        .with_context(|| format!("state/staging/{version} unreadable"))?;
+    let staged = |name: &str, max: u64| {
+        read_regular(&fd_path(&bundle).join(name), max)
+            .map(|(bytes, _)| bytes)
+            .with_context(|| format!("staged {name} unreadable"))
+    };
 
     // 1. Re-verify the signed manifest from the staging bundle.
-    let manifest_bytes = std::fs::read(staged.join("channel-111-stable.toml"))
-        .map_err(|e| anyhow::anyhow!("staged manifest unreadable: {e}"))?;
-    let sig = std::fs::read_to_string(staged.join("channel-111-stable.toml.minisig"))
-        .map_err(|e| anyhow::anyhow!("staged minisig unreadable: {e}"))?;
+    let manifest_bytes = staged("channel-111-stable.toml", MANIFEST_MAX_BYTES as u64)?;
+    let sig = staged(
+        "channel-111-stable.toml.minisig",
+        SIGNATURE_MAX_BYTES as u64,
+    )?;
+    let sig = String::from_utf8(sig).context("staged minisig is not text")?;
     let floor = Floor::read(&layout.state_dir().join("floor.json"))?.unwrap_or_else(Floor::initial);
     let manifest =
         ChannelManifest::parse_verified(&manifest_bytes, &sig, MANIFEST_PUBKEY.trim(), &floor)?;
@@ -241,8 +266,7 @@ fn handle_update_request(
     let payload_pin = manifest
         .payload_for(crate::daemon::updater::fetch::TARGET_TRIPLE)
         .ok_or_else(|| anyhow::anyhow!("manifest ships no payload for this target"))?;
-    let tarball = std::fs::read(staged.join("payload.tar.gz"))
-        .map_err(|e| anyhow::anyhow!("staged tarball unreadable: {e}"))?;
+    let tarball = staged("payload.tar.gz", payload_pin.size)?;
     anyhow::ensure!(
         tarball.len() as u64 == payload_pin.size,
         "staged tarball size mismatch"
@@ -321,7 +345,7 @@ fn handle_revert_request(
     report: &mut HelperReport,
 ) -> anyhow::Result<()> {
     let req_path = layout.state_dir().join("revert-request.json");
-    if read_json(&req_path)?.is_none() {
+    if read_request(&req_path)?.is_none() {
         return Ok(());
     }
     consume(&req_path);

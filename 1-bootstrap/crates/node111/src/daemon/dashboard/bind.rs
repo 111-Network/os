@@ -56,9 +56,10 @@ struct SettingsLan {
 
 /// `state/settings.json` `lan_enabled` (absent/unreadable/garbled = false).
 pub fn settings_lan_enabled(state_dir: &Path) -> bool {
-    std::fs::read(state_dir.join(SETTINGS_FILE))
+    use crate::util::fs::{read_regular, SMALL_FILE_MAX}; // root reads it too (`sudo 111 config`)
+    read_regular(&state_dir.join(SETTINGS_FILE), SMALL_FILE_MAX)
         .ok()
-        .and_then(|b| serde_json::from_slice::<SettingsLan>(&b).ok())
+        .and_then(|(b, _)| serde_json::from_slice::<SettingsLan>(&b).ok())
         .is_some_and(|s| s.lan_enabled)
 }
 
@@ -241,7 +242,8 @@ pub fn write_state(state_dir: &Path, info: &BindInfo, started_at: &str) -> anyho
 
 /// Read `<state>/dashboard.json` (None when absent or garbled).
 pub fn read_state(state_dir: &Path) -> Option<DashboardFile> {
-    let bytes = std::fs::read(state_dir.join(STATE_FILE)).ok()?;
+    use crate::util::fs::{read_regular, SMALL_FILE_MAX}; // `sudo 111 dashboard` reads it too
+    let (bytes, _) = read_regular(&state_dir.join(STATE_FILE), SMALL_FILE_MAX).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 

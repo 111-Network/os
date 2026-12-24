@@ -1222,6 +1222,7 @@ fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
          cp -r releases/{RELEASE} releases/2026.10.11 && \
          echo '{{\"schema\":1,\"pending\":true,\"version\":\"x\",\"previous\":\"../../tmp\",\"deadline_epoch\":1,\"health_confirmed\":false}}' > state/update.json && \
          echo '{{\"schema\":1,\"highest_release\":\"9999.12.31\",\"highest_manifest_date\":\"\",\"highest_keychain_generation\":0}}' > state/floor.json && \
+         sed -i 's/{RELEASE}/2999.01.01/' receipt.json && \
          echo x > cache/packages/python/evil.whl && \
          ln -s {v} state/link && ln -s {v} identity/link && ln -s {v} link && \
          rm -r venvs/presence",

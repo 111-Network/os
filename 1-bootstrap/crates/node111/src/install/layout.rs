@@ -9,11 +9,12 @@
 //! opened `O_NOFOLLOW` and changed through its descriptor.
 
 use crate::daemon::DaemonLayout;
+use crate::util::fs::{fd_path, open_dir_nofollow, read_regular};
 use anyhow::Context;
 use std::fs::{File, Metadata};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 
 /// Directories of the root only root writes.
 const ROOT_DIRS: [&str; 2] = ["releases", "cache"];
@@ -65,7 +66,7 @@ pub fn only_root_writes_tree(dir: &Path) -> bool {
 /// when missing. As root, one that is not root's own is an error: `node111` can create a file of that
 /// name while there is none, and root acts on what it says.
 pub fn read_roots_file(path: &Path, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
-    match crate::util::fs::read_regular(path, max) {
+    match read_regular(path, max) {
         Ok((bytes, meta)) if only_root_writes(&meta) => Ok(Some(bytes)),
         Ok(_) => anyhow::bail!("{} is not a file only root can write", path.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -84,8 +85,8 @@ pub fn discard(path: &Path) -> std::io::Result<()> {
 }
 
 /// Step 0, before anything in the tree is read: root's directories are root's again. What `node111`
-/// could have written there is not trusted: a journal or floor that is not root's is dropped (the stage
-/// step sets the floor from the verified manifest), a cache is dropped and downloaded again, and a
+/// could have written there is not trusted: a receipt, journal or floor that is not root's is dropped
+/// (the stage step sets the floor from the verified manifest), a cache is dropped and downloaded again, and a
 /// release is re-extracted by the stage step. `node` is `None` on a first install, before the user is.
 pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
     std::fs::create_dir_all(&layout.root)?;
@@ -98,13 +99,13 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
     claim_cache(layout)?;
     hold(&layout.root.join("releases"))?;
     shared(&layout.state_dir(), node)?;
-    for name in ROOT_STATE {
-        let path = layout.state_dir().join(name);
+    for name in ["receipt.json", "state/update.json", "state/floor.json"] {
+        let path = layout.root.join(name);
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() && only_root_writes(&m) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => {
-                eprintln!("111 install: state/{name} was not root's own file: dropped");
+                eprintln!("111 install: {name} was not root's own file: dropped");
                 discard(&path)?;
             }
         }
@@ -217,14 +218,8 @@ fn open_dir(path: &Path) -> anyhow::Result<File> {
             return Err(e).with_context(|| format!("create {}", path.display()));
         }
     }
-    open_nofollow(path).with_context(|| format!("{} is not a directory of its own", path.display()))
-}
-
-fn open_nofollow(path: &Path) -> std::io::Result<File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+    open_dir_nofollow(path)
+        .with_context(|| format!("{} is not a directory of its own", path.display()))
 }
 
 /// Give `path` and everything in it to `node111`. No link is followed: the entries of a directory are
@@ -249,12 +244,12 @@ pub fn give(path: &Path, node: Owner) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let dir = open_nofollow(path).with_context(|| format!("open {}", path.display()))?;
+    let dir = open_dir_nofollow(path).with_context(|| format!("open {}", path.display()))?;
     if !owned {
         std::os::unix::fs::fchown(&dir, Some(node.0), Some(node.1))
             .with_context(|| format!("chown {}", path.display()))?;
     }
-    let inside = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let inside = fd_path(&dir);
     let mut first = Ok(());
     for entry in std::fs::read_dir(&inside).with_context(|| format!("read {}", path.display()))? {
         let name = entry?.file_name();

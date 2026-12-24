@@ -349,8 +349,9 @@ fn new_pair_file() -> PairFile {
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> std::io::Result<Option<T>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+    use crate::util::fs::{read_regular, SMALL_FILE_MAX}; // `sudo 111 dashboard` reads it too
+    match read_regular(path, SMALL_FILE_MAX) {
+        Ok((bytes, _)) => Ok(serde_json::from_slice(&bytes).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }

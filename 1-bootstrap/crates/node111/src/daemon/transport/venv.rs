@@ -26,7 +26,8 @@ fn integrity_marker(venv: &Path) -> PathBuf {
 
 /// The venv's integrity marker holds `want` (a lockfile sha256).
 fn marker_is(venv: &Path, want: &str) -> bool {
-    std::fs::read_to_string(integrity_marker(venv)).is_ok_and(|got| got.trim() == want)
+    crate::util::fs::read_regular(&integrity_marker(venv), 1024)
+        .is_ok_and(|(got, _)| got.trim_ascii() == want.as_bytes())
 }
 
 /// `pip install` arguments for a strictly offline, hash-locked install from

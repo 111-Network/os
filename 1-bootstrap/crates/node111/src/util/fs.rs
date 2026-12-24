@@ -71,6 +71,25 @@ pub fn atomic_write_owned(
     result.with_context(|| format!("atomic_write {}", path.display()))
 }
 
+/// More than any settings, state or receipt file of ours holds ([`read_regular`]).
+pub const SMALL_FILE_MAX: u64 = 1024 * 1024;
+
+/// Open the directory `path`; a link there is refused. Its entries are then reached through
+/// [`fd_path`], whatever its owner does to the name meanwhile.
+pub fn open_dir_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// The path of an open directory, for as long as `dir` is open.
+pub fn fd_path(dir: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
 /// Read the regular file at `path`, whole or not at all: longer than `max` bytes is an error before it
 /// is read. A link there is not followed and a FIFO or device is refused without waiting on it, so it is
 /// safe on a path another user can write. The metadata is that of the bytes returned (one descriptor).

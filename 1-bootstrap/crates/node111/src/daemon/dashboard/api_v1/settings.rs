@@ -89,9 +89,10 @@ pub struct Settings {
 
 /// Read `state/settings.json` (absent/garbled → defaults).
 pub fn read_file(state_dir: &Path) -> SettingsFile {
-    std::fs::read(state_dir.join(SETTINGS_FILE))
+    use crate::util::fs::{read_regular, SMALL_FILE_MAX}; // `sudo 111 config` reads it too
+    read_regular(&state_dir.join(SETTINGS_FILE), SMALL_FILE_MAX)
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|(b, _)| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 

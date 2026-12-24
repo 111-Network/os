@@ -76,8 +76,9 @@ impl Receipt {
     /// Read the receipt. Caller treats every field as a HINT (re-probe) — a
     /// forged or stale receipt must never change security decisions.
     pub fn read(path: &Path) -> anyhow::Result<Option<Self>> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
+        use crate::util::fs::{read_regular, SMALL_FILE_MAX};
+        let bytes = match read_regular(path, SMALL_FILE_MAX) {
+            Ok((b, _)) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };

@@ -972,3 +972,75 @@ fn a_floor_that_is_not_roots_refuses_the_update() {
     assert_eq!(current_basename(node.path()), "2026.10.01");
     assert!(!node.path().join("releases/2026.10.12").exists());
 }
+
+fn mkfifo(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+}
+
+/// Lab finding 4: the request and the bundle are `node111`'s. Whatever it puts there, root reads a
+/// bounded regular file under `state/staging/<version>/` or refuses, without waiting (a FIFO in the
+/// place of any of them hung the helper) and without following a link.
+#[test]
+fn the_helper_reads_only_a_bounded_bundle_under_staging() {
+    const BUNDLE: &str = "state/staging/2026.10.12";
+    let grow = |path: PathBuf| {
+        let f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.set_len(8 << 30).unwrap(); // sparse: read whole, it would not fit in memory
+    };
+    let shapes: [(&str, &dyn Fn(&Path)); 10] = [
+        ("request refused", &|r| {
+            mkfifo(&r.join("state/update-request.json"))
+        }),
+        ("request refused", &|r| {
+            grow(r.join("state/update-request.json"))
+        }),
+        ("request refused", &|r| {
+            let moved = r.join("bundle");
+            std::fs::rename(r.join(BUNDLE), &moved).unwrap();
+            let req = r.join("state/update-request.json");
+            let text = std::fs::read_to_string(&req).unwrap();
+            let (from, to) = (r.join(BUNDLE), moved);
+            let text = text.replace(from.to_str().unwrap(), to.to_str().unwrap());
+            std::fs::write(req, text).unwrap();
+        }),
+        ("2026.10.12 unreadable", &|r| {
+            std::fs::rename(r.join(BUNDLE), r.join("bundle")).unwrap();
+            std::os::unix::fs::symlink(r.join("bundle"), r.join(BUNDLE)).unwrap();
+        }),
+        ("state/staging unreadable", &|r| {
+            std::fs::rename(r.join("state/staging"), r.join("s")).unwrap();
+            std::os::unix::fs::symlink(r.join("s"), r.join("state/staging")).unwrap();
+        }),
+        ("staged channel-111-stable.toml", &|r| {
+            mkfifo(&r.join(BUNDLE).join("channel-111-stable.toml"))
+        }),
+        ("staged channel-111-stable.toml", &|r| {
+            grow(r.join(BUNDLE).join("channel-111-stable.toml"))
+        }),
+        ("staged channel-111-stable.toml.minisig", &|r| {
+            grow(r.join(BUNDLE).join("channel-111-stable.toml.minisig"))
+        }),
+        ("staged payload.tar.gz", &|r| {
+            mkfifo(&r.join(BUNDLE).join("payload.tar.gz"))
+        }),
+        ("staged payload.tar.gz", &|r| {
+            grow(r.join(BUNDLE).join("payload.tar.gz"))
+        }),
+    ];
+    for (n, (says, plant)) in shapes.into_iter().enumerate() {
+        let node = tempfile::tempdir().unwrap();
+        make_release(node.path(), "2026.10.01");
+        flip_to(node.path(), "2026.10.01");
+        make_staging(node.path(), "2026.10.12");
+        let layout = layout_at(node.path());
+        plant(node.path());
+        let runner = node111::testkit::MockRunner::new(Vec::<(String, Output)>::new());
+        let e = update_helper::run_with(&layout, &runner, PAST).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains(says), "{n}: {e}");
+        assert_nothing_flipped(node.path(), "2026.10.01", "2026.10.12");
+    }
+}
