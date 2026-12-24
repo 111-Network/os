@@ -1,0 +1,27 @@
+#!/bin/sh
+# PID 1's first act on a lab machine: what firmware and a DHCP lease give a real one, then systemd.
+set -eu
+
+# A new boot_id per power-on. Containers share the kernel's, and the node tells a reboot from a daemon restart by it.
+tr -d '\n' </proc/sys/kernel/random/uuid >/run/lab111.boot_id
+echo >>/run/lab111.boot_id
+chmod 0444 /run/lab111.boot_id
+mount --bind /run/lab111.boot_id /proc/sys/kernel/random/boot_id
+
+# The LAN's router (it forwards nothing: the lab has no uplink). Docker gives an internal network no default route.
+if [ -n "${LAB111_ROUTER:-}" ]; then
+  ip route replace default via "$LAB111_ROUTER"
+fi
+
+# A machine that plays bare metal answers "none" to systemd-detect-virt, so the installer takes a real machine's path
+# (README.md, "What it cannot show"). A machine that plays a container keeps the truth.
+if [ "${LAB111_AS:-metal}" = metal ]; then
+  ln -sf /usr/local/lib/lab111/detect-virt /usr/local/bin/systemd-detect-virt
+fi
+
+# The lab puts this process into the machine's own cgroup, once the machine's links are as they were (lab111/world.py): root
+# here is nobody on the box, so systemd could not move itself there.
+until grep -q . /sys/fs/cgroup/cgroup.procs; do sleep 0.02; done
+
+unset LAB111_ROUTER LAB111_AS
+exec /sbin/init

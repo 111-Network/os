@@ -1,0 +1,4 @@
+# The lab's person: may use sudo, no password (nobody is there to type one).
+lab ALL=(ALL) NOPASSWD: ALL
+# The operator override of the channel (1-bootstrap install/mod.rs) reaches the installer the shim runs under sudo.
+Defaults env_keep += "NODE111_MANIFEST_BASE NODE111_PROBE_204"

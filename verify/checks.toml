@@ -3232,6 +3232,41 @@ rerun_cost = "ns, T0 stub: SKIPPED today"
 strength = "N"
 needs = ["bash"]
 
+# The lab (plan/cross-layer/lab/design.md; verify/lab/README.md): 111 installed by the one command on real distros under a real
+# systemd, on isolated docker networks. One check per scenario; each builds and removes its own world, after the lab's isolation
+# check. SKIPPED without docker, root, the lab's images (`lab.py images`) or its releases (`lab.py release`).
+# S1: Debian 12, Fedora, Arch: the documented `curl ... | sh` against the signed lab channel, again, a power cut, 111-uninstall;
+# then umask 077, no sudo, and an older shim on a newer node.
+[[check]]
+id = "x.lab.s1-install"
+kind = "unit"
+cmd = ["python3", "-I", "-B", "verify/lab/lab.py", "run", "s1"]
+tier = "ns"
+layers = ["X", 1, 2, 3, 6]
+seams = ["L1-L1:install-state-tree", "L1-L1:manifest-trust", "L1-L4:install-print", "L1-L2:identity-dir", "L1-X:pi-floor"]
+adapter = "okfail"
+lock = "verify"
+timeout_s = 900
+rerun_cost = "ns, ~2 min, ~4 on a busy box (six machines at once, twelve installs)"
+strength = "R"
+needs = ["python3", "docker", "dockerd", "root", "nft", "iptables"]
+
+# S2: a hub (Debian) and two members (Fedora, Arch) enrolled with the lines the CLI prints, and a stranger: through the hub, its
+# custody over a power cut and a partition, directly with the hub off, a message request; each message once, in order, acknowledged.
+[[check]]
+id = "x.lab.s2-mesh"
+kind = "unit"
+cmd = ["python3", "-I", "-B", "verify/lab/lab.py", "run", "s2"]
+tier = "ns"
+layers = ["X", 5, 1, 2, 4]
+seams = ["L4-L5:messages-api", "L1-L5:fabric-cli", "L1-L5:fabric-start", "L2-L5:announce-cards", "L4-L5:sse-fanout"]
+adapter = "okfail"
+lock = "verify"
+timeout_s = 900
+rerun_cost = "ns, ~2 min, ~4 on a busy box (four machines)"
+strength = "R"
+needs = ["python3", "docker", "dockerd", "root", "nft", "iptables"]
+
 # ========================================================================
 # FAKES: stand-ins for one side of a seam. parity = "none" counts as a gap on every run.
 # ========================================================================

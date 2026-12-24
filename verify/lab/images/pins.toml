@@ -1,0 +1,32 @@
+# What `lab.py images` fetches, by digest. `lab.py images --move-pins` looks each tag up again and rewrites the digests.
+
+[debian]
+ref = "debian:12"
+digest = "sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6"
+
+[fedora]
+ref = "fedora:43"
+digest = "sha256:f01112b9a1f1d0504ad962d9adfa401425033f8ab067e0a821904ebdde5b8ca5"
+
+[arch]
+ref = "archlinux:latest"
+digest = "sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334"
+
+[alpine]
+ref = "alpine:3.22"
+digest = "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
+
+# The carrier's mailbox (S3 island).
+[ntfy]
+ref = "binwiederhier/ntfy:latest"
+digest = "sha256:0d9454429e6ae94723076da75068319e9ad6a9a0d1a4cf73004ba9f21a48e16d"
+
+# The compute hub's engine (S9 brain).
+[llama]
+ref = "ghcr.io/ggml-org/llama.cpp:server"
+digest = "sha256:51eedc876589a6ac3f0d99b62aa37a538250801c3045e9fdf344cd3c3bdd63fe"
+
+# A Meshtastic node, its radio simulated (S10 radio).
+[meshtastic]
+ref = "meshtastic/meshtasticd:latest"
+digest = "sha256:23e92b1331a3a471eaef0c63cbca4365ca40b3111a9781cfdbe5a5114e5773d4"

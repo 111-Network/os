@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands before the real systemd-detect-virt on a lab machine that plays bare metal (images/node/boot).
+echo none
