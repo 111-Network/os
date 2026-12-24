@@ -230,8 +230,13 @@ fn script(
         ("getent group uucp".into(), out(2, "")), // absent → stripped from unit
         ("usermod -aG dialout node111".into(), out(0, "")),
     ]);
+    s.push(("systemctl daemon-reload".into(), out(0, "")));
+    if !user_exists {
+        // a first run: the journal namespace's configuration is new
+        let restart = "systemctl try-restart systemd-journald@111node.service";
+        s.push((restart.into(), out(0, "")));
+    }
     s.extend([
-        ("systemctl daemon-reload".into(), out(0, "")),
         ("udevadm control --reload".into(), out(0, "")),
         ("udevadm trigger".into(), out(0, "")),
         (
@@ -363,6 +368,12 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
         .path()
         .join("etc/udev/rules.d/99-111-lora.rules")
         .exists());
+    // lab finding 6: the 100M cap where systemd reads it (journald.conf(5): journald@NAMESPACE.conf)
+    let etc_systemd = flow.fs_root.path().join("etc/systemd");
+    let cap = std::fs::read_to_string(etc_systemd.join("journald@111node.conf")).unwrap();
+    assert!(cap.lines().any(|l| l == "SystemMaxUse=100M"), "{cap}");
+    let old = etc_systemd.join("journald.111node.conf");
+    assert!(!old.exists());
     // L2 §13 identity file set with perms (written by id111's atomic writer)
     use std::os::unix::fs::PermissionsExt;
     let id_dir = root.join("identity");
@@ -392,6 +403,9 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
     );
     runner.assert_exhausted();
 
+    // a former installer's file, at the name systemd does not read
+    std::fs::write(&old, cap).unwrap();
+
     // --- idempotent re-run (same release): all steps probe, nothing breaks ---
     let runner2 = MockRunner::new(script(&flow.layout, true, true));
     let ctx2 = ctx_for(&flow, &runner2, &env, false);
@@ -411,6 +425,13 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
             .unwrap();
     assert_eq!(offer["state"], "offered");
     runner2.assert_exhausted();
+    assert!(!old.exists(), "ours at the old name is removed");
+
+    // an operator's own file at that name stays
+    std::fs::write(&old, "[Journal]\nCompress=no\n").unwrap();
+    let runner3 = MockRunner::new(supervise_script(&flow.layout));
+    supervise::run(&ctx_for(&flow, &runner3, &env, false), false).unwrap();
+    assert!(old.exists());
 }
 
 #[test]
@@ -509,7 +530,7 @@ fn supervise_unit_rendering_is_embedded() {
 
 /// The part of [`script`] step 7 runs, without the health check after it.
 fn supervise_script(layout: &DaemonLayout) -> Vec<(String, Output)> {
-    let all = script(layout, true, false);
+    let all = script(layout, true, false); // everything of ours is there already
     let step7 = all.iter().position(|(c, _)| c == "id node111").unwrap();
     all.into_iter().skip(step7).collect()
 }
@@ -521,7 +542,13 @@ fn supervise_script(layout: &DaemonLayout) -> Vec<(String, Output)> {
 fn no_installed_unit_re_owns_the_tree() {
     let flow = setup(None);
     let env = base_env("debian");
-    let runner = MockRunner::new(supervise_script(&flow.layout));
+    let mut first = supervise_script(&flow.layout);
+    let reload = first
+        .iter()
+        .position(|(c, _)| c == "systemctl daemon-reload");
+    let restart = "systemctl try-restart systemd-journald@111node.service";
+    first.insert(reload.unwrap() + 1, (restart.into(), out(0, "")));
+    let runner = MockRunner::new(first);
     let ctx = ctx_for(&flow, &runner, &env, false);
     std::fs::create_dir_all(flow.layout.state_dir()).unwrap();
     supervise::run(&ctx, true).unwrap();

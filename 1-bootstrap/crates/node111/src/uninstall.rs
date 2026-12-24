@@ -2,13 +2,15 @@
 //! node111 user, node trees, symlinks. Receipt-driven where possible, root
 //! required. Phone teardown lives in `install::phone::teardown`.
 
+use crate::install::supervise;
 use crate::util::run::Runner;
 
 const UNIT_FILES: &[&str] = &[
     "/etc/systemd/system/111node.service",
     "/etc/systemd/system/111node-update.path",
     "/etc/systemd/system/111node-update.service",
-    "/etc/systemd/journald.111node.conf",
+    supervise::JOURNALD_CONF,
+    supervise::JOURNALD_CONF_OLD,
     "/etc/udev/rules.d/99-111-lora.rules",
     "/etc/systemd/system/111node.service.d/10-container.conf",
 ];

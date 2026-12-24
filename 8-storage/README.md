@@ -1029,7 +1029,8 @@ files kept, §2.7 S3) and stays closed with that reason; the Storage page offers
 above `logs.max_file_bytes` (default 4 MiB, the drafter's) has its last half copied to `<name>.1`, replacing it, and is truncated to zero; the child keeps
 writing at the end, as its descriptor appends (`O_APPEND`) (§22 D15). Capped: every file `open_log` opens, that is `agent/111-agent.log`,
 `agent/llama-server.log` (`N/intelligence.rs:274-281`) and each component's and child's log; the `logs` class (§4.1) and its reserve (§4.2 item 3) count
-exactly the capped files that exist. The journald namespace keeps its own cap (`SystemMaxUse=100M`, `1-bootstrap/systemd/journald.111node.conf:6`).
+exactly the capped files that exist. The journald namespace keeps its own cap (`SystemMaxUse=100M`, `1-bootstrap/systemd/journald.111node.conf`, installed as
+`/etc/systemd/journald@111node.conf`).
 
 **13.9 SD guidance (informative).** Datasets belong on an attached SSD on a hub, never on the boot SD (R02 finding 13): mount it at `<root>/state/origin/`
 (§5.1); a register-in-place import copies no data (it writes the sidecar and the index only). An endurance-class card is the docs' advice for a Pi node (no TBW figure is published, R04 fork 4). F2FS

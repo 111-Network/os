@@ -56,7 +56,7 @@ RestartSec=5
 # dedicated task; update windows extend via WATCHDOG_USEC=.
 WatchdogSec=30
 
-# Journald namespace (cap lives in journald.111node.conf; no host-global mutation).
+# Journald namespace (cap lives in journald@111node.conf; no host-global mutation).
 LogNamespace=111node
 
 [Install]

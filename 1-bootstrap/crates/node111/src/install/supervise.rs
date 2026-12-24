@@ -26,12 +26,32 @@ fn present_groups(ctx: &InstallContext) -> Vec<String> {
         .collect()
 }
 
-fn write(ctx: &InstallContext, absolute: &str, content: &str, mode: u32) -> anyhow::Result<()> {
+/// The configuration of the `111node` journal namespace (journald.conf(5)).
+pub const JOURNALD_CONF: &str = "/etc/systemd/journald@111node.conf";
+/// Where it was installed first; systemd reads nothing there.
+pub const JOURNALD_CONF_OLD: &str = "/etc/systemd/journald.111node.conf";
+/// The namespace's journald (its sockets carry the same instance name).
+pub const JOURNALD_UNIT: &str = "systemd-journald@111node.service";
+
+/// Write one file of ours; whether it was not there with this content yet.
+fn write(ctx: &InstallContext, absolute: &str, content: &str, mode: u32) -> anyhow::Result<bool> {
     let path = ctx.sys(absolute);
+    let changed = std::fs::read(&path).map_or(true, |old| old != content.as_bytes());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     crate::util::fs::atomic_write(&path, content.as_bytes(), mode)?;
+    Ok(changed)
+}
+
+/// Remove the namespace configuration a former installer left at [`JOURNALD_CONF_OLD`], when it is ours.
+fn remove_old_journald_conf(ctx: &InstallContext) -> anyhow::Result<()> {
+    let path = ctx.sys(JOURNALD_CONF_OLD);
+    let ours = std::fs::read_to_string(&path)
+        .is_ok_and(|text| text.lines().next() == JOURNALD_NS.lines().next());
+    if ours {
+        std::fs::remove_file(&path)?;
+    }
     Ok(())
 }
 
@@ -79,12 +99,8 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
         UPDATE_SERVICE,
         0o644,
     )?;
-    write(
-        ctx,
-        "/etc/systemd/journald.111node.conf",
-        JOURNALD_NS,
-        0o644,
-    )?;
+    let journald_changed = write(ctx, JOURNALD_CONF, JOURNALD_NS, 0o644)?;
+    remove_old_journald_conf(ctx)?;
     write(ctx, "/etc/udev/rules.d/99-111-lora.rules", UDEV_RULE, 0o644)?;
     if degraded {
         write(
@@ -141,6 +157,10 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
 
     // --- reload + enable ---
     must(ctx, "systemctl", &["daemon-reload"])?;
+    if journald_changed {
+        // it reads its configuration when it starts; the first start of the node starts it
+        let _ = ctx.runner.run("systemctl", &["try-restart", JOURNALD_UNIT]);
+    }
     let _ = ctx.runner.run("udevadm", &["control", "--reload"]);
     let _ = ctx.runner.run("udevadm", &["trigger"]);
     must(
