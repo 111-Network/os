@@ -152,6 +152,9 @@ EOF
 smoke() {
   command -v python3 >/dev/null 2>&1 || skip_or_fail G10 "python3 is absent (stub-ntfy.py needs it)"
   command -v cargo >/dev/null 2>&1 || skip_or_fail G10 "cargo is absent (the smoke sequence is a node111 test)"
+  # without these two, the "nothing of ours is left" check below would pass on a missing answer
+  command -v pgrep >/dev/null 2>&1 || skip_or_fail G10 "pgrep is absent"
+  command -v ss >/dev/null 2>&1 || skip_or_fail G10 "ss is absent"
   scratch=$(mktemp -d "/tmp/l7-carrier-smoke.XXXXXX") || exit 1
   trap cleanup_smoke EXIT
 
@@ -166,7 +169,7 @@ smoke() {
   stub_selfcheck
 
   # (3) the smoke sequence, which writes the log
-  local calver log stamp
+  local calver log logdir stamp
   calver=${NODE111_BUILD_VERSION:-$(date -u +%Y.%m.%d)}
   case $calver in
     "" | *[!0-9.]*)
@@ -174,9 +177,13 @@ smoke() {
       finish G10-smoke
       ;;
   esac
-  log=$L7_LOGS/ntfy-smoke-$calver-stub.md
+  logdir=$L7_LOGS # under the test runner (T111_SCRATCH) the tracked tree is not written
+  if [ -n "${T111_SCRATCH:-}" ]; then
+    logdir=$(mkdir -p "$T111_SCRATCH/logs" && cd "$T111_SCRATCH/logs" && pwd) || exit 1
+  fi
+  log=$logdir/ntfy-smoke-$calver-stub.md
   stamp=$(date -u +%Y-%m-%dT%H:%MZ)
-  mkdir -p "$L7_LOGS"
+  mkdir -p "$logdir"
   # keep G10's own section across the rewrite (the cargo test rewrites the whole file)
   [ -f "$log" ] && cp "$log" "$scratch/prev.md"
   rm -f "$log"

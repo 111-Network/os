@@ -63,6 +63,7 @@
 # are intended:
 # shellcheck disable=SC2016,SC2034,SC2317
 set -euo pipefail
+set -E # the ERR trap (below) is inherited by functions
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OS=$(cd "$HERE/../.." && pwd)
@@ -89,7 +90,20 @@ fail() {
 note() { printf 'note: %s\n' "$*"; }
 T0=${SMOKE_T0:-${EPOCHREALTIME/,/.}}
 elapsed() { awk -v a="$T0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN{printf "%.1f", b-a}'; }
-phase() { printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"; }
+CUR_PHASE=start
+phase() {
+  CUR_PHASE=$*
+  printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"
+}
+# A command that `set -e` is about to kill the run on: say so, or the run ends without a FAIL line. Not in subshells
+# (their failure reaches the parent's trap). ABORT_FD: where the line goes even from inside a redirected block.
+ABORT_FD=1
+aborted() {
+  [ "$BASH_SUBSHELL" = 0 ] || return 0
+  fail "aborted in $CUR_PHASE at line $1" >&"$ABORT_FD"
+  exit 1
+}
+trap 'aborted $LINENO' ERR
 
 # ------------------------------------------------------------------ helpers (inner)
 
@@ -170,6 +184,8 @@ events_in() { sed -n 's/^event: \{0,1\}//p' "$1" | tr -d '\r' | sort | uniq -c |
 
 inner() {
   : "${SMOKE_WORK:?}" "${BIN111:?}"
+  exec {ABORT_FD}>&1 # everything of the inner run dies with its pid namespace
+  INNER_DONE=0
   W=$SMOKE_WORK/http
   ROOT=$SMOKE_WORK/root
   mkdir -p "$W"
@@ -186,7 +202,10 @@ inner() {
       done
     fi
     # leaving pid 1 of the namespace kills whatever is left (agent, stub model, curl)
-    printf 'FAILS=%s\n' "$FAILS" >"$SMOKE_WORK/inner.result"
+    {
+      printf 'FAILS=%s\n' "$FAILS"
+      if [ "$INNER_DONE" = 1 ]; then printf 'DONE=1\n'; fi
+    } >"$SMOKE_WORK/inner.result"
   }
   trap cleanup_inner EXIT
   trap 'exit 130' INT TERM
@@ -632,6 +651,7 @@ inner() {
   t "the daemon stopped its children on exit (before: ${before% }; left: ${left:-none})" '[ -n "$before" ] && [ -z "$left" ]'
   note "daemon log tail:"
   tail -8 "$ROOT/daemon.log" | sed 's/^/  daemon| /'
+  INNER_DONE=1
 }
 
 # ------------------------------------------------------------------ three-node helpers (inner)
@@ -857,6 +877,8 @@ last_own_epoch() {
 
 inner3() {
   : "${SMOKE_WORK:?}" "${BIN111:?}"
+  exec {ABORT_FD}>&1 # everything of the inner run dies with its pid namespace
+  INNER_DONE=0
   W=$SMOKE_WORK/http
   CAP=$SMOKE_WORK/capture
   mkdir -p "$W" "$CAP"
@@ -882,7 +904,10 @@ inner3() {
       sleep 0.3
     done
     # leaving pid 1 of the namespace kills everything else (holders, relays, stubs)
-    printf 'FAILS=%s\n' "$FAILS" >"$SMOKE_WORK/inner.result"
+    {
+      printf 'FAILS=%s\n' "$FAILS"
+      if [ "$INNER_DONE" = 1 ]; then printf 'DONE=1\n'; fi
+    } >"$SMOKE_WORK/inner.result"
   }
   trap cleanup_inner3 EXIT
   trap 'exit 130' INT TERM
@@ -1410,6 +1435,7 @@ print(sum(1 for m in body.get("messages", []) if m.get("text") == sent))' "$W/bo
     note "tapes in ui/test/tapes already present — kept (SMOKE_TAPES=1 re-records)"
   fi
   note "elapsed in the namespaces: $(elapsed)s"
+  INNER_DONE=1
 }
 
 # ------------------------------------------------------------------ outer
@@ -1652,7 +1678,7 @@ DASHBOARD_LAN=true"
     "${RESET_SIG[@]}" bash "$HERE/smoke.sh" --inner 2>&1 | tee "$INNER_LOG" || true
 fi
 inner_fails=$(grep -c '^FAIL:' "$INNER_LOG" || true)
-if ! grep -q '^FAILS=' "$WORK/inner.result" 2>/dev/null; then
+if ! grep -q '^DONE=1$' "$WORK/inner.result" 2>/dev/null; then
   fail "the namespace run did not finish (killed or crashed — see above)"
 fi
 FAILS=$((FAILS + inner_fails))

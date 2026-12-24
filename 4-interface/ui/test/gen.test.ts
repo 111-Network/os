@@ -57,7 +57,7 @@ describe("generated types are fresh", () => {
 
   it("types.gen.ts matches a fresh openapi-typescript run", () => {
     const bin = join(root, "node_modules/.bin/openapi-typescript");
-    if (!existsSync(bin)) return;
+    expect(existsSync(bin), "openapi-typescript is not installed (pnpm install)").toBe(true);
     const dir = mkdtempSync(join(tmpdir(), "oas-"));
     try {
       const out = join(dir, "types.gen.ts");

@@ -11,13 +11,18 @@ FAILS=0
 ok()   { printf 'ok: %s\n' "$*"; }
 note() { printf 'note: %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
-# skip_or_fail GATE REASON — SKIPPED (exit 0) unless REQUIRE_<GATE>=1, then FAIL (exit 1).
+# skip_or_fail GATE REASON — SKIPPED (exit 0) unless REQUIRE_<GATE>=1, then FAIL (exit 1). After a FAIL the run is
+# red whatever is missing next: it ends as one (exit 1), never SKIPPED.
 skip_or_fail() {
   gate=$1; shift
   var="REQUIRE_$gate"
   if [ "${!var:-0}" = 1 ]; then
     printf 'FAIL: %s: %s (REQUIRE_%s=1)\n' "$gate" "$*" "$gate" >&2
     exit 1
+  fi
+  if [ "$FAILS" -gt 0 ]; then
+    note "$gate: cannot go on: $*"
+    finish "$gate"
   fi
   printf '%s SKIPPED: %s\n' "$gate" "$*"
   exit 0

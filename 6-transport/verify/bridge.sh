@@ -1102,6 +1102,7 @@ else
   else
     fail "cargo build --bin 111 (log: $LOGS/cargo-111.log)"
     tail -20 "$LOGS/cargo-111.log" | sed 's/^/  cargo| /'
+    finish G1 # nothing below is worth running on a stale or absent binary
   fi
 fi
 [ -x "$BIN111" ] || skip_or_fail G1 "no debug 111 binary at $BIN111"

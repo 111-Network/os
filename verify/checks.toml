@@ -31,7 +31,7 @@
 # l1.node111.{dashboard_auth,dashboard_http,api_v1_panels}. In a full run l1.gate already serialises them; the lock only
 # costs a targeted run that selects them beside a UI build.
 # `needs` lists the tool a check's cmd starts with (cargo, bash, pnpm, python3) so a box without it is SKIPPED, not RED.
-# A need that names no tool on this box (x5-log-to-scratch) keeps a check SKIPPED until its row lands.
+# A need that names no tool on this box keeps a check SKIPPED until its row lands.
 #
 # Per-unit rerun templates fill {test} with the failing test's own name; {check} and {root} are filled too.
 
@@ -2667,10 +2667,8 @@ needs = ["pnpm"]
 lock = "ui-dist"
 
 # G10-smoke: the ntfy carrier against stub-ntfy.py on loopback; no namespace, no root. It writes the smoke log
-# 7-relay/verify/logs/ntfy-smoke-<date>-stub.md into the TRACKED tree on every run (carrier.sh:127-130), which the runner's
-# tree hygiene reports as a FAIL, so a default run (slow is a default tier) could never be GREEN. Until row X5(e) moves
-# that log under $T111_SCRATCH, the check needs "x5-log-to-scratch": no such tool exists, so the runner reports it
-# SKIPPED "needs x5-log-to-scratch (missing)", which is the truth. Row X5 removes that need (and no other change).
+# 7-relay/verify/logs/ntfy-smoke-<date>-stub.md, under the runner under $T111_SCRATCH/logs/ instead (the tracked tree
+# is not written).
 [[check]]
 id = "l7.g10-smoke"
 kind = "unit"
@@ -2683,7 +2681,7 @@ cargo = true
 timeout_s = 1800
 rerun_cost = "slow, ~2 min warm"
 strength = "F"
-needs = ["bash", "python3", "cargo", "ss", "pgrep", "x5-log-to-scratch"]
+needs = ["bash", "python3", "cargo", "ss", "pgrep"]
 
 # ========================================================================
 # NS: unprivileged user/net/mount namespaces (or root); one at a time, lock "verify"
