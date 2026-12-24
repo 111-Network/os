@@ -4,6 +4,7 @@ export const meta = {
   phases: [{ title: 'Rows', detail: 'author, review, fix per row' }],
 }
 // args: { rows: [{ id, layer, lane, model, after: ['L8:D6'], note, start: 'author'|'review'|'refix', report, findings, review: true }], facts, sp, repo }
+// A bundle is one entry whose id joins rows of neighbouring files with '+' ('D10+D11'): one author builds them in order, one commit each, one review, one fix.
 // A row whose `after` names a row of another lane needs that row landed first: the script refuses it. Rows of one lane run in order.
 const a = args || {}
 const REPO = a.repo || '/home/user/os'
@@ -15,14 +16,16 @@ const L = {
   9: { slug: '9-evolution', name: 'Self-Healing & Evolution', lock: 'D35, D39' },
 }
 const key = (r) => `L${r.layer}:${r.id}`
+const ids = (r) => r.id.split('+')
+const many = (r) => ids(r).length > 1
 const wt = (r) => `${SP}/wt/${r.lane}`
 
 const ctx = (r) => {
   const l = L[r.layer], W = wt(r)
-  return `You build ONE row of the Layer ${r.layer} (${l.name}) build board of the 111network mesh OS. YOUR TREE IS ${W}, a git worktree only you
+  return `You build ${many(r) ? `THE ${ids(r).length} ROWS ${ids(r).join(', ')}, in that order,` : 'ONE row'} of the Layer ${r.layer} (${l.name}) build board of the 111network mesh OS. YOUR TREE IS ${W}, a git worktree only you
 write (a detached HEAD holding the branch head plus the rows landed before yours). Never touch ${REPO} or another lane under ${SP}/wt/.
 
-READ FIRST, in ${W}: AGENTS.md (the Raspberry Pi floor, hygiene), then your row whole: \`python3 ${SP}/bin/row.py ${r.layer} ${r.id}\` (Task, Criteria,
+READ FIRST, in ${W}: AGENTS.md (the Raspberry Pi floor, hygiene), then your row whole: \`python3 ${SP}/bin/row.py ${r.layer} ${ids(r).join(' ')}\` (Task, Criteria,
 Check, Files, any "never adds", "Additive amendment", "Correction" or "Build watch" mark), the header of ${l.slug}/TASKS.md and the ordering sentence of
 your row's wave. Then the sections your row names in ${l.slug}/README.md (locked, ${l.lock} in plan/DECISIONS.md): find them with grep -n '^#' and read with
 sed -n ranges, plus the locked spec of any layer your row amends. The root README.md is the owner's vision and is never edited. Contract:
@@ -55,11 +58,11 @@ yours runs or listens and no netns is left. A command over 2 minutes: run it in 
 
 Every new test must fail without the code it tests: prove it by reverting temporarily.
 
-COMMIT when your pass is done: in ${W}, git add only your files, then git commit titled "wip ${key(r)}: <what this pass did>" (no attribution line of any
+COMMIT when your pass is done: in ${W}, git add only your files, then git commit titled "wip ${many(r) ? `L${r.layer}:<row id>: <what this pass did>" (ONE COMMIT PER ROW, each row finished and its Check run before the next begins; a review-fix pass: one commit titled "wip L${r.layer}:${ids(r)[ids(r).length - 1]}: review fixes of ${ids(r).join(', ')}` : `${key(r)}: <what this pass did>`}" (no attribution line of any
 kind; the hook runs the knowledge-base check). Never push, never rebase, never amend another row's commit.`
 }
 
-const RET = `RETURN a report under 900 words: per criterion of the row MET / PARTIAL / NOT MET with file:line; deviations and lock-amendment candidates; the
+const RET = `RETURN a report under 900 words (under 1,400 for a bundle): per criterion of each row MET / PARTIAL / NOT MET with file:line; deviations and lock-amendment candidates; the
 Check commands with their result lines; measured figures or "not measured" and why; files changed; open questions for the lead; the commit hash.`
 
 const FINDINGS = {
@@ -72,14 +75,14 @@ const FINDINGS = {
   },
 }
 
-const task = (r) => `TASK: row ${r.id} of ${L[r.layer].slug}/TASKS.md.${r.note ? `\n\nLEAD NOTE (read first): ${r.note}` : ''}`
+const task = (r) => `TASK: row${many(r) ? 's' : ''} ${ids(r).join(', ')} of ${L[r.layer].slug}/TASKS.md.${r.note ? `\n\nLEAD NOTE (read first): ${r.note}` : ''}`
 
 const author = (r) => agent(`${ctx(r)}\n\n${task(r)}\n\n${RET}`, { label: key(r), phase: 'Rows', model: r.model || 'opus' })
 
 const review = (r, report) => agent(`You are a read-only adversarial reviewer. The tree is ${wt(r)} (a git worktree of the 111network mesh OS). Do NOT run
-cargo, pnpm or any build, do NOT edit a file, do NOT start a process, do NOT commit. Review row ${r.id} of ${L[r.layer].slug}/TASKS.md (read it whole:
-python3 ${SP}/bin/row.py ${r.layer} ${r.id}) against the spec sections it names (${L[r.layer].slug}/README.md, locked) and the contract
-(4-interface/api/openapi.yaml). The row's change is the commits titled "wip ${key(r)}": git -C ${wt(r)} log --oneline -8, then git show each.${r.note ? `
+cargo, pnpm or any build, do NOT edit a file, do NOT start a process, do NOT commit. Review row${many(r) ? 's' : ''} ${ids(r).join(', ')} of ${L[r.layer].slug}/TASKS.md (read it whole:
+python3 ${SP}/bin/row.py ${r.layer} ${ids(r).join(' ')}) against the spec sections it names (${L[r.layer].slug}/README.md, locked) and the contract
+(4-interface/api/openapi.yaml). The row's change is the commits titled ${ids(r).map((i) => `"wip L${r.layer}:${i}"`).join(', ')}: git -C ${wt(r)} log --oneline -12, then git show each.${r.note ? `
 Lead note the author had: ${r.note}` : ''}
 The author's report (a deviation it declares is not a finding unless it is unsafe; report what it did not declare):
 <<<${String(report).slice(0, 9000)}>>>
@@ -91,7 +94,7 @@ contract mismatch; a test that passes without its fix. CONFIRMED when traced end
 most severe first; list what you checked and found sound.`,
   { label: `${key(r)} review`, phase: 'Rows', schema: FINDINGS, model: 'fable' })
 
-const refix = (r, report, findings) => agent(`${ctx(r)}\n\n${task(r)}\n\nThe row is authored (the commits titled "wip ${key(r)}" in your tree). Its report:
+const refix = (r, report, findings) => agent(`${ctx(r)}\n\n${task(r)}\n\nThe row is authored (the commits titled ${ids(r).map((i) => `"wip L${r.layer}:${i}"`).join(', ')} in your tree). Its report:
 <<<${String(report).slice(0, 7000)}>>>
 An independent reviewer reports: ${JSON.stringify(findings).slice(0, 24000)}
 Verify each finding against the code; fix the real ones, each with a test that fails without its fix; rebut the wrong ones with evidence. Re-run the row's
