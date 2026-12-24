@@ -43,6 +43,8 @@ const LAN_ADDR: &str = "192.168.1.9:11434";
 const PRESENCE_LABEL: &str = "UNTRUSTED: names and evidence about other 111 nodes";
 const RELAY_LABEL: &str = "UNTRUSTED: hosts, hub labels and link names in the relay status";
 const LAYER7_TOOLS: [&str; 3] = ["presence.read", "gateway.read", "relay.propose"];
+/// The three tools Layer 8 appends, in the storage §16.5 order.
+const LAYER8_TOOLS: [&str; 3] = ["storage.read", "encyclopedia.search", "storage.propose"];
 
 // ------------------------------------------------------------- stub 111d
 
@@ -312,8 +314,9 @@ fn schemas_are_the_three_new_tools_in_section_13_3_order() {
         .iter()
         .map(|s| s["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 20);
-    assert_eq!(&names[17..], LAYER7_TOOLS);
+    assert_eq!(names.len(), 23, "Layer 8 appends three (storage §16.5)");
+    assert_eq!(&names[17..20], LAYER7_TOOLS);
+    assert_eq!(&names[20..], LAYER8_TOOLS);
     let by_name = |n: &str| all.iter().find(|s| s["function"]["name"] == n).unwrap();
     for n in LAYER7_TOOLS {
         let s = by_name(n);

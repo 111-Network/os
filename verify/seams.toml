@@ -842,7 +842,7 @@ spec = ["3-intelligence/README.md Layer 7 tools", "7-relay/README.md §13.3"]
 a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs"] }
 b = { layer = 7, files = ["1-bootstrap/crates/node111/src/daemon/relay/mod.rs"] }
 read_first = "a"
-symptom = "the tool-count pin moves: the agent offers 20 tools (17 and presence.read, gateway.read, relay.propose)"
+symptom = "the tool-count pin moves: the agent offers 23 tools (17, then presence.read, gateway.read, relay.propose of Layer 7, then storage.read, encyclopedia.search, storage.propose of Layer 8)"
 gap = "Rows A1, D2 and D10 landed: the agent's three Layer 7 tools (A/src/tools.rs) read GET /nearby's 111 source and GET /relay, both routed by the daemon now; layer7_tools still runs them against a hand-typed stub daemon (F), and no test drives the real daemon's routes from the agent."
 
 [[seam]]

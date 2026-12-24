@@ -26,6 +26,7 @@ use agent111::store::Store;
 use agent111::tasks::TaskEngine;
 use agent111::tools::{self, ToolCtx};
 use axum::extract::DefaultBodyLimit;
+use common::layer8::{self, Routes};
 use common::{begin_sse, respond, MockServer};
 use serde_json::{json, Value};
 
@@ -357,7 +358,7 @@ fn grounded_flow_reads_kb_then_answers() {
 
     let chats = model.chats();
     assert_eq!(chats.len(), 2);
-    // Request 1: system prompt = preamble + category + KB index; all 20 tools.
+    // Request 1: system prompt = preamble + category + KB index; all 23 tools.
     let first = chats[0]["messages"].as_array().unwrap();
     assert_eq!(roles(first), ["system", "user"]);
     let system = first[0]["content"].as_str().unwrap();
@@ -367,7 +368,7 @@ fn grounded_flow_reads_kb_then_answers() {
         system.contains("Alpha Project"),
         "KB index missing: {system}"
     );
-    assert_eq!(chats[0]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(chats[0]["tools"].as_array().unwrap().len(), 23);
     // Request 2: carries the tool result with the fixture entry's marker.
     let second = chats[1]["messages"].as_array().unwrap();
     let tool = second
@@ -1391,9 +1392,10 @@ fn bare_state(kb_dir: &Path) -> (Arc<AppState>, tempfile::TempDir) {
 }
 
 #[test]
-fn schemas_are_exactly_the_twenty_tools() {
+fn schemas_are_exactly_the_twenty_three_tools() {
     // Layer 3's five, the five Layer 5 adds (messaging §17), the seven
-    // Layer 6 adds (transport §13), the three Layer 7 adds (relay §13.3).
+    // Layer 6 adds (transport §13), the three Layer 7 adds (relay §13.3), the
+    // three Layer 8 adds (storage §16.5).
     let names: Vec<String> = tools::schemas()
         .iter()
         .map(|s| s["function"]["name"].as_str().unwrap().to_string())
@@ -1421,6 +1423,9 @@ fn schemas_are_exactly_the_twenty_tools() {
             "presence.read",
             "gateway.read",
             "relay.propose",
+            "storage.read",
+            "encyclopedia.search",
+            "storage.propose",
         ]
     );
 }
@@ -1600,6 +1605,81 @@ fn chat_turn_hands_presence_names_and_evidence_to_the_model_inside_the_untrusted
         assert!(
             !outside.contains(leak),
             "{leak} outside the block: {outside}"
+        );
+    }
+}
+
+/// Layer 8 end to end (storage §9.4, §16.5): the model calls
+/// `encyclopedia.search`, and the next model request carries the articles'
+/// text only inside the labelled untrusted block; while the encyclopedia is
+/// off the model reads `111d`'s sentence as the tool's error.
+#[test]
+fn chat_turn_hands_encyclopedia_text_to_the_model_inside_the_untrusted_block() {
+    const TOKEN: &str = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+    for on in [true, false] {
+        let mut routes = Routes::new();
+        if !on {
+            routes.search = None;
+        }
+        let daemon = MockServer::start(move |req, stream| {
+            assert_eq!(
+                req.header("authorization"),
+                Some(format!("Bearer {TOKEN}").as_str())
+            );
+            assert!(routes.answer(&req, stream), "{} {}", req.method, req.path);
+        });
+        let model = model_mock(vec![
+            Step::Tool {
+                id: "call_e",
+                name: "encyclopedia.search",
+                args: r#"{"query":"mesh network","n":5}"#,
+            },
+            Step::Text("From the encyclopedia."),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_from(Config {
+            model_base: model.url(),
+            kb_dir: fixture_kb(),
+            state_dir: tmp.path().join("state"),
+            category: "test-cat".to_string(),
+            daemon_health_url: closed_port_url(),
+            opencode_path: PathBuf::from("/nonexistent/opencode"),
+            node_id: Some("nodeid-abc".to_string()),
+            daemon_api_url: format!("{}/api/v1", daemon.url()),
+            daemon_token: Some(agent111::config::DaemonToken::parse(TOKEN).unwrap()),
+            ..Config::default()
+        });
+        let agent = serve(state, tmp);
+
+        let r = agent.post_chat(json!({"message": "what is a mesh network?", "stream": false}));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(
+            r.json()["tool_trace"],
+            json!([{"name": "encyclopedia.search", "ok": on}])
+        );
+        let chats = model.chats();
+        let tool = chats[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool message")
+            .clone();
+        let content: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        if !on {
+            let error = content["error"].as_str().unwrap();
+            assert!(error.starts_with(layer8::OFF), "{error}");
+            continue;
+        }
+        let block = &content["untrusted_block"];
+        assert!(block["label"].as_str().unwrap().starts_with("UNTRUSTED"));
+        assert!(block["body"].as_str().unwrap().contains(layer8::INJECTION));
+        let mut outside = content.as_object().unwrap().clone();
+        outside.remove("untrusted_block");
+        assert_eq!(
+            Value::Object(outside),
+            json!({"format": "opensearch-xml"}),
+            "nothing but the format outside the block"
         );
     }
 }

@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+pub mod layer8;
+
 /// One parsed HTTP/1.1 request, handed to the handler.
 #[derive(Debug)]
 pub struct Request {
