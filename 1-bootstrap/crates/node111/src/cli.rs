@@ -1,6 +1,7 @@
 //! CLI surface: install · daemon · identity backup|restore|commission ·
 //! config · dashboard [rotate] · fabric status|offer|enroll|pair · uninstall ·
-//! update-helper · update-guard · update --from <dir|url> (Layer 7 §9.2).
+//! update-helper · update-guard · update --from <dir|url> (Layer 7 §9.2) ·
+//! store export|import (Layer 8 §13.2).
 //! Flags: --phone --serial --keep-adb --reboot-test --yes --allow-degraded --min-installer-version
 //! --version (calver). Host install and --phone are mutually exclusive.
 
@@ -84,6 +85,9 @@ enum Cmd {
     /// `111 update --from <dir|url>` (Layer 7 §9.2, T5; row L4): a oneshot as the
     /// node user that checks that one origin and stages into `state/staging/`.
     UpdateFrom(crate::daemon::updater::fetch::Origin),
+    /// `111 store export|import` (Layer 8 §13.2; row L3): as the node user, with
+    /// the daemon stopped.
+    Store(crate::store_export::StoreCmd),
     /// Hidden (not in USAGE; Layer 9 §3.3 rule 2, row L1): the unit's
     /// `ExecStopPost=` runs it after each daemon exit; exits 0 on every error,
     /// extra arguments ignored.
@@ -198,6 +202,7 @@ fn parse(args: &[String]) -> anyhow::Result<Cmd> {
             }
             _ => anyhow::bail!("usage: 111 update --from <directory|URL>"),
         },
+        "store" => Cmd::Store(crate::store_export::parse(&args[1..])?),
         "update-helper" => Cmd::UpdateHelper,
         "update-guard" => Cmd::UpdateGuard,
         "heal-witness" => Cmd::HealWitness,
@@ -228,6 +233,10 @@ USAGE:
   111 uninstall [--phone] [--serial SERIAL]
   111 update --from <directory|URL>   (run as the node user: sudo -u node111 111 update --from /media/stick;
                                     stages a release from a USB stick or a URL; the root helper installs it)
+  111 store export --out <file>    (messages and agent history as one file that only this node's words open;
+                                    run as the node user with the node stopped: sudo systemctl stop 111node,
+                                    then sudo -u node111 111 store export --out /media/stick/node.export)
+  111 store import --from <file>   (the same way: puts an export back; what it replaces is kept beside it)
   111 update-helper | 111 update-guard     (root oneshots via systemd)
   111 --version";
 
@@ -268,6 +277,7 @@ pub fn main_entry(args: Vec<String>) -> i32 {
             }
         }
         Cmd::UpdateFrom(_) => unreachable!("handled above"),
+        Cmd::Store(cmd) => crate::store_export::run(&cmd),
         Cmd::UpdateHelper => crate::update_helper::run(),
         Cmd::UpdateGuard => crate::update_guard::run(),
         Cmd::HealWitness => return crate::heal_witness::run(),

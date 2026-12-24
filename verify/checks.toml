@@ -1358,6 +1358,27 @@ rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test dec
 rerun_cost = "slow, ~20 s warm"
 covered_by = "l1.gate"
 strength = "F"
+# Layer 8 row L3, 111 store export and 111 store import (8-storage/README.md §13.1, §13.2; G13 (9) but the unit's restart,
+# row V3's): the real binary on a scratch root with a real id111 identity and real SQLCipher stores. Both verbs refused
+# while node/lock is held; an export after a real SIGKILL carries the WALs' last commits and the attachments; a flipped
+# byte, a cut file and another node's export refused at the signature; a newer store refused; the replaced files kept as
+# <file>.replaced-<n>; a round trip that passes quick_check and mints a new epoch at the fabric store's first open; Ctrl-C
+# that leaves nothing. The import cut between any two of its steps is tested in store_export/mod.rs (side a of
+# L1-L8:updates-backup). No fake: strength I.
+[[check]]
+id = "l1.node111.export"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "export"]
+tier = "slow"
+layers = [1, 8]
+seams = ["L1-L8:updates-backup", "L2-L8:dataset-signing"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test export -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
 needs = ["cargo"]
 
 # THE node111 --lib TESTS, SPLIT BY MODULE PATH. One `cargo test -p node111 --lib` runs them all (in a gate run too: l1.gate's
