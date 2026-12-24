@@ -90,3 +90,7 @@ multi-hop discovery (L7), INTRO over LoRa, the foreign-radio links (`kiss-modem`
 reverse proxy with WebSocket/SSE, MeshMonitor, `<id>.111.localhost` panel origins, TLS, camera QR on LAN origins, read marks in memory only. Residuals
 stated: panel-guard #2 (LAN origin, header-less same-site GET), A12's memory-only floor, cleartext announce before the peer's hello (m6), Termux loopback
 (any app reaches the downlink), the read-only presence reader's lost texts while no client reads. External gates listed in D24 and above._
+
+_after the build (2026-12-24): `PATCH /fabric/settings` sets the quotas first, then writes the file, then changes the switches: a file that cannot be
+written is a 500 and no switch changes (a quota sent with it stays set, and the answer says so). A pairing's half and an enrolment that could not be
+saved are a 500 too._

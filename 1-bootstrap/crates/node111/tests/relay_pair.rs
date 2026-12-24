@@ -971,6 +971,37 @@ async fn an_unpairing_that_is_not_written_answers_500() {
     assert!(file.is_file());
 }
 
+/// A pairing recorded in this run only (the settings cannot be written) is a `500`, not the `202`
+/// of a pair that a restart keeps; the next settings change that is saved writes its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pairing_that_is_not_written_answers_500() {
+    let a = node(true).await;
+    let b = node(true).await;
+    let bundle_a = a.offer("leaf", "tcp");
+    let bundle_b = b.offer("gateway", "tcp");
+    // b pins a first, so a's own attempt is answered at once
+    let r = b.pair(json!({"bundle": bundle_a, "role": "gateway", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+    let dir = a.layout.root.join("fabric");
+    let file = node111::daemon::fabric::settings::path(&dir);
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir(&file).unwrap();
+    let r = a.pair(json!({"bundle": bundle_b, "role": "leaf", "via": "tcp"}));
+    r.problem(500, "internal");
+    assert!(
+        a.records()
+            .await
+            .iter()
+            .any(|p| p.node_id == b.id && p.ours),
+        "paired in this run"
+    );
+    std::fs::remove_dir(&file).unwrap();
+    a.fabric.sync_settings().await.unwrap();
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains(&hex(&b.id)));
+}
+
 /// Review V10: the same for the other route that removes one. The home hub forgotten while the
 /// settings cannot be written is a `500`, and the same request again, its contact gone by then,
 /// writes; only after that is the hub unknown here.

@@ -43,6 +43,9 @@
 //! - `PATCH /fabric/settings` → `FabricSettings` — loopback-only; unknown
 //!   keys, unknown quota classes and wrong types are `400`. The listener is
 //!   reconciled before the answer (`listen_lan` takes effect immediately).
+//!   `500 internal` when `fabric/settings` could not be written: no switch
+//!   changed then, in this run either; quotas in the same body are saved
+//!   (they are the store's).
 //!
 //! The agent's bearer reads `GET /fabric` (§17 `fabric.read`) and nothing
 //! else here: enroll, offer, dismiss and settings are `401` for it.
@@ -50,7 +53,9 @@
 use super::auth::LoopbackOnly;
 use super::messages::{bad_request, handle};
 use super::{ApiRouter, ApiState, Problem};
-use crate::daemon::fabric::{self, json, settings::dial_refusal, FabricHandle, GatewayOffer};
+use crate::daemon::fabric::{
+    self, json, settings::dial_refusal, FabricHandle, GatewayOffer, SyncError,
+};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -264,8 +269,21 @@ async fn enroll(State(api): State<Arc<ApiState>>, body: Bytes) -> Response {
         Ok(Ok(())) => {
             // home_hub on disk before the member says it is enrolled (the
             // Settings event is the second writer)
-            if let Err(e) = h.sync_settings().await {
-                eprintln!("111 fabric: settings after enrollment: {e}");
+            match h.sync_settings().await {
+                Ok(_) => {}
+                Err(SyncError::NotSaved(e)) => {
+                    h.refresh_facts().await;
+                    return not_saved(
+                        "The enrollment could not be saved.",
+                        format!(
+                            "This node is enrolled with the hub in this run, but a restart would \
+                             forget it. Free disk space; the next settings change that is saved \
+                             keeps it. ({e})"
+                        ),
+                    )
+                    .into_response();
+                }
+                Err(e) => eprintln!("111 fabric: settings after enrollment: {e}"),
             }
             match f.status().await {
                 Ok(st) => {
@@ -397,6 +415,11 @@ async fn dismiss(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>) -> Respons
     }
 }
 
+/// `500 internal`: `fabric/settings` was not written.
+fn not_saved(title: &str, detail: String) -> Problem {
+    Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", title).detail(detail)
+}
+
 /// `FabricSettingsPatch` from the body.
 fn parse_settings(body: &[u8]) -> Result<SettingsPatch, Problem> {
     let obj = match serde_json::from_slice::<Value>(body) {
@@ -443,6 +466,7 @@ async fn settings(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>, body: Byt
         Ok(p) => p,
         Err(p) => return p.into_response(),
     };
+    let quotas = !patch.quotas.is_empty();
     let h = match handle(&api) {
         Ok(h) => h,
         Err(p) => return p.into_response(),
@@ -458,7 +482,7 @@ async fn settings(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>, body: Byt
             let relay = super::relay7::cell(&api);
             let _write = relay.write_lock().await;
             crate::daemon::relay::carrier_hook(&api).reconfigure(&relay.settings());
-            Ok::<_, FabricError>(s)
+            Ok::<_, SyncError>(s)
         })
     };
     match task.await {
@@ -467,13 +491,22 @@ async fn settings(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>, body: Byt
             h.refresh_facts().await;
             Json(json::settings(&s, &q)).into_response()
         }
-        Ok(Err(e)) => fabric::problem(&e).into_response(),
-        Err(e) => Problem::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
+        Ok(Err(SyncError::Fabric(e))) => fabric::problem(&e).into_response(),
+        Ok(Err(SyncError::NotSaved(e))) => not_saved(
             "The settings could not be saved.",
+            format!(
+                "{} Free disk space, then try again. ({e})",
+                match quotas {
+                    true => "The quotas are saved, but no switch changed.",
+                    false => "Nothing changed.",
+                }
+            ),
         )
-        .detail(format!("the settings task failed: {e}"))
+        .into_response(),
+        Err(e) => not_saved(
+            "The settings could not be saved.",
+            format!("the settings task failed: {e}"),
+        )
         .into_response(),
     }
 }

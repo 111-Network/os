@@ -4210,6 +4210,8 @@ export interface operations {
                 content?: never;
             };
             404: components["responses"]["Problem"];
+            /** @description internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, but a restart would accept it again; the node saves it as soon as it can */
+            500: components["responses"]["Problem"];
         };
     };
     patchDevice: {
@@ -4239,6 +4241,8 @@ export interface operations {
                 };
             };
             404: components["responses"]["Problem"];
+            /** @description internal: `state/devices.json` could not be written (a full disk); nothing changed */
+            500: components["responses"]["Problem"];
         };
     };
     flashDevice: {
@@ -4676,7 +4680,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Session cookie set */
+            /** @description Session cookie set. When the sessions file cannot be written (a full disk) the session lasts until the node restarts; the browser then pairs again */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4705,6 +4709,8 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk), so a restart would accept the session again; the node saves it as soon as it can */
+            500: components["responses"]["Problem"];
         };
     };
     listThreads: {
@@ -5042,6 +5048,8 @@ export interface operations {
             /** @description bad_request: this node already has a home hub */
             409: components["responses"]["Problem"];
             429: components["responses"]["Problem"];
+            /** @description internal: this node is enrolled in this run, but `fabric/settings` could not be written (a full disk), so a restart would forget the hub; the next settings change that is saved keeps it */
+            500: components["responses"]["Problem"];
             /** @description upstream_error: the hub is unreachable, did not answer within the wait, or refused the code; or its host name did not resolve */
             502: components["responses"]["Problem"];
         };
@@ -5112,6 +5120,8 @@ export interface operations {
             };
             400: components["responses"]["Problem"];
             403: components["responses"]["Problem"];
+            /** @description internal: `fabric/settings` could not be written (a full disk); no switch changed. `quotas` in the same body are saved all the same (`detail` says so) */
+            500: components["responses"]["Problem"];
         };
     };
     listNearby: {
@@ -5633,6 +5643,8 @@ export interface operations {
                 };
             };
             404: components["responses"]["Problem"];
+            /** @description internal: the component is off in this run, but the switch could not be written to `state/bridge.json` (a full disk), so a restart would start it again; the node saves it as soon as it can */
+            500: components["responses"]["Problem"];
         };
     };
     removeBridgeComponentFiles: {
@@ -5838,6 +5850,8 @@ export interface operations {
             403: components["responses"]["Problem"];
             /** @description consent_required (pair_plain), pair_role_mismatch, needs_hub, bad_request (already paired with that hub) */
             409: components["responses"]["Problem"];
+            /** @description internal: `fabric/settings` could not be written (a full disk): nothing changed, or, when the hubs had enrolled already, they are paired in this run and a restart would forget it here (`detail` says which) */
+            500: components["responses"]["Problem"];
             /** @description upstream_error: the far hub is unreachable or refused the code */
             502: components["responses"]["Problem"];
         };

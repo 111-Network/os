@@ -753,8 +753,12 @@ pub async fn pair_within(
         // half as they were) before the old attempt is dropped; its end_attempt then finds
         // another id and leaves the new half alone.
         h.set_pair_link(link.clone()).await.map_err(|e| match e {
-            FabricError::Invalid("pairing needs the hub role") => needs_hub(),
-            e => fabric::problem(&e),
+            SyncError::Fabric(FabricError::Invalid("pairing needs the hub role")) => needs_hub(),
+            SyncError::Fabric(e) => fabric::problem(&e),
+            SyncError::NotSaved(e) => not_saved(
+                "The pairing could not be saved.",
+                format!("Nothing changed. Free disk space, then try again. ({e})"),
+            ),
         })?;
         // §13.1 (row D6d): a half emits no fabric event; the frame shows it (a record's `tls`
         // and `lan` read the half)
@@ -832,17 +836,20 @@ pub async fn unpair(
     match saved {
         Ok(_) => Ok(()),
         Err(SyncError::Fabric(e)) => Err(fabric::problem(&e)),
-        Err(SyncError::NotSaved(e)) => Err(Problem::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
+        Err(SyncError::NotSaved(e)) => Err(not_saved(
             "The unpairing could not be saved.",
-        )
-        .detail(format!(
-            "The hub is unpaired in this run, but its row is still in the settings file, so a \
-             restart would pair it again. Free disk space and send the same request again; any \
-             settings change that is saved removes the row too. ({e})"
-        ))),
+            format!(
+                "The hub is unpaired in this run, but its row is still in the settings file, so a \
+                 restart would pair it again. Free disk space and send the same request again; any \
+                 settings change that is saved removes the row too. ({e})"
+            ),
+        )),
     }
+}
+
+/// `500 internal`: `fabric/settings` was not written.
+fn not_saved(title: &str, detail: String) -> Problem {
+    Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", title).detail(detail)
 }
 
 /// Row D6b: why a half pinning `spki` for `far` would be refused: another hub's half in the pair
@@ -966,7 +973,17 @@ async fn attempt(
                     "the pair forwards once that hub has enrolled here too"
                 }
             );
-            First::Done(rec)
+            // the record's own `Settings` event writes it too, at some time after the answer
+            match h.sync_settings().await {
+                Err(SyncError::NotSaved(e)) => First::Refused(not_saved(
+                    "The pairing could not be saved.",
+                    format!(
+                        "The hubs are paired in this run, but a restart would forget it here. Free \
+                         disk space; the next settings change that is saved keeps it. ({e})"
+                    ),
+                )),
+                Ok(_) | Err(SyncError::Fabric(_)) => First::Done(rec),
+            }
         }
         Err(e) => {
             end_attempt(h, attempts, id, a.far, false).await;

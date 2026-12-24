@@ -342,7 +342,8 @@ impl Layer6 {
     /// One pass, from the daemon's existing tick (no timer of its own): the Meshtastic
     /// adapter is enabled in the bridge core while its client runs (service `meshtastic`
     /// LIVE) and the user has not switched it off, disabled otherwise; then
-    /// `Bridge::tick_once`, which returns at once while nothing is enabled. Once
+    /// `Bridge::tick_once`, which returns at once while nothing is enabled. A component's
+    /// switch that a full disk kept from being cleared is written here. Once
     /// [`Layer6::shutdown`] has begun it does nothing (F2).
     pub async fn tick_once(&self) {
         if self.stopping() {
@@ -352,6 +353,7 @@ impl Layer6 {
         if self.stopping() {
             return;
         }
+        self.components.write_owed();
         if let Some(c) = &self.mesh_client {
             let net = bridge::NETWORK_MESHTASTIC;
             let want = c.running() && self.bridge.adapter_switch(net) != Some(false);

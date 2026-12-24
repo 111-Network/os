@@ -3918,7 +3918,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"type":"object","properties":{"alias":{"type":["string","null"],"maxLength":64}}},
     "query": [],
     "pathParams": ["id"],
-    "errors": [404]
+    "errors": [404,500]
   },
   "forgetDevice": {
     "method": "DELETE",
@@ -3930,7 +3930,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": ["id"],
-    "errors": [404]
+    "errors": [404,500]
   },
   "flashDevice": {
     "method": "POST",
@@ -4226,7 +4226,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": [],
-    "errors": []
+    "errors": [500]
   },
   "listThreads": {
     "method": "GET",
@@ -4443,7 +4443,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/HubEnrollRequest"},
     "query": [],
     "pathParams": [],
-    "errors": [400,409,429,502]
+    "errors": [400,409,429,500,502]
   },
   "offerHub": {
     "method": "POST",
@@ -4479,7 +4479,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/FabricSettingsPatch"},
     "query": [],
     "pathParams": [],
-    "errors": [400,403]
+    "errors": [400,403,500]
   },
   "listNearby": {
     "method": "GET",
@@ -4811,7 +4811,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": ["id"],
-    "errors": [404]
+    "errors": [404,500]
   },
   "removeBridgeComponentFiles": {
     "method": "POST",
@@ -4907,7 +4907,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/PairRequest"},
     "query": [],
     "pathParams": [],
-    "errors": [400,403,409,502]
+    "errors": [400,403,409,500,502]
   },
   "unpairRelayHub": {
     "method": "DELETE",

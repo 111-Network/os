@@ -44,6 +44,8 @@ _built (2026-10-14): Layer 4 as spec v2 + D16 amendments. **UI** (`4-interface/u
 
 _after the build (2026-12-24): the Markdown reader of the agent view (`ui/src/lib/markdown.ts`) reads a line in linear time: three of its expressions
 were cubic and a hostile line of a few kilobytes hung the page; `ui/test/` holds the bound. The notice "History is not being saved" stays in
-the view while a message is queued._
+the view while a message is queued. A route that answers for a write says when the write failed (`tests/full_disk.rs`): a sign-out that could not
+be saved is a 500, the browser is out in this run, and the node writes it as soon as it can; a device that could not be forgotten stays, and the
+answer says when its consent to identify is gone; a sign-in made on a full disk lasts until the restart._
 
 _deferred (honest, per spec §15 + D16 "Open"): device-connection core (Layer 6 opener, `plan/cross-layer/devices.md`), Nearby radar/map (L7), Messaging (L5), per-layer settings panels beyond structure, TLS, `.111` DNS, Cmd-K, e2e browser tests as a CI gate (judges ran headless Chrome by hand; scripts in the session scratchpad only), PWA, i18n, Meshtastic native panel. External gates before the first signed release: V1 on-device phone run (run-as env, pair link, `.local` on Android), a real-Android check of the LAN-IP pair link, `interactive-widget=resizes-content` with a real keyboard. Known: with `/v1` gated, an unpaired LAN visitor on a too-old browser has no working page (pairing needs JS); status frames carry a placeholder `auth` (clients keep their own)._

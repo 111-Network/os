@@ -76,6 +76,7 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DeviceRecord" } } } }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `state/devices.json` could not be written (a full disk); nothing changed", $ref: "#/components/responses/Problem" }
     delete:
       operationId: forgetDevice
       description: Forget — drops alias and pairing record; detected hardware reappears when plugged in again; a companion loses its session.
@@ -83,6 +84,7 @@ paths:
       responses:
         "204": { description: Forgotten }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, but a restart would accept it again; the node saves it as soon as it can", $ref: "#/components/responses/Problem" }
   /api/v1/devices/{id}/flash:
     post:
       operationId: flashDevice
@@ -222,7 +224,7 @@ paths:
       operationId: authPair
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [code], properties: { code: { type: string, description: "8 chars, dashes/spaces/case ignored" } } } } } }
       responses:
-        "200": { description: Session cookie set, content: { application/json: { schema: { $ref: "#/components/schemas/AuthSession" } } } }
+        "200": { description: "Session cookie set. When the sessions file cannot be written (a full disk) the session lasts until the node restarts; the browser then pairs again", content: { application/json: { schema: { $ref: "#/components/schemas/AuthSession" } } } }
         "401": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
   /api/v1/auth/logout:
@@ -230,6 +232,7 @@ paths:
       operationId: authLogout
       responses:
         "204": { description: Session revoked }
+        "500": { description: "internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk), so a restart would accept the session again; the node saves it as soon as it can", $ref: "#/components/responses/Problem" }
   # ---- Layer 5: Messaging & Data (5-messaging/README.md §15; additive) ----
   /api/v1/messages/threads:
     get:
@@ -339,6 +342,7 @@ paths:
         "400": { description: "bad_request: the body, or an address that names no peer (unspecified, multicast, broadcast; loopback where loopback is never a peer)", $ref: "#/components/responses/Problem" }
         "409": { description: "bad_request: this node already has a home hub", $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: this node is enrolled in this run, but `fabric/settings` could not be written (a full disk), so a restart would forget the hub; the next settings change that is saved keeps it", $ref: "#/components/responses/Problem" }
         "502": { description: "upstream_error: the hub is unreachable, did not answer within the wait, or refused the code; or its host name did not resolve", $ref: "#/components/responses/Problem" }
   /api/v1/fabric/hub/offer:
     post:
@@ -363,6 +367,7 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/FabricSettings" } } } }
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `fabric/settings` could not be written (a full disk); no switch changed. `quotas` in the same body are saved all the same (`detail` says so)", $ref: "#/components/responses/Problem" }
   /api/v1/nearby:
     get:
       operationId: listNearby
@@ -539,6 +544,7 @@ paths:
       responses:
         "200": { description: "The component after disabling", content: { application/json: { schema: { $ref: "#/components/schemas/Component" } } } }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the component is off in this run, but the switch could not be written to `state/bridge.json` (a full disk), so a restart would start it again; the node saves it as soon as it can", $ref: "#/components/responses/Problem" }
   /api/v1/bridge/components/{id}/remove-files:
     post:
       operationId: removeBridgeComponentFiles
@@ -613,6 +619,7 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "409": { description: "consent_required (pair_plain), pair_role_mismatch, needs_hub, bad_request (already paired with that hub)", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `fabric/settings` could not be written (a full disk): nothing changed, or, when the hubs had enrolled already, they are paired in this run and a restart would forget it here (`detail` says which)", $ref: "#/components/responses/Problem" }
         "502": { description: "upstream_error: the far hub is unreachable or refused the code", $ref: "#/components/responses/Problem" }
   /api/v1/relay/paired/{node_id}:
     delete:

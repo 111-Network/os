@@ -1786,6 +1786,136 @@ async fn peers_from_settings_dial_a_listen_lan_node() {
     b.shutdown().await;
 }
 
+/// Nothing can replace `fabric/settings` until [`unblock_settings`] (a full
+/// disk; this box may run as root, so a directory in the file's place stands
+/// for it).
+fn block_settings(n: &Node) {
+    let file = n.layout.root.join("fabric/settings");
+    if file.exists() {
+        std::fs::rename(&file, n.layout.root.join("aside")).unwrap();
+    }
+    std::fs::create_dir(&file).unwrap();
+}
+
+fn unblock_settings(n: &Node) {
+    let (file, aside) = (
+        n.layout.root.join("fabric/settings"),
+        n.layout.root.join("aside"),
+    );
+    std::fs::remove_dir(&file).unwrap();
+    if aside.exists() {
+        std::fs::rename(aside, file).unwrap();
+    }
+}
+
+/// §15 `PATCH /fabric/settings`: a switch that could not be written is `500`
+/// and does not change in this run either (the listener, the role), so nobody
+/// is told that a switch is off which a restart turns on again. The quotas,
+/// which the store holds, are set before the file is touched: what the store
+/// refuses never reaches it, so nothing has to be put back on a full disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settings_change_that_was_not_saved_changes_nothing() {
+    let mut n = node(Opts {
+        hub: true,
+        ..Opts::default()
+    })
+    .await;
+    let path = "/api/v1/fabric/settings";
+    let r = n.patch(
+        path,
+        json!({ "listen_lan": true, "quotas": { "kb": 7000 } }),
+    );
+    check_op("patchFabricSettings", &r);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let settings = |n: &Node| n.get("/api/v1/fabric").json()["settings"].clone();
+    let before = settings(&n);
+    assert_eq!(before["listen_lan"], true);
+
+    let refused = |r: Resp| {
+        check_op("patchFabricSettings", &r);
+        r.problem(500, "internal");
+        r.json()
+    };
+    block_settings(&n);
+    let off = json!({ "listen_lan": false, "hub_role": false });
+    let p = refused(n.patch(path, off.clone()));
+    assert!(p["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("Nothing changed."));
+    assert_eq!(settings(&n), before);
+    // the store refuses this quota: the file, which would refuse too, is not asked
+    let bad = json!({ "listen_lan": false, "quotas": { "kb": u64::MAX } });
+    let p = refused(n.patch(path, bad.clone()));
+    assert_eq!(p["title"], "The message store failed.");
+    assert_eq!(settings(&n), before);
+    // a quota it takes is kept, and the answer says so
+    let p = refused(n.patch(
+        path,
+        json!({ "listen_lan": false, "quotas": { "kb": 8000 } }),
+    ));
+    assert!(p["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("The quotas are saved"));
+    let mut quota_set = before.clone();
+    quota_set["quotas"]["kb"] = json!(8000);
+    assert_eq!(settings(&n), quota_set);
+    // quotas alone need no file
+    let r = n.patch(path, json!({ "quotas": { "kb": 7000 } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(settings(&n), before);
+    assert!(n.fabric.listen_addr().await.is_some(), "still listening");
+    unblock_settings(&n);
+
+    refused(n.patch(path, bad));
+    assert_eq!(settings(&n), before);
+    let file = std::fs::read(n.layout.root.join("fabric/settings")).unwrap();
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!(
+        (&file["listen_lan"], &file["hub_role"]),
+        (&json!(true), &json!(true))
+    );
+
+    // the same request again, and what a restart then reads
+    let r = n.patch(path, off);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(n.fabric.listen_addr().await.is_none());
+    let again = n.restart(Opts::default(), |_| None).await;
+    let s = again.persisted().fabric;
+    assert!(!s.listen_lan && !s.hub_role, "{s:?}");
+    n.shutdown().await;
+}
+
+/// §15 `POST /fabric/hub/enroll`: enrolled, but the home hub could not be
+/// written, so a restart would forget it: `500`, not "Enrolled". The next
+/// settings change that is saved keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrollment_that_was_not_saved_is_not_answered_as_done() {
+    let hub = node(Opts {
+        hub: true,
+        ..Opts::default()
+    })
+    .await;
+    let m = node(Opts::default()).await;
+    let (code, card, address) = offer_of(&hub);
+    block_settings(&m);
+    let r = m.post(
+        "/api/v1/fabric/hub/enroll",
+        json!({ "address": address, "code": code, "card": card }),
+    );
+    check_op("enrollHub", &r);
+    r.problem(500, "internal");
+    assert_eq!(m.get("/api/v1/fabric").json()["hub"]["enrolled"], true);
+    unblock_settings(&m);
+    let r = m.patch("/api/v1/fabric/settings", json!({}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let saved = std::fs::read_to_string(m.layout.root.join("fabric/settings")).unwrap();
+    assert!(saved.contains(&hub.id), "{saved}");
+    m.shutdown().await;
+    hub.shutdown().await;
+}
+
 /// F2P (three-node smoke gap): a member that presents a spent code is
 /// refused (`502 upstream_error`) and keeps nothing of the attempt (§7.3):
 /// its dial to the hub is released — the hub's `tcp-lan` peer count drops

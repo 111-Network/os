@@ -447,9 +447,18 @@ struct Inner {
     failures: HashMap<IpAddr, VecDeque<Instant>>,
     total_failures: u32,
     last_persist: Option<Instant>,
+    /// Hashes revoked in this run that the sessions file may still hold (it
+    /// could not be written, a full disk, or not be read): never accepted
+    /// again, and dropped here with the next write that succeeds.
+    revoked_unsaved: Vec<String>,
     warned_write: bool,
     warned_read: bool,
 }
+
+/// A revocation holds in this run, but the sessions file may still have the
+/// session ([`Inner::revoked_unsaved`]), so a restart would accept it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationNotSaved;
 
 /// Pair code + sessions + rate limiter. File-backed under `<root>/state/` in the
 /// daemon; memory-only when `dir` is `None`.
@@ -475,6 +484,7 @@ impl AuthStore {
                 failures: HashMap::new(),
                 total_failures: 0,
                 last_persist: None,
+                revoked_unsaved: Vec::new(),
                 warned_write: false,
                 warned_read: false,
             }),
@@ -521,8 +531,10 @@ impl AuthStore {
     /// Re-read whichever file changed on disk since we last saw it. The stamp
     /// is recorded only when the read itself succeeded: a transient I/O error
     /// must not mark a version as seen (the next call retries it). An absent
-    /// or garbled file is a successful read of nothing usable.
-    fn refresh(&self, inner: &mut Inner) {
+    /// or garbled file is a successful read of nothing usable. Returns whether
+    /// `inner.sessions` could be brought up to date.
+    fn refresh(&self, inner: &mut Inner) -> bool {
+        let mut read = true;
         if let Some(p) = self.pair_path() {
             let st = stamp(&p);
             if st.is_some() && st != inner.pair_stamp {
@@ -551,6 +563,16 @@ impl AuthStore {
                     Ok(f) => {
                         inner.sessions = f.map(|f| f.sessions).unwrap_or_default();
                         inner.sessions_stamp = st;
+                        let Inner {
+                            sessions,
+                            revoked_unsaved: revoked,
+                            ..
+                        } = inner;
+                        let held = sessions.len();
+                        sessions.retain(|s| !revoked.contains(&s.hash));
+                        if sessions.len() == held {
+                            revoked.clear();
+                        }
                         inner.warned_read = false;
                     }
                     Err(e) => {
@@ -558,10 +580,12 @@ impl AuthStore {
                         // everything), unstamped so the next call re-reads
                         inner.sessions.clear();
                         Self::warn_read(inner, &p, &e);
+                        read = false;
                     }
                 }
             }
         }
+        read
     }
 
     /// One stderr line per failing stretch (a persistently unreadable file
@@ -594,7 +618,9 @@ impl AuthStore {
         }
     }
 
-    fn persist_sessions(&self, inner: &mut Inner) {
+    /// Returns whether the sessions file now holds `inner.sessions` (a failure
+    /// is logged).
+    fn persist_sessions(&self, inner: &mut Inner) -> bool {
         inner.last_persist = Some(Instant::now());
         if let Some(p) = self.sessions_path() {
             let file = SessionsFile {
@@ -603,9 +629,14 @@ impl AuthStore {
             };
             match write_json(&p, &file) {
                 Ok(()) => inner.sessions_stamp = stamp(&p),
-                Err(e) => Self::warn_write(inner, "sessions", &e),
+                Err(e) => {
+                    Self::warn_write(inner, "sessions", &e);
+                    return false;
+                }
             }
         }
+        inner.revoked_unsaved.clear();
+        true
     }
 
     /// Current code (display form). For tests and in-process callers; the CLI
@@ -669,10 +700,13 @@ impl AuthStore {
 
     /// Valid (unexpired) sessions as stored — read-only view for the device
     /// registry (paired browsers are `companion` devices). Does not touch
-    /// `last_seen`.
+    /// `last_seen`. Its tick is also what writes a revocation again that could
+    /// not be saved.
     pub fn sessions(&self) -> Vec<SessionRec> {
         let mut inner = self.inner.lock().unwrap();
-        self.refresh(&mut inner);
+        if self.refresh(&mut inner) && !inner.revoked_unsaved.is_empty() {
+            self.persist_sessions(&mut inner);
+        }
         let now = time::OffsetDateTime::now_utc();
         inner
             .sessions
@@ -686,19 +720,29 @@ impl AuthStore {
     }
 
     /// Revoke the session whose stored hash is `hash` (forgetting a companion
-    /// device). Returns whether one was removed.
-    pub fn revoke_hash(&self, hash: &str) -> bool {
+    /// device), off the disk before it returns; after a write that failed the
+    /// same call writes again (once `revoked_unsaved` is full, a call for any
+    /// hash does: it may be one the list had no room for). Returns whether one
+    /// was removed.
+    pub fn revoke_hash(&self, hash: &str) -> Result<bool, RevocationNotSaved> {
         let mut inner = self.inner.lock().unwrap();
-        self.refresh(&mut inner);
+        let read = self.refresh(&mut inner);
         let before = inner.sessions.len();
         inner
             .sessions
             .retain(|s| !ct_eq(s.hash.as_bytes(), hash.as_bytes()));
         let removed = inner.sessions.len() != before;
-        if removed {
-            self.persist_sessions(&mut inner);
+        let full = inner.revoked_unsaved.len() >= MAX_SESSIONS;
+        let owed = full || inner.revoked_unsaved.iter().any(|h| h == hash);
+        if (removed || !read) && !owed {
+            inner.revoked_unsaved.push(hash.to_string());
         }
-        removed
+        // never over a file that could not be read: it may hold other sessions
+        if read && (!(removed || owed) || self.persist_sessions(&mut inner)) {
+            Ok(removed)
+        } else {
+            Err(RevocationNotSaved)
+        }
     }
 
     /// [`Self::pair`], recording the browser's `User-Agent` on the session
@@ -774,24 +818,13 @@ impl AuthStore {
                 .expect("non-empty");
             inner.sessions.remove(idx);
         }
-        self.persist_sessions(&mut inner);
+        self.persist_sessions(&mut inner); // lost: the browser pairs again
         Ok(NewSession { token, created })
     }
 
     /// Revoke the session behind `token` (no-op if unknown).
-    pub fn logout(&self, token: &str) -> bool {
-        let want = sha256_hex(token.to_ascii_lowercase().as_bytes());
-        let mut inner = self.inner.lock().unwrap();
-        self.refresh(&mut inner);
-        let before = inner.sessions.len();
-        inner
-            .sessions
-            .retain(|s| !ct_eq(s.hash.as_bytes(), want.as_bytes()));
-        let removed = inner.sessions.len() != before;
-        if removed {
-            self.persist_sessions(&mut inner);
-        }
-        removed
+    pub fn logout(&self, token: &str) -> Result<bool, RevocationNotSaved> {
+        self.revoke_hash(&sha256_hex(token.to_ascii_lowercase().as_bytes()))
     }
 
     /// New code + revoke all sessions (in-process equivalent of `rotate_files`).
@@ -1221,17 +1254,36 @@ async fn pair(
 }
 
 async fn logout(State(api): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    let mut saved = Ok(());
     for tok in session_cookies(&headers) {
-        api.auth.logout(&tok);
+        if let Err(e) = api.auth.logout(&tok) {
+            saved = Err(e);
+        }
     }
     (
-        StatusCode::NO_CONTENT,
         [(
             header::SET_COOKIE,
             format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
         )],
+        match saved {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => revocation_problem(&e).into_response(),
+        },
     )
         .into_response()
+}
+
+/// `500 internal`: the browser is signed out in this run only.
+pub fn revocation_problem(_: &RevocationNotSaved) -> Problem {
+    Problem::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "The sign-out could not be saved.",
+    )
+    .detail(
+        "The browser is signed out, but a restart of the node would accept its session again. \
+         Free disk space: the node saves the sign-out as soon as it can.",
+    )
 }
 
 pub fn router() -> ApiRouter {
@@ -1465,7 +1517,7 @@ mod tests {
         assert_eq!(s.token.len(), 64);
         assert!(store.session_for(&s.token).is_some());
         assert!(store.session_for(&"0".repeat(64)).is_none());
-        assert!(store.logout(&s.token));
+        assert_eq!(store.logout(&s.token), Ok(true));
         assert!(store.session_for(&s.token).is_none());
         for _ in 0..FAILS_PER_PEER {
             assert!(matches!(

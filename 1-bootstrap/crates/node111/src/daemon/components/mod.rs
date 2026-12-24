@@ -730,7 +730,7 @@ impl Components {
             Err(e) => {
                 runner.shutdown().await;
                 self.release_ports(c);
-                let _ = consent::update(&root, &c.id, |r| r.enabled = false);
+                let _ = consent::switch_off(&root, &c.id);
                 Err(e)
             }
         }
@@ -964,6 +964,14 @@ impl Components {
     /// Disable `id` (§2.1 rule 5): stop the child, release its claims, clear
     /// the switch. Idempotent; installed files and the cache stay.
     pub async fn disable(&self, id: &str) -> Option<Status> {
+        self.turn_off(id).await.map(|(status, _)| status)
+    }
+
+    /// [`Self::disable`], and whether the switch was written. On a full disk
+    /// the component is off in this run all the same (what fills the disk may
+    /// be its own, and its files are only removed while it is off), but the
+    /// next start runs it again unless [`Self::write_owed`] writes it first.
+    pub async fn turn_off(&self, id: &str) -> Option<(Status, anyhow::Result<()>)> {
         let c = self.get(id)?.clone();
         let mut runners = self.inner.runners.lock().await;
         if let Some(r) = runners.remove(&c.id) {
@@ -971,7 +979,8 @@ impl Components {
             r.shutdown().await;
         }
         self.release_ports(&c);
-        if let Err(e) = consent::update(self.root(), &c.id, |r| r.enabled = false) {
+        let saved = consent::switch_off(self.root(), &c.id);
+        if let Err(e) = &saved {
             eprintln!(
                 "111 components: {}: the switch was not recorded: {e:#}",
                 c.id
@@ -979,7 +988,14 @@ impl Components {
         }
         component_changed(self.root());
         self.forget(&c.id);
-        Some(self.status_with(&c, None))
+        Some((self.status_with(&c, None), saved))
+    }
+
+    /// Write the switches a disable could not (`consent::write_owed`): from
+    /// the daemon's existing tick, nothing is read or written when none is
+    /// owed.
+    pub fn write_owed(&self) {
+        consent::write_owed(self.root());
     }
 
     /// Delete the installed tree and the adapter's state (never the cache).

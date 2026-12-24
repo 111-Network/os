@@ -577,14 +577,15 @@ impl std::fmt::Display for ReannounceError {
 
 impl std::error::Error for ReannounceError {}
 
-/// Why [`FabricHandle::sync_settings`] could not say the fabric's settings
-/// are on disk.
+/// Why [`FabricHandle::sync_settings`], [`FabricHandle::patch_settings`] or
+/// [`FabricHandle::set_pair_link`] could not say its change is on disk.
 #[derive(Debug)]
 pub enum SyncError {
     /// The fabric did not answer: nothing was applied or written.
     Fabric(FabricError),
-    /// Applied in this run, but `fabric/settings` was not written (a full
-    /// disk): it holds the previous settings, which a restart reads.
+    /// `fabric/settings` was not written (a full disk): it holds the previous
+    /// settings, which a restart reads. What `sync_settings` was to write is
+    /// applied in this run; a patch or a pair's half is not.
     NotSaved(String),
 }
 
@@ -598,6 +599,12 @@ impl std::fmt::Display for SyncError {
 }
 
 impl std::error::Error for SyncError {}
+
+impl From<FabricError> for SyncError {
+    fn from(e: FabricError) -> Self {
+        SyncError::Fabric(e)
+    }
+}
 
 impl RelayRoles {
     /// The switches as `r` holds them (`termux`: this node runs on Termux,
@@ -1688,13 +1695,14 @@ impl FabricHandle {
     /// event the pump has not applied yet is applied here, so a fresh half
     /// for a re-pairing counts as not yet recorded (kept in memory, written
     /// with its record later) and the unpairing's late event drops nothing
-    /// (M5c S2).
-    pub async fn set_pair_link(&self, link: settings::PairLink) -> Result<(), FabricError> {
+    /// (M5c S2). A half that goes to the file takes effect only once it is
+    /// there ([`SyncError::NotSaved`]: nothing changed).
+    pub async fn set_pair_link(&self, link: settings::PairLink) -> Result<(), SyncError> {
         let l = self.live.as_ref().ok_or(FabricError::Stopped)?;
         if let Some(why) =
             settings::pair_link_refusal(&link, &l.sealer.node_id(), self.cfg.tcp.refuse_loopback)
         {
-            return Err(FabricError::Invalid(why));
+            return Err(FabricError::Invalid(why).into());
         }
         let one = self.persist.lock().await;
         let held = self
@@ -1709,34 +1717,39 @@ impl FabricHandle {
             true => Some(l.fabric.settings().await?.paired_hubs),
             false => None,
         };
-        let bytes = {
-            let mut p = self.persisted.lock().map_err(|_| FabricError::Stopped)?;
-            if !p.fabric.hub_role {
-                return Err(FabricError::Invalid("pairing needs the hub role"));
+        let mut p = self
+            .persisted
+            .lock()
+            .map_err(|_| FabricError::Stopped)?
+            .clone();
+        if !p.fabric.hub_role {
+            return Err(FabricError::Invalid("pairing needs the hub role").into());
+        }
+        let folded = current
+            .as_deref()
+            .is_some_and(|c| settings::fold_dropped_records(&mut p, c));
+        if let Some(why) = settings::pair_address_refusal(&p, &link) {
+            return Err(FabricError::Invalid(why).into());
+        }
+        match p.pairs.iter().position(|x| x.node_id == link.node_id) {
+            Some(i) => p.pairs[i] = link.clone(),
+            None if p.pairs.len() >= MAX_PAIRED_HUBS => {
+                return Err(FabricError::Invalid("too many paired hubs").into())
             }
-            let folded = current
-                .as_deref()
-                .is_some_and(|c| settings::fold_dropped_records(&mut p, c));
-            if let Some(why) = settings::pair_address_refusal(&p, &link) {
-                return Err(FabricError::Invalid(why));
-            }
-            match p.pairs.iter().position(|x| x.node_id == link.node_id) {
-                Some(i) => p.pairs[i] = link.clone(),
-                None if p.pairs.len() >= MAX_PAIRED_HUBS => {
-                    return Err(FabricError::Invalid("too many paired hubs"))
-                }
-                None => p.pairs.push(link.clone()),
-            }
-            self.publish_pairs(&p.pairs);
-            let recorded = p
-                .fabric
-                .paired_hubs
-                .iter()
-                .any(|h| h.node_id == link.node_id);
-            (recorded || folded).then(|| settings::encoded(&p))
-        };
-        if let Some(b) = bytes {
-            let _ = self.write_settings(&b); // logged
+            None => p.pairs.push(link.clone()),
+        }
+        let recorded = p
+            .fabric
+            .paired_hubs
+            .iter()
+            .any(|h| h.node_id == link.node_id);
+        if recorded || folded {
+            self.write_settings(&settings::encoded(&p))?;
+        }
+        {
+            let mut held = self.persisted.lock().map_err(|_| FabricError::Stopped)?;
+            *held = p;
+            self.publish_pairs(&held.pairs);
         }
         drop(one);
         self.reconcile_pair_dials().await;
@@ -2149,13 +2162,58 @@ impl FabricHandle {
 
     /// Apply a settings patch now (the route answers after the listener
     /// reflects it; the `Settings` event persists the same values again).
+    /// What can fail goes first: the quotas, into the store, then the
+    /// switches, into `fabric/settings`, so a switch the caller is told is
+    /// off stays off after a restart, and one the store's refusal kept off
+    /// is not in the file. When the file cannot be written
+    /// ([`SyncError::NotSaved`]) the quotas are set and no switch changed.
     pub async fn patch_settings(
         &self,
-        patch: mesh111::fabric::SettingsPatch,
-    ) -> Result<FabricSettings, FabricError> {
+        mut patch: mesh111::fabric::SettingsPatch,
+    ) -> Result<FabricSettings, SyncError> {
         let f = self.fabric().ok_or(FabricError::Stopped)?;
-        let s = f.patch_settings(patch).await?;
-        Ok(self.on_settings(s).await.0)
+        let one = self.persist.lock().await;
+        let (quotas, requests) = (
+            std::mem::take(&mut patch.quotas),
+            patch.request_quota.take(),
+        );
+        if !quotas.is_empty() || requests.is_some() {
+            f.with_store(move |s| {
+                for (class, q) in quotas {
+                    s.set_quota(class, q)?;
+                }
+                requests.map_or(Ok(()), |q| s.set_request_quota(q))
+            })
+            .await?
+            .map_err(FabricError::from)?;
+        }
+        let before = self
+            .persisted
+            .lock()
+            .map_err(|_| FabricError::Stopped)?
+            .clone();
+        let mut next = before.clone();
+        let to = &mut next.fabric;
+        to.hub_role = patch.hub_role.unwrap_or(to.hub_role);
+        to.listen_lan = patch.listen_lan.unwrap_or(to.listen_lan);
+        to.custody_opt_in = patch.custody_opt_in.unwrap_or(to.custody_opt_in);
+        if patch != Default::default() {
+            self.write_settings(&settings::encoded(&next))?;
+        }
+        let s = match f.patch_settings(patch).await {
+            Ok(s) => s,
+            Err(e) => {
+                // only a fabric that stopped meanwhile refuses the switches
+                let _ = self.write_settings(&settings::encoded(&before)); // logged
+                return Err(e.into());
+            }
+        };
+        drop(one);
+        match self.on_settings(s).await {
+            // the switches are in the file since the first write
+            (s, Ok(()) | Err(SyncError::NotSaved(_))) => Ok(s),
+            (_, Err(e)) => Err(e),
+        }
     }
 
     async fn contact_frame(&self, id: NodeId, change: ContactChange) -> Option<Value> {
@@ -2959,7 +3017,9 @@ mod tests {
         let far = settings::PairLink::new(NodeId::from([9; 32]));
         assert!(matches!(
             h.set_pair_link(far).await,
-            Err(FabricError::Invalid("pairing needs the hub role"))
+            Err(SyncError::Fabric(FabricError::Invalid(
+                "pairing needs the hub role"
+            )))
         ));
         h.shutdown().await;
     }
@@ -3593,18 +3653,35 @@ mod tests {
         let third = NodeId::from([0xd0; 32]);
         assert!(matches!(
             h.set_pair_link(at(third, "127.0.0.1:10")).await,
-            Err(FabricError::Invalid(_))
+            Err(SyncError::Fabric(FabricError::Invalid(_)))
         ));
         h.set_pair_link(at(far, "127.0.0.1:9")).await.unwrap();
         assert!(matches!(
             h.set_pair_link(at(third, "127.0.0.1:9")).await,
-            Err(FabricError::Invalid(_))
+            Err(SyncError::Fabric(FabricError::Invalid(_)))
         ));
         let on_disk = || -> Value {
             serde_json::from_str(&std::fs::read_to_string(settings::path(&fabric_dir)).unwrap())
                 .unwrap()
         };
         assert_eq!(on_disk()["paired_hubs"][0]["address"], "127.0.0.1:9");
+        // a recorded pair's half that cannot be written (a directory in the
+        // file's place, also for root) changes nothing
+        let (file, aside) = (settings::path(&fabric_dir), fabric_dir.join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(
+            h.set_pair_link(at(far, "127.0.0.1:11")).await,
+            Err(SyncError::NotSaved(_))
+        ));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        assert_eq!(h.persisted().pairs, [at(far, "127.0.0.1:9")]);
+        assert_eq!(
+            h.pair_table().read().unwrap()[0],
+            at(far, "127.0.0.1:9"),
+            "what the stream wrap and the dials read"
+        );
         // an older settings view without the record keeps the record and
         // the half (the current settings are re-read)
         let current = h.fabric().unwrap().settings().await.unwrap();

@@ -1317,6 +1317,8 @@ rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test hea
 rerun_cost = "slow, ~5 s warm"
 covered_by = "l1.gate"
 strength = "C"
+needs = ["cargo"]
+
 # Layer 9 row D7, the fix/v1 body, the two tags and the vectors (9-evolution/README.md §10.2, §11.1, §11.2; G22 (1) and
 # G22 (10)'s parse half): 9-evolution/verify/vectors/fix-v1.json equals what the build writes from RFC 8032's two test keys
 # (UPDATE_FIX_VECTORS=1 rewrites it); each signed input and payload rebuilt from the spec and each signature verified with
@@ -1385,6 +1387,8 @@ rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test dec
 rerun_cost = "slow, ~20 s warm"
 covered_by = "l1.gate"
 strength = "F"
+needs = ["cargo"]
+
 # Layer 8 row L3, 111 store export and 111 store import (8-storage/README.md §13.1, §13.2; G13 (9) but the unit's restart,
 # row V3's): the real binary on a scratch root with a real id111 identity and real SQLCipher stores. Both verbs refused
 # while node/lock is held; an export after a real SIGKILL carries the WALs' last commits and the attachments; a flipped
@@ -1404,6 +1408,25 @@ cargo = true
 timeout_s = 1800
 rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test export -- --exact {test}"
 rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Routes that answer for a write, on a full disk (a small RLIMIT_FSIZE, so root meets it too): a sign-out, a forgotten device
+# and a component switched off are 500 when their file could not be written, never a success the next restart undoes; the
+# owed write goes out with the daemon's own tick once there is room (4-interface/README.md §11, §6.3; 6-transport §2.1).
+[[check]]
+id = "l1.node111.full_disk"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "full_disk"]
+tier = "slow"
+layers = [1, 4, 6]
+seams = ["L1-L4:pairing-auth", "L1-L4:devices-api", "L1-L6:component-cache"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test full_disk -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
 covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]

@@ -30,7 +30,8 @@
 //!   disable (its Nearby source cleared with it); a
 //!   component with a [`PrepareHook`] (the LXMF helper's client config and run arguments,
 //!   W1) has it run once the licence notice passes and before its child starts — a
-//!   failing hook answers the enable's problem and nothing starts ([`enable_component`]). `disable` is idempotent; `remove-files
+//!   failing hook answers the enable's problem and nothing starts ([`enable_component`]). `disable` is idempotent, and
+//!   stops the component also when its switch cannot be written (`500`); `remove-files
 //!   {cache?}` deletes the installed tree and `bridge/<adapter>/` (and with `cache: true`
 //!   the cached payload — root-owned, so the daemon user's `EACCES` is a clear `500`).
 //!
@@ -751,14 +752,24 @@ async fn disable(
         return not_found("component").into_response();
     }
     detach_adapter(&api, &c, &id).await;
-    match c.disable(&id).await {
-        Some(s) => {
-            if let Some(b) = api.ext::<Arc<Bridge>>() {
-                b.publish_snapshot().await;
-            }
-            Json(component_json(&s)).into_response()
-        }
-        None => not_found("component").into_response(),
+    let Some((status, saved)) = c.turn_off(&id).await else {
+        return not_found("component").into_response();
+    };
+    if let Some(b) = api.ext::<Arc<Bridge>>() {
+        b.publish_snapshot().await;
+    }
+    match saved {
+        Ok(()) => Json(component_json(&status)).into_response(),
+        Err(e) => Problem::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The switch could not be saved.",
+        )
+        .detail(format!(
+            "The component is off, but a restart of the node would start it again. Free disk \
+             space: the node saves the switch as soon as it can. ({e:#})"
+        ))
+        .into_response(),
     }
 }
 
