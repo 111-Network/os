@@ -3,6 +3,7 @@
 //! `current` back, clear the failed state. The node can never be permanently dead
 //! on a bad release (crash-before-READY, READY-but-503, torn payload).
 
+use crate::daemon::updater::stage::verify_tree;
 use crate::daemon::DaemonLayout;
 use crate::probation::Journal;
 use crate::update_helper::{current_version, flip_current, flippable};
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 pub struct GuardReport {
     /// Calver we reverted to, when a revert happened.
     pub reverted: Option<String>,
-    /// Torn current payload detected (hash-check failed) without a journal.
+    /// Torn current payload detected (hash-check failed) with no probation open.
     pub torn_payload: bool,
 }
 
@@ -51,32 +52,27 @@ pub fn run_with(layout: &DaemonLayout, runner: &dyn Runner, now_epoch: u64) -> G
         }
     };
 
-    if let Some(j) = &journal {
-        if j.pending
-            && !j.health_confirmed
-            && now_epoch > j.deadline_epoch
-            && !j.previous.is_empty()
-        {
+    if let Some(j) = journal.filter(|j| j.pending && !j.health_confirmed) {
+        if now_epoch > j.deadline_epoch && !j.previous.is_empty() {
             // Crash-before-READY: probation expired unconfirmed.
             revert(&j.previous, &mut report);
         }
-        // Probation still open (deadline in the future) or confirmed: nothing to do.
         return report;
     }
 
-    // No journal: torn-payload check on the current release (startup
-    // hash-check → flip to N-1, spec §Updates).
+    // No probation open (no journal, or one that ended: it stays as a tombstone): torn-payload
+    // check on the current release (startup hash-check → flip to N-1, spec §Updates), to one that
+    // is whole itself, so that two damaged releases are not exchanged at every start.
     if let Some(current) = current_version(layout) {
         let tree = layout.current_release();
-        if tree.join("share/payload.manifest").exists()
-            && crate::daemon::updater::stage::verify_tree(&tree).is_err()
-        {
+        if tree.join("share/payload.manifest").exists() && verify_tree(&tree).is_err() {
             report.torn_payload = true;
             // newest release that is NOT the current one
             let previous = flippable(layout)
                 .into_iter()
                 .map(|v| v.to_string())
-                .find(|v| *v != current);
+                .filter(|v| *v != current)
+                .find(|v| verify_tree(&layout.root.join("releases").join(v)).is_ok());
             if let Some(previous) = previous {
                 revert(&previous, &mut report);
             }
@@ -96,8 +92,17 @@ pub fn run() -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let report = run_with(&layout, &crate::util::run::SystemRunner, now);
-    if let Some(to) = &report.reverted {
-        eprintln!("111 update-guard: probation expired unconfirmed — reverted to {to}");
+    let why = if report.torn_payload {
+        "the release `current` names is damaged"
+    } else {
+        "probation expired unconfirmed"
+    };
+    match &report.reverted {
+        Some(to) => eprintln!("111 update-guard: {why} — reverted to {to}"),
+        None if report.torn_payload => {
+            eprintln!("111 update-guard: {why}, and no whole one is kept")
+        }
+        None => {}
     }
     Ok(())
 }

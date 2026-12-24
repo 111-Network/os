@@ -473,6 +473,51 @@ fn torn_current_payload_guard_flips_to_previous() {
     assert_eq!(current_basename(node.path()), "2026.10.01");
 }
 
+/// The journal of an update that ended stays as a tombstone. It does not switch the torn-payload check off,
+/// a probation still open leaves the release alone, and a damaged release is never exchanged for another.
+#[test]
+fn a_torn_payload_is_found_after_an_update_too() {
+    let tear = |root: &Path, version: &str| {
+        let file = root.join(format!("releases/{version}/share/kb/reticulum.md"));
+        std::fs::write(file, "TORN\n").unwrap();
+    };
+    // (pending, confirmed, N-1 torn too) -> the release the daemon starts on
+    for (pending, confirmed, both, want) in [
+        (false, true, false, "2026.10.01"),
+        (false, false, false, "2026.10.01"),
+        (true, true, false, "2026.10.01"),
+        (true, false, false, "2026.10.12"),
+        (false, true, true, "2026.10.12"),
+    ] {
+        let what = format!("pending {pending}, confirmed {confirmed}, both torn {both}");
+        let node = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(node.path().join("state")).unwrap();
+        make_release(node.path(), "2026.10.01");
+        make_release(node.path(), "2026.10.12");
+        flip_to(node.path(), "2026.10.12");
+        tear(node.path(), "2026.10.12");
+        if both {
+            tear(node.path(), "2026.10.01");
+        }
+        Journal {
+            schema: 1,
+            pending,
+            version: "2026.10.12".into(),
+            previous: "2026.10.01".into(),
+            deadline_epoch: 1_760_000_600,
+            health_confirmed: confirmed,
+        }
+        .write(&node.path().join("state/update.json"))
+        .unwrap();
+        let reset = ("systemctl reset-failed 111node.service", ok_out());
+        let runner = node111::testkit::MockRunner::new(vec![reset]);
+        let report = update_guard::run_with(&layout_at(node.path()), &runner, 1_760_000_000);
+        assert_eq!(current_basename(node.path()), want, "{what}");
+        assert_eq!(report.torn_payload, !pending || confirmed, "{what}");
+        assert_eq!(report.reverted.is_some(), want == "2026.10.01", "{what}");
+    }
+}
+
 #[test]
 fn idempotent_same_version_request_is_nothing() {
     let node = tempfile::tempdir().unwrap();
