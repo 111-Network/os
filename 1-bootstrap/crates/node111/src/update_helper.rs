@@ -313,21 +313,7 @@ fn handle_update_request(
     .write(&layout.state_dir().join("update.json"))?;
 
     // 5. Advance the monotonic floor (root-written).
-    let max_gen = manifest
-        .keychain()
-        .iter()
-        .map(|k| k.generation)
-        .max()
-        .unwrap_or(0);
-    let mut new_floor = floor.clone();
-    if manifest.release().to_string() > floor.highest_release {
-        new_floor.highest_release = manifest.release().to_string();
-    }
-    if manifest.date().to_string() > floor.highest_manifest_date {
-        new_floor.highest_manifest_date = manifest.date().to_string();
-    }
-    new_floor.highest_keychain_generation = new_floor.highest_keychain_generation.max(max_gen);
-    new_floor.write(&layout.state_dir().join("floor.json"))?;
+    Floor::raise(&layout.state_dir().join("floor.json"), &manifest)?;
 
     // 6. Flip + restart.
     flip_current(layout, &version)?;

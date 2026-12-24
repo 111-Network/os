@@ -1044,3 +1044,26 @@ fn the_helper_reads_only_a_bounded_bundle_under_staging() {
         assert_nothing_flipped(node.path(), "2026.10.01", "2026.10.12");
     }
 }
+
+/// The helper raises the same floor: a respin `.10` is above `.2`, though not as text.
+#[test]
+fn the_helper_raises_the_floor_by_calver() {
+    let node = tempfile::tempdir().unwrap();
+    make_release(node.path(), "2026.10.12.2");
+    flip_to(node.path(), "2026.10.12.2");
+    make_staging(node.path(), "2026.10.12.10");
+    let path = node.path().join("state/floor.json");
+    let floor = node111::floor::Floor {
+        schema: 1,
+        highest_release: "2026.10.12.2".into(),
+        highest_manifest_date: "2026.10.12.2".into(),
+        highest_keychain_generation: 0,
+    };
+    floor.write(&path).unwrap();
+    let runner =
+        node111::testkit::MockRunner::new(vec![("systemctl restart 111node.service", ok_out())]);
+    update_helper::run_with(&layout_at(node.path()), &runner, PAST).unwrap();
+    let raised = node111::floor::Floor::read(&path).unwrap().unwrap();
+    assert_eq!(raised.highest_release, "2026.10.12.10");
+    assert_eq!(raised.highest_manifest_date, "2026.10.12.10");
+}

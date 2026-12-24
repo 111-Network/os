@@ -3,7 +3,7 @@
 //! → `releases/<ver>.tmp-<pid>/` → verify sha256 + extracted-tree manifest +
 //! Layer 5 pins (`ChannelManifest::verify_layer5_tree`) →
 //! fsync → rename → flip `current` (single atomic unit: KB rides inside the
-//! payload) → establish the initial floor. Prune to 2 only after probation —
+//! payload), the floor raised to the manifest just before. Prune to 2 only after probation —
 //! a fresh install has no probation, so nothing is pruned here. Then, when the
 //! release ships the Meshtastic presence reader, its venv (`venvs/presence`,
 //! os/5-messaging/README.md §14) is built from the pinned lock in that tree
@@ -17,7 +17,7 @@ use crate::manifest::ChannelManifest;
 use crate::probation::Journal;
 
 /// Stage the release ([`promote`], unless it is already there, whole and only
-/// root's), point `current` and `/usr/local/bin/111` at it, set the floor, then
+/// root's), raise the floor to it, point `current` and `/usr/local/bin/111` at it, then
 /// build the presence venv from it ([`presence_venv`]). Returns the release dir.
 pub fn run(
     ctx: &InstallContext,
@@ -54,6 +54,8 @@ pub fn run(
         Ok(_) => {}
         Err(_) => layout::discard(&journal)?,
     }
+    // Nothing signed before this manifest is accepted again, by the installer, the daemon or the helper.
+    Floor::raise(&ctx.state_dir().join("floor.json"), manifest)?;
     // Flip current (single atomic unit — binary+KB can never split-brain).
     crate::update_helper::flip_current(&ctx.layout, &release)?;
     // Another release node111 could write is never reverted to.
@@ -66,24 +68,6 @@ pub fn run(
             );
             layout::discard(&path)?;
         }
-    }
-
-    // First-install floor: established from THIS verified manifest (the daemon
-    // updater and helper only ever move it forward from here).
-    let floor_path = ctx.state_dir().join("floor.json");
-    if Floor::read(&floor_path)?.is_none() {
-        Floor {
-            schema: 1,
-            highest_release: manifest.release().to_string(),
-            highest_manifest_date: manifest.date().to_string(),
-            highest_keychain_generation: manifest
-                .keychain()
-                .iter()
-                .map(|k| k.generation)
-                .max()
-                .unwrap_or(0),
-        }
-        .write(&floor_path)?;
     }
 
     // /usr/local/bin/111 → current/bin/111

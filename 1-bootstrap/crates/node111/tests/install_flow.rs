@@ -1533,3 +1533,49 @@ fn publish(flow: &Flow, release: &str, date: &str) {
         std::fs::copy(newer.path().join(name), flow._served.path().join(name)).unwrap();
     }
 }
+
+/// Lab finding 9: an installer upgrade raises every dimension of the floor, so a signed manifest from
+/// before it is refused afterwards; nothing lowers one.
+#[test]
+fn an_upgrade_raises_the_floor() {
+    use node111::floor::Floor;
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let ctx = ctx_for(&flow, &host, &env, false);
+    let install = || run_with_components(&ctx, &fetcher, &harness_components());
+    let path = flow.layout.state_dir().join("floor.json");
+    let floor = |release: &str, date: &str, generation: u32| Floor {
+        schema: 1,
+        highest_release: release.into(),
+        highest_manifest_date: date.into(),
+        highest_keychain_generation: generation,
+    };
+    let read = || Floor::read(&path).unwrap().unwrap();
+    install().unwrap();
+    let generation = read().highest_keychain_generation;
+    assert_eq!(read(), floor(RELEASE, RELEASE, generation));
+
+    publish(&flow, "2026.10.12.2", "2026.10.13");
+    install().unwrap();
+    assert_eq!(read(), floor("2026.10.12.2", "2026.10.13", generation));
+    publish(&flow, "2026.10.12.10", "2026.10.20"); // `.10` is above `.2`, though not as text
+    install().unwrap();
+    let raised = floor("2026.10.12.10", "2026.10.20", generation);
+    assert_eq!(read(), raised);
+
+    // replayed: the helper asks the same floor (`Floor::refuses`)
+    publish(&flow, "2026.10.12.10", "2026.10.13");
+    assert!(install().is_err());
+    assert_eq!(read(), raised);
+
+    // never lowered, in any dimension
+    let (_served, manifest) = stage_fixture(&common::build_payload(), "");
+    floor("2027.01.01", "2026.10.01", 9).write(&path).unwrap();
+    Floor::raise(&path, &manifest).unwrap();
+    assert_eq!(read(), floor("2027.01.01", RELEASE, 9));
+}

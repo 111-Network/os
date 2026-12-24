@@ -3,6 +3,7 @@
 //! (replayed old-but-valid signatures included).
 
 use crate::calver::Calver;
+use crate::manifest::ChannelManifest;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,30 @@ impl Floor {
             path.display()
         );
         Ok(Some(floor))
+    }
+
+    /// Raise the floor at `path` to a verified manifest that is being installed: its release, its
+    /// date and the highest keychain generation, each on its own and none ever lowered. The helper
+    /// and `111 install` both do it, before they flip `current`.
+    pub fn raise(path: &std::path::Path, manifest: &ChannelManifest) -> anyhow::Result<()> {
+        let stored = Self::read(path)?;
+        let mut floor = stored.clone().unwrap_or_else(Self::initial);
+        let raise = |stored: &mut String, to: &Calver| {
+            // one that does not parse refuses everything, and stays
+            if stored.is_empty() || stored.parse::<Calver>().is_ok_and(|s| *to > s) {
+                *stored = to.to_string();
+            }
+        };
+        raise(&mut floor.highest_release, &manifest.release());
+        raise(&mut floor.highest_manifest_date, &manifest.date());
+        for key in manifest.keychain() {
+            floor.highest_keychain_generation =
+                floor.highest_keychain_generation.max(key.generation);
+        }
+        if stored.as_ref() != Some(&floor) {
+            floor.write(path)?;
+        }
+        Ok(())
     }
 
     /// Root-only writer; atomic (tmp + fsync + rename), mode 0644.
