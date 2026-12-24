@@ -14,6 +14,7 @@ const L = {
   7: { slug: '7-relay', name: 'Relay & Presence', lock: 'D30, D31, D32' },
   8: { slug: '8-storage', name: 'Storage & Shared State', lock: 'D34, D38' },
   9: { slug: '9-evolution', name: 'Self-Healing & Evolution', lock: 'D35, D39' },
+  X: { slug: 'plan/cross-layer/test-system', name: 'the cross-layer test system', lock: 'D36, D37', spec: 'options.md' },
 }
 const key = (r) => `L${r.layer}:${r.id}`
 const ids = (r) => r.id.split('+')
@@ -27,7 +28,7 @@ write (a detached HEAD holding the branch head plus the rows landed before yours
 
 READ FIRST, in ${W}: AGENTS.md (the Raspberry Pi floor, hygiene), then your row whole: \`python3 ${SP}/bin/row.py ${r.layer} ${ids(r).join(' ')}\` (Task, Criteria,
 Check, Files, any "never adds", "Additive amendment", "Correction" or "Build watch" mark), the header of ${l.slug}/TASKS.md and the ordering sentence of
-your row's wave. Then the sections your row names in ${l.slug}/README.md (locked, ${l.lock} in plan/DECISIONS.md): find them with grep -n '^#' and read with
+your row's wave. Then the sections your row names in ${l.slug}/${l.spec || 'README.md'} (locked, ${l.lock} in plan/DECISIONS.md): find them with grep -n '^#' and read with
 sed -n ranges, plus the locked spec of any layer your row amends. The root README.md is the owner's vision and is never edited. Contract:
 4-interface/api/openapi.yaml, binding for every route and shape. A file:line the row cites was pinned at an earlier head: re-read it before you edit. The
 status cells of rows already built (✅) are as-built facts.
@@ -81,7 +82,7 @@ const author = (r) => agent(`${ctx(r)}\n\n${task(r)}\n\n${RET}`, { label: key(r)
 
 const review = (r, report) => agent(`You are a read-only adversarial reviewer. The tree is ${wt(r)} (a git worktree of the 111network mesh OS). Do NOT run
 cargo, pnpm or any build, do NOT edit a file, do NOT start a process, do NOT commit. Review row${many(r) ? 's' : ''} ${ids(r).join(', ')} of ${L[r.layer].slug}/TASKS.md (read it whole:
-python3 ${SP}/bin/row.py ${r.layer} ${ids(r).join(' ')}) against the spec sections it names (${L[r.layer].slug}/README.md, locked) and the contract
+python3 ${SP}/bin/row.py ${r.layer} ${ids(r).join(' ')}) against the spec sections it names (${L[r.layer].slug}/${L[r.layer].spec || 'README.md'}, locked) and the contract
 (4-interface/api/openapi.yaml). The row's change is the commits titled ${ids(r).map((i) => `"wip L${r.layer}:${i}"`).join(', ')}: git -C ${wt(r)} log --oneline -12, then git show each.${r.note ? `
 Lead note the author had: ${r.note}` : ''}
 The author's report (a deviation it declares is not a finding unless it is unsafe; report what it did not declare):
