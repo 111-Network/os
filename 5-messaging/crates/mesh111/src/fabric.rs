@@ -387,7 +387,14 @@
 //!   attribution and on any other `CUSTODY_ACK` from it or a row inserted
 //!   for it, never on the `REJECT_FULL` itself (that would ping-pong); each
 //!   trigger releases at most one window of them, oldest first, so a pair
-//!   with room again drains them ACK-clocked. The carrier's posted marks
+//!   with room again drains them ACK-clocked. **A failing store on either
+//!   side is the same wait** (a put over `tcp` has no timer, so one never
+//!   answered would hold a place of the window for as long as the
+//!   connection lives): a `tcp` pair's put this hub's store cannot write is
+//!   answered `REJECT_FULL`, and a pair's receipt the counter store cannot
+//!   judge commits nothing (it may be a replay) but takes the row out of
+//!   flight into that wait. Residual: a hub that cannot seal at all answers
+//!   nothing, and those rows wait for the link to drop. The carrier's posted marks
 //!   and the re-post rules live here ([`Fabric::forward_done`],
 //!   [`Fabric::forward_repost`]): §5.9 rule (1) counts **far-hub rounds**
 //!   per post: a verified frame from the far hub that arrives after a post
@@ -2141,6 +2148,19 @@ enum Arrival {
     Tcp,
     /// Through the carrier ([`Fabric::carrier_inbound`]).
     Carrier,
+}
+
+/// How a paired hub's `CUSTODY_ACK` over `tcp` is read (Layer 7 §5.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckRead {
+    /// Fresh, on a connection attributed to the pair: it answers the put.
+    Live,
+    /// The counter store could not judge it (the pair's bytes, perhaps a
+    /// replay), on a connection this node may send to the pair on: the put
+    /// is no longer out, and nothing more is read from it.
+    Unjudged,
+    /// Stale, or on another connection: it changes nothing.
+    Ignored,
 }
 
 /// The gate's verdict on a put for a `dest` (Layer 7 §5.2).
@@ -4292,12 +4312,15 @@ impl Core {
             }
         };
         let sender = opened.sender.node_id;
-        // Every verified packet is offered to the L2 window (A11).
-        let fresh = self
-            .sealer
-            .observe_counter(&sender, opened.counter())
-            .unwrap_or(Freshness::Stale);
-        if fresh == Freshness::Stale {
+        // Every verified packet is offered to the L2 window (A11). One the
+        // counter store could not judge (a full disk) counts as stale: it
+        // may be a replay.
+        let judged = self.sealer.observe_counter(&sender, opened.counter());
+        let unjudged = judged.is_err();
+        let fresh = judged.unwrap_or(Freshness::Stale);
+        if unjudged {
+            self.counters.errors += 1;
+        } else if fresh == Freshness::Stale {
             self.counters.stale += 1;
         }
         // §7.2 (3): INTRO is `tcp-lan`-only in v1 (or a mailbox item, which
@@ -4352,8 +4375,19 @@ impl Core {
                 }
             }
             Kind::CustodyAck => {
-                let live = fresh == Freshness::Fresh && attributed;
-                self.on_custody_ack(&sender, &opened.inner.payload, live);
+                let read = if fresh == Freshness::Fresh && attributed {
+                    AckRead::Live
+                } else if unjudged
+                    && ck
+                        .as_ref()
+                        .and_then(|k| self.conns.get(k))
+                        .is_some_and(|c| c.sendable_to(&sender))
+                {
+                    AckRead::Unjudged
+                } else {
+                    AckRead::Ignored
+                };
+                self.on_custody_ack(&sender, &opened.inner.payload, read);
             }
             Kind::MailboxFetch => {
                 if let Some(ck) = ck.as_ref().filter(|_| attributed) {
@@ -4731,7 +4765,8 @@ impl Core {
     /// The gate on one `CUSTODY_PUT` and what it stored (synchronous: it
     /// decides whether a target **exists**, holds the row and returns the
     /// receipt; it never awaits a pair, Layer 7 §5.2). `None`: the payload
-    /// did not parse, or the store failed (nothing is answered, as before).
+    /// did not parse, or the store failed (nothing is answered, as before,
+    /// but to a `tcp` pair: `REJECT_FULL`).
     fn custody_decide(
         &mut self,
         sender: &NodeId,
@@ -4782,9 +4817,17 @@ impl Core {
                     }
                     Ok(CustodyPut::Duplicate(s)) => (CustodyStatus::Duplicate, s),
                     Ok(CustodyPut::RejectFull) => (CustodyStatus::RejectFull, 0),
+                    // A `tcp` pair's put with no answer would hold a place
+                    // of its window for as long as the connection lives
+                    // (§5.9 has no timer): this hub has no room for it now.
+                    // A carrier pair posts an unanswered put again by
+                    // itself (§5.9 C6).
                     Err(_) => {
                         self.counters.errors += 1;
-                        return None;
+                        if arrival != Arrival::Tcp || self.live_pair(sender).is_none() {
+                            return None;
+                        }
+                        (CustodyStatus::RejectFull, 0)
                     }
                 },
             }
@@ -5026,9 +5069,8 @@ impl Core {
 
     // -- member side (§9) --------------------------------------------------
 
-    /// `live`: the packet was fresh and its connection is attributed to
-    /// `sender` (only then is a pair's receipt read).
-    fn on_custody_ack(&mut self, sender: &NodeId, payload: &[u8], live: bool) {
+    /// `read`: how a pair's receipt is read (the home hub's always is).
+    fn on_custody_ack(&mut self, sender: &NodeId, payload: &[u8], read: AckRead) {
         // Layer 7 §5.3 amendment 11: a whole `tcp` pair's receipt for a
         // forward put (today only the home hub's acks are read). A replayed
         // (stale) one, or one on a connection not attributed to it, changes
@@ -5037,8 +5079,15 @@ impl Core {
             let tcp = self
                 .whole_pair(sender)
                 .is_some_and(|p| p.via == PairVia::Tcp);
-            if live && tcp {
-                if let Ok(ack) = CustodyAck::decode(payload) {
+            if read != AckRead::Ignored && tcp {
+                if let Ok(mut ack) = CustodyAck::decode(payload) {
+                    if read == AckRead::Unjudged {
+                        // Nothing is committed or refused on it, but the put
+                        // is no longer out, and nothing else would say so
+                        // (§5.9 has no timer): the row waits for the pair's
+                        // next trigger, like a `REJECT_FULL` one (C16).
+                        ack.receipt.status = CustodyStatus::RejectFull;
+                    }
                     self.on_forward_ack(sender, &ack);
                 }
             }
@@ -8362,6 +8411,7 @@ mod tests {
     use crate::link::lossy::{self, EndSpec, LossyConfig};
     use crate::store::OpenParams;
     use crate::test_double::TestSealer;
+    use std::sync::atomic::Ordering;
 
     struct TestNode {
         sealer: Arc<TestSealer>,
@@ -9258,6 +9308,159 @@ mod tests {
         c.on_forward_ack(&pair, &ack);
         c.run_forwarder();
         admitted
+    }
+
+    /// A connection this node dialed to `who`, whose announce named it,
+    /// attributed to it or not (no link behind it: the frames for it wait in
+    /// the out queue for [`acks_to`] or the test).
+    fn dialed(c: &mut Core, who: &TestSealer, attributed: bool) -> ConnKey {
+        let id = who.node_id();
+        let ck: ConnKey = (usize::MAX, PeerAddr::Opaque(id.as_bytes().to_vec()));
+        c.conns.insert(
+            ck.clone(),
+            Conn {
+                outbound: true,
+                claimed: Some(id),
+                attributed: attributed.then_some(id),
+                ready: true,
+                ..Conn::default()
+            },
+        );
+        ck
+    }
+
+    /// A control packet from `from` sealed to `to`.
+    fn control(from: &TestSealer, to: &PeerKeys, kind: Kind, payload: Vec<u8>) -> Vec<u8> {
+        let inner = Inner::new(&from.node_id(), kind, MsgSeq::CONTROL, payload);
+        seal_envelope(from, to, Priority::Control, &inner).expect("sealed")
+    }
+
+    /// Every receipt queued by `from` that opens at `to` (empties the out
+    /// queue).
+    fn acks_to(c: &mut Core, to: &TestSealer, from: PeerKeys) -> Vec<CustodyReceipt> {
+        std::mem::take(&mut c.outq)
+            .iter()
+            .filter_map(|o| open_envelope(to, &o.frame.bytes, &|_| vec![from]).ok())
+            .filter(|o| o.inner.kind == Kind::CustodyAck)
+            .map(|o| {
+                CustodyAck::decode(&o.inner.payload)
+                    .expect("custody ack")
+                    .receipt
+            })
+            .collect()
+    }
+
+    /// Layer 7 §5.9 (review V10): a put to a `tcp` pair has no timer, so an
+    /// answer it never gets holds a place of the pair's window for as long
+    /// as the connection lives. A put this hub's store cannot write (a full
+    /// disk) is answered `REJECT_FULL`, the row waits at the pair (C16); a
+    /// member's is not answered, as before.
+    #[tokio::test]
+    async fn a_pairs_put_the_store_cannot_write_is_answered_reject_full() {
+        let a = Arc::new(TestSealer::from_label("v10-a"));
+        let m = Arc::new(TestSealer::from_label("v10-m"));
+        let b = hub_with("v10-b", vec![peer_pair(a.node_id(), PairVia::Tcp)]);
+        pin_on(&b, &a, Trust::Enrolled).await;
+        pin_on(&b, &m, Trust::Enrolled).await;
+        let (keys, dest) = (b.sealer.keys(), m.node_id());
+        let item = vec![0x31u8; 120];
+        let put =
+            |from: &TestSealer| control(from, &keys, Kind::CustodyPut, encode_put(&dest, &item));
+        let (first, again, members) = (put(&a), put(&a), put(&m));
+        let (full, member, held) =
+            b.f.call(move |c| {
+                let (ca, cm) = (dialed(c, &a, true), dialed(c, &m, true));
+                c.outq.clear();
+                let ro = |c: &Core, on: &str| {
+                    c.store
+                        .conn
+                        .execute_batch(&format!("PRAGMA query_only = {on}"))
+                        .expect("pragma");
+                };
+                ro(c, "ON");
+                c.on_sealed(Some(ca.clone()), &first);
+                let full = acks_to(c, &a, keys);
+                c.on_sealed(Some(cm), &members);
+                let member = acks_to(c, &m, keys);
+                ro(c, "OFF");
+                c.on_sealed(Some(ca), &again);
+                (full, member, acks_to(c, &a, keys))
+            })
+            .await
+            .expect("actor");
+        let of = |v: &[CustodyReceipt]| v.iter().map(|r| (r.status, r.pkt_ref)).collect::<Vec<_>>();
+        let pref = pkt_ref(&[0x31u8; 120]);
+        assert_eq!(of(&full), vec![(CustodyStatus::RejectFull, pref)]);
+        assert_eq!(member, vec![], "a member's put: as before");
+        assert_eq!(of(&held), vec![(CustodyStatus::Accepted, pref)]);
+    }
+
+    /// Layer 7 §5.9 (review V10), the sender's side: a pair's receipt the
+    /// counter store could not judge (a full disk here) commits nothing, it
+    /// may be a replay, but the row no longer counts as in flight: it waits
+    /// for the pair's next trigger like a `REJECT_FULL` one (C16) and is put
+    /// again then, once.
+    #[tokio::test]
+    async fn a_pairs_ack_the_window_cannot_judge_returns_the_row_for_a_retry() {
+        for attributed in [true, false] {
+            let b = Arc::new(TestSealer::from_label("v10-far"));
+            let bn = b.node_id();
+            let a = hub_with("v10-near", vec![peer_pair(bn, PairVia::Tcp)]);
+            pin_on(&a, &b, Trust::Enrolled).await;
+            let (keys, sealer) = (a.sealer.keys(), a.sealer.clone());
+            let ack = move |b: &TestSealer, status, pkt_ref| {
+                let receipt = CustodyReceipt {
+                    status,
+                    custody_seq: 1,
+                    pkt_ref,
+                };
+                let ack = CustodyAck {
+                    receipt,
+                    custody_sig: None,
+                };
+                control(b, &keys, Kind::CustodyAck, ack.encode().expect("ack"))
+            };
+            a.f.call(move |c| {
+                let ck = dialed(c, &b, attributed);
+                let (seq, row) = hold(c, BEHIND, 1, 24, None);
+                let pref = row.pkt_ref;
+                let state = |c: &Core, s: u64| c.fwd.rows.get(&s).map(|r| r.state);
+                let puts = |c: &mut Core| std::mem::take(&mut c.outq).len();
+                c.track_forward(seq, row);
+                c.run_forwarder();
+                assert_eq!((state(c, seq), puts(c)), (Some(Turn::InFlight), 1));
+                sealer.fail_observe.store(true, Ordering::SeqCst);
+                let errors = c.counters.errors;
+                // the same receipt where this hub may not send to the pair
+                // (an inbound connection attributed to nobody): nothing
+                let inbound: ConnKey = (usize::MAX, PeerAddr::Opaque(b"in".to_vec()));
+                c.conns.insert(inbound.clone(), Conn::default());
+                let held = ack(&b, CustodyStatus::Accepted, pref);
+                c.on_sealed(Some(inbound), &held);
+                assert_eq!(state(c, seq), Some(Turn::InFlight));
+                c.on_sealed(Some(ck.clone()), &held);
+                assert_eq!(state(c, seq), Some(Turn::Full));
+                assert_eq!(c.counters.errors, errors + 2, "counted");
+                assert!(c.fwd.pending.is_empty());
+                let kept = c.store.forward_item(seq).expect("store").expect("row");
+                assert!(!kept.committed, "nothing is committed on it");
+                c.run_forwarder();
+                assert_eq!(puts(c), 0, "no put again without a trigger");
+                // the store takes writes again: a new row is the trigger
+                sealer.fail_observe.store(false, Ordering::SeqCst);
+                let (seq2, row2) = hold(c, BEHIND, 2, 24, None);
+                c.track_forward(seq2, row2);
+                c.run_forwarder();
+                assert_eq!((state(c, seq), puts(c)), (Some(Turn::InFlight), 2));
+                let dup = ack(&b, CustodyStatus::Duplicate, pref);
+                c.on_sealed(Some(ck), &dup);
+                assert_eq!(state(c, seq), None);
+                let done = c.store.forward_item(seq).expect("store").expect("row");
+                assert!(done.committed);
+            })
+            .await
+            .expect("actor");
+        }
     }
 
     /// M4e (F1, §5.5, module doc "The resident window"): the window is

@@ -10,6 +10,7 @@
 //! (`serde_json` is not in the crate's dependency set).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use id111::announce::Announce;
@@ -33,6 +34,8 @@ pub struct TestSealer {
     forgotten: Mutex<Vec<Key32>>,
     announce: Mutex<u64>,
     seq: Mutex<u64>,
+    /// `observe_counter` fails while set (the counter store's disk is full).
+    pub fail_observe: AtomicBool,
 }
 
 impl TestSealer {
@@ -45,6 +48,7 @@ impl TestSealer {
             forgotten: Mutex::new(Vec::new()),
             announce: Mutex::new(0),
             seq: Mutex::new(0),
+            fail_observe: AtomicBool::new(false),
         }
     }
 
@@ -226,6 +230,9 @@ impl Sealer for TestSealer {
     }
 
     fn observe_counter(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError> {
+        if self.fail_observe.load(Ordering::SeqCst) {
+            return Err(SealerError::Counters("disk full".into()));
+        }
         self.observed
             .lock()
             .map_err(|_| SealerError::Counters("poisoned".into()))?
