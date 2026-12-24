@@ -857,8 +857,8 @@ the MeshCore data-type PR.
   cut, G4) · `111 install` pre-downloads declared payloads into `cache/packages/<id>/` and prints the notice line, recorded in the install receipt
   beside the artifact hashes, and the rns venv gets the same line (D26 #1, #5) · `venvs/lxmf` and its lock in the signed manifest (hashes only, no
   Reticulum bytes) · renderer modes (§11) · `CAP_NET_BIND_SERVICE` for Madmail if it needs standard ports, `AF_NETLINK` kept if the unit restricts
-  address families · `gen-notices.py` and `LICENSING.md` rows (§15) · the `rns` pin resolves from PyPI at release time (`1-bootstrap/README.md:45`
-  still says `rns==1.5.6`) and the helper's lock agrees with it (asserted by `gen-notices.py --check` or the release checklist).
+  address families · `gen-notices.py` and `LICENSING.md` rows (§15) · the `rns` pin resolves from PyPI at release time (`1-bootstrap/README.md`,
+  the `rns-lock.txt` row) and the helper's lock agrees with it (asserted by `gen-notices.py --check` or the release checklist).
 - **Layer 4:** routes, SSE, enums and pins (§10) · the **global bearer write gate** in `require_session` (`N/dashboard/api_v1/auth.rs:974`), which
   also closes `restart` and `identify` · preformatted proposal bodies · `pnpm gen:types`, `gen-sse.mjs --check` · `/settings/l6` · agent prompts gain
   `bridge.setup` and `transport.fix` (`UI/lib/prompts.ts:124`). **Layer 3:** seven tools and the count pins (§13).

@@ -34,6 +34,16 @@ scripts/cross-build.sh 2026.10.12 dist/releases/2026.10.12
 Produces `dist/releases/2026.10.12/111-{x86_64,aarch64}-unknown-linux-musl`
 (static-asserted; aarch64 p_align=0x4000 asserted; SQLCipher + OpenSSL strings asserted).
 
+The agent (Layer 3) is a second binary of the release, `bin/111-agent` in each payload. No script
+builds it yet. In `3-intelligence/`, for both triples, with the musl environment and the aarch64
+page-size flag `cross-build.sh` uses:
+
+```sh
+. ../1-bootstrap/scripts/musl-env.sh
+cargo build --release --config ../1-bootstrap/.cargo/config.toml --target <triple>
+# → target/<triple>/release/111-agent
+```
+
 Layer 5 release files (D20; `5-messaging/README.md` §19 L1), each built by CI from a pinned
 upstream and never copied into `os/`:
 
@@ -52,7 +62,9 @@ under (GPL-3.0 when they link Meshtastic's Go protobufs). It, the `.SOURCE` file
 ## 2. Assemble artifacts
 
 Into `dist/releases/2026.10.12/` place: the two `111` binaries, the two
-`payload-<triple>.tar.gz` (layout below), the three Termux APKs, `rns-lock.txt`,
+`payload-<triple>.tar.gz` (layout below, `bin/111-agent` included), the three Termux APKs,
+`rns-lock.txt` (hash-locked `rns` closure, resolved from PyPI now; the same `rns` version as
+`6-transport/sidecars/lxmf-sidecar/lxmf-sidecar-lock.txt`, 1.5.7 today),
 `kb.tar.gz`, `debs/` (the pinned Termux .deb closure), and the Layer 5 files:
 
 | Release file (artifacts dir) | Built by | Rides in each payload as | Manifest section (gen-manifest.py) |
@@ -69,7 +81,7 @@ Keep exactly one file per pattern (more is an error).
 Payload layout (identical bytes to the artifacts above; the unpack refuses links and `..`):
 
 ```
-bin/111  bin/meshmud
+bin/111  bin/111-agent  bin/meshmud
 share/kb/...  share/meshtastic-presence/{meshtastic_presence.py,meshtastic-presence-lock.txt,LICENSE}
 panels/meshtastic-web/...  share/payload.manifest
 ```
@@ -102,6 +114,15 @@ sha256sum --quiet -c share/payload.manifest
 No output from `diff` and `sha256sum` means green. Then pack the tree with member names that do
 not start with `./` (the node refuses them): `tar -czf payload-<triple>.tar.gz bin share panels`
 from inside it. Pack it after the listing is written, never before.
+
+Nothing but this list asks for `bin/111-agent`: it has no pin of its own, and a payload without it
+installs and runs with the agent `absent`. Check both tarballs:
+
+```sh
+for t in x86_64 aarch64; do
+  tar -tzf payload-$t-unknown-linux-musl.tar.gz bin/111 bin/111-agent bin/meshmud || echo "FAIL: $t"
+done
+```
 
 ## 3. Shim
 

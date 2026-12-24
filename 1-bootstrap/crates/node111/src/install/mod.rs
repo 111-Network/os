@@ -39,8 +39,9 @@ pub fn run(args: crate::cli::InstallArgs) -> anyhow::Result<()> {
                 .parse()
                 .expect("compiled-in MIN_INSTALLER_VERSION is a valid calver")
         }),
-        // Operator override (mirrors, air-gapped channels, e2e rigs):
-        // NODE111_MANIFEST_BASE (+ NODE111_PROBE_204, comma-separated).
+        // Operator override of where this install asks for the signed manifest (an https mirror,
+        // or loopback http in e2e rigs; http to a LAN host is refused, `util::http::check_url`):
+        // NODE111_MANIFEST_BASE (+ NODE111_PROBE_204, comma-separated). The daemon never reads it.
         manifest_base: std::env::var("NODE111_MANIFEST_BASE")
             .unwrap_or_else(|_| crate::daemon::updater::fetch::DEFAULT_MANIFEST_BASE.to_string()),
         manifest_fallback: Some(crate::daemon::updater::fetch::FALLBACK_MANIFEST_BASE.to_string()),

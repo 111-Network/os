@@ -63,7 +63,7 @@
 //! sha256 = "..."
 //! size = 123
 //!
-//! [rns-lock]          # hash-locked pip requirements (rns==1.5.6 closure)
+//! [rns-lock]          # hash-locked pip requirements (the rns closure)
 //! url = "..."
 //! sha256 = "..."
 //! size = 123

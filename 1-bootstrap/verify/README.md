@@ -19,7 +19,7 @@ for shipping (spec) and must be run before the first release.
 | F7 | phone reboot mid-provision → resume | 🔶 RUNBOOK | ProvisionState markers (`cargo test --test phone_flow provision_state_resume_logic`) + physical resume pass in `phone/v1-v2-v11-runbook.md` |
 | V1 | run-as end-to-end, Termux v0.118.3, PIN, Android 15 | 🔶 EXTERNAL-BLOCKER — **must also confirm the run-as env fix below** | `phone/v1-v2-v11-runbook.md` §V1 |
 | V2 | reboot autostart with PIN (Pixel+Samsung+Xiaomi) | 🔶 EXTERNAL-BLOCKER | runbook §V2 |
-| V3 | pip --require-hashes rns==1.5.6 in Termux from prefetched debs | 🔶 EXTERNAL-BLOCKER | runbook §V3 (settles the .deb closure list) |
+| V3 | pip --require-hashes of `rns-lock.txt` (`rns`) in Termux from prefetched debs | 🔶 EXTERNAL-BLOCKER | runbook §V3 (settles the .deb closure list) |
 | V4 | phantom persistence across reboot | 🔶 RUNBOOK | runbook §V4 |
 | V5 | injection fallback bounds | ✅ LOCALLY (unit) + RUNBOOK | e2e chunker unit (`cargo test --test phone_flow`) + runbook §V5 |
 | V6 | MIUI flow incl. SIM-less refusal | ✅ LOCALLY (refusal unit) + RUNBOOK | `cargo test --test phone_flow preflight_miui` + runbook §V6 |
