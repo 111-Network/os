@@ -2338,6 +2338,33 @@ strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
+# Layer 8 row U1 (8-storage/README.md §15.4): the Storage page's sections from the mock, the loopback-only controls, the chat
+# view's history notice and the `l8` chunk.
+[[check]]
+id = "l4.ui.layer8-views"
+kind = "unit"
+cmd = [
+  "pnpm",
+  "exec",
+  "vitest",
+  "run",
+  "test/layer8-views.test.ts",
+  "--reporter=default",
+  "--reporter=json",
+  "--outputFile={scratch}/vitest.json",
+]
+cwd = "4-interface/ui"
+tier = "slow"
+layers = [4, 8]
+seams = ["L4-L8:hub-content"]
+adapter = "vitest"
+timeout_s = 1800
+rerun = "pnpm --dir 4-interface/ui exec vitest run test/layer8-views.test.ts"
+rerun_cost = "slow, ~20 s"
+covered_by = "l4.ui"
+strength = "C"
+needs = ["pnpm"]
+
 # Layer 9 row C1 (9-evolution/README.md §18.1, §18.4): the Repairs contract, part 1 (the incidents): the routes, auth and
 # paging (the last.seq cursor, null on the last page, a store-closed node's seq-0 rows in one page), the shapes, the
 # `incident` SSE frame and the store's handling of it, the lazy repairs adapter and its mock; Layer 8's tails pinned as
