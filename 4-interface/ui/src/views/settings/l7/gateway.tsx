@@ -185,7 +185,7 @@ export function GatewaySection({ relay, hubGate }: { relay: RelayStatus; hubGate
         <CallOutput call={toggle} />
       </Row>
 
-      <Row id="carrier" label="Carrier" help="A carrier moves sealed packets between two hubs that cannot reach each other directly. You run the server it uses; nothing is sent while the carrier is none.">
+      <Row id="carrier" label="Carrier" help="A carrier moves sealed packets between two hubs that cannot reach each other directly. You run the server it uses; no carrier request is made while the carrier is none.">
         <div className="flex flex-col gap-3">
           <CarrierForm key={`${c.kind}|${c.server ?? ""}|${c.mode}`} relay={relay} call={carrier} gated={hubGate} />
           <p className={`text-muted-foreground ${FEEDBACK}`} data-testid="carrier-consent">

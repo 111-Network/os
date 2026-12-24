@@ -228,7 +228,7 @@ describe("quotas", () => {
       ["object", "Files and attachments", ""],
       ["custody", "Mail held for others", ""],
     ]);
-    expect(Object.keys(QUOTA_LABELS)).toEqual(["kb", "update", "patch", "sync", "object", "custody"]);
+    expect(Object.keys(QUOTA_LABELS)).toEqual(["kb", "update", "patch", "sync", "object", "custody", "transit", "foreign"]);
   });
   it("never offers a class the node did not report: not msg or agent_op (the node refuses them), not an empty set", () => {
     expect(quotaRows({})).toEqual([]);
@@ -244,9 +244,11 @@ describe("quotas", () => {
     expect(rows[2]!.label).not.toContain("\u202e");
     expect(rows[2]!.label.length).toBeLessThanOrEqual(40);
   });
-  it("the mock reports the same six classes, all unset", () => {
-    expect(Object.keys(buildFabric().settings.quotas)).toEqual([...MOCK_QUOTA_CLASSES]);
-    expect(Object.values(buildFabric().settings.quotas).every((v) => v === null)).toBe(true);
+  it("the mock reports the daemon's classes: unset, except transit, which always reads a number", () => {
+    const q = buildFabric().settings.quotas;
+    expect(Object.keys(q)).toEqual([...MOCK_QUOTA_CLASSES]);
+    expect(q.transit).toBe(64_000_000);
+    expect(Object.entries(q).filter(([k]) => k !== "transit").every(([, v]) => v === null)).toBe(true);
   });
   it("a box is a number of megabytes or empty for none", () => {
     expect(parseQuota("")).toEqual({ ok: true, bytes: null });
@@ -689,7 +691,7 @@ describe("the fabric service page", () => {
     );
     expect(hubName({ node_id: null }, [])).toBeNull();
     expect(hubName({ node_id: "ab".repeat(32) }, [])).toBe("abababab…abab");
-    expect(custodyText({ count: 1, bytes: 1500 }, true)).toBe("Holding 1 sealed item (1.5 KB) for the nodes that use this one as their hub. They are encrypted for their owners; this node cannot read them.");
+    expect(custodyText({ count: 1, bytes: 1500 }, true)).toBe("Holding 1 sealed item (1.5 KB) for the nodes that use this one as their hub and for passing on to paired hubs. They are encrypted for their owners; this node cannot read them.");
     expect(custodyText({ count: 0, bytes: 0 }, true)).toBe("Holding nothing for anyone right now.");
   });
 });
@@ -760,6 +762,37 @@ describe("the home hub's name is peer text: cleaned, cut, and isolated from the 
     await load("healthy");
     const out = html(h(MessagingSettings));
     expect(out).toContain('<span dir="auto" class="[unicode-bidi:isolate] break-words">Workshop hub</span>');
+  });
+});
+
+// ----------------------------------------------------------------------------- Layer 7 §5.8: transit is told
+
+describe("items passing through to other hubs are told to the hub owner", () => {
+  it("the two classes have words, and a hub's editor says what the transit quota bounds", async () => {
+    expect(quotaRows({ transit: 134_217_728, foreign: null }).map((r) => r.label)).toEqual(["Items passing through to other hubs", "Messages from other networks"]);
+    const a = await load("healthy");
+    await changeSetting(a, apiStore, "hub_role", true);
+    const adv = html(h(MessagingSettings), "?mode=advanced");
+    expect(adv).toContain("a full store refuses your members");
+    expect(adv).toContain("at most an eighth of the passing-through quota");
+    expect(adv).toContain("an empty box restores its default");
+    expect(adv).not.toContain("There are no limits per sender");
+  });
+  it("a node that is no hub is told of no members or paired hubs, and a cleared transit box reads its default again", async () => {
+    const a = await load("healthy");
+    expect(fabric().settings.hub_role).toBe(false);
+    await changeQuotas(a, apiStore, { transit: 1_000_000 });
+    await changeQuotas(a, apiStore, { transit: null });
+    expect(fabric().settings.quotas.transit).toBe(64_000_000);
+    const adv = html(h(MessagingSettings), "?mode=advanced");
+    expect(adv).toContain("There are no limits per sender");
+    expect(adv).toContain("an empty box restores its default");
+    expect(adv).not.toContain("your members&#x27; mail");
+  });
+  it("the prune copy names the refused items as freed, before it says what stays", () => {
+    expect(STORE_PRUNE_TEXT).toContain("items a paired hub has taken over");
+    expect(STORE_PRUNE_TEXT).toContain("no paired hub would take");
+    expect(STORE_PRUNE_TEXT).toContain("It never deletes a message that has not been delivered, except those paired-hub items");
   });
 });
 

@@ -503,7 +503,7 @@ describe("Messages: reason `forwarding` (section 5.6)", () => {
     const all = [SENTENCE, statusLine(m).detail, evidenceName({ dir: "own", ...m })];
     for (const text of all) expect(text, text).not.toMatch(/\b(found|located|reached|arrived|taken by)\b/i);
     expect(evidenceName({ dir: "own", ...m })).toContain("nothing yet says that hub took it");
-    expect(evidenceName({ dir: "own", state: "relayed", reason_code: null })).toBe("CUSTODY_ACK ACCEPTED from a mailbox-role node for a known member");
+    expect(evidenceName({ dir: "own", state: "relayed", reason_code: null })).toBe("CUSTODY_ACK ACCEPTED from your hub (held for a member, or to offer to its paired hubs)");
   });
 
   it("plain relayed (no hint, no reason) keeps its sentence, and forwarding does not leak to other states", () => {

@@ -212,6 +212,8 @@ export const QUOTA_LABELS: Readonly<Record<string, string>> = {
   sync: "Synced operations",
   object: "Files and attachments",
   custody: "Mail held for others",
+  transit: "Items passing through to other hubs",
+  foreign: "Messages from other networks",
 };
 
 const QUOTA_ORDER = Object.keys(QUOTA_LABELS);

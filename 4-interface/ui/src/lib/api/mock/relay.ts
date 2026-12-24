@@ -222,7 +222,7 @@ export function createRelayMock(deps: RelayMockDeps, opts: RelayMockOptions = {}
     // Owed again whenever the text now owed is not the one on record (the far hub's name or the cap changed since it was accepted).
     const text = carrierConsentText(s.carrier.server ?? "", farLabel(), capBytes());
     if (s.carrier.consent_hash !== sha256Hex(text)) throw consent("carrier_enable", `${s.carrier.kind}:${s.carrier.server ?? ""}`, text, s.metered.length > 0 ? ["metered"] : []);
-    if (s.gateway.metered_cap_reached) throw problem(409, "metered_cap", "Daily cap reached", "The carrier has used today's allowance on this metered link; nothing is sent until it passes.");
+    if (s.gateway.metered_cap_reached) throw problem(409, "metered_cap", "Daily cap reached", "The carrier has used today's allowance on this metered link; no carrier request is made until it passes.");
   }
 
   return {

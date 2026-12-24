@@ -2064,7 +2064,7 @@ export interface components {
         /** @description `msg-…`, minted by 111d for the local row. Not the wire msg_id (§4), which only Advanced views show (`Message.msg_id`) */
         MessageId: string;
         /**
-         * @description Delivery evidence (§9), own messages only. queued: no path, key missing, or the peer's hub is not yours (see `reason_code`). sent: a frame was written to a link, or a custody reject kept it here (see `reason_code`). relayed: an authenticated CUSTODY_ACK from a mailbox node for a known member — saved and held for them, not yet at them. Layer 7 widens it: also a hub's CUSTODY_ACK for a recipient whose home-hub hint names ANOTHER hub, with `reason_code` `forwarding` — held, and passed on to that hub; never 'the recipient's hub was found'. delivered: the recipient's own ACK. Only that ACK releases the sender's copy.
+         * @description Delivery evidence (§9), own messages only. queued: no path, key missing, or the peer's hub is not yours (see `reason_code`). sent: a frame was written to a link, or a custody reject kept it here (see `reason_code`). relayed: an authenticated CUSTODY_ACK from a mailbox node for a known member — saved and held for them, not yet at them. Layer 7 widens it: also a hub's CUSTODY_ACK for a recipient whose home-hub hint names ANOTHER hub, with `reason_code` `forwarding` — held, and passed on to that hub; never 'the recipient's hub was found'. Plain `relayed` (no `reason_code`) also covers an item a hub holds only to offer to its paired hubs, when the sender knows no hub hinted for the recipient: a pair may refuse it, and the sender is not told. delivered: the recipient's own ACK. Only that ACK releases the sender's copy.
          * @enum {string}
          */
         MessageState: "queued" | "sent" | "relayed" | "delivered";
@@ -2235,7 +2235,7 @@ export interface components {
             /** @description hub role: an enrollment code is outstanding */
             offer_active: boolean;
         };
-        /** @description Sealed items this node holds for its members (hub role). It cannot read them. */
+        /** @description Sealed items this node holds (hub role): its members' mail and items passing through to its paired hubs, counted together. It cannot read them. */
         FabricCustody: {
             count: number;
             bytes: number;

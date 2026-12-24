@@ -190,7 +190,7 @@ export function relayActionSentence(a: DeviceAction): {
       return {
         title: `turn on the gateway through ${text(a.carrier, 40) || "a carrier"}${a.mode === undefined ? "" : ` (mode ${text(a.mode, 8)})`}`,
         detail:
-          "The carrier's own consent text is shown first and you confirm it; nothing is sent until you do, and nothing is sent while the switch is off.",
+          "The carrier's own consent text is shown first and you confirm it; no carrier request is made until you do, or while the switch is off.",
       };
     case "hub.pair":
       return {

@@ -31,6 +31,7 @@ import { OUTSTANDING_NOTE } from "../src/views/settings/messaging-model";
 import { IDLE, pairWith, RelayCallSeed, runWrite, WRITES, type CallState, type Write, type WriteDeps, type WriteOpts } from "../src/views/settings/l7/actions";
 import { DiscoverySection } from "../src/views/settings/l7/discovery";
 import { GatewaySection, SecretInput } from "../src/views/settings/l7/gateway";
+import { relayActionSentence } from "../src/views/agent/proposal-body";
 import { MeteredSection } from "../src/views/settings/l7/metered";
 import { PairingSection } from "../src/views/settings/l7/pairing";
 import { HeartbeatLine, HEARTBEAT_OPTS, PresenceSection } from "../src/views/settings/l7/presence";
@@ -59,6 +60,8 @@ import {
   UPDATE_FROM_COMMAND,
   withMetered,
   withoutMetered,
+  METERED_HELP,
+  GATEWAY_HELP,
 } from "../src/views/settings/l7/model";
 import { FakeClock, flush } from "./helpers/fakes";
 import { routed } from "./helpers/routed";
@@ -1090,4 +1093,29 @@ describe("the page is its own lazy chunk of at most 64 KB gzip", () => {
     expect(src).toContain('lazy(() => import("./l7"))');
     expect(src).not.toMatch(/^import .* from "\.\/l7/m);
   }
+});
+
+describe("what the metered cap stops (Layer 7 sections 12 and 14 rule 4)", () => {
+  it("the help promises it for carrier posts only, and says a paired hub's direct link is neither counted nor stopped", () => {
+    expect(METERED_HELP).toContain("past the cap carrier posts stop until the allowance frees up");
+    expect(METERED_HELP).toContain("A paired hub's direct link is neither counted nor stopped");
+    expect(METERED_HELP).not.toContain("nothing is sent");
+  });
+});
+
+describe("what the gateway switch and the carrier stop (Layer 7 sections 3.1 and 6.3)", () => {
+  it("the help limits it to carrier requests: a paired hub's own link runs while the pair exists", () => {
+    expect(GATEWAY_HELP).toContain("No carrier request is made while the carrier is none or the gateway is off");
+    expect(GATEWAY_HELP).toContain("A paired hub's own link stays up while this node is a hub and the pair exists; unpair to stop it.");
+    expect(GATEWAY_HELP).not.toContain("Nothing runs");
+  });
+  it("the Carrier row and the agent's card say the same: carrier requests, not everything", async () => {
+    const card = relayActionSentence({ action: "gateway.enable", carrier: "ntfy" }).detail!;
+    expect(card).toContain("no carrier request is made until you do, or while the switch is off");
+    expect(card).not.toContain("nothing is sent");
+    await load();
+    const page = html(h(GatewaySection, { relay: apiStore.getState().relay!, hubGate: false }));
+    expect(page).toContain("no carrier request is made while the carrier is none");
+    expect(page).not.toContain("nothing is sent");
+  });
 });

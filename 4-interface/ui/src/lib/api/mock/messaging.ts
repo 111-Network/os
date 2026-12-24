@@ -200,7 +200,9 @@ export function buildPanels(live: boolean): HostedPanel[] {
 }
 
 /** The refusable store classes the daemon reports a quota for (`null` when unset, spec 10.4): never `msg` or `agent_op`. */
-export const MOCK_QUOTA_CLASSES = ["kb", "update", "patch", "sync", "object", "custody"] as const;
+export const MOCK_QUOTA_CLASSES = ["kb", "update", "patch", "sync", "object", "custody", "transit"] as const;
+/** `transit` always has a quota (Layer 7 §5.8): unset, one quarter of the custody quota, else of the high watermark. */
+export const mockTransitQuota = (custody: number | null | undefined, watermark: number): number => Math.floor((custody ?? watermark) / 4);
 
 export function buildFabric(): FabricStatus {
   // `restore_pending` is the identity holder's report (spec 15 as-built); the mock reports "no restore floor" like a healthy node.
@@ -220,7 +222,7 @@ export function buildFabric(): FabricStatus {
     hub: { enrolled: true, connected: true, reachable: true, cursor: 41, node_id: HUB, address: MOCK_HUB_ADDRESS, members: 0, offer_active: false },
     custody: { count: 0, bytes: 0 },
     store,
-    settings: { hub_role: false, listen_lan: true, custody_opt_in: false, quotas: Object.fromEntries(MOCK_QUOTA_CLASSES.map((c) => [c, null])) },
+    settings: { hub_role: false, listen_lan: true, custody_opt_in: false, quotas: Object.fromEntries(MOCK_QUOTA_CLASSES.map((c) => [c, c === "transit" ? mockTransitQuota(null, store.watermark) : null])) },
   };
 }
 

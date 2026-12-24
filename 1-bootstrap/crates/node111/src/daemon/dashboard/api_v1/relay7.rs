@@ -1034,8 +1034,8 @@ pub fn carrier_refusal(s: &RelaySettings, hook: &dyn relay::CarrierHook) -> Opti
         return Some(ProblemWith::new(conflict(
             "metered_cap",
             "Today's metered allowance is used up.",
-            "The carrier has used the daily cap of a link you marked metered; nothing is sent \
-             until the 24 hours pass.",
+            "The carrier has used the daily cap of a link you marked metered; no carrier \
+             request is made until the 24 hours pass.",
         )));
     }
     if hook.licensed_board() {
@@ -2198,6 +2198,12 @@ mod tests {
         assert_eq!(c(&unconsented, &Hook(true, true)), Some("consent_required"));
         let ok = ntfy("https://n.example");
         assert_eq!(c(&ok, &Hook(true, true)), Some("metered_cap"));
+        let capped = carrier_refusal(&ok, &Hook(true, false)).unwrap().problem;
+        let detail = capped.detail.unwrap_or_default();
+        assert!(
+            detail.contains("no carrier request is made until"),
+            "{detail}"
+        );
         assert_eq!(c(&ok, &Hook(false, true)), Some("licensed_board"));
         assert_eq!(c(&ok, &Hook(false, false)), None);
         let p = carrier_refusal(&none, &Hook(false, false)).unwrap();

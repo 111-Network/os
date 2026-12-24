@@ -430,6 +430,7 @@ function QuotaEditor({ fabric, gated }: { fabric: FabricStatus; gated: boolean }
   const [saved, setSaved] = useState(false);
   const rows = quotaRows(fabric.settings.quotas);
   const value = (id: string, mb: string) => boxes?.[id] ?? mb;
+  const transit = rows.some((r) => r.id === "transit");
   const blocked = gated || action.loopback;
 
   const submit = async (e: FormEvent) => {
@@ -452,7 +453,11 @@ function QuotaEditor({ fabric, gated }: { fabric: FabricStatus; gated: boolean }
   return (
     <form className="flex flex-col gap-3" onSubmit={(e) => void submit(e)} noValidate>
       <p className={`max-w-prose text-muted-foreground ${FEEDBACK}`}>
-        A quota caps how much of the store one kind of data may use (capacity shaping, in megabytes; empty means none). There are no limits per sender.
+        A quota caps how much of the store one kind of data may use (capacity shaping, in megabytes; empty means none).{" "}
+        {fabric.settings.hub_role && transit
+          ? "Items passing through to other hubs share the store, so a full store refuses your members' mail too. One member or paired hub may fill at most an eighth of the passing-through quota."
+          : "There are no limits per sender."}
+        {transit ? " The passing-through quota always has a value: an empty box restores its default." : null}
       </p>
       <div className="grid gap-2 sm:grid-cols-2">
         {rows.map((r) => (

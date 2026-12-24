@@ -85,7 +85,7 @@ export const SECRET_HELP = "Write-only: what you type is sent once and never sho
 
 /** A gateway needs a configured carrier to mean anything (§3.1); without one, turning it on does nothing visible. */
 export const GATEWAY_HELP =
-  "A gateway is a hub that carries sealed messages to another hub through a carrier you chose, or over a direct internet link. Nothing runs while the carrier is none or the gateway is off.";
+  "A gateway is a hub that carries sealed messages to another hub through a carrier you chose, or over a direct internet link. No carrier request is made while the carrier is none or the gateway is off. A paired hub's own link stays up while this node is a hub and the pair exists; unpair to stop it.";
 
 export const OFFER_EARLIER_NOTE = "The pairing code you showed earlier is still valid: it stays valid until you dismiss it or show a new one. Changing the role or link does not cancel it.";
 
@@ -315,7 +315,7 @@ export const TARGET_TRIPLE = /^[a-z0-9_]+(-[a-z0-9_]+){2,3}$/;
 // ---------------------------------------------------------------------------------------------------------------- metered
 
 export const METERED_HELP =
-  "Mark a connection that costs you money or data. Carrier bytes are counted over a rolling 24 hours; past the cap nothing is sent until the allowance frees up. A Wi-Fi name is a hint you give: a phone cannot read whether Android treats the link as metered.";
+  "Mark a connection that costs you money or data. Carrier bytes are counted over a rolling 24 hours; past the cap carrier posts stop until the allowance frees up. A paired hub's direct link is neither counted nor stopped: unpair it, or keep it off that connection. A Wi-Fi name is a hint you give: a phone cannot read whether Android treats the link as metered.";
 
 export function meteredLabel(m: MeteredLink): string {
   const key = typeof m.match?.iface === "string" ? "network interface" : "Wi-Fi name";

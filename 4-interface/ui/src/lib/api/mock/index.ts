@@ -50,7 +50,7 @@ import type { StorageAdapter } from "../storage";
 import { createRepairsMock, type RepairsRoutes } from "./repairs";
 import { createStorageMock, type StorageRoutes } from "./storage";
 import { buildFixtures, iso, layersRunning, logLine } from "./fixtures";
-import { HUB, MOCK_HUB_ADDRESS, MOCK_REASONS, buildNearby, buildPanels, cancelQueued, fabricRow, hex64, hubBundleText, makeContact, meshtasticLiveRow, pageOf, threadsOf } from "./messaging";
+import { HUB, MOCK_HUB_ADDRESS, mockTransitQuota, MOCK_REASONS, buildNearby, buildPanels, cancelQueued, fabricRow, hex64, hubBundleText, makeContact, meshtasticLiveRow, pageOf, threadsOf } from "./messaging";
 import { cardFor } from "./qr";
 import { MOCK_PAIR_CODE, SCENARIO_NAMES, resolveScenario, scenarios, type MockData, type Scenario, type ScenarioName, type ScriptContext } from "./scenarios";
 
@@ -1123,6 +1123,7 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
               if (v === null) delete quotas[k];
               else quotas[k] = v;
             }
+            quotas.transit ??= mockTransitQuota(quotas.custody, M.fabric.store.watermark);
             next.quotas = quotas;
           }
           M.fabric.settings = next;

@@ -82,6 +82,11 @@ describe("Layer 7 enums (the pins an enum bump touches)", () => {
     expect([...PAIR_TLS]).toEqual(["rpk", "plain", "none"]);
     expect([...REGISTRY_ANSWERS]).toEqual(["hint", "signed"]);
   });
+  it("plain `relayed` also covers a forward row with no known hub hinted, and a pair's refusal is not reported (section 5.6)", () => {
+    const text = String(schemas.MessageState!.description);
+    expect(text).toContain("Plain `relayed` (no `reason_code`) also covers");
+    expect(text).toContain("the sender is not told");
+  });
   it("MessageState stays at four (`relayed` is widened in its meaning, not its set)", () => {
     expect([...MESSAGE_STATES]).toEqual(["queued", "sent", "relayed", "delivered"]);
     expect(String(schemas.MessageState!.description)).toContain("forwarding");
@@ -333,7 +338,10 @@ describe("the Layer 7 mock answers the contract", () => {
     const patch = { carrier: { kind: "ntfy" as const, server: "https://ntfy.example.org" }, gateway: { enabled: true } };
     await r.patchSettings(patch, relayConsentOf(await fail(r.patchSettings(patch)))!.hash);
     ctl.setMeteredCapReached(true);
-    expect(await fail(r.flushCarrier())).toMatchObject({ status: 409, code: "metered_cap" });
+    const atCap = await fail(r.flushCarrier());
+    expect(atCap).toMatchObject({ status: 409, code: "metered_cap" });
+    expect(JSON.stringify(atCap)).toContain("no carrier request is made until");
+    expect(JSON.stringify(atCap)).not.toContain("nothing is sent");
     ctl.setMeteredCapReached(false);
     expect(await r.checkCarrier()).toEqual({ schema: 1, started: true });
     await clock.advanceAsync(1000, 100);

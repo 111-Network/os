@@ -1114,6 +1114,8 @@ carrier re-posts of §5.9 (C6); `forward` mirrors the fabric's `forward_refused`
 2. **Never forward anything unsealed**, except public signed frames from publishers the user follows (§11, v1.1) and a bridge the user turned on (Layer 6).
 3. **Never into a licensed or amateur link** (§12), and never a sealed frame into one.
 4. **Never on a metered link past its cap**, and never on a metered link at all unless the user set a cap.
+   [As built (integrated review, row V10): the cap is counted and enforced on carrier traffic only (§6.1 rule 6, §12). A paired hub's direct `tcp` link is neither counted nor
+   stopped by it: it is dialled, kept alive and forwards on a metered link whatever the rules say. Whether it should stop there is the owner's call.]
 5. **No contact with 111's servers for liveness**: the only recurring contact is the updater's check, visible and user-off.
 6. **Topic secrecy:** a topic derives from the pair's X25519 secret or the user's secret, never from a NodeId; tokens and secrets never reach any API, log,
    SSE frame or agent output.
