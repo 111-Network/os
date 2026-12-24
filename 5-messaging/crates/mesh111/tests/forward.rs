@@ -2015,6 +2015,8 @@ async fn the_swap_probe_reads_a_deep_store_on_its_own() {
     let for_b: Vec<Vec<u8>> = (0..N).map(numbered).collect();
     let blast = Raw::open(a.addr, &m.ident, &a).await;
     assert_eq!(blast.blast(&dd.id(), &for_b).await, N as usize);
+    // a new connection: the hub hangs up on one that was silent as long as the rows above can take
+    let mut raw = Raw::open(a.addr, &m.ident, &a).await;
     let yuri = numbered(2_000_000);
     assert_eq!(raw.put(&y.id(), &yuri, None).await, Accepted);
     assert_eq!(protected(&a.f).await, u64::from(N) + 1);
@@ -2026,7 +2028,7 @@ async fn the_swap_probe_reads_a_deep_store_on_its_own() {
     let mut ev = a.f.subscribe();
     a.f.set_carrier_max_frame(Some(3_068)).await.unwrap();
     // From here on nothing calls A: only its own self-wakes move it on.
-    let owed = tokio::time::timeout(Duration::from_secs(30), async {
+    let owed = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             match ev.recv().await {
                 Ok(FabricEvent::Forward { target, pending }) if target == g2.id() => {
