@@ -90,11 +90,9 @@ pub fn run(
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    if release_dir.exists() {
-        std::fs::remove_dir_all(&release_dir)?; // torn prior stage (failed verify above)
-    }
-    std::fs::rename(&tmp, &release_dir)?;
-    crate::util::fs::fsync_dir(&releases)?;
+    // Over a torn prior stage (failed verify above) too: `current` may point at it, so it is exchanged,
+    // never removed first.
+    crate::util::fs::replace_dir(&tmp, &release_dir)?;
 
     // Flip current (single atomic unit — binary+KB can never split-brain).
     crate::update_helper::flip_current(&ctx.layout, &manifest.release().to_string())?;
@@ -122,8 +120,7 @@ pub fn run(
     if let Some(parent) = link.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(ctx.layout.current_release().join("bin/111"), &link)?;
+    crate::util::fs::replace_symlink(&ctx.layout.current_release().join("bin/111"), &link)?;
 
     presence_venv(ctx, manifest, &release_dir);
     Ok(release_dir)

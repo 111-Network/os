@@ -234,11 +234,7 @@ fn handle_update_request(
         return Err(e);
     }
     let dest = releases_dir.join(&version);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
-    std::fs::rename(&tmp, &dest)?;
-    crate::util::fs::fsync_dir(&releases_dir)?;
+    crate::util::fs::replace_dir(&tmp, &dest)?;
 
     // 4. Journal BEFORE the flip (the actor that survives the restart).
     let previous = current_version(layout).unwrap_or_default();

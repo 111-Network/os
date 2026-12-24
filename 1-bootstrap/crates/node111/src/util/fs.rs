@@ -78,10 +78,184 @@ pub fn fsync_dir(path: &std::path::Path) -> anyhow::Result<()> {
         .with_context(|| format!("fsync_dir {}", path.display()))
 }
 
+/// Put the finished directory `tmp` at `dest`, beside it on one filesystem. Where `dest` exists the two
+/// are exchanged in one step (`renameat2`, `RENAME_EXCHANGE`) and the old tree is removed afterwards, so
+/// a crash at any point leaves a whole tree under `dest`: a symlink to it (`current`) never dangles. A
+/// filesystem without the exchange gets two renames with nothing removed in between; the tree they move
+/// aside keeps `tmp`'s name as its prefix, which the next stage's sweep takes.
+pub fn replace_dir(tmp: &Path, dest: &Path) -> anyhow::Result<()> {
+    replace_dir_with(tmp, dest, exchange)
+}
+
+fn replace_dir_with(
+    tmp: &Path,
+    dest: &Path,
+    exchange: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let ctx = || format!("replace_dir {}", dest.display());
+    let parent = dest.parent().with_context(ctx)?;
+    if std::fs::symlink_metadata(dest).is_err() {
+        std::fs::rename(tmp, dest).with_context(ctx)?;
+        return fsync_dir(parent);
+    }
+    let old = match exchange(tmp, dest) {
+        Ok(()) => tmp.to_path_buf(),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) =>
+        {
+            let mut aside = tmp.as_os_str().to_owned();
+            aside.push(".old");
+            let aside = PathBuf::from(aside);
+            std::fs::rename(dest, &aside).with_context(ctx)?;
+            if let Err(e) = std::fs::rename(tmp, dest) {
+                let _ = std::fs::rename(&aside, dest);
+                return Err(e).with_context(ctx);
+            }
+            aside
+        }
+        Err(e) => return Err(e).with_context(ctx),
+    };
+    fsync_dir(parent)?;
+    let _ = std::fs::remove_dir_all(old); // the replaced tree: nothing points at it any more
+    Ok(())
+}
+
+/// `renameat2(…, RENAME_EXCHANGE)` by number: musl's libc has no wrapper for it.
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (a, b) = (c(a)?, c(b)?);
+    // SAFETY: two NUL-terminated paths that outlive the call; the kernel only reads them.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            a.as_ptr(),
+            libc::AT_FDCWD,
+            b.as_ptr(),
+            RENAME_EXCHANGE,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `linux/fs.h`.
+const RENAME_EXCHANGE: libc::c_uint = 1 << 1;
+
+/// Point the symlink `link` at `target`, replacing whatever is there, in one rename: never a moment
+/// without it.
+pub fn replace_symlink(target: &Path, link: &Path) -> anyhow::Result<()> {
+    let ctx = || format!("replace_symlink {}", link.display());
+    let (parent, name) = link.parent().zip(link.file_name()).with_context(ctx)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp).with_context(ctx)?;
+    if let Err(e) = std::fs::rename(&tmp, link) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(ctx);
+    }
+    fsync_dir(parent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A tree with one file `v` holding `text`.
+    fn tree(at: &Path, text: &str) {
+        std::fs::create_dir(at).unwrap();
+        std::fs::write(at.join("v"), text).unwrap();
+    }
+
+    /// While a tree is replaced over and over, a reader through a symlink to it finds a whole one at
+    /// every look: what `current` needs when the power goes at any point.
+    #[test]
+    fn a_replaced_dir_is_never_missing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (dest, current) = (dir.path().join("2026.01.01"), dir.path().join("current"));
+        tree(&dest, "0");
+        std::os::unix::fs::symlink(&dest, &current).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut missing = 0u32;
+                while !done.load(Ordering::Relaxed) {
+                    missing += u32::from(!current.join("v").exists());
+                }
+                missing
+            });
+            for n in 1..=400 {
+                let tmp = dir.path().join(format!(".2026.01.01.tmp-{n}"));
+                tree(&tmp, &n.to_string());
+                replace_dir(&tmp, &dest).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(current.join("v")).unwrap(),
+                    n.to_string()
+                );
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(reader.join().unwrap(), 0, "`current` dangled");
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "debris");
+    }
+
+    #[test]
+    fn a_new_dir_is_renamed_into_place_and_a_missing_source_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, dest) = (dir.path().join(".r.tmp-1"), dir.path().join("r"));
+        tree(&tmp, "one");
+        replace_dir(&tmp, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "one");
+        assert!(replace_dir(&tmp, &dest).is_err());
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "one");
+    }
+
+    /// A filesystem without the exchange: the same result and no debris; when the second rename fails
+    /// the old tree is back under its name.
+    #[test]
+    fn without_the_exchange_two_renames_do_it_and_a_failure_puts_the_old_tree_back() {
+        let refuse = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, dest) = (dir.path().join(".r.tmp-1"), dir.path().join("r"));
+        tree(&dest, "old");
+        assert!(
+            replace_dir_with(&tmp, &dest, refuse).is_err(),
+            "no such tmp"
+        );
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "old");
+        tree(&tmp, "new");
+        replace_dir_with(&tmp, &dest, refuse).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "debris");
+    }
+
+    #[test]
+    fn a_symlink_is_replaced_over_a_file_a_link_and_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("111");
+        for target in ["/a", "/b"] {
+            replace_symlink(Path::new(target), &link).unwrap();
+            assert_eq!(std::fs::read_link(&link).unwrap(), Path::new(target));
+        }
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"an older binary").unwrap();
+        replace_symlink(Path::new("/c"), &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/c"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "debris");
+    }
 
     #[test]
     fn unit_smoke_content_and_mode() {

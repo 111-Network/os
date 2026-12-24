@@ -213,11 +213,7 @@ pub fn stage_payload(
     }
 
     let dest = staging_root.join(version.to_string());
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?; // re-stage of same version (content-verified identical)
-    }
-    std::fs::rename(&tmp, &dest)?;
-    crate::util::fs::fsync_dir(staging_root)?;
+    crate::util::fs::replace_dir(&tmp, &dest)?; // also a re-stage of the same version
     Ok(dest)
 }
 
