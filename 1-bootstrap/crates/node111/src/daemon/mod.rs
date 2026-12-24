@@ -826,6 +826,11 @@ async fn daemon_main() -> anyhow::Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    // Layer 9 (`os/9-evolution/README.md` §3.3 rule 5, row D12): how the last run ended, read
+    // before this run's marker replaces its own; the closure is the place of the undo record's
+    // reconciliation (§7.5, row D21), between the two
+    let (run, start_facts) =
+        heal::witness::start(&heal::witness::Places::production(&layout), |_| {});
 
     let version = current_version(&layout);
     let state: SharedState = Arc::new(RwLock::new(DashboardState::new(&version)));
@@ -952,6 +957,8 @@ async fn daemon_main() -> anyhow::Result<()> {
     // best-effort; pairing auth for non-loopback peers; mDNS when LAN.
     let lan = dashboard::bind::lan_configured(&env_pairs, &layout.state_dir());
     let dashboard = dashboard::start(Arc::clone(&state), layout.clone(), lan).await;
+    // Layer 9 (§3.3 rule 5): the start facts' incidents, closed below once this run has served
+    let start_facts = start_facts.record(&dashboard.api, &tick_fn);
     // Layer 5 §17: the agent's per-spawn bearer token, checked by require_session
     if let Some(token) = intelligence.daemon_token() {
         dashboard.api.insert_ext(token);
@@ -1158,6 +1165,7 @@ async fn daemon_main() -> anyhow::Result<()> {
     // own, registered after the daemon's so none is lost: a child the same `systemctl stop`
     // signalled opens no incident (§3.4 rule 2)
     let observer = heal::observer::spawn(&dashboard.api, Arc::clone(&tick_fn), stop_signal()?);
+    let served = start_facts.serving(&dashboard.api, Arc::clone(&tick_fn));
     tokio::select! {
         () = stop => {},
         _ = restart.notified() => {
@@ -1166,6 +1174,7 @@ async fn daemon_main() -> anyhow::Result<()> {
     }
     // Layer 9 (§3.4 rule 2): before any child is stopped
     observer.stop().await;
+    served.stop();
     dashboard.stop();
     // Layer 6: adapters off, component children joined (before rnsd stops below)
     layer6.shutdown().await;
@@ -1181,6 +1190,8 @@ async fn daemon_main() -> anyhow::Result<()> {
         intelligence.stop_and_wait(CHILD_STOP_GRACE),
         meshtastic.stop_and_wait(CHILD_STOP_GRACE),
     );
+    // Layer 9 (§3.3 rule 1): this run ended by itself
+    run.stopped();
     eprintln!("111 daemon: shutting down");
     Ok(())
 }
