@@ -507,6 +507,7 @@ inner() {
     "POST /api/v1/bridge/components/lxmf/enable {}"
     "POST /api/v1/bridge/components/lxmf/disable {}"
     "POST /api/v1/bridge/components/lxmf/remove-files {}"
+    "POST /api/v1/bridge/components/lxmf/stop {}"
     "PATCH /api/v1/transport/posture {\"order\":[\"111\"]}"
     "POST /api/v1/transport/join {}"
     "POST /api/v1/messages/fm-1/retry {}"
@@ -528,9 +529,9 @@ inner() {
     fi
   done
   t "the agent's bearer answers 401 unauthenticated on all ${#WRITES[@]} Layer 6 writes (incl. POST /devices/{id}/identify and POST /services/{id}/restart)${badlist:+ — not:$badlist}" '[ "$bad" = 0 ]'
-  # the contract's non-GET operations of the Layer 6 paths are all in the list above
+  # the contract's non-GET operations of the Layer 6 paths are all in the list above, each by its own method and path
   local ops
-  ops=$(python3 -I - "$OS/4-interface/api/openapi.yaml" <<'PY'
+  ops=$(python3 -I - "$OS/4-interface/api/openapi.yaml" "${WRITES[@]}" <<'PY'
 import re, sys
 paths = {}
 cur = None
@@ -545,11 +546,15 @@ for line in open(sys.argv[1], encoding="utf-8"):
     if cur and m and m.group(1) != "get":
         paths.setdefault(cur, []).append(m.group(1))
 l6 = ("/api/v1/networks", "/api/v1/messages/fanout", "/api/v1/bridge", "/api/v1/transport")
-print(sum(len(v) for k, v in paths.items() if k.startswith(l6)))
+asked = [w.split(" ", 2)[:2] for w in sys.argv[2:]]
+declared = [(m.upper(), k) for k, v in paths.items() if k.startswith(l6) for m in v]
+missing = [f"{m} {k}" for m, k in declared
+           if not any(m == am and re.fullmatch(re.sub(r"\{[^}]*\}", "[^/]+", k), ap) for am, ap in asked)]
+print(len(declared), "missing: " + ", ".join(missing) if missing else "none missing")
 PY
   )
-  t "the list covers every non-GET operation the contract declares under /networks, /messages/fanout, /bridge and /transport ($ops of them, plus retry/cancel of fm- ids, decisions, identify and restart)" \
-    '[ -n "$ops" ] && [ "$ops" -eq 13 ]'
+  t "the list covers every non-GET operation the contract declares under /networks, /messages/fanout, /bridge and /transport ($ops; plus retry/cancel of fm- ids, decisions, identify and restart)" \
+    '[[ "$ops" =~ ^[1-9][0-9]+\ none\ missing$ ]]'
   bearer A GET /api/v1/networks
   t "the agent's bearer still reads GET /networks (200, $(jget '.networks | length') networks)" '[ "$ST" = 200 ] && jb ".networks | length >= 3"'
   bearer A GET /api/v1/bridge/edges
@@ -1115,8 +1120,8 @@ if [ "${G1_SKIP_CARGO_TESTS:-0}" = 1 ]; then
   note "G1_SKIP_CARGO_TESTS=1 — the mesh111 store tests and the V2-tag build are skipped (not counted)"
 else
   run_tests "$MSG" "$MESH_TGT" "$LOGS/cargo-mesh111.log" \
-    store::tests::a_v2_store_opens_at_v3_and_keeps_its_rows \
-    store::tests::a_store_newer_than_v3_is_refused \
+    store::tests::a_v2_store_opens_at_the_current_schema_and_keeps_its_rows \
+    store::tests::a_store_newer_than_this_build_is_refused \
     store::tests::pruning_runs_2a_then_2b_between_steps_2_and_3_and_keeps_the_never_list \
     store::tests::the_foreign_shaping_quota_evicts_first_and_never_refuses \
     store::tests::foreign_seen_is_bounded_per_edge_and_evicts_the_oldest \
