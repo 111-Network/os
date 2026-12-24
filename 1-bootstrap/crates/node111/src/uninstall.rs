@@ -20,8 +20,10 @@ const UNIT_FILES: &[&str] = &[
 
 /// Remove the log of the `111node` journal namespace: exactly `<machine-id>.111node`, kept on disk or,
 /// without a persistent journal, in memory (systemd-journald.service(8)). Every other name there is the
-/// host's.
+/// host's. Its folder of sockets in `/run` outlives its journald (`RuntimeDirectoryPreserve=`), which
+/// is stopped by now.
 fn remove_journal(fs_root: &Path) -> anyhow::Result<()> {
+    layout::discard(&fs_root.join("run/systemd/journal.111node"))?;
     let id = std::fs::read_to_string(fs_root.join("etc/machine-id")).unwrap_or_default();
     let id = id.trim();
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -160,6 +162,12 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("system.journal"), "x").unwrap();
         }
+        // and the namespace's sockets, beside the host's own
+        for dir in ["journal", "journal.111node"] {
+            let dir = root.join("run/systemd").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("socket"), "x").unwrap();
+        }
         let bootstrap = link_dir.join("111-bootstrap");
         std::fs::write(&bootstrap, format!("\x7fELF…{}…", supervise::UNIT)).unwrap();
         let script = || {
@@ -195,6 +203,8 @@ mod tests {
         assert!(gone.iter().all(|dir| !dir.exists()), "{gone:?}");
         assert!(!bootstrap.exists());
         runner.assert_exhausted();
+        assert!(!root.join("run/systemd/journal.111node").exists());
+        assert!(root.join("run/systemd/journal/socket").exists());
 
         // somebody else's program of that name stays, and a machine-id that is no name removes nothing
         std::fs::write(&bootstrap, "#!/bin/sh\n").unwrap();

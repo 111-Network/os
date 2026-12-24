@@ -797,7 +797,7 @@ impl ChannelManifest {
         Ok(())
     }
 
-    /// Refuse anything at/below the floor (anti-replay; replayed old-but-valid
+    /// Refuse anything below the floor (anti-replay; replayed old-but-valid
     /// signatures included). Compares release, manifest date, and the keychain
     /// generation against the stored floor: the generation reached from the
     /// compiled key on a `parse_verified` result (§9.5 T2), else the keychain's
@@ -812,11 +812,14 @@ impl ChannelManifest {
         });
         anyhow::ensure!(
             !floor.refuses(&self.release, &self.date, max_gen),
-            "manifest at/below monotonic floor (release {} date {} keychain gen {} vs floor {:?})",
+            "refusing downgrade: this node has had release {} (manifest of {}, signing key {}), and this is release {} \
+             (manifest of {}, signing key {})",
+            floor.highest_release,
+            floor.highest_manifest_date,
+            floor.highest_keychain_generation,
             self.release,
             self.date,
-            max_gen,
-            floor
+            max_gen
         );
         Ok(())
     }

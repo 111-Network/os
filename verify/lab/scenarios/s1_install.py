@@ -225,7 +225,8 @@ def older_shim(c: Checks, m: Machine, channel: Channel) -> None:
     channel.publish(older)  # a mirror that lags, or a channel turned back: the shim and its manifest are both the older
     got = n.install(older, line=pinned)
     said = got.stdout + got.stderr
-    c.that(got.returncode != 0 and f"refusing downgrade: installed {newer}, manifest {older}" in said,
+    refusal = next((x for x in said.splitlines() if "refusing downgrade" in x), "")
+    c.that(got.returncode != 0 and newer in refusal and older in refusal,
            "the older shim now refuses, and says that it would be a downgrade", said[-800:])
     c.that(current().endswith(newer), "the newer release is still in place", current())
     healthy(c, n, "after the refusal")
