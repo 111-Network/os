@@ -96,7 +96,7 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
-use self::ntfy::{HoldEvent, NtfyCarrier, NtfyConfig, NtfyStats};
+use self::ntfy::{HoldEvent, HoldSlot, NtfyCarrier, NtfyConfig, NtfyStats};
 
 /// Most frames one `forward_take` hands a flush (§5.9; the batches are packed from them).
 pub const TAKE_MAX: usize = 256;
@@ -395,6 +395,9 @@ pub struct CarrierRuntime {
     fabric: Weak<FabricHandle>,
     opts: RuntimeOptions,
     state: Mutex<Option<Arc<Built>>>,
+    /// The one 5B thread, across rebuilds: a carrier built while the thread of the one before is
+    /// still closing holds its stream once that thread has ended.
+    hold_slot: Arc<HoldSlot>,
     /// Serialises the carrier bound's writes (each writes the state current when it runs).
     bound: Arc<tokio::sync::Mutex<()>>,
     counters: Counters,
@@ -435,6 +438,7 @@ impl CarrierRuntime {
             fabric: Arc::downgrade(fabric),
             opts,
             state: Mutex::new(None),
+            hold_slot: Arc::default(),
             bound: Arc::new(tokio::sync::Mutex::new(())),
             counters: Counters::default(),
         })
@@ -460,11 +464,9 @@ impl CarrierRuntime {
         lock(&self.state).as_ref().map(|b| b.carrier.stats())
     }
 
-    /// The 5B thread of the built carrier is alive.
+    /// The 5B thread is alive (the built carrier's, or a torn down one's still closing).
     pub fn holding(&self) -> bool {
-        lock(&self.state)
-            .as_ref()
-            .is_some_and(|b| b.carrier.holding())
+        self.hold_slot.holding()
     }
 
     /// The pair the 5B stream holds now.
@@ -540,6 +542,7 @@ impl CarrierRuntime {
         cfg.keepalive = self.opts.keepalive;
         cfg.connect_timeout = self.opts.connect_timeout;
         cfg.request_timeout = self.opts.request_timeout;
+        cfg.hold_slot = self.hold_slot.clone();
         let carrier = NtfyCarrier::new(cfg).map_err(|e| e.to_string())?;
         // subscribed before the bound is set, so the `Forward` events it raises are seen
         let events = f.subscribe();
@@ -1234,8 +1237,9 @@ async fn next_held(h: &mut Option<Held>) -> Option<Result<HoldEvent, CarrierErro
 #[derive(Default)]
 struct Hold {
     stream: Option<Held>,
-    /// The pair is assigned (`Built::held`) but the thread of a dropped stream is still closing
-    /// (one held stream per carrier): the stream opens once it has ended ([`Step::Released`]).
+    /// The pair is assigned (`Built::held`) but the thread of a dropped stream, this carrier's or
+    /// the one's before it, is still closing (one [`HoldSlot`]): the stream opens once it has
+    /// ended ([`Step::Released`]).
     pending: bool,
     /// The server refused the stream (401, 403, …): no hold until a rebuild.
     rejected: bool,

@@ -722,6 +722,40 @@ async fn the_held_stream_runs_on_one_named_thread_with_keepalives_and_survives_a
         .all(|r| r.kind == "stream" && r.method == "GET"));
 }
 
+/// Integrated review (V10), carrier 9: the dropped stream's thread is blocked in a read nothing
+/// else ends (a silent server, a 135 s read timeout); its connection is shut down and it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_held_stream_ends_a_read_a_silent_server_would_hold() {
+    let _serial = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "0"]);
+    let (_, pb) = pairs();
+    let b = carrier(&stub.url(), Duration::from_secs(45));
+    let mut s = b.hold_owned(&pb);
+    let opened = tokio::time::timeout(Duration::from_secs(5), s.next()).await;
+    assert!(
+        matches!(opened, Ok(Some(Ok(ntfy::HoldEvent::Opened)))),
+        "{opened:?}"
+    );
+    // past the open event, into the read that waits
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(threads_5b(), 1);
+    drop(s);
+    tokio::time::timeout(Duration::from_secs(2), b.released())
+        .await
+        .expect("the thread ends with its stream");
+    wait_for("the 5B thread to end", Duration::from_secs(1), || {
+        threads_5b() == 0
+    })
+    .await;
+    // the slot is free: the next hold opens
+    let mut s = b.hold_owned(&pb);
+    let opened = tokio::time::timeout(Duration::from_secs(5), s.next()).await;
+    assert!(
+        matches!(opened, Ok(Some(Ok(ntfy::HoldEvent::Opened)))),
+        "{opened:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_held_stream_read_timeout_is_three_keepalives() {
     let _serial = SERIAL.lock().await;

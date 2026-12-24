@@ -30,9 +30,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader};
-use std::net::IpAddr;
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -40,7 +40,8 @@ use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
 use id111::keyset::NodeId;
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
+    RustlsConnector, Transport,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -658,11 +659,31 @@ pub struct NtfyConfig {
     /// Keep the last [`TRACE_CAP`] request records ([`NtfyCarrier::take_trace`]): the smoke log's
     /// per-request method, status, bytes and latency. Off in the daemon.
     pub trace: bool,
+    /// The one 5B thread this carrier may hold ([`HoldSlot`]); its own by default.
+    pub hold_slot: Arc<HoldSlot>,
+}
+
+/// The one 5B thread of a carrier and of those built after it: a daemon hands each carrier it
+/// builds the same slot, so a rebuilt one opens its stream only once the thread of the one before
+/// has ended (never two held streams, §6.2 "Held").
+#[derive(Debug, Default)]
+pub struct HoldSlot {
+    /// The 5B thread is alive.
+    holding: AtomicBool,
+    /// Woken when it ends ([`NtfyCarrier::released`]).
+    released: tokio::sync::Notify,
+}
+
+impl HoldSlot {
+    /// The 5B thread is alive (a stream is held, or its thread is still closing).
+    pub fn holding(&self) -> bool {
+        self.holding.load(Ordering::Acquire)
+    }
 }
 
 impl NtfyConfig {
     /// The defaults for `server`: no token, [`DEFAULT_KEEPALIVE`], [`DEFAULT_CONNECT_TIMEOUT`],
-    /// [`DEFAULT_REQUEST_TIMEOUT`], no trace.
+    /// [`DEFAULT_REQUEST_TIMEOUT`], no trace, a hold slot of its own.
     pub fn new(server: impl Into<String>) -> Self {
         NtfyConfig {
             server: server.into(),
@@ -671,6 +692,7 @@ impl NtfyConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             trace: false,
+            hold_slot: Arc::default(),
         }
     }
 }
@@ -764,10 +786,7 @@ struct Inner {
     cursors: Mutex<HashMap<String, Cursor>>,
     counters: Counters,
     trace: Option<Mutex<VecDeque<RequestRecord>>>,
-    /// The 5B thread is alive.
-    holding: AtomicBool,
-    /// Woken when the 5B thread ends ([`NtfyCarrier::released`]).
-    released: tokio::sync::Notify,
+    slot: Arc<HoldSlot>,
     /// The 5B thread stops once [`NtfyStats::wire_bytes`] reaches this (§12: the metered budget
     /// the daemon has left; `u64::MAX`: none).
     wire_limit: AtomicU64,
@@ -857,8 +876,7 @@ impl NtfyCarrier {
                 cursors: Mutex::new(HashMap::new()),
                 counters: Counters::default(),
                 trace: cfg.trace.then(|| Mutex::new(VecDeque::new())),
-                holding: AtomicBool::new(false),
-                released: tokio::sync::Notify::new(),
+                slot: cfg.hold_slot,
                 wire_limit: AtomicU64::new(u64::MAX),
             }),
         })
@@ -939,17 +957,18 @@ impl NtfyCarrier {
         }
     }
 
-    /// The 5B thread is alive (a held stream is open, or its thread is still closing: it ends
-    /// within one keepalive interval of the stream's drop, at once while it waits to reconnect).
+    /// The 5B thread of this carrier's [`HoldSlot`] is alive (a held stream is open, or its
+    /// thread is still closing: dropping the stream closes its connection and ends it at once,
+    /// except while it connects, at most the connect timeout).
     pub fn holding(&self) -> bool {
-        self.inner.holding.load(Ordering::Acquire)
+        self.inner.slot.holding()
     }
 
     /// Waits until the 5B thread has ended (at once when none runs): a new hold after a dropped
-    /// one starts only then (one held stream per carrier).
+    /// one starts only then (one held stream per [`HoldSlot`]).
     pub async fn released(&self) {
         while self.holding() {
-            self.inner.released.notified().await;
+            self.inner.slot.released.notified().await;
         }
     }
 
@@ -1472,9 +1491,9 @@ impl Carrier for NtfyCarrier {
     /// thread [`THREAD_5B`]; frames as they arrive. The stream yields `Err(Retry)` when the
     /// connection drops (it reconnects with back-off), `Err(SinceMiss)` when the saved id is gone
     /// (it reconnects at once with `since=all`), and ends after `Err(Rejected)` (401, 403, …).
-    /// One held stream per carrier: a second `hold` while the thread lives yields one
-    /// `Err(Retry)` and ends. Dropping the stream ends the thread (within one keepalive interval
-    /// while it reads, at once while it waits to reconnect). The cursor moves only through
+    /// One held stream per [`HoldSlot`]: a second `hold` while the thread lives yields one
+    /// `Err(Retry)` and ends. Dropping the stream shuts its connection down and ends the thread
+    /// ([`StreamStop`]). The cursor moves only through
     /// [`NtfyCarrier::commit_drain`].
     fn hold<'a>(&'a self, pair: &'a Pair) -> BoxStream<'a, Result<Vec<u8>, CarrierError>> {
         hold_stream(self.inner.clone(), inbound_topic(pair))
@@ -1506,8 +1525,8 @@ enum Msg {
 
 type HoldItem = Result<Msg, CarrierError>;
 
-/// Clears [`Inner::holding`] when the 5B thread ends (or when its closure is dropped unrun).
-struct HoldFlag(Arc<Inner>);
+/// Frees the [`HoldSlot`] when the 5B thread ends (or when its closure is dropped unrun).
+struct HoldFlag(Arc<HoldSlot>);
 
 impl Drop for HoldFlag {
     fn drop(&mut self) {
@@ -1517,10 +1536,58 @@ impl Drop for HoldFlag {
     }
 }
 
+/// The 5B thread's end when its stream is dropped (§6.3: no socket and no thread while off): the
+/// thread's blocked read has no other wake before the server's next line or the read timeout, so
+/// [`HeldTcp`] shows the socket it opens here and [`StreamStop::stop`] shuts it down.
+#[derive(Debug)]
+struct StreamStop(
+    /// The socket of the open connection (dead while there is none); `None` once stopped.
+    Mutex<Option<Weak<TcpStream>>>,
+);
+
+impl StreamStop {
+    fn new() -> Arc<StreamStop> {
+        Arc::new(StreamStop(Mutex::new(Some(Weak::new()))))
+    }
+
+    fn stop(&self) {
+        let open = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(s) = open.and_then(|w| w.upgrade()) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The connection just opened; refused once stopped.
+    fn opened(&self, s: &Arc<TcpStream>) -> io::Result<()> {
+        match self.0.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            Some(open) => {
+                *open = Arc::downgrade(s);
+                Ok(())
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the stream was dropped",
+            )),
+        }
+    }
+}
+
+/// [`StreamStop::stop`] when the stream is dropped.
+struct StopOnDrop(Arc<StreamStop>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Dropped in this order: the thread finds its queue closed once its read is woken.
 struct HoldState {
     rx: tokio::sync::mpsc::Receiver<HoldItem>,
-    /// Dropped with the stream: wakes the thread out of its back-off wait.
+    /// Wakes the thread out of its back-off wait.
     _cancel: std::sync::mpsc::Sender<()>,
+    /// Wakes it out of a read.
+    _stop: StopOnDrop,
     buf: VecDeque<Vec<u8>>,
     pending_id: Option<String>,
     inner: Arc<Inner>,
@@ -1535,6 +1602,7 @@ fn hold_stream(
         futures_util::stream::once(async move { Err(CarrierError::Retry(why)) }).boxed()
     };
     if inner
+        .slot
         .holding
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -1543,14 +1611,16 @@ fn hold_stream(
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<HoldItem>(HOLD_QUEUE);
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-    let flag = HoldFlag(inner.clone());
+    let flag = HoldFlag(inner.slot.clone());
+    let stop = StreamStop::new();
+    let thread_stop = stop.clone();
     let thread_inner = inner.clone();
     let thread_topic = topic.clone();
     let spawned = std::thread::Builder::new()
         .name(THREAD_5B.into())
         .spawn(move || {
             let _flag = flag;
-            hold_thread(&thread_inner, &thread_topic, &tx, &cancel_rx);
+            hold_thread(&thread_inner, &thread_topic, &tx, &cancel_rx, thread_stop);
         });
     if let Err(e) = spawned {
         return refused(format!("ntfy: 5B: thread: {e}"));
@@ -1558,6 +1628,7 @@ fn hold_stream(
     let state = HoldState {
         rx,
         _cancel: cancel_tx,
+        _stop: StopOnDrop(stop),
         buf: VecDeque::new(),
         pending_id: None,
         inner,
@@ -1613,13 +1684,18 @@ fn hold_thread(
     topic: &str,
     tx: &tokio::sync::mpsc::Sender<HoldItem>,
     cancel: &std::sync::mpsc::Receiver<()>,
+    stop: Arc<StreamStop>,
 ) {
     let config = base_config()
         .timeout_connect(Some(inner.connect_timeout))
         .build();
     let agent = ureq::Agent::with_parts(
         config,
-        DefaultConnector::new().chain(ReadCap(inner.keepalive.saturating_mul(3))),
+        // ureq's default chain for this build (a CONNECT proxy, TCP, rustls) with our TCP step
+        ().chain(ConnectProxyConnector::default())
+            .chain(HeldTcp(stop))
+            .chain(RustlsConnector::default())
+            .chain(ReadCap(inner.keepalive.saturating_mul(3))),
         ureq::unversioned::resolver::DefaultResolver::default(),
     );
     let mut since = inner.since(topic);
@@ -1795,21 +1871,121 @@ fn stream_once(
 
 /// The 5B read timeout as a ureq connector (§6.2): ureq 3's own body timeout is one budget for
 /// the whole body, so the held stream instead caps every single wait for input (and every write)
-/// at 3 × the keepalive interval, last in the default chain (TCP, then TLS). It uses ureq's
+/// at 3 × the keepalive interval, last in the chain (TCP, then TLS). It uses ureq's
 /// `unversioned` transport API (`Agent::with_parts`), which ureq may change in a minor release;
 /// the lockfile pins 3.4.2, and a bump that breaks it fails to compile here, never silently.
 #[derive(Debug)]
 struct ReadCap(Duration);
 
-impl Connector<Box<dyn Transport>> for ReadCap {
+impl<In: Transport> Connector<In> for ReadCap {
     type Out = CappedTransport;
 
     fn connect(
         &self,
         _details: &ConnectionDetails,
-        chained: Option<Box<dyn Transport>>,
+        chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| CappedTransport { inner, cap: self.0 }))
+        Ok(chained.map(|t| CappedTransport {
+            inner: Box::new(t),
+            cap: self.0,
+        }))
+    }
+}
+
+/// Least time one address of a host is given to connect.
+const MIN_CONNECT: Duration = Duration::from_millis(10);
+
+/// The TCP step of the 5B chain: ureq's own keeps its socket to itself, this one shows it to
+/// [`StreamStop`]. A connection the proxy step already made (through this same step) passes.
+#[derive(Debug)]
+struct HeldTcp(Arc<StreamStop>);
+
+impl<In: Transport> Connector<In> for HeldTcp {
+    type Out = Either<In, HeldSocket>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(t) = chained {
+            return Ok(Some(Either::A(t)));
+        }
+        let started = Instant::now();
+        let budget = details.timeout.not_zero().map(|t| *t);
+        let mut failed = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let n = details.addrs.len();
+        for (i, addr) in details.addrs.iter().enumerate() {
+            // half of what is left for each address, all of it for the last
+            let tried = match budget {
+                Some(b) => {
+                    let left = b.saturating_sub(started.elapsed());
+                    let share = if i + 1 < n { left / 2 } else { left };
+                    TcpStream::connect_timeout(addr, share.max(MIN_CONNECT))
+                }
+                None => TcpStream::connect(addr),
+            };
+            match tried {
+                Ok(s) => {
+                    s.set_nodelay(details.config.no_delay())?;
+                    let stream = Arc::new(s);
+                    self.0.opened(&stream)?;
+                    let c = details.config;
+                    return Ok(Some(Either::B(HeldSocket {
+                        stream,
+                        buffers: LazyBuffers::new(c.input_buffer_size(), c.output_buffer_size()),
+                    })));
+                }
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed.into())
+    }
+}
+
+/// [`HeldTcp`]'s connection: a blocking socket whose every wait has ureq's timeout.
+#[derive(Debug)]
+struct HeldSocket {
+    stream: Arc<TcpStream>,
+    buffers: LazyBuffers,
+}
+
+/// A socket error as ureq names it: a wait that ran out is [`ureq::Error::Timeout`].
+fn socket_error(e: io::Error, timeout: NextTimeout) -> ureq::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ureq::Error::Timeout(timeout.reason),
+        _ => e.into(),
+    }
+}
+
+impl Transport for HeldSocket {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream
+            .set_write_timeout(timeout.not_zero().map(|t| *t))?;
+        let out = &self.buffers.output()[..amount];
+        io::Write::write_all(&mut &*self.stream, out).map_err(|e| socket_error(e, timeout))
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream
+            .set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        let n = loop {
+            match io::Read::read(&mut &*self.stream, self.buffers.input_append_buf()) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => break r.map_err(|e| socket_error(e, timeout))?,
+            }
+        };
+        self.buffers.input_appended(n);
+        Ok(n > 0)
+    }
+
+    /// Asked before a connection is used again: a held stream's never is.
+    fn is_open(&mut self) -> bool {
+        false
     }
 }
 

@@ -1371,6 +1371,41 @@ async fn five_b_stops_at_the_metered_cap_and_holds_again_when_it_is_raised() {
     assert_eq!(w.a.rt().stats().builds, 1, "no rebuild");
 }
 
+/// Integrated review (V10), carrier 9: the gateway off and on again at once never runs two 5B
+/// threads or two held streams, and the rebuilt carrier holds as soon as the old thread ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_b_off_then_on_never_holds_two_streams() {
+    let _one = SERIAL.lock().await;
+    // a silent server: nothing but the switch ends a held read before its 3 s timeout
+    let stub = Stub::start(&["--keepalive", "0"]);
+    let w = world(&stub, CarrierMode::FiveB).await;
+    a_holds(&stub, &w).await;
+    let on = w.a.settings();
+    let mut off = on.clone();
+    off.set_gateway_enabled(false);
+    for _ in 0..3 {
+        let n = streams_on(&stub, &w.t_ba);
+        w.a.write(&off);
+        w.a.write(&on);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while streams_on(&stub, &w.t_ba) == n {
+            assert!(threads_named(ntfy::THREAD_5B) <= 1, "one 5B thread");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the new stream opens once the old thread ended"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(w.a.rt().held(), Some(w.b.id));
+        assert_eq!(threads_named(ntfy::THREAD_5B), 1);
+    }
+    w.a.write(&off);
+    until(2, "off: no thread", || async {
+        (threads_named(ntfy::THREAD_5B) == 0 && !w.a.rt().holding()).then_some(())
+    })
+    .await;
+}
+
 /// Review finding 2: a held stream's (re)connect is a check (§3.2 (b)): the row clears its error
 /// when the stream is open again, with no frame and no Check now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
