@@ -130,26 +130,48 @@ fn open(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// The `111` process that holds a `flock` on `file`'s inode: its pid from `/proc/locks`, its
-/// subcommand from its command line.
+/// The `111` process that holds a `flock` on `file`: its pid from `/proc/locks`, its subcommand
+/// from its command line.
 fn holder(file: &File) -> Option<Holder> {
-    let inode = file.metadata().ok()?.ino().to_string();
+    let id = lock_id(file)?;
     let locks = std::fs::read_to_string("/proc/locks").ok()?;
     locks
         .lines()
-        .filter_map(|line| holder_pid(line, &inode))
+        .filter_map(|line| holder_pid(line, &id))
         .find_map(|pid| subcommand(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?))
 }
 
-/// The pid of a `/proc/locks` line (proc_locks(5)) that is a held `flock` on `inode`; `None` for
-/// a waiter (`->`), another lock type or another file.
-fn holder_pid(line: &str, inode: &str) -> Option<u32> {
+/// `file` as `/proc/locks` names it, `major:minor:inode`: another filesystem has the same inode
+/// numbers. The device is the mount table's, since `stat` gives a btrfs subvolume's own.
+fn lock_id(file: &File) -> Option<String> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).ok()?;
+    let mount = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim();
+    let table = std::fs::read("/proc/self/mountinfo").ok()?;
+    let device = mount_device(&String::from_utf8_lossy(&table), mount)?;
+    Some(format!("{device}:{}", file.metadata().ok()?.ino()))
+}
+
+/// The device of `mount` in a mount table (proc_pid_mountinfo(5): `id parent major:minor …`,
+/// decimal), in the hex of `/proc/locks`.
+fn mount_device(table: &str, mount: &str) -> Option<String> {
+    let mut words = table
+        .lines()
+        .map(|line| line.split(' '))
+        .find_map(|mut words| (words.next()? == mount).then_some(words))?;
+    let (major, minor) = words.nth(1)?.split_once(':')?;
+    let (major, minor): (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+    Some(format!("{major:02x}:{minor:02x}"))
+}
+
+/// The pid of a `/proc/locks` line (proc_locks(5)) that is a held `flock` on the file `id`; `None`
+/// for a waiter (`->`), another lock type or another file.
+fn holder_pid(line: &str, id: &str) -> Option<u32> {
     let mut words = line.split_ascii_whitespace().skip(1);
     if words.next()? != "FLOCK" {
         return None;
     }
     let pid = words.nth(2)?.parse().ok()?;
-    (words.next()?.rsplit(':').next()? == inode).then_some(pid)
+    (words.next()? == id).then_some(pid)
 }
 
 /// What a `/proc/<pid>/cmdline` runs: `111 daemon`, or a verb that takes this lock.
@@ -233,8 +255,10 @@ mod tests {
         }
     }
 
-    /// `111 daemon` on `root`, which must exit by itself.
+    /// `111 daemon` on `root`, which must exit by itself. It is started only where the lock refuses
+    /// it: one that ran would listen on this box.
     fn start_daemon(root: &Path) -> Output {
+        assert!(acquire(root).is_err(), "a daemon would run");
         let mut child = spawn(root, "start", "daemon");
         let deadline = Instant::now() + Duration::from_secs(30);
         while child.try_wait().unwrap().is_none() {
@@ -389,17 +413,23 @@ mod tests {
     #[test]
     fn a_proc_locks_line_names_the_holder_of_this_file_only() {
         let held = "12: FLOCK  ADVISORY  WRITE 4321 fe:00:1048577 0 EOF";
-        assert_eq!(holder_pid(held, "1048577"), Some(4321));
+        assert_eq!(holder_pid(held, "fe:00:1048577"), Some(4321));
         for other in [
             "12: -> FLOCK  ADVISORY  WRITE 4322 fe:00:1048577 0 EOF",
             "13: POSIX  ADVISORY  WRITE 4321 fe:00:1048577 0 EOF",
             "14: FLOCK  ADVISORY  WRITE 4321 fe:00:577 0 EOF",
+            "17: FLOCK  ADVISORY  WRITE 4321 00:2b:1048577 0 EOF",
             "15: FLOCK  ADVISORY  WRITE -1 fe:00:1048577 0 EOF",
             "16: FLOCK  ADVISORY",
             "",
         ] {
-            assert_eq!(holder_pid(other, "1048577"), None, "{other:?}");
+            assert_eq!(holder_pid(other, "fe:00:1048577"), None, "{other:?}");
         }
+        let table =
+            "29 1 254:0 / / rw - ext4 /dev/vda rw\n290 29 0:43 /x /a\\040b rw - tmpfs t rw\n";
+        assert_eq!(mount_device(table, "29").as_deref(), Some("fe:00"));
+        assert_eq!(mount_device(table, "290").as_deref(), Some("00:2b"));
+        assert_eq!(mount_device(table, "2"), None);
         for (cmdline, holder) in [
             (&b"/usr/local/bin/111\0daemon\0"[..], Some(Holder::Daemon)),
             (b"111\0store\0export\0--out\0x\0", Some(Holder::Verb)),
