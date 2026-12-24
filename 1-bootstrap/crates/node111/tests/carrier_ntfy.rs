@@ -8,7 +8,8 @@
 //! variable it returns at once (`7-relay/verify/carrier.sh --smoke` sets it).
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -552,6 +553,75 @@ async fn foreign_bytes_on_the_topic_are_dropped_and_counted() {
     assert!(b.drain(&pb).await.unwrap().is_empty());
 }
 
+/// A server that answers every request `200` with `body` (raw bytes until the connection closes,
+/// no length) and holds the connection for `hold`; its URL. Ends with the test's process.
+fn canned(body: Vec<u8>, hold: Duration) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for conn in l.incoming().map_while(Result::ok) {
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(conn);
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let c = r.get_mut();
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = c.write_all(&body);
+                std::thread::sleep(hold);
+            });
+        }
+    });
+    url
+}
+
+/// One NDJSON message event on `pb`'s inbound topic.
+fn event(pb: &Pair, frame: &[u8]) -> String {
+    let m = ntfy::encode_batch(&[frame]).unwrap();
+    let topic = ntfy::inbound_topic(pb);
+    format!(
+        "{{\"id\":\"AbC123xyz789\",\"event\":\"message\",\"topic\":\"{topic}\",\"message\":\"{m}\"}}\n"
+    )
+}
+
+/// §12, hard rule 4: what a server sends counts, also the bytes of a line that is dropped, of a
+/// read that then fails and of an answer longer than is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_sends_junk_spends_the_metered_budget() {
+    const KIB: usize = 1024;
+    let (pa, pb) = pairs();
+    let mut junk = vec![b'x'; 900 * KIB];
+    junk.push(b'\n');
+
+    // 5A: over-long lines are read through, counted, and the message after them still arrives
+    let mut body = junk.clone();
+    body.extend_from_slice(event(&pb, &[5; 9]).as_bytes());
+    let c = carrier(&canned(body, Duration::ZERO), Duration::from_secs(45));
+    assert_eq!(c.drain(&pb).await.unwrap(), vec![vec![5u8; 9]]);
+    let s = c.stats();
+    assert_eq!(s.malformed, 1);
+    assert!(s.wire_bytes >= junk.len() as u64, "{}", s.wire_bytes);
+
+    // a line that never ends stops the read, and what was read counts
+    let endless = vec![b'y'; 1500 * KIB];
+    let c = carrier(&canned(endless, Duration::ZERO), Duration::from_secs(45));
+    assert!(matches!(c.drain(&pb).await, Err(CarrierError::Retry(_))));
+    let n = c.stats().wire_bytes;
+    assert!(n >= 1024 * KIB as u64, "{n}");
+
+    // a publish and a health answer of any length: read to a cap, counted to it
+    let url = canned(vec![b'z'; 300 * KIB], Duration::ZERO);
+    let c = carrier(&url, Duration::from_secs(45));
+    c.flush(&pa, vec![put(1, 10)]).await;
+    let one = c.stats().wire_bytes;
+    assert!(one >= 64 * KIB as u64, "{one}");
+    let _ = c.health().await;
+    let two = c.stats().wire_bytes - one;
+    assert!(two >= 64 * KIB as u64, "{two}");
+}
+
 // ---------------------------------------------------------------- 5B
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -674,6 +744,31 @@ async fn the_held_stream_read_timeout_is_three_keepalives() {
         "{waited:?}"
     );
     drop(s);
+    wait_for("the 5B thread to end", Duration::from_secs(5), || {
+        threads_5b() == 0
+    })
+    .await;
+}
+
+/// §12: the held stream stops once over-long lines have spent the budget left, and what it read
+/// counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_held_stream_stops_at_the_budget_on_over_long_lines() {
+    let _serial = SERIAL.lock().await;
+    let (_, pb) = pairs();
+    let mut junk = vec![b'x'; 512 * 1024];
+    junk.push(b'\n');
+    let url = canned(junk.repeat(8), Duration::from_secs(20));
+    let c = carrier(&url, Duration::from_secs(45));
+    c.set_wire_limit(1024 * 1024);
+    let mut s = c.hold(&pb);
+    match next_item(&mut s, Duration::from_secs(10)).await {
+        Some(Err(CarrierError::Retry(why))) => assert!(why.contains("budget"), "{why}"),
+        other => panic!("unexpected {:?}", other.map(|r| r.map(|f| f.len()))),
+    }
+    assert!(next_item(&mut s, Duration::from_secs(5)).await.is_none());
+    let n = c.stats().wire_bytes;
+    assert!((1024 * 1024..2 * 1024 * 1024).contains(&n), "{n}");
     wait_for("the 5B thread to end", Duration::from_secs(5), || {
         threads_5b() == 0
     })

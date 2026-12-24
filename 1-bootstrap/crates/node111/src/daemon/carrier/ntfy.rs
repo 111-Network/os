@@ -500,6 +500,23 @@ enum Line {
     Eof,
 }
 
+/// A response body whose every byte counts in [`NtfyStats::wire_bytes`] as it is read (§12): a
+/// line dropped as too long, and what came before an answer broke or went over its cap, too.
+struct Counted<'a, R> {
+    body: R,
+    wire: &'a AtomicU64,
+    read: usize,
+}
+
+impl<R: io::Read> io::Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.body.read(buf)?;
+        bump(self.wire, n as u64);
+        self.read += n;
+        Ok(n)
+    }
+}
+
 /// Read one `\n`-terminated line of at most `cap` bytes into `out`, never allocating past `cap`;
 /// a longer line is consumed and dropped ([`Line::TooLong`]); past [`MAX_DISCARD`] dropped bytes
 /// the read fails (a hostile stream never ends a line).
@@ -703,8 +720,8 @@ pub struct NtfyStats {
     pub reconnects: u64,
     /// Carrier bytes both ways (§12 metered budget): request lines and headers as sent (the
     /// fixed headers ureq adds estimated at [`REQUEST_HEAD_EXTRA`]), request bodies, response
-    /// status lines, headers and the body bytes read; for 5B every streamed line. Counted for
-    /// failed requests too (fail closed).
+    /// status lines, headers and every body byte read, a dropped line's or a broken answer's
+    /// included. Counted for failed requests too (fail closed).
     pub wire_bytes: u64,
 }
 
@@ -1123,6 +1140,26 @@ impl Inner {
         req.call()
     }
 
+    /// `body` with its bytes counted as they are read ([`Counted`]).
+    fn counted<R>(&self, body: R) -> Counted<'_, R> {
+        Counted {
+            body,
+            wire: &self.counters.wire_bytes,
+            read: 0,
+        }
+    }
+
+    /// Read an answer whose body says nothing here, at most [`MAX_PUBLISH_ANSWER`] of it, and
+    /// drop it: the bytes read.
+    fn discard(&self, resp: ureq::http::Response<ureq::Body>) -> usize {
+        let mut body = self.counted(resp.into_body().into_reader());
+        let _ = io::copy(
+            &mut io::Read::take(&mut body, MAX_PUBLISH_ANSWER),
+            &mut io::sink(),
+        );
+        body.read
+    }
+
     /// One publish (blocking).
     fn post_blocking(&self, topic: &str, body: &str, frames: usize) -> Outcome {
         let url = format!("{}/{}", self.server, topic);
@@ -1136,17 +1173,10 @@ impl Inner {
             request_head_bytes("POST", &url, self.auth.as_ref()) + body.len() as u64 + 26,
         );
         match req.send(body) {
-            Ok(mut resp) => {
+            Ok(resp) => {
                 let status = resp.status().as_u16();
                 bump(&self.counters.wire_bytes, response_head_bytes(&resp));
-                let received = resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_PUBLISH_ANSWER)
-                    .read_to_vec()
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                bump(&self.counters.wire_bytes, received as u64);
+                let received = self.discard(resp);
                 self.record(RequestRecord {
                     method: "POST",
                     kind: "publish",
@@ -1206,7 +1236,7 @@ impl Inner {
             &self.counters.wire_bytes,
             request_head_bytes("GET", &url, self.auth.as_ref()),
         );
-        let mut resp = match self.get(&self.agent, &url) {
+        let resp = match self.get(&self.agent, &url) {
             Ok(r) => r,
             Err(e) => {
                 self.record(RequestRecord {
@@ -1223,14 +1253,7 @@ impl Inner {
         };
         let status = resp.status().as_u16();
         bump(&self.counters.wire_bytes, response_head_bytes(&resp));
-        let received = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_PUBLISH_ANSWER)
-            .read_to_vec()
-            .map(|v| v.len())
-            .unwrap_or(0);
-        bump(&self.counters.wire_bytes, received as u64);
+        let received = self.discard(resp);
         self.record(RequestRecord {
             method: "GET",
             kind: "health",
@@ -1293,34 +1316,32 @@ impl Inner {
             return Err(err);
         }
         let mut reader = BufReader::new(
-            resp.into_body()
-                .into_with_config()
-                .limit(MAX_DRAIN_BYTES)
-                .reader(),
+            self.counted(
+                resp.into_body()
+                    .into_with_config()
+                    .limit(MAX_DRAIN_BYTES)
+                    .reader(),
+            ),
         );
         let mut polled = Polled::default();
         let mut line = Vec::new();
-        let mut received = 0usize;
         let mut cut = None;
         while polled.messages < MAX_DRAIN_MESSAGES {
             match read_line_capped(&mut reader, &mut line, MAX_LINE) {
                 Ok(Line::Eof) => break,
                 Ok(Line::TooLong) => polled.malformed += 1,
-                Ok(Line::Complete) => {
-                    received += line.len() + 1;
-                    match parse_event(&line, topic) {
-                        Event::Message { id, frames } => {
-                            polled.messages += 1;
-                            match frames {
-                                Ok(f) => polled.frames.extend(f),
-                                Err(_) => polled.malformed += 1,
-                            }
-                            polled.last_id = Some(id);
+                Ok(Line::Complete) => match parse_event(&line, topic) {
+                    Event::Message { id, frames } => {
+                        polled.messages += 1;
+                        match frames {
+                            Ok(f) => polled.frames.extend(f),
+                            Err(_) => polled.malformed += 1,
                         }
-                        Event::Malformed => polled.malformed += 1,
-                        Event::Keepalive | Event::Other => {}
+                        polled.last_id = Some(id);
                     }
-                }
+                    Event::Malformed => polled.malformed += 1,
+                    Event::Keepalive | Event::Other => {}
+                },
                 Err(e) => {
                     cut = Some(e.to_string());
                     break;
@@ -1332,12 +1353,11 @@ impl Inner {
             kind: "poll",
             status: Some(status),
             sent: 0,
-            received,
+            received: reader.get_ref().read,
             latency: started.elapsed(),
             error: cut.clone(),
         });
         bump(&self.counters.malformed, polled.malformed as u64);
-        bump(&self.counters.wire_bytes, received as u64);
         if let (Some(why), None) = (&cut, &polled.last_id) {
             return Err(CarrierError::Retry(format!("ntfy: poll: {why}")));
         }
@@ -1709,7 +1729,7 @@ fn stream_once(
     if tx.blocking_send(Ok(Msg::Opened)).is_err() {
         return StreamEnd::Closed;
     }
-    let mut reader = BufReader::new(resp.into_body().into_reader());
+    let mut reader = BufReader::new(inner.counted(resp.into_body().into_reader()));
     let mut line = Vec::new();
     let mut progress = false;
     let mut last_keepalive: Option<Instant> = None;
@@ -1717,13 +1737,7 @@ fn stream_once(
         if tx.is_closed() {
             return StreamEnd::Closed;
         }
-        let read = read_line_capped(&mut reader, &mut line, MAX_LINE);
-        match read {
-            Ok(Line::Complete) => bump(&inner.counters.wire_bytes, line.len() as u64 + 1),
-            Ok(Line::TooLong) => bump(&inner.counters.wire_bytes, MAX_LINE as u64 + 1),
-            _ => {}
-        }
-        match read {
+        match read_line_capped(&mut reader, &mut line, MAX_LINE) {
             Ok(Line::Eof) => {
                 return StreamEnd::Dropped {
                     progress,
