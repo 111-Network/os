@@ -672,6 +672,10 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   now say so. Should it stop there too? (2) the pinned sentence "A mailbox node saved it and will hold it for them" (Layer 5 §9) also shows for an
   item a hub only offers to its paired hubs: reword it? (3) the pinned, hashed carrier consent text says "Nothing is sent while this switch is off",
   which is true of the carrier only: rewording it asks every user for consent again.
+  (4) `DELETE /contacts/{id}` (Layer 5) now answers `500 internal` when a forgotten hub is not off the disk, as `DELETE /relay/paired/{node_id}`
+  does: accepted? Enrolment and the fabric settings patch still only log a failed write: 500 there too (the lead recommends it)? (5) the proof that
+  a hub answers at a new address (§7.7) is not bound to the trial, so a live relay on the LAN, or a stored packet this node never saw, passes it: a
+  challenge echoed in the answer closes that and changes the wire (the lead recommends it for v1.1; nothing is readable to the relay either way).
 - **Layer 8 owner questions (built as described until answered):** (1) with the node-state store unavailable, `GET /api/v1/proposals` answers an
   empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
   `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
