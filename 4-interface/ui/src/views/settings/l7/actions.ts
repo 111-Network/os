@@ -31,6 +31,8 @@ export interface CallState {
   error: string | null;
   /** A short line after a call went through, for a polite status. */
   note: string | null;
+  /** What the failed write was about (`WriteOpts.subject`), for a control that is gone by then. */
+  subject?: string;
 }
 
 export const IDLE: CallState = { pending: false, error: null, note: null };
@@ -60,6 +62,7 @@ export type Write<T> = (relay: RelayAdapter, hash: string | undefined, deps: Wri
 export interface WriteOpts<T> {
   done?: string | ((value: T) => string);
   errorText?: (e: unknown) => string;
+  subject?: string;
 }
 
 /** `POST /relay/pair`: the repeat after a `pair_plain` consent carries the hash. */
@@ -116,7 +119,7 @@ export async function runWrite<T>(deps: WriteDeps, write: Write<T>, opts: WriteO
     }
     throw out.error;
   } catch (err) {
-    if (!deps.unauthenticated(err)) deps.set({ pending: false, error: (opts.errorText ?? problemText)(err), note: null });
+    if (!deps.unauthenticated(err)) deps.set({ pending: false, error: (opts.errorText ?? problemText)(err), note: null, subject: opts.subject });
     return { ok: false };
   }
 }
@@ -187,7 +190,7 @@ export function useRelayCall(): RelayCall {
     patch: (patch, opts) => run(WRITES.patch(patch), opts),
     pairOffer: (body, opts) => run(WRITES.pairOffer(body), opts),
     pair: (body, opts) => run(WRITES.pair(body), opts),
-    unpair: (nodeId, opts) => run(WRITES.unpair(nodeId), opts),
+    unpair: (nodeId, opts) => run(WRITES.unpair(nodeId), { ...opts, subject: nodeId }),
     carrier: (which, carrier, opts) => run(WRITES.carrier(which, carrier), opts),
     dismissOffer: (opts) => run(WRITES.dismissOffer(), opts),
   };

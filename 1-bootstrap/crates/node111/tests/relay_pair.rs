@@ -971,6 +971,44 @@ async fn an_unpairing_that_is_not_written_answers_500() {
     assert!(file.is_file());
 }
 
+/// Review V10: the same for the other route that removes one. The home hub forgotten while the
+/// settings cannot be written is a `500`, and the same request again, its contact gone by then,
+/// writes; only after that is the hub unknown here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forgotten_hub_that_is_not_written_answers_500() {
+    let h = node(true).await;
+    let m = node(false).await;
+    let at = h.fabric.listen_addr().await.unwrap();
+    let offer = h.fabric.fabric().unwrap().offer(Some(at)).await.unwrap();
+    let f = m.fabric.fabric().unwrap();
+    f.enroll(at, &offer.code, Some(&offer.card)).await.unwrap();
+    m.fabric.sync_settings().await.unwrap();
+    let forget = || {
+        let r = m.delete(&format!("/api/v1/contacts/{}", hex(&h.id)));
+        check_op("forgetContact", &r);
+        r
+    };
+    let dir = m.layout.root.join("fabric");
+    let file = node111::daemon::fabric::settings::path(&dir);
+    let aside = dir.join("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let r = forget();
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(r.json()["code"], "internal");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    let names = || {
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains(&hex(&h.id))
+    };
+    assert!(names(), "what a restart would bring back");
+    assert_eq!(forget().status, 204);
+    assert!(!names());
+    assert_eq!(forget().status, 404);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_hubs_pair_inside_tls_and_unpair() {
     let a = node(true).await;

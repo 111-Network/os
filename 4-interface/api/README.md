@@ -38,7 +38,8 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
   second part adds the `dataset` frame, coalesced per job (at most one per 5 s tick while it runs, plus one on each state change and at its end). Layer 9 adds `incident` (one `Incident` on change, §18.2); after `reset` the Repairs view refetches `/repairs` and `/repairs/incidents` (a loaded slice only), and no timer sends a frame.
 - **Layer 5 additions (Messaging & Data; `os/5-messaging/README.md` §15, D20) — additive under `/api/v1`:**
   - *Routes:* `GET /messages/threads`, `GET /messages/threads/{peer}`, `POST /messages`, `POST /messages/{id}/retry`,
-    `GET|POST /contacts`, `GET|PATCH|DELETE /contacts/{id}`, `GET /contacts/me/card`, `GET /fabric`,
+    `GET|POST /contacts`, `GET|PATCH|DELETE /contacts/{id}` (`DELETE` of the home hub or a paired hub: 500 `internal` when
+    it could not be saved, and the same request retries), `GET /contacts/me/card`, `GET /fabric`,
     `POST /fabric/hub/enroll`, `POST /fabric/hub/offer`, `PATCH /fabric/settings`, `GET /nearby`, `GET /panels`,
     `POST /panels/{id}/session`, `POST /devices/{id}/identify`. Lists use the `{schema, <plural>}` envelope; single
     resources are returned bare.

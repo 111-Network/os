@@ -2,6 +2,8 @@
 // and its round trip through the real decoder (jsQR), camera support, and the contact list rules.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BECH32_NODE_LENGTH,
@@ -46,6 +48,7 @@ import {
   type QrDecoder,
 } from "../src/views/contacts/scan";
 import { ApiError, synthProblem } from "../src/lib/api/problem";
+import { forgetContact, UnsavedForget, type FailedForget } from "../src/views/contacts/list";
 
 // The identity layer's known answers and negatives, loaded from the file itself (os/2-identity/test-vectors/encoding.json)
 // so this test cannot drift from them: BIP-173 bech32, hrp "node", NOT bech32m.
@@ -533,6 +536,29 @@ describe("panel origins (the same secure-origin rule the camera uses)", () => {
     expect(panelShowsFrame(panel, { protocol: "http:", hostname: "192.168.1.20" })).toBe(false);
     expect(panelShowsFrame({ ...panel, needs_secure_context: false }, { protocol: "http:", hostname: "192.168.1.20" })).toBe(true);
     expect(panelShowsFrame({ ...panel, state: { ...panel.state, listening: false } }, { protocol: "http:", hostname: "127.0.0.1" })).toBe(false);
+  });
+});
+
+describe("a forget the node could not save (review V10)", () => {
+  const adapter = (forget: () => Promise<void>) => ({ contacts: { forget } }) as unknown as Parameters<typeof forgetContact>[0];
+  const refused = (status: number, code: "internal" | "not_found", title: string) => async () => Promise.reject(new ApiError({ type: "about:blank", title, status, code }));
+  const who = { node_id: "b7".repeat(32), name: "Hub" };
+  const failed: FailedForget = { ...who, text: "The contact is forgotten, but that could not be saved." };
+
+  it("keeps who it was and the node's words; a repeat that finds nothing left is done", async () => {
+    expect(await forgetContact(adapter(refused(500, "internal", failed.text)), who)).toEqual(failed);
+    const gone = adapter(refused(404, "not_found", "No such contact."));
+    expect(await forgetContact(gone, who)).toEqual({ ...who, text: "No such contact." });
+    expect(await forgetContact(gone, who, true)).toBeNull();
+  });
+
+  it("says so and offers the repeat once the contact has left the list", () => {
+    const shown = (contacts: { node_id: string }[], f: FailedForget | null) => renderToStaticMarkup(createElement(UnsavedForget, { contacts, failed: f, onEnd: () => undefined }));
+    const out = shown([], failed);
+    expect(out).toContain(failed.text);
+    expect(out).toContain("try again");
+    expect(shown([{ node_id: who.node_id }], failed), "its row shows it").toBe("");
+    expect(shown([], null)).toBe("");
   });
 });
 

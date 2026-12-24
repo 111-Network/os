@@ -9,7 +9,8 @@ import { Button, ButtonLink } from "../../components/button";
 import { CopyButton } from "../../components/copy-button";
 import { Empty } from "../../components/empty";
 import { Input } from "../../components/input";
-import { apiStore, getAdapter } from "../../lib/api";
+import { apiStore, getAdapter, isApiError } from "../../lib/api";
+import type { Adapter } from "../../lib/api/adapter";
 import { cleanPeerText } from "../../lib/api/messages";
 import type { Contact } from "../../lib/api/types";
 import { Adv } from "../../lib/mode";
@@ -76,7 +77,54 @@ function RenameForm({ c, onDone }: { c: Contact; onDone: () => void }) {
   );
 }
 
-function ContactRow({ c }: { c: Contact }) {
+/** A forget that failed: which contact, the name it had, and the node's words. */
+export interface FailedForget {
+  node_id: string;
+  name: string;
+  text: string;
+}
+
+/** `DELETE /contacts/{id}`. `null`: forgotten. A repeat that meets a 404 is done too: nothing of the contact is left. */
+export async function forgetContact(adapter: Pick<Adapter, "contacts">, who: Pick<FailedForget, "node_id" | "name">, repeat = false): Promise<FailedForget | null> {
+  try {
+    await adapter.contacts.forget(who.node_id);
+  } catch (err) {
+    if (redirectIfUnauthenticated(err) || (repeat && isApiError(err) && err.status === 404)) return null;
+    return { ...who, text: errorSentence(err, "Could not forget the contact. Try again.") };
+  }
+  announce(`Forgot ${who.name}.`);
+  await Promise.all([apiStore.refreshContacts(), apiStore.refreshThreads()]);
+  return null;
+}
+
+/**
+ * A hub that is forgotten but not off the disk (500 `internal`, the disk is full) has left the list, and its row's button with it:
+ * the node's words and the repeat it asks for stay here.
+ */
+export function UnsavedForget({ contacts, failed, onEnd }: { contacts: readonly Pick<Contact, "node_id">[]; failed: FailedForget | null; onEnd: (next: FailedForget | null) => void }) {
+  const [busy, setBusy] = useState(false);
+  if (!failed || contacts.some((c) => c.node_id === failed.node_id)) return null;
+  const again = async () => {
+    setBusy(true);
+    try {
+      onEnd(await forgetContact(await getAdapter(), failed, true));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 font-mono" data-testid="forget-unsaved">
+      <p role="alert" className="text-xs text-destructive">
+        {failed.name}: {failed.text}
+      </p>
+      <Button size="sm" loading={busy} onClick={() => void again()}>
+        try again<span className="sr-only"> to forget {failed.name}</span>
+      </Button>
+    </div>
+  );
+}
+
+function ContactRow({ c, onForgetFailed }: { c: Contact; onForgetFailed: (f: FailedForget) => void }) {
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState<"pin" | "forget" | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -87,9 +135,16 @@ function ContactRow({ c }: { c: Contact }) {
     setError(null);
     try {
       const adapter = await getAdapter();
-      if (kind === "pin") await adapter.contacts.patch(c.node_id, { pinned: !c.pinned });
-      else await adapter.contacts.forget(c.node_id);
-      announce(kind === "forget" ? `Forgot ${name}.` : c.pinned ? `Unpinned ${name}.` : `Pinned ${name}.`);
+      if (kind === "forget") {
+        const failed = await forgetContact(adapter, { node_id: c.node_id, name });
+        if (failed) {
+          setError(failed.text);
+          onForgetFailed(failed);
+        }
+        return;
+      }
+      await adapter.contacts.patch(c.node_id, { pinned: !c.pinned });
+      announce(c.pinned ? `Unpinned ${name}.` : `Pinned ${name}.`);
       await Promise.all([apiStore.refreshContacts(), apiStore.refreshThreads()]);
     } catch (err) {
       if (redirectIfUnauthenticated(err)) return;
@@ -151,20 +206,26 @@ function ContactRow({ c }: { c: Contact }) {
 }
 
 export function ContactList({ contacts }: { contacts: readonly Contact[] }) {
+  const [failed, setFailed] = useState<FailedForget | null>(null);
+  const unsaved = <UnsavedForget contacts={contacts} failed={failed} onEnd={setFailed} />;
   if (contacts.length === 0) {
     return (
-      <Empty title="No contacts yet.">
-        Add someone with their card or node id, on this page. Their conversations then appear under Messages. {FORGET_NOTE}
-      </Empty>
+      <>
+        <Empty title="No contacts yet.">
+          Add someone with their card or node id, on this page. Their conversations then appear under Messages. {FORGET_NOTE}
+        </Empty>
+        {unsaved}
+      </>
     );
   }
   return (
     <>
       <ul className="border border-border">
         {contacts.map((c) => (
-          <ContactRow key={c.node_id} c={c} />
+          <ContactRow key={c.node_id} c={c} onForgetFailed={setFailed} />
         ))}
       </ul>
+      {unsaved}
       <p className="max-w-prose font-mono text-[11px] leading-snug text-muted-foreground">Pinned contacts are never pruned. {FORGET_NOTE}</p>
     </>
   );

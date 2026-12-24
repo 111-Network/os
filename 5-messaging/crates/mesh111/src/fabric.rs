@@ -5686,6 +5686,9 @@ impl Core {
         }
         found |= self.store.pending_node_id_remove(id.as_bytes())?;
         found |= self.pending_keys.remove(&id);
+        // A hub only the settings still name (a stop between the store's
+        // write above and theirs) is left like any other.
+        found |= Some(id) == self.home_hub() || self.find_pair(&id).is_some();
         if !found {
             return Err(FabricError::NotFound);
         }
@@ -9643,6 +9646,33 @@ mod tests {
         })
         .await
         .expect("actor");
+    }
+
+    /// Layer 7 §13.1 (review V10): a home hub or a paired hub that only the
+    /// settings still name (a stop after the store forgot the contact) can
+    /// still be forgotten, once.
+    #[tokio::test]
+    async fn a_hub_only_the_settings_name_can_be_forgotten() {
+        let (home, far) = (NodeId::from([0xb4; 32]), NodeId::from([0xb5; 32]));
+        let n = test_node(
+            "v10-left",
+            FabricSettings {
+                hub_role: true,
+                home_hub: Some(HomeHub {
+                    node_id: home,
+                    address: None,
+                }),
+                paired_hubs: vec![peer_pair(far, PairVia::Carrier)],
+                ..FabricSettings::default()
+            },
+        );
+        for id in [home, far] {
+            n.f.forget_contact(id).await.expect("forgotten");
+            let again = n.f.forget_contact(id).await;
+            assert!(matches!(again, Err(FabricError::NotFound)), "{again:?}");
+        }
+        let s = n.f.settings().await.expect("settings");
+        assert!(s.home_hub.is_none() && s.paired_hubs.is_empty());
     }
 
     /// Layer 7 §5.9 (review V10): a hub whose counter store takes no write

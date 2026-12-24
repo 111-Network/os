@@ -295,6 +295,8 @@ export function PairingSection({ relay, hubGate }: { relay: RelayStatus; hubGate
   const pairs = Array.isArray(relay.paired_hubs) ? relay.paired_hubs : [];
   // held here, not in the row: an unpairing that could not be saved drops its row and still has to say so
   const unpair = useRelayCall();
+  const { error, subject } = unpair.state;
+  const unsaved = error !== null && subject !== undefined && !pairs.some((p) => p.node_id === subject) ? subject : null;
   return (
     <Panel title="paired hubs" suffix="pair with another hub" flush>
       <Row id="paired-list" label="Paired hubs" help={hubGate ? HUB_ONLY_TEXT : "A pair forwards only when both hubs hold it. A link over the open internet is encrypted with each hub's own key; a link you marked as a LAN runs as it is."}>
@@ -310,6 +312,11 @@ export function PairingSection({ relay, hubGate }: { relay: RelayStatus; hubGate
           </ul>
         )}
         <CallOutput call={unpair} />
+        {unsaved !== null ? (
+          <Button size="sm" data-testid="unpair-again" onClick={() => void unpair.unpair(unsaved)}>
+            Try again
+          </Button>
+        ) : null}
       </Row>
       <Row id="pair-show" label="Show my bundle" help={PAIR_STEPS}>
         <ShowBundle gated={hubGate} />

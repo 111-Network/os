@@ -2081,6 +2081,26 @@ impl FabricHandle {
         self.relay_roles().gateway(&self.persisted().fabric)
     }
 
+    /// Forget a contact (§7). The home hub's, or a paired hub's, leaves the
+    /// settings with it, and that is off the disk before `Ok`: a restart
+    /// would bring the hub back (Layer 7 §13.1). After a write that failed
+    /// ([`SyncError::NotSaved`]) the contact is gone, and the same call
+    /// writes again.
+    pub async fn forget_contact(&self, id: NodeId) -> Result<(), SyncError> {
+        let f = self
+            .fabric()
+            .ok_or(SyncError::Fabric(FabricError::Stopped))?;
+        let gone = f.forget_contact(id).await;
+        match (gone, settings::saved_names(&self.cfg.fabric_dir, &id)) {
+            (Ok(()), Some(false)) => Ok(()),
+            // `NotFound`: this run forgot it before, and only the file is left
+            (Ok(()), _) | (Err(FabricError::NotFound), Some(true)) => {
+                self.sync_settings().await.map(|_| ())
+            }
+            (Err(e), _) => Err(SyncError::Fabric(e)),
+        }
+    }
+
     /// Persist and apply the fabric's current settings now — the enroll
     /// route calls it before answering, so `home_hub` is on disk when the
     /// member reports itself enrolled, and an unpairing, so its record is
@@ -3706,6 +3726,64 @@ mod tests {
         unpair(&h, &attempts, two).await.unwrap();
         assert!(recorded().is_empty(), "the same request again wrote it");
         h.shutdown().await;
+    }
+
+    /// Layer 7 §13.1 (review V10): forgetting the home hub, or a paired hub,
+    /// is answered only once it is off the disk too, whatever the event pump
+    /// does (stopped here). The pair has no contact row: what a stop between
+    /// the store's write and the settings' leaves behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hub_is_forgotten_only_once_it_is_off_the_disk() {
+        use mesh111::fabric::{PairRole, PairVia, PairedHub};
+        let (hd, md) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ha, ma) = (test_api(hd.path()), test_api(md.path()));
+        let far = NodeId::from([0xb3; 32]);
+        let hub_dir = hd.path().join(FABRIC_DIR);
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let mut seeded = settings::Persisted::default();
+        seeded.fabric.hub_role = true;
+        seeded.fabric.paired_hubs = vec![PairedHub {
+            node_id: far,
+            role: PairRole::Peer,
+            via: PairVia::Carrier,
+            ours: true,
+            theirs: true,
+        }];
+        settings::save(&hub_dir, &seeded).unwrap();
+        let hid = crate::identity::generate(&hd.path().join("identity")).unwrap();
+        let hub = start(lo_cfg(hd.path(), true), Some(hid), &ha).await;
+        let mid = crate::identity::generate(&md.path().join("identity")).unwrap();
+        let m = start(lo_cfg(md.path(), false), Some(mid), &ma).await;
+        assert!(hub.running() && m.running());
+        let gone = [Arc::downgrade(&ha), Arc::downgrade(&ma)];
+        drop((ha, ma));
+        assert!(
+            gone.iter().all(|a| a.upgrade().is_none()),
+            "the pumps write nothing from here"
+        );
+        let at = hub.listen_addr().await.unwrap();
+        let offer = hub.fabric().unwrap().offer(Some(at)).await.unwrap();
+        let member = m.fabric().unwrap();
+        member
+            .enroll(at, &offer.code, Some(&offer.card))
+            .await
+            .unwrap();
+        m.sync_settings().await.unwrap();
+        let hub_id = hub.sealer().unwrap().node_id();
+        for (h, id) in [(&hub, far), (&m, hub_id)] {
+            let dir = &h.cfg.fabric_dir;
+            assert_eq!(settings::saved_names(dir, &id), Some(true));
+            h.forget_contact(id).await.unwrap();
+            assert_eq!(settings::saved_names(dir, &id), Some(false));
+            let again = h.forget_contact(id).await;
+            assert!(matches!(
+                again,
+                Err(SyncError::Fabric(FabricError::NotFound))
+            ));
+        }
+        for h in [m, hub] {
+            h.shutdown().await;
+        }
     }
 
     /// M5c S1: a pump lag alone keeps the §7.7 override and its dial (the

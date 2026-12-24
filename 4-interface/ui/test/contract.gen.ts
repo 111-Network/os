@@ -4419,7 +4419,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": ["id"],
-    "errors": [404]
+    "errors": [404,500]
   },
   "getFabric": {
     "method": "GET",

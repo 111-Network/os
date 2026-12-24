@@ -949,12 +949,25 @@ describe("every section renders its controls' consent dialogs (the helper in its
     shows(seeded(h(RelaySettings)), 16);
   });
 
-  it("an unpairing that was not saved still says so once its row is gone (review V10)", async () => {
-    const relay = { ...(await ready()), paired_hubs: [] };
-    const state = { pending: false, error: "The unpairing could not be saved.", note: null };
-    const out = html(h(RelayCallSeed.Provider, { value: { state } }, h(PairingSection, { relay, hubGate: false })));
+  it("an unpairing that was not saved still says so once its row is gone, and can be sent again (review V10)", async () => {
+    const listed = await ready();
+    const pair = { ...listed.paired_hubs[0]!, node_id: "b7".repeat(32) };
+    const state = { pending: false, error: "The unpairing could not be saved.", note: null, subject: pair.node_id };
+    const shown = (paired_hubs: RelayStatus["paired_hubs"], st: CallState) => html(h(RelayCallSeed.Provider, { value: { state: st } }, h(PairingSection, { relay: { ...listed, paired_hubs }, hubGate: false })));
+    const out = shown([], state);
     expect(count(out, 'data-testid="paired-hub"')).toBe(0);
     expect(count(out, state.error), "show, pair and unpair").toBe(3);
+    expect(count(out, 'data-testid="unpair-again"')).toBe(1);
+    expect(count(shown([pair], state), 'data-testid="unpair-again"'), "the row has its own control").toBe(0);
+    expect(count(shown([], IDLE), 'data-testid="unpair-again"')).toBe(0);
+  });
+
+  it("a failed write keeps what it was about, for the control that repeats it", async () => {
+    const t = harness(await load("healthy"));
+    const refused = async () => Promise.reject(new ApiError({ type: "about:blank", title: "The unpairing could not be saved.", status: 500, code: "internal" }));
+    const deps = { ...t.deps, relay: async () => ({ unpair: refused }) as unknown as RelayAdapter };
+    expect((await runWrite(deps, WRITES.unpair("b7"), { subject: "b7" })).ok).toBe(false);
+    expect(t.end()).toMatchObject({ pending: false, error: "The unpairing could not be saved.", subject: "b7" });
   });
 
   it("without a consent no section shows a panel", async () => {

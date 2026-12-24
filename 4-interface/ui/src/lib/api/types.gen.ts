@@ -4954,7 +4954,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Forgotten */
+            /** @description Forgotten; the home hub or a paired hub is off the disk too */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -4962,6 +4962,8 @@ export interface operations {
                 content?: never;
             };
             404: components["responses"]["Problem"];
+            /** @description internal: the home hub or a paired hub is forgotten in this run, but `fabric/settings` could not be written (a full disk), so a restart would use it again: the same request again retries the write */
+            500: components["responses"]["Problem"];
         };
     };
     patchContact: {

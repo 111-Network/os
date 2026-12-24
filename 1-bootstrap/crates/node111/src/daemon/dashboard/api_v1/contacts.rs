@@ -16,14 +16,16 @@
 //!   `409 restore_pending` while the node has none (§4).
 //! - `GET /contacts/{id}` · `PATCH /contacts/{id}` (`alias` (null clears,
 //!   ≤ 64), `accept: true`, `pinned`, `read_seq`) · `DELETE /contacts/{id}`
-//!   (`204`; the pair key is zeroized, history kept until capacity pruning).
+//!   (`204`; the pair key is zeroized, history kept until capacity pruning;
+//!   the home hub's or a paired hub's is off the disk by then, `500
+//!   internal` when that could not be written: the same request retries).
 //!
 //! The agent's bearer may read (§17 `contacts.read`); every write is `401`
 //! for it.
 
 use super::messages::{bad_request, handle};
 use super::{ApiRouter, ApiState, Problem};
-use crate::daemon::fabric::{self, json};
+use crate::daemon::fabric::{self, json, SyncError};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -207,13 +209,24 @@ async fn forget(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Res
         Ok(h) => h,
         Err(p) => return p.into_response(),
     };
-    let Some(f) = h.fabric() else {
+    if h.fabric().is_none() {
         return fabric::not_running().into_response();
-    };
-    match f.forget_contact(id).await {
+    }
+    match h.forget_contact(id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(FabricError::NotFound) => not_found().into_response(),
-        Err(e) => fabric::problem(&e).into_response(),
+        Err(SyncError::Fabric(FabricError::NotFound)) => not_found().into_response(),
+        Err(SyncError::Fabric(e)) => fabric::problem(&e).into_response(),
+        Err(SyncError::NotSaved(e)) => Problem::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The contact is forgotten, but that could not be saved.",
+        )
+        .detail(format!(
+            "The hub is forgotten in this run, but it is still in the settings file, so a restart \
+             would use it again. Free disk space and send the same request again; any settings \
+             change that is saved removes it too. ({e})"
+        ))
+        .into_response(),
     }
 }
 
