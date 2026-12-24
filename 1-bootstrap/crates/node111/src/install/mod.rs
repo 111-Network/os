@@ -119,7 +119,8 @@ pub fn run_with_components(
 
     // 1. preflight (fetches + verifies the channel manifest)
     let pre = preflight::run(ctx, fetcher)?;
-    stage::version_gate(prior.as_ref(), &pre.manifest)?;
+    let installed = stage::installed_release(&ctx.layout, prior.as_ref());
+    stage::version_gate(installed, &pre.manifest)?;
 
     // 2+3. probe + categorize (+ gateway overlay: internet proven by preflight)
     let (_facts, class) = {

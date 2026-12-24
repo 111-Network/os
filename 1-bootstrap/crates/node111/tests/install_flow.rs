@@ -1609,6 +1609,41 @@ fn a_release_taken_back_during_the_install_is_not_installed() {
     assert!(node111::install::layout::only_root_writes_tree(&releases));
 }
 
+/// Review of lab finding 1: a receipt and a floor that are dropped take the downgrade check with them, so
+/// the release `current` names counts too.
+#[test]
+fn a_dropped_receipt_does_not_open_a_downgrade() {
+    const NEWER: &str = "2026.11.01";
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let mut ctx = ctx_for(&flow, &host, &env, false);
+    ctx.node_ids = || is_root().then_some(NODE);
+    let install = || run_with_components(&ctx, &fetcher, &harness_components());
+    publish(&flow, NEWER, NEWER);
+    install().unwrap();
+    let root = &flow.layout.root;
+    if is_root() {
+        chown_all(root, NODE); // dropped by the installer
+    } else {
+        std::fs::remove_file(root.join("receipt.json")).unwrap();
+        std::fs::remove_file(root.join("state/floor.json")).unwrap();
+    }
+    publish(&flow, RELEASE, RELEASE); // a stale mirror, or an old signed manifest played again
+    let e = install().unwrap_err();
+    assert!(e.to_string().contains("downgrade"), "{e:#}");
+    let current = node111::update_helper::current_version(&flow.layout);
+    assert_eq!(current.as_deref(), Some(NEWER));
+    assert!(!root.join("receipt.json").exists() && !root.join("state/floor.json").exists());
+
+    publish(&flow, NEWER, NEWER);
+    install().unwrap();
+}
+
 /// Replace the manifest `flow` serves with one of `release`, dated `date`.
 fn publish(flow: &Flow, release: &str, date: &str) {
     let (newer, _) = served_dir_with(release, common::build_payload(), "");

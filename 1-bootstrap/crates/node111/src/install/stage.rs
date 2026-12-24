@@ -218,15 +218,25 @@ pub fn fetch_rns_lock(
     Ok(dest)
 }
 
-/// Installed-version gate (spec: refuses any version ≤ installed, anything
-/// below min-upgrade-from). `receipt` is untrusted — a corrupt/missing receipt
-/// never unlocks a downgrade; we treat missing as "fresh".
-pub fn version_gate(
+/// The release this node has: the higher of what the receipt says and what `current` names. An update
+/// by the helper moves only `current`, and step 0 drops a receipt and a floor `node111` could write
+/// (`layout::claim`). Both are untrusted: a forged one can only make the gate refuse.
+pub fn installed_release(
+    layout: &crate::daemon::DaemonLayout,
     receipt: Option<&super::receipt::Receipt>,
-    manifest: &ChannelManifest,
-) -> anyhow::Result<()> {
-    let Some(r) = receipt else { return Ok(()) };
-    let Ok(installed) = r.version.parse::<Calver>() else {
+) -> Option<Calver> {
+    let current = crate::update_helper::current_version(layout);
+    [receipt.map(|r| r.version.clone()), current]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.parse().ok())
+        .max()
+}
+
+/// Installed-version gate (spec: refuses any version ≤ installed, anything
+/// below min-upgrade-from). `None` is a fresh install.
+pub fn version_gate(installed: Option<Calver>, manifest: &ChannelManifest) -> anyhow::Result<()> {
+    let Some(installed) = installed else {
         return Ok(());
     };
     // Equal version proceeds: every step probes content, so a re-run of the
