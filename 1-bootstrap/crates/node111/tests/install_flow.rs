@@ -1361,17 +1361,17 @@ fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
     assert_eq!(who(root).2, 0o700, "the umask is tight here");
     let env = base_env("debian");
     let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
-    let install = |user_exists: bool| {
+    let install = |user_exists: bool, restarted: bool| {
         let mut calls = script(&flow.layout, user_exists, true);
-        if user_exists {
-            calls = restarting(calls); // it could not read its configuration
+        if restarted {
+            calls = restarting(calls);
         }
         let runner = MockRunner::new(calls);
         let ctx = ctx_for(&flow, &runner, &env, false);
         run_with_components(&ctx, &fetcher, &harness_components())
             .unwrap_or_else(|e| panic!("install failed: {e:#}\ncalls: {:?}", runner.calls()));
     };
-    install(false);
+    install(false, false);
     fn closed(dir: &Path, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -1384,20 +1384,26 @@ fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
             }
         }
     }
+    let own = [root.join("identity").display().to_string()];
     let mut found = Vec::new();
     closed(root, &mut found);
     closed(sys, &mut found);
-    assert_eq!(found, [root.join("identity").display().to_string()]);
+    assert_eq!(found, own);
     assert_eq!(who(&sys.join("etc/111/env")).2, 0o640);
     assert_eq!(
         who(&root.join("cache/packages/python/rns-lock.txt")).2,
         0o644
     );
 
-    // a closed /etc/111 from before: opened to the daemon's group, to nobody else
+    // a closed /etc/111 from before: opened to the daemon's group, to nobody else, and only once
+    let chmod = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap()
+    };
     let etc = sys.join("etc/111");
-    std::fs::set_permissions(&etc, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    install(true);
+    chmod(&etc, 0o700);
+    install(true, true); // it could not read its configuration
+    assert_eq!(who(&etc).2, 0o750);
+    install(true, false);
     assert_eq!(who(&etc).2, 0o750);
 }
 
