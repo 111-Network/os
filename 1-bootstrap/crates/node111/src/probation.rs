@@ -18,11 +18,11 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Missing file → `Ok(None)`; corrupt → Err, and as root one that is not root's own too
+    /// (`install::layout::read_roots_file`).
     pub fn read(path: &std::path::Path) -> anyhow::Result<Option<Self>> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(bytes) = crate::install::layout::read_roots_file(path, 4096)? else {
+            return Ok(None);
         };
         let journal: Journal = serde_json::from_slice(&bytes)
             .map_err(|e| anyhow::anyhow!("corrupt probation journal {}: {e}", path.display()))?;

@@ -375,7 +375,7 @@ fn f2_crash_before_ready_guard_reverts() {
         "systemctl reset-failed 111node.service",
         ok_out(),
     )]);
-    let report: GuardReport = update_guard::run_with(&layout, &runner, 1_760_000_600).unwrap();
+    let report: GuardReport = update_guard::run_with(&layout, &runner, 1_760_000_600);
     assert_eq!(report.reverted.as_deref(), Some("2026.10.01"));
     assert_eq!(current_basename(node.path()), "2026.10.01");
     let j = Journal::read(&node.path().join("state/update.json"))
@@ -404,7 +404,7 @@ fn guard_leaves_open_probation_alone() {
     .unwrap();
     let layout = layout_at(node.path());
     let runner = node111::testkit::MockRunner::new(Vec::<(String, Output)>::new());
-    let report = update_guard::run_with(&layout, &runner, 1_760_000_000).unwrap();
+    let report = update_guard::run_with(&layout, &runner, 1_760_000_000);
     assert!(report.reverted.is_none());
     assert_eq!(current_basename(node.path()), "2026.10.12");
 }
@@ -467,7 +467,7 @@ fn torn_current_payload_guard_flips_to_previous() {
         "systemctl reset-failed 111node.service",
         ok_out(),
     )]);
-    let report = update_guard::run_with(&layout, &runner, 1_760_000_000).unwrap();
+    let report = update_guard::run_with(&layout, &runner, 1_760_000_000);
     assert!(report.torn_payload);
     assert_eq!(report.reverted.as_deref(), Some("2026.10.01"));
     assert_eq!(current_basename(node.path()), "2026.10.01");
@@ -780,4 +780,195 @@ fn from_staged_bundle_checked_exactly_as_an_internet_one() {
         floor
     );
     assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+}
+
+/// A uid that is neither root nor whoever runs the tests: `node111` in the tests below.
+const NODE: u32 = 54321;
+
+fn is_root() -> bool {
+    // SAFETY: geteuid(2) cannot fail and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// A journal whose probation is over at [`PAST`], reverting to `previous`.
+fn expired_journal(root: &Path, previous: &str) -> PathBuf {
+    let path = root.join("state/update.json");
+    Journal {
+        schema: 1,
+        pending: true,
+        version: "2026.10.12".into(),
+        previous: previous.into(),
+        deadline_epoch: PAST - 600,
+        health_confirmed: false,
+    }
+    .write(&path)
+    .unwrap();
+    path
+}
+
+const PAST: u64 = 1_760_000_600;
+
+/// Lab finding 2: `flip_current` joined whatever a journal said under `releases/`, so a journal
+/// `node111` wrote pointed root's binary anywhere. It takes the name of a release and a directory only
+/// root can write, and nothing else moves `current`.
+#[test]
+fn current_flips_only_to_a_release_of_roots() {
+    let node = tempfile::tempdir().unwrap();
+    let root = node.path();
+    make_release(root, "2026.10.01");
+    make_release(root, "2026.10.12");
+    flip_to(root, "2026.10.12");
+    let layout = layout_at(root);
+    let elsewhere = make_release(&root.join("state"), "2026.10.05");
+    std::os::unix::fs::symlink(&elsewhere, root.join("releases/2026.10.05")).unwrap();
+    // parses, but is not how a release is written: a directory of that name is not a release
+    std::fs::create_dir(root.join("releases/2026.9.1")).unwrap();
+    let state = "../state/releases/2026.10.05";
+    for bad in [
+        "",
+        ".",
+        "..",
+        "/tmp",
+        state,
+        "2026.9.1",
+        "2026.10.01/",
+        "2026.10.02",
+        "2026.10.05",
+    ] {
+        let e = update_helper::flip_current(&layout, bad).unwrap_err();
+        assert_eq!(current_basename(root), "2026.10.12", "{bad:?}: {e:#}");
+    }
+    if is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let release = root.join("releases/2026.10.01");
+        for part in ["", "bin", "bin/111", "share/kb/reticulum.md"] {
+            let part = release.join(part);
+            std::os::unix::fs::chown(&part, Some(NODE), None).unwrap();
+            assert!(
+                update_helper::flip_current(&layout, "2026.10.01").is_err(),
+                "{part:?}"
+            );
+            std::os::unix::fs::chown(&part, Some(0), None).unwrap();
+            let mode = std::fs::metadata(&part).unwrap().permissions();
+            let open = std::fs::Permissions::from_mode(mode.mode() | 0o020);
+            std::fs::set_permissions(&part, open).unwrap();
+            assert!(
+                update_helper::flip_current(&layout, "2026.10.01").is_err(),
+                "{part:?}"
+            );
+            std::fs::set_permissions(&part, mode).unwrap();
+        }
+        std::os::unix::fs::chown(root.join("releases"), Some(NODE), None).unwrap();
+        assert!(update_helper::flip_current(&layout, "2026.10.01").is_err());
+        std::os::unix::fs::chown(root.join("releases"), Some(0), None).unwrap();
+        assert_eq!(current_basename(root), "2026.10.12");
+    }
+    update_helper::flip_current(&layout, "2026.10.01").unwrap();
+    assert_eq!(current_basename(root), "2026.10.01");
+}
+
+/// Lab finding 2: whatever is in the journal's place, the guard succeeds (a failed `ExecStartPre=`
+/// keeps the daemon down) and leaves `current` on the release it names; a journal it refuses is gone.
+#[test]
+fn a_bad_journal_reverts_nothing_and_never_stops_the_daemon() {
+    let shapes: [(&str, fn(&Path)); 6] = [
+        ("a path", |root| {
+            expired_journal(root, "../../../tmp");
+        }),
+        ("a release that is gone", |root| {
+            expired_journal(root, "2026.10.02");
+        }),
+        ("corrupt", |root| {
+            std::fs::write(root.join("state/update.json"), "{").unwrap()
+        }),
+        ("too long", |root| {
+            std::fs::write(root.join("state/update.json"), vec![b' '; 1 << 20]).unwrap()
+        }),
+        ("a directory", |root| {
+            std::fs::create_dir_all(root.join("state/update.json/x")).unwrap()
+        }),
+        ("node111's", |root| {
+            let path = expired_journal(root, "2026.10.01");
+            if is_root() {
+                std::os::unix::fs::chown(path, Some(NODE), Some(NODE)).unwrap();
+            } else {
+                std::fs::write(path, "{").unwrap(); // one uid owns the tree: nothing to tell apart
+            }
+        }),
+    ];
+    for (n, (what, plant)) in shapes.into_iter().enumerate() {
+        let node = tempfile::tempdir().unwrap();
+        make_release(node.path(), "2026.10.01");
+        make_release(node.path(), "2026.10.12");
+        flip_to(node.path(), "2026.10.12");
+        let layout = layout_at(node.path());
+        plant(node.path());
+        let runner = node111::testkit::MockRunner::new(Vec::<(String, Output)>::new());
+        let report = update_guard::run_with(&layout, &runner, PAST);
+        assert!(report.reverted.is_none(), "{what}");
+        assert_eq!(current_basename(node.path()), "2026.10.12", "{what}");
+        let left = std::fs::symlink_metadata(node.path().join("state/update.json")).is_ok();
+        assert_eq!(
+            left,
+            n < 2,
+            "{what}: root's own journal stays, any other is dropped"
+        );
+    }
+}
+
+/// Lab finding 2: the torn-payload flip took the last name of `releases/` in string order, whatever it
+/// was. It takes the newest release; pruning keeps the newest two and is not fooled either.
+#[test]
+fn a_planted_name_in_releases_is_never_the_previous_one() {
+    let node = tempfile::tempdir().unwrap();
+    let root = node.path();
+    for version in ["2026.10.01", "2026.10.02", "2026.10.12"] {
+        make_release(root, version);
+    }
+    flip_to(root, "2026.10.12");
+    let layout = layout_at(root);
+    for name in ["zzz", "2027.1.1", ".2026.10.12.tmp-1"] {
+        std::fs::create_dir(root.join("releases").join(name)).unwrap();
+    }
+    std::os::unix::fs::symlink("/tmp", root.join("releases/2027.02.02")).unwrap();
+    std::fs::write(
+        root.join("releases/2026.10.12/share/kb/reticulum.md"),
+        "TORN\n",
+    )
+    .unwrap();
+    let reset = ("systemctl reset-failed 111node.service", ok_out());
+    let runner = node111::testkit::MockRunner::new(vec![reset]);
+    let report = update_guard::run_with(&layout, &runner, PAST);
+    assert_eq!(report.reverted.as_deref(), Some("2026.10.02"));
+
+    let mut removed = update_helper::prune_releases(&layout, 2, None).unwrap();
+    removed.sort();
+    assert_eq!(removed, ["2026.10.01", "2027.02.02"]);
+    assert!(Path::new("/tmp").is_dir());
+    assert!(
+        root.join("releases/2026.10.12").exists(),
+        "the two newest stay"
+    );
+}
+
+/// Lab finding 2: a floor `node111` planted is no floor: the helper refuses and flips nothing.
+#[test]
+fn a_floor_that_is_not_roots_refuses_the_update() {
+    if !is_root() {
+        eprintln!("skipped: chown needs root");
+        return;
+    }
+    let node = tempfile::tempdir().unwrap();
+    make_release(node.path(), "2026.10.01");
+    flip_to(node.path(), "2026.10.01");
+    make_staging(node.path(), "2026.10.12");
+    let floor = node.path().join("state/floor.json");
+    node111::floor::Floor::initial().write(&floor).unwrap();
+    std::os::unix::fs::chown(&floor, Some(NODE), None).unwrap();
+    let layout = layout_at(node.path());
+    let runner = node111::testkit::MockRunner::new(Vec::<(String, Output)>::new());
+    let e = update_helper::run_with(&layout, &runner, PAST).unwrap_err();
+    assert!(format!("{e:#}").contains("only root can write"), "{e:#}");
+    assert_eq!(current_basename(node.path()), "2026.10.01");
+    assert!(!node.path().join("releases/2026.10.12").exists());
 }

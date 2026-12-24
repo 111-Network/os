@@ -50,12 +50,12 @@ impl Floor {
             || keychain_generation < self.highest_keychain_generation
     }
 
-    /// Missing file → `Ok(None)` (fresh install has no floor yet); corrupt → Err.
+    /// Missing file → `Ok(None)` (fresh install has no floor yet); corrupt → Err, and as root
+    /// one that is not root's own too (`install::layout::read_roots_file`): the helper then
+    /// refuses the update, and `111 install` sets the floor again.
     pub fn read(path: &std::path::Path) -> anyhow::Result<Option<Self>> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).context(format!("read floor {}", path.display())),
+        let Some(bytes) = crate::install::layout::read_roots_file(path, 4096)? else {
+            return Ok(None);
         };
         let floor: Floor = serde_json::from_slice(&bytes)
             .with_context(|| format!("corrupt floor file {}", path.display()))?;

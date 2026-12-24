@@ -5,7 +5,7 @@
 
 use crate::daemon::DaemonLayout;
 use crate::probation::Journal;
-use crate::update_helper::{current_version, flip_current};
+use crate::update_helper::{current_version, flip_current, flippable};
 use crate::util::run::Runner;
 use std::path::PathBuf;
 
@@ -32,13 +32,24 @@ fn revert_to(
     Ok(())
 }
 
-pub fn run_with(
-    layout: &DaemonLayout,
-    runner: &dyn Runner,
-    now_epoch: u64,
-) -> anyhow::Result<GuardReport> {
+/// One pass. Nothing in the tree stops the daemon from starting on the release `current` names: a
+/// journal that is corrupt, or not root's own (the daemon can create one while there is none), is
+/// refused, logged and dropped, and a revert that cannot be made is logged.
+pub fn run_with(layout: &DaemonLayout, runner: &dyn Runner, now_epoch: u64) -> GuardReport {
     let mut report = GuardReport::default();
-    let journal = Journal::read(&layout.state_dir().join("update.json"))?;
+    let path = layout.state_dir().join("update.json");
+    let journal = Journal::read(&path).unwrap_or_else(|e| {
+        eprintln!("111 update-guard: probation journal refused and dropped: {e:#}");
+        if let Err(e) = crate::install::layout::discard(&path) {
+            eprintln!("111 update-guard: {} stays: {e}", path.display());
+        }
+        None
+    });
+    let revert = |previous: &str, report: &mut GuardReport| {
+        if let Err(e) = revert_to(layout, runner, previous, report) {
+            eprintln!("111 update-guard: not reverted, the daemon starts on `current`: {e:#}");
+        }
+    };
 
     if let Some(j) = &journal {
         if j.pending
@@ -47,11 +58,10 @@ pub fn run_with(
             && !j.previous.is_empty()
         {
             // Crash-before-READY: probation expired unconfirmed.
-            revert_to(layout, runner, &j.previous, &mut report)?;
-            return Ok(report);
+            revert(&j.previous, &mut report);
         }
         // Probation still open (deadline in the future) or confirmed: nothing to do.
-        return Ok(report);
+        return report;
     }
 
     // No journal: torn-payload check on the current release (startup
@@ -63,34 +73,29 @@ pub fn run_with(
         {
             report.torn_payload = true;
             // newest release that is NOT the current one
-            let mut others: Vec<String> = std::fs::read_dir(layout.root.join("releases"))
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| n != &current)
-                        .collect()
-                })
-                .unwrap_or_default();
-            others.sort();
-            others.reverse();
-            if let Some(previous) = others.first() {
-                revert_to(layout, runner, previous, &mut report)?;
+            let previous = flippable(layout)
+                .into_iter()
+                .map(|v| v.to_string())
+                .find(|v| *v != current);
+            if let Some(previous) = previous {
+                revert(&previous, &mut report);
             }
         }
     }
-    Ok(report)
+    report
 }
 
-/// Production entry (`111 update-guard`, root ExecStartPre).
+/// Production entry (`111 update-guard`, root ExecStartPre). Always succeeds: a failed
+/// `ExecStartPre=` would keep the daemon from starting.
 pub fn run() -> anyhow::Result<()> {
     let layout = DaemonLayout {
         root: crate::util::paths::root(),
         etc: PathBuf::from("/etc/111"),
     };
     let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let report = run_with(&layout, &crate::util::run::SystemRunner, now)?;
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let report = run_with(&layout, &crate::util::run::SystemRunner, now);
     if let Some(to) = &report.reverted {
         eprintln!("111 update-guard: probation expired unconfirmed — reverted to {to}");
     }

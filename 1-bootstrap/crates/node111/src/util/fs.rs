@@ -71,6 +71,31 @@ pub fn atomic_write_owned(
     result.with_context(|| format!("atomic_write {}", path.display()))
 }
 
+/// Read the regular file at `path`, whole or not at all: longer than `max` bytes is an error before it
+/// is read. A link there is not followed and a FIFO or device is refused without waiting on it, so it is
+/// safe on a path another user can write. The metadata is that of the bytes returned (one descriptor).
+pub fn read_regular(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let bad = |what: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return bad("not a regular file");
+    }
+    let mut bytes = Vec::new();
+    if meta.len() <= max {
+        file.take(max + 1).read_to_end(&mut bytes)?;
+    }
+    if meta.len() > max || bytes.len() as u64 > max {
+        return bad(&format!("longer than {max} bytes"));
+    }
+    Ok((bytes, meta))
+}
+
 /// fsync a directory (after renames inside it).
 pub fn fsync_dir(path: &std::path::Path) -> anyhow::Result<()> {
     std::fs::File::open(path)
@@ -264,6 +289,29 @@ mod tests {
         atomic_write(&p, b"hello", 0o640).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"hello");
         assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    /// Lab finding 4: root reads files `node111` can plant. Each shape is refused at once (a FIFO
+    /// nobody writes to would block a plain open for ever), and nothing is read through a link.
+    #[test]
+    fn read_regular_takes_a_bounded_regular_file_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name);
+        std::fs::write(p("f"), b"12345").unwrap();
+        assert_eq!(read_regular(&p("f"), 5).unwrap().0, b"12345");
+        let long = read_regular(&p("f"), 4).unwrap_err();
+        assert_eq!(long.to_string(), "longer than 4 bytes");
+        std::os::unix::fs::symlink(p("f"), p("link")).unwrap();
+        assert!(read_regular(&p("link"), 5).is_err());
+        let fifo = std::ffi::CString::new(p("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        for shape in ["fifo", ""] {
+            let e = read_regular(&p(shape), 5).unwrap_err();
+            assert_eq!(e.to_string(), "not a regular file", "{shape:?}");
+        }
+        let gone = read_regular(&p("none"), 5).unwrap_err();
+        assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

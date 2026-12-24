@@ -26,6 +26,7 @@ use crate::daemon::updater::stage::safe_unpack;
 use crate::daemon::updater::MANIFEST_PUBKEY;
 use crate::daemon::DaemonLayout;
 use crate::floor::Floor;
+use crate::install::layout;
 use crate::manifest::ChannelManifest;
 use crate::probation::{Journal, PROBATION_SECS};
 use crate::util::run::Runner;
@@ -53,10 +54,58 @@ pub fn current_version(layout: &DaemonLayout) -> Option<String> {
         .map(|n| n.to_string_lossy().into_owned())
 }
 
-/// Atomically flip `current` → releases/<version> (tmp symlink + rename).
+/// `name` is a calver as this program writes it: one component of `releases/`, never a path.
+fn canonical(name: &str) -> Option<Calver> {
+    Calver::from_str(name)
+        .ok()
+        .filter(|v| v.to_string() == name)
+}
+
+/// The directory `current` may point at for `version`: `releases/<calver>`, a real directory, and as
+/// root one that only root can write, down to its last file (root runs `current/bin/111`). An ordinary
+/// user (Termux, a test run) owns the whole tree: there the owner is not asked for.
+fn flip_target(layout: &DaemonLayout, version: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        canonical(version).is_some(),
+        "{version:?} is not the name of a release"
+    );
+    let releases = layout.root.join("releases");
+    let target = releases.join(version);
+    let roots = std::fs::symlink_metadata(&releases)
+        .is_ok_and(|m| m.is_dir() && layout::only_root_writes(&m));
+    anyhow::ensure!(
+        roots && layout::only_root_writes_tree(&target),
+        "flip target missing, or not a directory only root can write: {}",
+        target.display()
+    );
+    Ok(target)
+}
+
+/// The releases [`flip_current`] takes, newest first.
+pub fn flippable(layout: &DaemonLayout) -> Vec<Calver> {
+    let mut found: Vec<Calver> = release_names(layout)
+        .into_iter()
+        .filter(|v| flip_target(layout, &v.to_string()).is_ok())
+        .collect();
+    found.sort();
+    found.reverse();
+    found
+}
+
+/// Every entry of `releases/` with the name of a release.
+fn release_names(layout: &DaemonLayout) -> Vec<Calver> {
+    std::fs::read_dir(layout.root.join("releases"))
+        .map(|rd| {
+            rd.filter_map(|e| canonical(&e.ok()?.file_name().to_string_lossy()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Atomically flip `current` → releases/<version> (tmp symlink + rename). Refuses anything but a
+/// release directory of root's ([`flip_target`]): `version` may come from a file.
 pub fn flip_current(layout: &DaemonLayout, version: &str) -> anyhow::Result<()> {
-    let target = layout.root.join("releases").join(version);
-    anyhow::ensure!(target.is_dir(), "flip target missing: {}", target.display());
+    let target = flip_target(layout, version)?;
     let tmp = layout
         .root
         .join(format!(".current.tmp-{}", std::process::id()));
@@ -68,23 +117,14 @@ pub fn flip_current(layout: &DaemonLayout, version: &str) -> anyhow::Result<()> 
 }
 
 /// Prune `releases/` to exactly `keep` entries, newest calvers first; `current`
-/// (and `protect`, e.g. an open probation's revert target) are never removed.
+/// (and `protect`, e.g. an open probation's revert target) are never removed. Only a release
+/// `current` could be flipped to counts as one kept.
 pub fn prune_releases(
     layout: &DaemonLayout,
     keep: usize,
     protect: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     let releases_dir = layout.root.join("releases");
-    let mut versions: Vec<Calver> = std::fs::read_dir(&releases_dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .filter_map(|e| Calver::from_str(&e.file_name().to_string_lossy()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    versions.sort();
-    versions.reverse(); // newest first
-
     let current = current_version(layout);
     let mut retained: Vec<String> = Vec::new();
     if let Some(c) = &current {
@@ -95,7 +135,7 @@ pub fn prune_releases(
             retained.push(p.to_string());
         }
     }
-    for v in &versions {
+    for v in &flippable(layout) {
         if retained.len() >= keep.max(1) {
             break;
         }
@@ -106,10 +146,10 @@ pub fn prune_releases(
     }
 
     let mut removed = Vec::new();
-    for v in &versions {
+    for v in release_names(layout) {
         let vs = v.to_string();
         if !retained.contains(&vs) {
-            std::fs::remove_dir_all(releases_dir.join(&vs))?;
+            layout::discard(&releases_dir.join(&vs))?;
             removed.push(vs);
         }
     }

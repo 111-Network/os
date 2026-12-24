@@ -36,11 +36,12 @@ pub fn only_root_writes(meta: &Metadata) -> bool {
     !is_root() || (meta.uid() == 0 && meta.mode() & 0o022 == 0)
 }
 
-/// `dir` and everything in it is [`only_root_writes`] and none of it is a link: a release this file set
-/// can vouch for (a payload carries neither links nor devices).
+/// `dir` is a real directory, it and everything in it is [`only_root_writes`], and none of it is a link
+/// (a release payload carries neither links nor devices).
 pub fn only_root_writes_tree(dir: &Path) -> bool {
     let check = || -> std::io::Result<bool> {
-        if !only_root_writes(&std::fs::symlink_metadata(dir)?) {
+        let top = std::fs::symlink_metadata(dir)?;
+        if !top.is_dir() || !only_root_writes(&top) {
             return Ok(false);
         }
         for entry in std::fs::read_dir(dir)? {
@@ -58,6 +59,18 @@ pub fn only_root_writes_tree(dir: &Path) -> bool {
         Ok(true)
     };
     check().unwrap_or(false)
+}
+
+/// Read a file of `state/` that only root writes (the journal, the floor), at most `max` bytes. `None`
+/// when missing. As root, one that is not root's own is an error: `node111` can create a file of that
+/// name while there is none, and root acts on what it says.
+pub fn read_roots_file(path: &Path, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    match crate::util::fs::read_regular(path, max) {
+        Ok((bytes, meta)) if only_root_writes(&meta) => Ok(Some(bytes)),
+        Ok(_) => anyhow::bail!("{} is not a file only root can write", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
 }
 
 /// Remove `path` whatever it is, never what a link points at.
