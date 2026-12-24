@@ -119,6 +119,9 @@ TALLY_OVERRIDE = "full catalog under Optional — read it first"
 # split: the concepts folder index lists them under this heading and the root
 # index points at that folder index with one line.
 CONCEPT_HEADING = "Concepts"
+# Playbooks have a lifecycle, but there is one per node state and the agent reaches one by the state it
+# explains: the root index, which rides in the small local model's prompt, points at their folder index too.
+PLAYBOOK_HEADING = "Repair playbooks"
 
 # Shapes.
 SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -1689,7 +1692,8 @@ def render_root_index(vault: Vault, header: str | None) -> str:
     for e in vault.entries:
         if e.category:
             by_cat[e.category].append(e)
-    counts = {s: sum(1 for e in vault.entries if e.status == s)
+    listed = [e for e in vault.entries if e.category != "playbook"]
+    counts = {s: sum(1 for e in listed if e.status == s)
               for s in ("proven", "testing", "candidate")}
     tally = f"{counts['proven']} proven · {counts['testing']} testing · {counts['candidate']} candidate"
     if counts["proven"] == 0:
@@ -1699,13 +1703,13 @@ def render_root_index(vault: Vault, header: str | None) -> str:
         parts += [header, ""]
     parts += [tally, ""]
     for folder, category in FOLDER_CATEGORY.items():
-        proven = sorted((e for e in by_cat[category] if e.status == "proven"),
+        proven = sorted((e for e in listed if e.category == category and e.status == "proven"),
                         key=lambda e: e.slug.encode())
         if proven:  # empty proven sections are omitted
             parts += [f"## {folder.capitalize()}", ""]
             parts += [index_line(e, None) for e in proven]
             parts.append("")
-    optional = sorted((e for e in vault.entries if e.status in ("candidate", "testing")),
+    optional = sorted((e for e in listed if e.status in ("candidate", "testing")),
                       key=lambda e: e.slug.encode())
     parts += ["## Optional", ""]
     parts += [index_line(e, None) for e in optional]
@@ -1714,6 +1718,11 @@ def render_root_index(vault: Vault, header: str | None) -> str:
         parts += ["", f"## {CONCEPT_HEADING}", "",
                   f"- [{CONCEPT_HEADING}](concepts/llms.txt): {n_concepts} timeless "
                   f"design references, listed in the folder index."]
+    n_playbooks = sum(1 for e in by_cat["playbook"] if e.status != "hold")
+    if n_playbooks:
+        parts += ["", f"## {PLAYBOOK_HEADING}", "",
+                  f"- [{PLAYBOOK_HEADING}](playbooks/llms.txt): {n_playbooks} repairs, one per state "
+                  f"a node can report, listed in the folder index."]
     return "\n".join(parts).rstrip("\n") + "\n"
 
 
@@ -1992,6 +2001,26 @@ def selftest_playbooks(meta_dir: Path, today: date) -> tuple:
         if any("R07" in e or "R02" in e for e in ok):
             failures.append(f"playbook: {subject} with depends_on [[{project}]] "
                             f"refused: {ok}")
+
+    # the root index points at the folder index: no line and no tally per playbook
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "v"
+        shutil.copytree(base, root)
+        run_vault(root, meta_dir, check_mode=False, write=True, today=today)
+        without = (root / "llms.txt").read_text(encoding="utf-8")
+        (root / "playbooks").mkdir()
+        (root / "playbooks" / "repair-model-child-exit.md").write_text(
+            PLAYBOOK_TEMPLATE.format(today=today.isoformat(), extra="",
+                                     evidence="### Alternatives considered\n\nnone: synthetic.\n"),
+            encoding="utf-8")
+        run_vault(root, meta_dir, check_mode=False, write=True, today=today)
+        pointer = [ln for ln in (root / "llms.txt").read_text(encoding="utf-8").split("\n")
+                   if ln not in without.split("\n")]
+        if len(pointer) != 2 or "](playbooks/llms.txt): 1 repairs" not in pointer[1]:
+            failures.append(f"playbook: the root index changed by more than one pointer: {pointer}")
+        folder_index = (root / "playbooks" / "llms.txt").read_text(encoding="utf-8")
+        if "](repair-model-child-exit.md):" not in folder_index:
+            failures.append("playbook: the entry is missing from playbooks/llms.txt")
 
     # a trailing newline is part of a value, as it is to the loader
     document = PLAYBOOK_TEMPLATE.format(today=today.isoformat(), extra="", evidence="")

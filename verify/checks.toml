@@ -1227,6 +1227,23 @@ covered_by = "l1.gate"
 strength = "C"
 needs = ["cargo"]
 
+# Layer 9 row K3, what the shipped repair playbooks say and file (9-evolution/README.md §3.5, §6.2). Static, strength C.
+[[check]]
+id = "l1.node111.heal_repair_playbooks"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_repair_playbooks"]
+tier = "slow"
+layers = [0, 1, 9]
+seams = ["L0-L9:evolution"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_repair_playbooks -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
+covered_by = "l1.gate"
+strength = "C"
+needs = ["cargo"]
+
 # Layer 8 row D2, the node-state store (8-storage/README.md §2.2; G13 (1) and (13)): node/state.db on a scratch root through
 # its public handle: node/ 0700 and its files 0600, the key through KeyProvider::key_for("111/node-state/v1") (the
 # layer8/node-state-kdf.json vector), a plaintext file and a wrong key refused with the file untouched, opened on use and

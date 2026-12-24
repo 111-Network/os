@@ -71,3 +71,7 @@
 ## Concepts
 
 - [Concepts](concepts/llms.txt): 4 timeless design references, listed in the folder index.
+
+## Repair playbooks
+
+- [Repair playbooks](playbooks/llms.txt): 32 repairs, one per state a node can report, listed in the folder index.

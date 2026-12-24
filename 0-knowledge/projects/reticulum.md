@@ -16,7 +16,7 @@ sources:
 relations:
   alternative_to: ["[[meshtastic]]", "[[leviculum]]"]
   relates_to: ["[[rnode-firmware]]"]
-  required_by: ["[[lxmf]]", "[[meshchatx]]", "[[ble-reticulum]]"]
+  required_by: ["[[lxmf]]", "[[meshchatx]]", "[[ble-reticulum]]", "[[repair-transport-child-exit]]"]
 ---
 
 Sovereign end-to-end encrypted networking stack; custom license needs legal review
