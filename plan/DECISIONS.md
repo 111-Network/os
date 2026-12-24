@@ -680,7 +680,7 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   the tree, `KillMode=mixed` with a 90 s stop: locked Layer 1 text, changed because `node111` could become root; accepted? (2) a self-update
   replaces no systemd unit, only `111 install` does: should the update helper write a release's units (its sandbox cannot today), or does such a
   release raise `min-upgrade-from`, which today also refuses `111 install` in place? (3) should `111 daemon` started by hand as root refuse to run
-  (it would run venvs `node111` can write)? the lead recommends yes. (4) `keys/manifest-pub.key` is the development key: the first release needs
+  (it would run venvs `node111` can write)? built that way on 2026-12-24. (4) `keys/manifest-pub.key` is the development key: the first release needs
   the owner's own, made offline; a version-stamped build refuses the present one.
 - **Layer 8 owner questions (built as described until answered):** (1) with the node-state store unavailable, `GET /api/v1/proposals` answers an
   empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
