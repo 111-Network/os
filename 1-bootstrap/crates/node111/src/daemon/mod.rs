@@ -817,7 +817,7 @@ async fn daemon_main() -> anyhow::Result<()> {
     }
     // Layer 8 (`os/8-storage/README.md` §13.2): `node/lock`, held for the daemon's lifetime and
     // taken before any store opens; a store verb holding it ⇒ exit 75, and the unit starts the
-    // daemon again after `RestartSec=5` (T0: `acquire` returns at once and opens nothing)
+    // daemon again after `RestartSec=5`; a second `111d` on this root ⇒ exit 1
     let _node_lock = match storage::lock::acquire(&layout.root) {
         Ok(lock) => lock,
         Err(storage::lock::LockError::Held) => {
