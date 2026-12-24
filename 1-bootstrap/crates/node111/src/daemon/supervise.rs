@@ -880,14 +880,20 @@ impl ChildControl {
     }
 }
 
-/// Open a child's log for appending (`None`, logged: the caller inherits).
+/// Open a child's log for appending (`None`, logged: the caller inherits). No
+/// cap here: the path is recorded for the log ring, which copies the tail and
+/// truncates on the housekeeping pass (Layer 8 §13.8, an additive Layer 1
+/// amendment), so the descriptor must stay `O_APPEND`.
 fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        Ok(f) => Some(f),
+        Ok(f) => {
+            crate::daemon::storage::logs::opened(path);
+            Some(f)
+        }
         Err(e) => {
             eprintln!(
                 "111 supervise: open {} failed: {e} — inheriting",

@@ -285,6 +285,8 @@ fn log_says_client(log: &Path, mark: u64) -> bool {
     let Ok(mut f) = std::fs::File::open(log) else {
         return false;
     };
+    // the log ring (Layer 8 §13.8) truncated it since: all it holds is newer than the mark
+    let mark = if mark > log_len(log) { 0 } else { mark };
     if f.seek(SeekFrom::Start(mark)).is_err() {
         return false;
     }
@@ -615,6 +617,17 @@ fn peer_state_from_log(log: &std::path::Path, window_secs: u64) -> PeerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawns_line_is_found_in_a_log_that_was_rotated_under_the_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rnsd.log");
+        std::fs::write(&log, format!("{CLIENT_LINE}\n{}", "old\n".repeat(400))).unwrap();
+        let mark = log_len(&log);
+        assert!(!log_says_client(&log, mark), "an earlier spawn's line");
+        std::fs::write(&log, format!("{CLIENT_LINE}\n")).unwrap();
+        assert!(log_says_client(&log, mark));
+    }
 
     #[test]
     fn peer_state_parsing() {
