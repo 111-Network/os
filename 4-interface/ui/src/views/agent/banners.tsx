@@ -116,7 +116,7 @@ export function OfferCard({ state, loopback }: OfferCardProps) {
 export function historyNotice(storage: StorageStatus | null): string | null {
   if (!storage) return null;
   if (storage.node_state.state === "unavailable") {
-    const why = sanitizeLine(storage.node_state.reason ?? "").replace(/[.\s]+$/, "");
+    const why = reasonClause(sanitizeLine(storage.node_state.reason ?? ""));
     return `History is not being saved: ${why || "the agent's store is not available"}.`;
   }
   const agent = storage.classes.find((c) => c.id === "agent" && c.full);

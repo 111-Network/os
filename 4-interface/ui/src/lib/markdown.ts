@@ -10,12 +10,17 @@
 // URLs, and a YAML frontmatter block (flat `key: value`, `[a, b]` and `- item` lists). Not supported:
 // tables, images, footnotes, setext headings, reference links. They degrade to readable plain text.
 
+// Every scan here is linear in its line or paragraph, whatever that holds: one hostile line must not stall the tab. In an expression two
+// repeats that can take the same characters never stand next to each other; `(?!…)` ends a run where it really ends, so there is one way
+// to match it. test/markdown.test.ts measures the growth.
+
 /** Hard caps so a hostile or broken document cannot stall the tab. */
 export const MAX_DOC_CHARS = 512_000;
 export const MAX_INLINE_CHARS = 20_000;
 const MAX_LIST_DEPTH = 4;
 const MAX_QUOTE_DEPTH = 3;
 const MAX_INLINE_DEPTH = 4;
+const MAX_HREF = 2000;
 
 // ------------------------------------------------------------------------------------------ AST
 
@@ -126,7 +131,7 @@ export function resolveRelative(basePath: string, href: string): string | null {
  */
 export function classifyHref(href: string, basePath = ""): LinkTarget | null {
   const raw = href.trim();
-  if (raw === "" || raw.length > 2000) return null;
+  if (raw === "" || raw.length > MAX_HREF) return null;
   // Browsers drop tabs and newlines inside a URL and ignore leading control characters: judge what they would parse.
   const squashed = raw.replace(/[\u0000- \u007f]/g, "");
   if (/^https?:\/\//i.test(squashed)) {
@@ -141,7 +146,7 @@ export function classifyHref(href: string, basePath = ""): LinkTarget | null {
   }
   // Relative from here on. A colon anywhere means a scheme (or something that parses like one): refuse.
   if (squashed !== raw || raw.includes(":") || raw.includes("\\") || raw.startsWith("/") || raw.startsWith("#")) return null;
-  const path = raw.replace(/[?#].*$/, "");
+  const path = raw.replace(/(^|[\u2028\u2029])([^?#\u2028\u2029]*)[?#].*$/, "$1$2");
   if (!/\.md$/i.test(path)) return null;
   let decoded: string;
   try {
@@ -167,10 +172,9 @@ export function wikiTarget(slug: string, opts: MdOptions = {}): string | null {
  */
 export function buildSlugIndex(indexText: string): Map<string, string> {
   const map = new Map<string, string>();
-  const re = /\]\(([^)\s]+\.md)\)/g;
-  for (const m of indexText.slice(0, MAX_DOC_CHARS).matchAll(re)) {
-    const path = normalizeKbPath(m[1] ?? "");
-    if (!path) continue;
+  for (const m of indexText.slice(0, MAX_DOC_CHARS).matchAll(/\]\(([^)\s]+)(\)?)/g)) {
+    const path = m[2] ? normalizeKbPath(m[1] as string) : null;
+    if (!path || !/.\.md$/.test(path)) continue;
     const slug = path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/i, "");
     if (!map.has(slug)) map.set(slug, path);
     if (!map.has(path.replace(/\.md$/i, ""))) map.set(path.replace(/\.md$/i, ""), path);
@@ -201,12 +205,12 @@ export function splitFrontmatter(src: string): { frontmatter: Frontmatter | null
   };
   for (const line of (m[1] ?? "").split(/\r?\n/)) {
     if (/^\s*(#.*)?$/.test(line)) continue;
-    const item = /^\s+-\s+(.*)$/.exec(line);
+    const item = /^\s+-\s+(?!\s)(.*)$/.exec(line);
     if (item) {
       if (list) list.items.push(unquote(item[1] ?? "").slice(0, MAX_FM_VALUE));
       continue;
     }
-    const kv = /^([A-Za-z_][\w-]*)\s*:\s*(.*)$/.exec(line);
+    const kv = /^([A-Za-z_][\w-]*)\s*:\s*(?!\s)(.*)$/.exec(line);
     if (!kv) continue; // indented continuation, multi-line scalars and anything else flat parsing cannot hold
     flush();
     const key = kv[1] as string;
@@ -240,29 +244,21 @@ export function frontmatterRows(fm: Frontmatter): Array<{ key: string; value: st
 
 // ----------------------------------------------------------------------------------------- inline
 
-function bracketEnd(text: string, open: number, limit: number): number {
-  let depth = 0;
-  for (let i = open; i < text.length && i < open + limit; i++) {
+/**
+ * For every position, where the bracket that is open there closes; the text's length when nowhere. One pass from the end, not a scan per
+ * opener. A backslash takes the next character with it.
+ */
+function closers(text: string, open: string, close: string): Int32Array {
+  const at = new Int32Array(text.length + 2).fill(text.length);
+  for (let i = text.length - 1; i >= 0; i--) {
     const c = text[i];
-    if (c === "\\") i++;
-    else if (c === "[") depth++;
-    else if (c === "]" && --depth === 0) return i;
+    at[i] = c === close ? i : (at[c === "\\" ? i + 2 : c === open ? (at[i + 1] as number) + 1 : i + 1] as number);
   }
-  return -1;
+  return at;
 }
 
-function parenEnd(text: string, open: number, limit: number): number {
-  let depth = 0;
-  for (let i = open; i < text.length && i < open + limit; i++) {
-    const c = text[i];
-    if (c === "\\") i++;
-    else if (c === "(") depth++;
-    else if (c === ")" && --depth === 0) return i;
-  }
-  return -1;
-}
-
-const BARE_URL = /https?:\/\/[^\s<>()[\]"'`]+/y;
+/** Up to its last character that is not punctuation. */
+const BARE_URL = /https?:\/\/[^\s<>()[\]"'`]*[^\s<>()[\]"'`.,;:!?]/y;
 
 export function inlineText(nodes: readonly Inline[]): string {
   return nodes.map((n) => (n.t === "text" || n.t === "code" ? n.text : inlineText(n.children))).join("");
@@ -277,6 +273,13 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
     buf = "";
   };
   const base = opts.basePath ?? "";
+  // Where the next closer stands does not depend on the opener: it is looked for again only once the cursor has passed it (Infinity: none left).
+  let em = 0;
+  let wiki = 0;
+  const unclosed: boolean[] = []; // by the length of a run of backticks
+  let labels: Int32Array | undefined;
+  let targets: Int32Array | undefined;
+  let url = 0; // before this, every bare URL is one that was refused for its length
   let i = 0;
   while (i < text.length) {
     const c = text[i] as string;
@@ -292,7 +295,7 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
       let n = 1;
       while (text[i + n] === "`") n++;
       const fence = "`".repeat(n);
-      let close = text.indexOf(fence, i + n);
+      let close = unclosed[n] ? -1 : text.indexOf(fence, i + n);
       while (close >= 0 && text[close + n] === "`") close = text.indexOf(fence, close + n + 1);
       if (close > 0) {
         flush();
@@ -302,6 +305,7 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
         i = close + n;
         continue;
       }
+      unclosed[n] = true;
       buf += fence;
       i += n;
       continue;
@@ -318,38 +322,42 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
     }
 
     if (c === "*" && next !== undefined && !/\s/.test(next) && next !== "*" && depth < MAX_INLINE_DEPTH) {
-      let close = text.indexOf("*", i + 1);
-      while (close > 0 && (/\s/.test(text[close - 1] ?? " ") || text[close + 1] === "*" || text[close - 1] === "*")) close = text.indexOf("*", close + 1);
-      if (close > i + 1) {
+      if (em <= i) {
+        em = text.indexOf("*", i + 1);
+        while (em > 0 && (/\s/.test(text[em - 1] ?? " ") || text[em + 1] === "*" || text[em - 1] === "*")) em = text.indexOf("*", em + 1);
+        if (em < 0) em = Infinity;
+      }
+      if (em < Infinity) {
         flush();
-        out.push({ t: "em", children: parseInline(text.slice(i + 1, close), opts, depth + 1) });
-        i = close + 1;
+        out.push({ t: "em", children: parseInline(text.slice(i + 1, em), opts, depth + 1) });
+        i = em + 1;
         continue;
       }
     }
 
     if (c === "[" && next === "[") {
-      const close = text.indexOf("]]", i + 2);
-      if (close > i + 2 && close - i < 200) {
-        const inner = text.slice(i + 2, close);
+      if (wiki < i + 2) wiki = text.indexOf("]]", i + 2);
+      if (wiki < 0) wiki = Infinity;
+      if (wiki > i + 2 && wiki - i < 200) {
+        const inner = text.slice(i + 2, wiki);
         const bar = inner.indexOf("|");
         const slug = bar >= 0 ? inner.slice(0, bar) : inner;
         const label = (bar >= 0 ? inner.slice(bar + 1) : inner).trim() || slug.trim();
         const path = wikiTarget(slug, opts);
         flush();
         out.push(path ? { t: "link", link: { kind: "kb", path }, children: [{ t: "text", text: label }] } : { t: "text", text: `[[${inner}]]` });
-        i = close + 2;
+        i = wiki + 2;
         continue;
       }
     }
 
     if (c === "[" && depth < MAX_INLINE_DEPTH) {
-      const labelEnd = bracketEnd(text, i, 500);
-      if (labelEnd > 0 && text[labelEnd + 1] === "(") {
-        const urlEnd = parenEnd(text, labelEnd + 1, 2000);
-        if (urlEnd > 0) {
+      const labelEnd = (labels ??= closers(text, "[", "]"))[i + 1] as number;
+      if (labelEnd < i + 500 && text[labelEnd + 1] === "(") {
+        const urlEnd = (targets ??= closers(text, "(", ")"))[labelEnd + 2] as number;
+        if (urlEnd < text.length && urlEnd <= labelEnd + 2000) {
           const label = text.slice(i + 1, labelEnd);
-          const href = text.slice(labelEnd + 2, urlEnd).replace(/\s+("[^"]*"|'[^']*')\s*$/, "").replace(/^<(.*)>$/, "$1");
+          const href = text.slice(labelEnd + 2, urlEnd).replace(/(^|\S)\s+("[^"]*"|'[^']*')\s*$/, "$1").replace(/^<(.*)>$/, "$1");
           const link = classifyHref(href, base);
           flush();
           const kids = parseInline(label, opts, depth + 1);
@@ -361,11 +369,10 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
       }
     }
 
-    if (c === "h" && (i === 0 || !/[A-Za-z0-9]/.test(text[i - 1] as string))) {
+    if (c === "h" && i >= url && (i === 0 || !/[A-Za-z0-9]/.test(text[i - 1] as string))) {
       BARE_URL.lastIndex = i;
-      const m = BARE_URL.exec(text);
-      if (m) {
-        const raw = m[0].replace(/[.,;:!?]+$/, "");
+      const raw = BARE_URL.exec(text)?.[0];
+      if (raw) {
         const link = classifyHref(raw);
         if (link) {
           flush();
@@ -373,6 +380,7 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
           i += raw.length;
           continue;
         }
+        url = i + raw.length - MAX_HREF; // a later start in the same run of characters has the same end
       }
     }
 
@@ -385,11 +393,18 @@ export function parseInline(input: string, opts: MdOptions = {}, depth = 0): Inl
 
 // ------------------------------------------------------------------------------------------ blocks
 
-const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
-const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*$/;
+const FENCE = /^ {0,3}(`{3,}|~{3,}(?!~))([^`]*)$/;
+const FENCE_END = /^ {0,3}(`{3,}|~{3,})\s*$/;
 const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE = /^ {0,3}>/;
-const LIST_ITEM = /^( *)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const LIST_ITEM = /^( *)([-*+]|\d{1,9}[.)])\s+(?!\s)(.*)$/;
+
+/** `## Title ##` as its hashes and its text, else null. A line separator inside the text (a lone \r, U+2028) makes it no heading. */
+function headingOf(line: string): [hashes: string, text: string] | null {
+  const m = /^ {0,3}(#{1,6})\s/.exec(line);
+  const text = m ? line.slice(m[0].length).trim() : "";
+  return m && /^.*$/.test(text) ? [m[1] as string, text.replace(/(\S)\s+#+$/, "$1")] : null;
+}
 
 const expandTabs = (line: string): string => line.replace(/^[ \t]+/, (ws) => ws.replace(/\t/g, "    "));
 
@@ -402,7 +417,7 @@ interface FlatItem {
 
 /** Does `line` open a new block? An ordered item interrupts a paragraph only when it starts at 1 ("2026. A year" does not). */
 function startsBlock(line: string): boolean {
-  if (FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line)) return true;
+  if (FENCE.test(line) || headingOf(line) || RULE.test(line) || QUOTE.test(line)) return true;
   const item = LIST_ITEM.exec(line);
   return !!item && (!/\d/.test(item[2] as string) || Number.parseInt(item[2] as string, 10) === 1);
 }
@@ -430,6 +445,7 @@ function buildList(items: FlatItem[], pos: { i: number }, depth: number, opts: M
 function parseBlocks(lines: readonly string[], opts: MdOptions, quoteDepth: number): Block[] {
   const blocks: Block[] = [];
   let i = 0;
+  let arrow = 0;
   while (i < lines.length) {
     const line = expandTabs(lines[i] as string);
     if (/^\s*$/.test(line)) {
@@ -440,34 +456,28 @@ function parseBlocks(lines: readonly string[], opts: MdOptions, quoteDepth: numb
     const fence = FENCE.exec(line);
     if (fence) {
       const marker = fence[1] as string;
-      const closing = new RegExp(`^ {0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}\\s*$`);
       const buf: string[] = [];
       i++;
-      while (i < lines.length && !closing.test(lines[i] as string)) buf.push(lines[i++] as string);
+      while (i < lines.length && !FENCE_END.exec(lines[i] as string)?.[1]?.startsWith(marker)) buf.push(lines[i++] as string);
       i++; // the closing fence (or the end of an unterminated block)
-      blocks.push({ t: "code", lang: (fence[2] ?? "").slice(0, 32), text: buf.join("\n") });
+      blocks.push({ t: "code", lang: (/^\S*/.exec((fence[2] as string).trimStart()) as RegExpExecArray)[0].slice(0, 32), text: buf.join("\n") });
       continue;
     }
 
     // HTML comments (the generated index opens with one) are invisible in rendered markdown: skip whole-line comments.
     if (/^\s*<!--/.test(line)) {
-      let end = -1;
-      for (let j = i; j < lines.length && j < i + 200; j++) {
-        if (/-->\s*$/.test(lines[j] as string)) {
-          end = j;
-          break;
-        }
-        if (j > i && /-->/.test(lines[j] as string)) break; // text follows the closing marker: not a pure comment
-      }
-      if (end >= 0 && (end > i || /^\s*<!--[\s\S]*-->\s*$/.test(line))) {
+      // The next line with a closing marker is the same for every opener before it: looked for once. Text after the marker: not a pure comment.
+      if (arrow <= i) for (arrow = i + 1; arrow < lines.length && !(lines[arrow] as string).includes("-->"); ) arrow++;
+      const end = /-->\s*$/.test(line) ? i : arrow;
+      if (end < i + 200 && /-->\s*$/.test(lines[end] ?? "") && (end > i || /^\s*<!--[\s\S]*-->\s*$/.test(line))) {
         i = end + 1;
         continue;
       }
     }
 
-    const heading = HEADING.exec(line);
+    const heading = headingOf(line);
     if (heading) {
-      blocks.push({ t: "heading", level: (heading[1] as string).length as 1 | 2 | 3 | 4 | 5 | 6, children: parseInline((heading[2] as string).replace(/\s+#+$/, ""), opts) });
+      blocks.push({ t: "heading", level: heading[0].length as 1 | 2 | 3 | 4 | 5 | 6, children: parseInline(heading[1], opts) });
       i++;
       continue;
     }

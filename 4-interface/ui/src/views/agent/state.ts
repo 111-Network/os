@@ -89,9 +89,9 @@ export function agentState(services: readonly ServiceRecord[] | null, status: St
   }
 }
 
-/** `reason` as a clause: no trailing punctuation, so the caller can add its own. */
+/** `reason` as a clause: no trailing punctuation, so the caller can add its own. The match starts before a run of dots and spaces: each is read once. */
 export function reasonClause(reason: string | null): string {
-  return reason ? reason.replace(/[.\s]+$/, "") : "";
+  return reason ? reason.replace(/(^|[^.\s])[.\s]+$/, "$1") : "";
 }
 
 /** The plain sentence shown when a message cannot be sent right now. */

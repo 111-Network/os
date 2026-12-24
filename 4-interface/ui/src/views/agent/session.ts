@@ -12,6 +12,7 @@ import {
   MAX_MESSAGE_CHARS,
   mintConversationId,
   persistConversationId,
+  reasonClause,
   toolLine,
   type ChatRow,
   type KeyValueStore,
@@ -363,7 +364,7 @@ export class ChatSession {
           rows: this.snap.rows.filter((r) => r.key !== userRow.key),
           live: null,
           queued: [q, ...this.snap.queued],
-          notice: `${f.message.replace(/[.\s]+$/, "")}. Your message is queued and sends when the agent is back.`,
+          notice: `${reasonClause(f.message)}. Your message is queued and sends when the agent is back.`,
         });
       } else {
         this.commit({
