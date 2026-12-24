@@ -1295,3 +1295,66 @@ fn what_root_gives_is_node111s_and_no_more() {
     assert_eq!(who(&dir.path().join("shadow")).0, 0);
     assert_eq!(who(Path::new("/etc")).0, 0);
 }
+
+/// Lab finding 5: `111 install` from a shell with `umask 077` left `/etc/111` and every directory it
+/// made closed to the daemon. The umask is the whole process's, so the test runs itself again in one
+/// that has it.
+#[test]
+fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
+    const NAME: &str = "an_install_under_a_tight_umask_is_readable_by_the_daemon";
+    if std::env::var_os("NODE111_TEST_UMASK").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", "umask 077; exec \"$0\" --exact \"$1\""])
+            .arg(exe)
+            .arg(NAME)
+            .env("NODE111_TEST_UMASK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
+    let flow = setup(None);
+    let (root, sys) = (&flow.layout.root, flow.fs_root.path());
+    assert_eq!(who(root).2, 0o700, "the umask is tight here");
+    let env = base_env("debian");
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |user_exists: bool| {
+        let runner = MockRunner::new(script(&flow.layout, user_exists, true));
+        let ctx = ctx_for(&flow, &runner, &env, false);
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}\ncalls: {:?}", runner.calls()));
+    };
+    install(false);
+    fn closed(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                if who(&path).2 & 0o055 != 0o055 {
+                    out.push(path.display().to_string());
+                } else {
+                    closed(&path, out);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    closed(root, &mut found);
+    closed(sys, &mut found);
+    assert_eq!(found, [root.join("identity").display().to_string()]);
+    assert_eq!(who(&sys.join("etc/111/env")).2, 0o640);
+    assert_eq!(
+        who(&root.join("cache/packages/python/rns-lock.txt")).2,
+        0o644
+    );
+
+    // a closed /etc/111 from before: opened to the daemon's group, to nobody else
+    let etc = sys.join("etc/111");
+    std::fs::set_permissions(&etc, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    install(true);
+    assert_eq!(who(&etc).2, 0o750);
+}

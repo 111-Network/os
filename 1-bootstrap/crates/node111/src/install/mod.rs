@@ -110,6 +110,7 @@ pub fn run_with_components(
     fetcher: &crate::util::http::Fetcher,
     components: &[crate::daemon::components::manifest::Component],
 ) -> anyhow::Result<Receipt> {
+    crate::util::fs::daemon_readable_umask();
     // 0. base tree, root's part of it root's (again) + existing receipt (untrusted hint) + version gate
     layout::claim(&ctx.layout, (ctx.node_ids)())?;
     let prior = Receipt::read(&ctx.layout.root.join("receipt.json"))?;
@@ -238,6 +239,7 @@ pub fn fetch_components_with(
             chosen.push(c.clone());
         }
     }
+    crate::util::fs::daemon_readable_umask();
     layout::claim_cache(&ctx.layout)?;
     let before = receipt.degrade_branches.len();
     packages::fetch_components(ctx, &chosen, fetcher, &mut receipt, out);

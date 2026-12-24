@@ -3,6 +3,7 @@
 //!   reload+trigger, enable --now. No sudoers, no polkit (spec §Supervision).
 
 use super::context::InstallContext;
+use std::os::unix::fs::PermissionsExt;
 
 const UNIT: &str = include_str!("../../../../systemd/111node.service");
 const UPDATE_PATH: &str = include_str!("../../../../systemd/111node-update.path");
@@ -103,6 +104,13 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
     if !env_path.exists() {
         let env_content = "# 111 node config (minimal; `111 config` manages)\n";
         write(ctx, "/etc/111/env", env_content, 0o640)?;
+    }
+    // A directory closed to the daemon (made by hand, or under a tight umask) opens to its group.
+    let etc = ctx.sys("/etc/111");
+    let mode = std::fs::metadata(&etc)?.permissions().mode() & 0o777;
+    if mode & 0o005 != 0o005 {
+        crate::config::chown_root_node111(&etc);
+        std::fs::set_permissions(&etc, PermissionsExt::from_mode(mode | 0o050))?;
     }
     for f in ["/etc/111/env", "/etc/111/agent.env"] {
         let p = ctx.sys(f);

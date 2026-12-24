@@ -413,6 +413,7 @@ pub fn run_with(
 
 /// Production entry (`111 update-helper`, root via 111node-update.service).
 pub fn run() -> anyhow::Result<()> {
+    crate::util::fs::daemon_readable_umask(); // the release it extracts is run by the daemon's user
     let layout = DaemonLayout {
         root: crate::util::paths::root(),
         etc: PathBuf::from("/etc/111"),

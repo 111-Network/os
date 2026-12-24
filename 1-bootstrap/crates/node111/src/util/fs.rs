@@ -74,6 +74,13 @@ pub fn atomic_write_owned(
 /// More than any settings, state or receipt file of ours holds ([`read_regular`]).
 pub const SMALL_FILE_MAX: u64 = 1024 * 1024;
 
+/// `umask 022` for this process and what it runs: root's directories and files stay readable by the
+/// daemon's user whatever umask the operator's shell has. What must be closed sets its own mode.
+pub fn daemon_readable_umask() {
+    // SAFETY: umask(2) cannot fail and touches no memory.
+    unsafe { libc::umask(0o022) };
+}
+
 /// Open the directory `path`; a link there is refused. Its entries are then reached through
 /// [`fd_path`], whatever its owner does to the name meanwhile.
 pub fn open_dir_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
