@@ -1093,41 +1093,6 @@ fn flock_waiters(lock: &Path) -> Option<usize> {
     )
 }
 
-/// The holders (not the waiters) of a `flock` on `lock`, from `/proc/locks`;
-/// `None` when it cannot be read.
-fn flock_holders(lock: &Path) -> Option<usize> {
-    use std::os::unix::fs::MetadataExt;
-    let ino = std::fs::metadata(lock).ok()?.ino();
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
-    Some(
-        locks
-            .lines()
-            .filter(|l| !l.contains("->") && l.contains("FLOCK"))
-            .filter(|l| {
-                l.split_whitespace()
-                    .any(|w| w.rsplit(':').next() == Some(&ino.to_string()) && w.contains(':'))
-            })
-            .count(),
-    )
-}
-
-/// Wait, at most 5 s, until nothing holds `lock`, reading `/proc/locks` only (a
-/// probe that opened the file could itself be the next straggler). A run's
-/// `O_CLOEXEC` descriptor can outlive the run by a moment: a parallel test's
-/// fork copies it, and the copy holds the lock until that child execs.
-fn wait_lock_free(lock: &Path) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match flock_holders(lock) {
-            Some(0) | None => return,
-            Some(n) if std::time::Instant::now() >= deadline => {
-                panic!("{n} holder(s) still on the lock after 5 s")
-            }
-            Some(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    }
-}
-
 /// S1, G12: two checks that wait on the lock at once stage once; the second
 /// sees the request the first wrote and fetches no payload.
 #[test]
@@ -1201,7 +1166,7 @@ fn a_concurrent_run_stages_once() {
     // an uncontended run re-stages as before (the hourly retry of a request the
     // helper left in place); uncontended means no straggling holder either (a
     // run that finds one waited, and skips re-staging by design)
-    wait_lock_free(&lock);
+    common::wait_lock_free(&lock);
     let outcome = check_once(&cfg, &layout).unwrap();
     assert!(
         matches!(outcome, FetchOutcome::Staged { .. }),

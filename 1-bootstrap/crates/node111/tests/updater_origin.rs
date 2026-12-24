@@ -507,6 +507,7 @@ fn a_held_lock_exits_75_and_stages_nothing() {
     assert!(!root.path().join("state/update-request.json").exists());
     assert!(origin_records(&root.path().join("state")).is_empty());
     drop(held);
+    common::wait_lock_free(&root.path().join("state/staging.lock"));
     let out = verb(
         root.path(),
         &["update", "--from", dir.path().to_str().unwrap()],
