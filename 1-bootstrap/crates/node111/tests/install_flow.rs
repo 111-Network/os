@@ -507,6 +507,64 @@ fn supervise_unit_rendering_is_embedded() {
     }
 }
 
+/// The part of [`script`] step 7 runs, without the health check after it.
+fn supervise_script(layout: &DaemonLayout) -> Vec<(String, Output)> {
+    let all = script(layout, true, false);
+    let step7 = all.iter().position(|(c, _)| c == "id node111").unwrap();
+    all.into_iter().skip(step7).collect()
+}
+
+/// Lab finding 3: `StateDirectory=` in the update unit gave the tree to root and locked the daemon
+/// out, in the daemon's unit it gave root's part to node111 (finding 1). Of what the installer writes,
+/// no unit re-owns anything and both write exactly the node root.
+#[test]
+fn no_installed_unit_re_owns_the_tree() {
+    let flow = setup(None);
+    let env = base_env("debian");
+    let runner = MockRunner::new(supervise_script(&flow.layout));
+    let ctx = ctx_for(&flow, &runner, &env, false);
+    std::fs::create_dir_all(flow.layout.state_dir()).unwrap();
+    supervise::run(&ctx, true).unwrap();
+    runner.assert_exhausted();
+    let system = flow.fs_root.path().join("etc/systemd/system");
+    let read = |name: &str| std::fs::read_to_string(system.join(name)).unwrap();
+    let values = |text: &str, key: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix(key)?
+                    .strip_prefix('=')
+                    .map(String::from)
+            })
+            .collect()
+    };
+    for name in ["111node.service", "111node-update.service"] {
+        let unit = read(name);
+        assert_eq!(values(&unit, "ReadWritePaths"), ["/var/lib/111"], "{name}");
+        assert_eq!(values(&unit, "ProtectSystem"), ["strict"], "{name}");
+    }
+    let mut seen = 0;
+    for dir in [system.clone(), system.join("111node.service.d")] {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            for owned in ["State", "Cache", "Logs", "Configuration"] {
+                let key = format!("{owned}Directory");
+                assert!(
+                    values(&text, &key).is_empty(),
+                    "{key} in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 4, "two services, the path unit, the drop-in");
+}
+
 const MESHMUD: &[u8] = b"meshmud v1.0.0 linux/amd64 static";
 
 /// Serve `payload` and return a parsed manifest pinning it (plus `extra`
