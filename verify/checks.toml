@@ -53,6 +53,19 @@ rerun_cost = "fast, ~2 s"
 strength = "C"
 needs = ["python3"]
 
+# Hermetic gate test: the harnesses' shared emitter (verify/lib/result.sh) and the four files that call it.
+[[check]]
+id = "x.gates.result-sh"
+kind = "unit"
+cmd = ["bash", "verify/tests/result-sh-gate.sh"]
+tier = "fast"
+layers = ["X"]
+adapter = "okfail"
+timeout_s = 300
+rerun_cost = "fast, ~3 s"
+strength = "C"
+needs = ["bash", "python3"]
+
 # The Layer 0 validator (pre-commit and CI run it). Needs PyYAML; can go red by date alone (STALE_ERROR_DAYS).
 [[check]]
 id = "l0.kb.check"

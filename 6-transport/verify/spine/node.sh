@@ -13,22 +13,29 @@
 #   (cache/packages/python/rns-lock.txt = $RNS_LOCK, venvs/rns/.111-integrity = its sha256), state/.
 # Daemons: start_node NODE / stop_node NODE (SIGTERM, $RC) / kill9_node NODE.
 # shellcheck disable=SC2016,SC2034
+# shellcheck source=verify/lib/result.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../../verify/lib/result.sh"
 G45_VER=${G45_VER:-2026.10.20}
 DAPI=${DAPI:-http://127.0.0.1:11180}
 OKS=0
 FAILS=${FAILS:-0}
 ok() {
   printf 'ok: %s\n' "$*"
+  t111_result ok "$*"
   OKS=$((OKS + 1))
 }
 fail() {
   printf 'FAIL: %s\n' "$*"
+  t111_result FAIL "$*"
   FAILS=$((FAILS + 1))
 }
 note() { printf 'note: %s\n' "$*"; }
 T0=${G45_T0:-${EPOCHREALTIME/,/.}}
 elapsed() { awk -v a="$T0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN{printf "%.1f", b-a}'; }
-phase() { printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"; }
+phase() {
+  T111_PHASE=$*
+  printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"
+}
 now() { printf '%s' "${EPOCHREALTIME/,/.}"; }
 since() { awk -v a="$1" -v b="${EPOCHREALTIME/,/.}" 'BEGIN{printf "%.1f", b-a}'; }
 

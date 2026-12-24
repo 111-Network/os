@@ -50,22 +50,26 @@ B=http://127.0.0.1:11180
 DWELL=${PANEL_LINT_DWELL:-10}
 KNOWN_GAPS=${PANEL_LINT_KNOWN_GAPS:-0}
 
+# shellcheck source=verify/lib/result.sh
+. "$OS/verify/lib/result.sh"
 FAILS=0
 OKS=0
 ok() {
   printf 'ok: %s\n' "$*"
+  t111_result ok "$*"
   OKS=$((OKS + 1))
 }
 fail() {
   printf 'FAIL: %s\n' "$*"
+  t111_result FAIL "$*"
   FAILS=$((FAILS + 1))
 }
 note() { printf 'note: %s\n' "$*"; }
 T0=${PANEL_LINT_T0:-${EPOCHREALTIME/,/.}}
 elapsed() { awk -v a="$T0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN{printf "%.1f", b-a}'; }
-CUR_PHASE=start
+T111_PHASE=
 phase() {
-  CUR_PHASE=$*
+  T111_PHASE=$*
   printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"
 }
 # A command that `set -e` is about to kill the run on: say so, or the run ends without a FAIL line. Not in subshells
@@ -73,7 +77,7 @@ phase() {
 ABORT_FD=1
 aborted() {
   [ "$BASH_SUBSHELL" = 0 ] || return 0
-  fail "aborted in $CUR_PHASE at line $1" >&"$ABORT_FD"
+  fail "aborted in ${T111_PHASE:-start} at line $1" >&"$ABORT_FD"
   exit 1
 }
 trap 'aborted $LINENO' ERR
@@ -409,6 +413,15 @@ inner() {
     --bundle-kind "$([ -n "${PANEL_LINT_BUNDLE:-}" ] && echo real || echo placeholder)" \
     --bundle-label "${PANEL_LINT_BUNDLE:-placeholder (4-interface/verify/cdp/placeholder-bundle)}" \
     2>&1 | tee "$W/cdp.out" || cdp_rc=$?
+  # the driver prints its own result and header lines, past ok/fail: emit them too, or the runner loses its passes
+  local line
+  while IFS= read -r line; do
+    case $line in
+      "== "*) T111_PHASE=${line#== } ;;
+      "ok: "*) t111_result ok "${line#ok: }" ;;
+      "FAIL: "*) t111_result FAIL "${line#FAIL: }" ;;
+    esac
+  done <"$W/cdp.out"
   t "the CDP driver ran to the end (exit $cdp_rc)" '[ "$(grep -c "^DRIVER FAILS=" "$W/cdp.out")" = 1 ]'
   local left=""
   for _ in $(seq 1 25); do
