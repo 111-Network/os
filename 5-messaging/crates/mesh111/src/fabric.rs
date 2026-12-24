@@ -1785,6 +1785,17 @@ impl Fabric {
         self.call(move |c| c.attributed_on(&peer)).await
     }
 
+    /// Layer 7 §7.7, §14 (review V10): whether the `tcp-lan` connection at
+    /// `address` is attributed to `peer`: the peer itself answered there
+    /// since it came up (a `pair_mac`-verified packet the L2 window judged
+    /// fresh, §8.1). A replayed announce names a peer and never attributes;
+    /// a connection attributed to `peer` at another address does not count.
+    /// Read-only, like [`Fabric::attributed_on`]. An attribution is a
+    /// [`FabricEvent::Fabric`], so a caller waits on the events, not a poll.
+    pub async fn attributed_at(&self, peer: NodeId, address: SocketAddr) -> Result<bool> {
+        self.call(move |c| c.attributed_at(&peer, address)).await
+    }
+
     /// A test hook, not an API: the §5.1 target computations this session
     /// (the gate's and the forwarder's). The forwarder recomputes a row's
     /// targets only when its inputs changed, so a drain of N rows costs
@@ -3432,6 +3443,18 @@ impl Core {
             first.get_or_insert(kind);
         }
         first
+    }
+
+    /// [`Fabric::attributed_at`] (Layer 7 §7.7): read-only.
+    fn attributed_at(&self, peer: &NodeId, address: SocketAddr) -> bool {
+        self.conns.iter().any(|((link, at), c)| {
+            *at == PeerAddr::Tcp(address)
+                && c.attributed.as_ref() == Some(peer)
+                && self
+                    .links
+                    .get(*link)
+                    .is_some_and(|s| s.link.kind() == LinkKind::TcpLan)
+        })
     }
 
     fn profile(&self, ck: &ConnKey) -> (PathProfile, LinkKind) {
@@ -8512,6 +8535,60 @@ mod tests {
                 .expect("actor");
         assert_eq!(after.0, before.0, "no counter moved");
         assert_eq!(after.1, before.1 + 2, "only the test's own inserts");
+    }
+
+    /// Layer 7 §7.7 (review V10): `attributed_at` is the proof at one
+    /// address: neither a claim there (a replayed announce) nor an
+    /// attribution at another address counts.
+    #[tokio::test]
+    async fn attributed_at_reads_one_address_and_never_a_claim() {
+        let n = test_node("me", FabricSettings::default());
+        let hub = TestSealer::from_label("hub").node_id();
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (end, _far) = lossy::pair(
+            EndSpec {
+                id: LinkId::new("lan"),
+                announce: n.sealer.own_announce(),
+                events: n.f.link_events(),
+                cfg: LossyConfig {
+                    kind: LinkKind::TcpLan,
+                    ..LossyConfig::default()
+                },
+            },
+            EndSpec {
+                id: LinkId::new("lan-far"),
+                announce: TestSealer::from_label("hub").own_announce(),
+                events,
+                cfg: LossyConfig::default(),
+            },
+        );
+        let lan = n.f.add_link(end, None).await.expect("link");
+        let old: SocketAddr = "192.0.2.1:11183".parse().expect("addr");
+        let trial: SocketAddr = "192.0.2.2:11183".parse().expect("addr");
+        n.f.call(move |c| {
+            for (at, attributed) in [(old, Some(hub)), (trial, None)] {
+                c.conns.insert(
+                    (lan, PeerAddr::Tcp(at)),
+                    Conn {
+                        outbound: true,
+                        expected: Some(hub),
+                        claimed: Some(hub),
+                        attributed,
+                        ..Conn::default()
+                    },
+                );
+            }
+        })
+        .await
+        .expect("actor");
+        assert!(n.f.attributed_at(hub, old).await.expect("actor"));
+        assert!(!n.f.attributed_at(hub, trial).await.expect("actor"));
+        n.f.call(move |c| c.attribute(&(lan, PeerAddr::Tcp(trial)), hub))
+            .await
+            .expect("actor");
+        assert!(n.f.attributed_at(hub, trial).await.expect("actor"));
+        let other = TestSealer::from_label("other").node_id();
+        assert!(!n.f.attributed_at(other, trial).await.expect("actor"));
     }
 
     #[tokio::test]

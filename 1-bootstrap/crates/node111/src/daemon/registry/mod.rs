@@ -41,13 +41,14 @@
 //!   dial, and so is the address held and dialled now. One candidate per record (its best A
 //!   record); on-link candidates go first, then the ones no earlier browse refused, in random
 //!   order; at most [`REHOME_MAX`] are tried with [`FabricHandle::replace_home_hub_address`]
-//!   (M5's call: kept only after a handshake there named the hub). Against forged records
+//!   (M5's call: kept only after the hub itself answered there, a fresh verified packet: a
+//!   replayed announce names the hub and proves nothing, §14). Against forged records
 //!   naming the hub this bounds the cost, not the outcome: arrival order decides nothing and a
 //!   record weighs one candidate whatever its A records, so each browse dials at most
 //!   [`REHOME_MAX`] forged addresses and reaches the real record with a chance of about
 //!   `REHOME_MAX / (forged records + 1)`; a static flood of up to [`REFUSED_MAX`] addresses is
-//!   used up within a few browses, but one that changes its addresses every browse (the
-//!   handshake is the only proof) can keep the hub unfound while it lasts. No `/24` sweep;
+//!   used up within a few browses, but one that changes its addresses every browse (the hub's
+//!   answer there is the only proof) can keep the hub unfound while it lasts. No `/24` sweep;
 //!   otherwise the owner rescans the hub's QR.
 //!
 //! **Never adds:** a listener (the record rides mdns-sd's socket), a timer, a poll. The sealed
@@ -78,7 +79,7 @@ pub const REHOME_WAIT: Duration = Duration::from_secs(5);
 /// records naming the hub cannot keep the member dialling).
 pub const REHOME_MAX: usize = 4;
 
-/// Candidate addresses whose handshake did not name the hub, remembered (most recent last) so
+/// Candidate addresses where the hub did not answer, remembered (most recent last) so
 /// a later browse tries the others first; cleared once the hub is found. As large as one
 /// browse's candidate space (one per record, at most `BROWSE_MAX_HITS` records).
 pub const REFUSED_MAX: usize = 64;
@@ -582,7 +583,7 @@ pub struct Registry {
     inputs_cache: Mutex<Option<FabricInputs>>,
     rows: Mutex<Vec<Row>>,
     phase: Mutex<Phase>,
-    /// Candidate addresses whose handshake did not name the hub ([`REFUSED_MAX`]).
+    /// Candidate addresses where the hub did not answer ([`REFUSED_MAX`]).
     refused_at: Mutex<VecDeque<SocketAddr>>,
     /// Browses run so far (tests, diagnostics).
     browses: AtomicU32,
@@ -953,8 +954,8 @@ impl Registry {
     }
 
     /// §7.7: on a member whose home hub is not connected, try the best [`REHOME_MAX`]
-    /// candidates of [`hub_candidates`]; an address is kept only after a handshake there named
-    /// the hub ([`FabricHandle::replace_home_hub_address`]), and success is reported only once
+    /// candidates of [`hub_candidates`]; an address is kept only after the hub itself answered
+    /// there ([`FabricHandle::replace_home_hub_address`]), and success is reported only once
     /// the fabric shows the hub connected.
     async fn rehome(&self, fh: &FabricHandle, hits: &[BrowseHit], why: Why) {
         let Some(f) = fh.fabric() else { return };
@@ -964,7 +965,7 @@ impl Registry {
         };
         // the address held and dialled: the shown override when the daemon holds one for this
         // hub, else the fabric's own copy (`replace_home_hub_address` answers `Ok(true)` with no
-        // handshake for exactly this one). After a rehome the fabric's copy is the old,
+        // proof for exactly this one). After a rehome the fabric's copy is the old,
         // released address and stays a candidate: the hub may come back there.
         let held = match fh.persisted().fabric.home_hub.filter(|h| h.node_id == hub) {
             Some(h) => h.address,
@@ -986,7 +987,7 @@ impl Registry {
             match fh.replace_home_hub_address(addr, self.rehome_wait).await {
                 Ok(true) if f.status().await.is_ok_and(|s| s.hub.connected) => {
                     eprintln!(
-                        "111 daemon: home hub found at {addr} ({}): its handshake named it",
+                        "111 daemon: home hub found at {addr} ({}): the hub answered there",
                         match why {
                             Why::Asked => "Find my hub",
                             Why::AddressEvent => "after an address change",
@@ -996,7 +997,7 @@ impl Registry {
                     return;
                 }
                 Ok(true) => {
-                    eprintln!("111 daemon: home hub candidate {addr} taken, but no handshake shows the hub connected yet");
+                    eprintln!("111 daemon: home hub candidate {addr} taken, but the hub is not connected yet");
                 }
                 Ok(false) => self.remember_refused(addr),
                 Err(e) => {

@@ -105,9 +105,11 @@
 //!   one `Fabric` event, which means "re-read everything" (D11: re-take
 //!   every carrier pair's owed frames; D2/D3: re-read the status).
 //! - **Lost hub** (§7.7, for D8): [`FabricHandle::replace_home_hub_address`]
-//!   keeps a new home-hub address only after a handshake there named the
-//!   hub (the dial's expected NodeId; refused where a connection is up
-//!   already). The override is voided by any sign the membership ended
+//!   keeps a new home-hub address only after the hub itself answered there:
+//!   the handshake named it (the dial's expected NodeId) and a fresh
+//!   `pair_mac`-verified packet from it arrived on that connection, since an
+//!   announce can be replayed (§14); refused where a connection is up
+//!   already. The override is voided by any sign the membership ended
 //!   (the hub forgotten or enrolled at again; `Rehomed`). A pump lag alone
 //!   never voids it: the current settings and the hub's contact row are
 //!   re-read, and only a changed membership ends it (M5c). No void path
@@ -1716,15 +1718,19 @@ impl FabricHandle {
     }
 
     /// Layer 7 §7.7 lost-hub recovery (for D8): make `address` the home
-    /// hub's once a handshake there names the hub. A trial dial expects the
+    /// hub's once the hub itself answers there. A trial dial expects the
     /// home hub's NodeId, so the adapter drops a connection whose first
-    /// announce names another node (`tcp_lan.rs` module doc, "Reconnect");
-    /// when a connection at `address` passes that handshake within `wait`
-    /// (monotonic), the address is kept: dialled through `Fabric::dial_peer`,
-    /// written to `fabric/settings`, shown by `GET /fabric`, and the previous
-    /// address released (unless a peer or a pair uses it). `Ok(false)`: no
-    /// handshake named the hub in time; the trial dial is released and
-    /// nothing changed. Refused (`Invalid`) without a home hub, for an
+    /// announce names another node (`tcp_lan.rs` module doc, "Reconnect").
+    /// That announce is static and any host can replay it (§14), so the
+    /// proof is the next step: the connection at `address` is attributed to
+    /// the hub within the same `wait` (monotonic), by a `pair_mac`-verified
+    /// packet the L2 window judged fresh, which the hub sends as its answer
+    /// to the link-up `MAILBOX_FETCH` ([`hub_answered_at`]). Only then the
+    /// address is kept: dialled through `Fabric::dial_peer`, written to
+    /// `fabric/settings`, shown by `GET /fabric`, and the previous address
+    /// released (unless a peer or a pair uses it). `Ok(false)`: the hub did
+    /// not answer there in time; the trial dial is released and nothing
+    /// changed. Refused (`Invalid`) without a home hub, for an
     /// address that is no dial target or that a configured peer or a pair
     /// uses, and for an address a connection is already up at (M5b F4: the
     /// trial dial would be a no-op there and that connection's handshake
@@ -1788,7 +1794,16 @@ impl FabricHandle {
         }
         let mut events = l.fabric.subscribe();
         Dialer::maintain(tcp, address, Some(fabric_hub.node_id));
-        if !connected_at(tcp, &mut events, address, wait).await {
+        if !hub_answered_at(
+            &l.fabric,
+            tcp,
+            &mut events,
+            fabric_hub.node_id,
+            address,
+            wait,
+        )
+        .await
+        {
             self.release_trial(address, fabric_hub.address).await;
             return Ok(false);
         }
@@ -2392,25 +2407,35 @@ impl ForeignBatch {
     }
 }
 
-/// Wait at most `wait` (monotonic) for a `tcp-lan` connection at `address`
-/// to pass the adapter's handshake (Layer 7 §7.7), looking again on every
-/// fabric event: a connection that comes up is a `Fabric` event. No poll.
-async fn connected_at(
+/// Wait at most `wait` (monotonic) for `hub` to answer on a `tcp-lan`
+/// connection at `address` (Layer 7 §7.7): the connection passed the
+/// adapter's handshake and is attributed to the hub
+/// (`Fabric::attributed_at`; a replayed announce passes the first and never
+/// the second). Looks again on every fabric event: a connection that comes
+/// up and an attribution are both `Fabric` events. No poll.
+async fn hub_answered_at(
+    fabric: &Fabric,
     tcp: &TcpLan,
     events: &mut broadcast::Receiver<FabricEvent>,
+    hub: NodeId,
     address: SocketAddr,
     wait: Duration,
 ) -> bool {
     use mesh111::link::Link;
-    let up = || Link::peers(tcp).contains(&PeerAddr::Tcp(address));
     let deadline = tokio::time::Instant::now() + wait;
+    let mut last = false;
     loop {
-        if up() {
+        if Link::peers(tcp).contains(&PeerAddr::Tcp(address))
+            && matches!(fabric.attributed_at(hub, address).await, Ok(true))
+        {
             return true;
+        }
+        if last {
+            return false;
         }
         match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
-            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return up(),
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => last = true,
         }
     }
 }
@@ -3269,8 +3294,8 @@ mod tests {
         }
     }
 
-    /// Layer 7 §7.7: a new home-hub address is kept only after a handshake
-    /// there named the hub; it survives the fabric's own settings events.
+    /// Layer 7 §7.7: a new home-hub address is kept only after the hub
+    /// answered there; it survives the fabric's own settings events.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_home_hub_address_is_replaced_only_after_a_handshake_names_it() {
         let (hd, md, od) = (
@@ -3325,7 +3350,7 @@ mod tests {
             .await;
         assert!(matches!(r, Ok(false)), "{r:?}");
         assert_eq!(m.persisted().fabric.home_hub.unwrap().address, Some(at));
-        // the hub's own new address is kept once its handshake named it
+        // the hub's own new address is kept once it answered there
         let r = m
             .replace_home_hub_address(moved, Duration::from_secs(5))
             .await;
@@ -3508,6 +3533,84 @@ mod tests {
         })
         .await;
         h.shutdown().await;
+    }
+
+    /// Layer 7 §7.7, §14 (review V10): the announce a hub sends to every
+    /// client is static, so a listener that replays it names the hub in the
+    /// handshake and proves nothing. The trial address is kept only after
+    /// the hub itself answers there; until then nothing is written and the
+    /// old address keeps its dial and its connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replayed_announce_never_moves_the_home_hub_address() {
+        use mesh111::link::tcp_lan::{encode_frame, read_frame, read_hello, HELLO};
+        use mesh111::link::Link;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (hd, md) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ha, ma) = (test_api(hd.path()), test_api(md.path()));
+        let hid = crate::identity::generate(&hd.path().join("identity")).unwrap();
+        let hub = start(lo_cfg(hd.path(), true), Some(hid), &ha).await;
+        let mid = crate::identity::generate(&md.path().join("identity")).unwrap();
+        let m = start(lo_cfg(md.path(), false), Some(mid), &ma).await;
+        assert!(hub.running() && m.running());
+        let at = hub.listen_addr().await.unwrap();
+        let offer = hub.fabric().unwrap().offer(Some(at)).await.unwrap();
+        m.fabric()
+            .unwrap()
+            .enroll(at, &offer.code, Some(&offer.card))
+            .await
+            .unwrap();
+        m.sync_settings().await.unwrap();
+        // what the hub answers to any client's hello
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        c.write_all(&HELLO).await.unwrap();
+        read_hello(&mut c).await.unwrap();
+        let (ty, announce) = read_frame(&mut c).await.unwrap();
+        let mut opening = HELLO.to_vec();
+        opening.extend(encode_frame(ty, &announce).unwrap());
+        drop(c);
+        // the replayer: that opening, then silence on an open connection
+        let replayer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forged = replayer.local_addr().unwrap();
+        let (named_tx, mut named_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forge = tokio::spawn(async move {
+            while let Ok((mut s, _)) = replayer.accept().await {
+                let (opening, named) = (opening.clone(), named_tx.clone());
+                tokio::spawn(async move {
+                    let _ = s.write_all(&opening).await;
+                    // the member's own opening and its sealed traffic
+                    let mut buf = [0u8; 1024];
+                    let mut got = 0;
+                    while let Ok(n @ 1..) = s.read(&mut buf).await {
+                        got += n;
+                        let _ = named.send(got);
+                    }
+                });
+            }
+        });
+        let r = m
+            .replace_home_hub_address(forged, Duration::from_millis(1_500))
+            .await;
+        assert!(matches!(r, Ok(false)), "{r:?}");
+        assert!(
+            named_rx.try_recv().is_ok(),
+            "the replayer was dialled and its opening read"
+        );
+        assert_eq!(m.persisted().fabric.home_hub.unwrap().address, Some(at));
+        assert!(m.rehomed.lock().unwrap().is_none());
+        let file = std::fs::read_to_string(settings::path(&m.cfg.fabric_dir)).unwrap();
+        assert!(!file.contains(&forged.to_string()), "{file}");
+        until("the trial's dial released", || {
+            (!Link::peers(m.tcp().unwrap()).contains(&PeerAddr::Tcp(forged))).then_some(())
+        })
+        .await;
+        assert!(
+            Link::peers(m.tcp().unwrap()).contains(&PeerAddr::Tcp(at)),
+            "the old address keeps its connection"
+        );
+        forge.abort();
+        for h in [m, hub] {
+            h.shutdown().await;
+        }
     }
 
     /// M5c S1: a pump lag alone keeps the §7.7 override and its dial (the
