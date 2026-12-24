@@ -2647,8 +2647,8 @@ strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
-# Replays the 11 recorded SSE tapes through the real UI parser: the recordings come from a real daemon (S1/S2),
-# which is why the matrix rates this seam R although vitest runs no daemon.
+# Replays the recorded SSE tapes (ui/test/tapes and the Layer 6 / 7 verify/tapes) through the real UI parser: the recordings
+# come from a real daemon (S1/S2, G1), which is why the matrix rates this seam R although vitest runs no daemon.
 [[check]]
 id = "l4.ui.tapes"
 kind = "unit"
@@ -3632,7 +3632,7 @@ reason = "returns early as root (access(2) always succeeds), so a PASS here prov
 # ========================================================================
 
 [unmapped]
-"1-bootstrap/verify/local-smoke.sh" = "an aggregate that re-runs gates this catalog lists singly (F1-F6 as cargo tests, shim, termux, check.sh pieces, linux-e2e, smoke.sh); X5(d) fixes its one shared log and its exit-77 miscount"
+"1-bootstrap/verify/local-smoke.sh" = "an aggregate that re-runs gates this catalog lists singly (F1-F6 as cargo tests, shim, termux, check.sh pieces, linux-e2e, smoke.sh)"
 "6-transport/verify/lib.sh" = "sourced helper (ok/fail/skip_or_fail/finish), not a check; every L6 and L7 harness sources it"
 "6-transport/verify/rns-venv.sh" = "sourced helper that builds the hash-locked rnsd/LXMF venv for G3, G4 and G5; not a check"
 "6-transport/verify/devices/fake-rnodeconf.sh" = "G5's fake rnodeconf (also a [[fake]] on L1-L6:devices-hotplug): devices.sh installs a rendered copy as venvs/rns/bin/rnodeconf; not a check"

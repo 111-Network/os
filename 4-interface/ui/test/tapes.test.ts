@@ -1,5 +1,7 @@
 // Daemon <-> parser drift gate. test/tapes/*.sse are byte-for-byte recordings of what the real daemon
-// sent (events stream and chat stream). Each tape goes through the real SSE parser and the real frame
+// sent (events stream and chat stream), and the Layer 6 and Layer 7 harnesses record their own under
+// <layer>/verify/tapes/ (6-transport/verify/bridge.sh writes the bridge and network_message frames).
+// Only *.sse is an SSE recording: the Layer 7 *.tape frame lists are compared by their harness. Each tape goes through the real SSE parser and the real frame
 // mappers (events-client.ts for /events, http.ts chat.send for /chat), and every frame must use an
 // event name from the contract and carry a payload that validates against its schema (required keys
 // included). A failure names the tape and the frame index, so a daemon change that the UI would
@@ -16,10 +18,25 @@ import { schemas, sse } from "./contract.gen";
 import { FakeClock, collect, fakeEventSourceCtor, last, sseResponse } from "./helpers/fakes";
 import { validateAgainst } from "./helpers/validate";
 
-const TAPE_DIR = resolve(__dirname, "tapes");
-const tapes = readdirSync(TAPE_DIR)
-  .filter((f) => f.endsWith(".sse"))
-  .sort();
+const REPO = resolve(__dirname, "../../..");
+const UI_DIR = resolve(__dirname, "tapes");
+const L6_DIR = join(REPO, "6-transport/verify/tapes");
+const L7_DIR = join(REPO, "7-relay/verify/tapes");
+
+const sseIn = (dir: string): string[] =>
+  readdirSync(dir)
+    .filter((f) => f.endsWith(".sse"))
+    .sort();
+
+// Tape name -> directory. A name is unique across the directories, so a failure names one file.
+const dirOf = new Map<string, string>();
+for (const dir of [UI_DIR, L6_DIR, L7_DIR]) {
+  for (const tape of sseIn(dir)) {
+    if (dirOf.has(tape)) throw new Error(`${tape}: two tape directories hold this name`);
+    dirOf.set(tape, dir);
+  }
+}
+const tapes = [...dirOf.keys()];
 
 type Kind = "events" | "chat";
 const kindOf = (tape: string): Kind => {
@@ -28,7 +45,7 @@ const kindOf = (tape: string): Kind => {
   throw new Error(`${tape}: name a tape events*.sse or chat*.sse so the gate knows which stream it recorded`);
 };
 
-const bytesOf = (tape: string): Uint8Array => new Uint8Array(readFileSync(join(TAPE_DIR, tape)));
+const bytesOf = (tape: string): Uint8Array => new Uint8Array(readFileSync(join(dirOf.get(tape)!, tape)));
 
 /** The tape in `size`-byte chunks, so parser state carried across chunk boundaries is exercised too. */
 async function* chunked(data: Uint8Array, size: number): AsyncGenerator<Uint8Array> {
@@ -46,6 +63,10 @@ describe("recorded tapes exist", () => {
   it("has the events and chat recordings (deleting them would turn this gate off)", () => {
     expect(tapes.filter((t) => kindOf(t) === "events").length).toBeGreaterThanOrEqual(3);
     expect(tapes.filter((t) => kindOf(t) === "chat").length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("has the Layer 6 recordings (the bridge and network_message frames)", () => {
+    expect(tapes.filter((t) => dirOf.get(t) === L6_DIR)).toEqual(expect.arrayContaining(["events-l6-bridge.sse", "events-l6-network_message.sse"]));
   });
 
   it("the contract and the runtime name lists agree (the gate checks against both)", () => {

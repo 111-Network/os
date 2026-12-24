@@ -2,8 +2,9 @@
 
 Byte-for-byte recordings of what a real `111 daemon` sent, made by `4-interface/verify/smoke.sh`.
 Never hand-written, never edited: the only rewrite is the scratch root path → `/var/lib/111`.
-`test/tapes.test.ts` replays every `*.sse` here through the real parser and frame mappers and
-validates each frame against the contract (`openapi.yaml` `x-sse-events`).
+`test/tapes.test.ts` replays every `*.sse` here, in `6-transport/verify/tapes` and in
+`7-relay/verify/tapes` through the real parser and frame mappers and validates each frame against
+the contract (`openapi.yaml` `x-sse-events`). A tape name appears in one of the three folders only.
 
 ## Naming
 

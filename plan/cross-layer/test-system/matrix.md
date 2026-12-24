@@ -215,7 +215,7 @@ Layer 7 seam. Of these the cheapest real-to-real wins are `L3-L6:l6-tools` (a re
 - Proposal bodies (`bridge_message`, `bridge_edge`, `device`) pinned byte-exact separately in agent111 and node111 tests.
 - Agent proposal kinds vs `KINDS[9]` vs the yaml enum; `ServiceId::COUNT` vs the yaml; the tool count 17 in three places.
 - Three scratch-root builders: `smoke.sh make_root`, `6-transport/verify/root.sh g6_make_root`, `spine/node.sh g45_make_root`.
-- Recorded and unread: `6-transport/verify/tapes/events-l6-*.sse` (no consumer; `tapes.test.ts` reads only `ui/test/tapes`).
+- Recorded and unread: none since N3 (`tapes.test.ts` reads the Layer 6 and Layer 7 `verify/tapes` too).
 
 **4. Harnesses whose failure names no assertion.**
 - `1-bootstrap/scripts/check.sh` stops at the first failure and names only the last `== stage ==` header; the nested

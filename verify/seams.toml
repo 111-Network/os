@@ -904,14 +904,14 @@ gap = "None: a T0 stub; rows A2, A3, A9, D13, D23, D24 and D54 build it, and G21
 id = "L4-L1:tapes"
 status = "built"
 spec = ["4-interface/README.md §9"]
-a = { layer = 4, files = ["4-interface/ui/test/tapes.test.ts", "4-interface/ui/test/tapes/README.md"] }
+a = { layer = 4, files = ["4-interface/ui/test/tapes.test.ts", "4-interface/ui/test/tapes/", "6-transport/verify/tapes/", "7-relay/verify/tapes/"] }
 b = { layer = 1, files = [
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/events.rs",
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs",
 ] }
 read_first = "b"
 symptom = "the UI parser rejects the live stream while the tests stay green on stale tapes; a failure names the tape and frame"
-gap = "Stale tapes stay green: the tapes change only when re-recorded with SMOKE_TAPES=1 in a namespace run, and the two Layer 6 tapes have no reader (N3)."
+gap = "Stale tapes stay green: the tapes change only when re-recorded with SMOKE_TAPES=1 in a namespace run."
 
 [[seam]]
 id = "L4-L4:budget"

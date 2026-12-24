@@ -44,7 +44,7 @@ Legend: ⬜ todo · 🔨 in flight · ✅ verified+committed · ❌ bounced
 | X9 | Docs: how an agent reads a failure; pointers | `verify/README.md`, `AGENTS.md` (one line), `plan/README.md` row, `plan/cross-layer/test-system/TASKS.md` | `build.py --check`; lint resolves every path named | sonnet | ⬜ |
 | N1 | Contract routes, both directions | `1-bootstrap/crates/node111/tests/dashboard_auth.rs` | `cargo test -p node111 --test dashboard_auth` | opus | ⬜ |
 | N2 | Agent stub-daemon fixtures validated against the contract | `3-intelligence/crates/agent111/tests/{daemon_tools,layer6_tools,task_engine}.rs`, `tests/fixtures/daemon/`, `4-interface/ui/test/agent-fixtures.test.ts` | agent111 `check.sh`; vitest | opus | ⬜ |
-| N3 | L6/L7 tapes read | `4-interface/ui/test/tapes.test.ts` | vitest | haiku | ⬜ |
+| N3 | L6/L7 tapes read | `4-interface/ui/test/tapes.test.ts` | vitest | haiku | ✅ (2026-12-24; the gate reads the tapes of all three folders, a name in one of them only; the counts that keep the UI's own recordings from being deleted count those alone; Layer 7 holds no SSE tape yet. An edited tape now selects `l4.ui.tapes`) |
 | N4 | G7 inside S1 | `4-interface/verify/smoke.sh` | S1 GREEN with `G7 GREEN` in it | sonnet | ⬜ |
 | N5 | Independent vector legs and `--selftest` in the catalog | `verify/checks.toml` | each green via `run.py --check` | haiku | ⬜ |
 | N6 | LXMF fake parity transcript | `6-transport/sidecars/lxmf-sidecar/tests/`, `1-bootstrap/crates/node111/tests/fake_lxmf_sidecar.py` | sidecar `run-tests.sh` | sonnet | ⬜ |
