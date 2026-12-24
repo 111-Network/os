@@ -1240,8 +1240,26 @@ pub async fn ensure_presence_venv(
     outcome
 }
 
+/// Root never runs an installed node's daemon: it starts programs the node user can write (`venvs/`), and what it
+/// creates would lock that user out. A tree whose one owner is root (a container, a scratch root) is its own.
+fn refuse_root(state_dir: &std::path::Path, euid: u32) -> anyhow::Result<()> {
+    if euid != 0 {
+        return Ok(());
+    }
+    match updater::runs_as_node_user(state_dir, 0) {
+        Err(e) if e.is::<updater::NotNodeUser>() => anyhow::bail!(
+            "this node runs as its own user, never as root: systemctl start 111node.service"
+        ),
+        _ => Ok(()), // no tree yet, or root's own
+    }
+}
+
 /// `111 daemon` entry (called by systemd/runit).
 pub fn run() -> anyhow::Result<()> {
+    // SAFETY: geteuid(2) cannot fail and touches no memory.
+    refuse_root(&crate::util::paths::root().join("state"), unsafe {
+        libc::geteuid()
+    })?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("111d")
@@ -1268,6 +1286,25 @@ mod tests {
         assert_eq!(*bridge_conv_key(&other).unwrap(), *k);
         other[40] ^= 0xff;
         assert_ne!(*bridge_conv_key(&other).unwrap(), *k);
+    }
+
+    #[test]
+    fn root_never_runs_an_installed_nodes_daemon() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        refuse_root(&state, 0).unwrap(); // nothing installed
+        std::fs::create_dir_all(state.join("staging")).unwrap();
+        if std::fs::metadata(&state).unwrap().uid() != 0 {
+            assert!(refuse_root(&state, 0).is_err(), "another user's tree");
+            return;
+        }
+        refuse_root(&state, 0).unwrap(); // root's own scratch tree
+        chown(state.join("staging"), Some(4242), Some(4242)).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        let e = refuse_root(&state, 0).unwrap_err();
+        assert!(e.to_string().contains("systemctl start"), "{e}");
+        refuse_root(&state, 4242).unwrap();
     }
 
     #[test]
