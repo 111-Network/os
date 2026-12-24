@@ -1,6 +1,7 @@
 //! Step 7 — supervise: node111 system user (getent-detected dialout/uucp), unit
 //! + degraded drop-in + udev rule + journald namespace, daemon-reload, udevadm
-//!   reload+trigger, enable --now. No sudoers, no polkit (spec §Supervision).
+//!   reload+trigger, enable, start (a running daemon is restarted when what it
+//!   started from changed). No sudoers, no polkit (spec §Supervision).
 
 use super::context::InstallContext;
 use std::os::unix::fs::PermissionsExt;
@@ -56,7 +57,10 @@ fn remove_old_journald_conf(ctx: &InstallContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
+/// `replaced`: step 6 put another binary at `current`.
+pub fn run(ctx: &InstallContext, degraded: bool, replaced: bool) -> anyhow::Result<()> {
+    // what the daemon reads at its start is not what a running one started from
+    let mut changed = replaced;
     // --- node111 system user ---
     let exists = ctx
         .runner
@@ -87,8 +91,8 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
         "SupplementaryGroups=dialout uucp",
         &format!("SupplementaryGroups={}", groups.join(" ")),
     );
-    write(ctx, "/etc/systemd/system/111node.service", &unit, 0o644)?;
-    write(
+    changed |= write(ctx, "/etc/systemd/system/111node.service", &unit, 0o644)?;
+    changed |= write(
         ctx,
         "/etc/systemd/system/111node-update.path",
         UPDATE_PATH,
@@ -104,7 +108,7 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
     remove_old_journald_conf(ctx)?;
     write(ctx, "/etc/udev/rules.d/99-111-lora.rules", UDEV_RULE, 0o644)?;
     if degraded {
-        write(
+        changed |= write(
             ctx,
             "/etc/systemd/system/111node.service.d/10-container.conf",
             DEGRADED_DROPIN,
@@ -120,7 +124,7 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
     let env_path = ctx.sys("/etc/111/env");
     if !env_path.exists() {
         let env_content = "# 111 node config (minimal; `111 config` manages)\n";
-        write(ctx, "/etc/111/env", env_content, 0o640)?;
+        changed |= write(ctx, "/etc/111/env", env_content, 0o640)?;
     }
     // A directory closed to the daemon (made by hand, or under a tight umask) opens to its group.
     let etc = ctx.sys("/etc/111");
@@ -128,6 +132,7 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
     if mode & 0o005 != 0o005 {
         crate::config::chown_root_node111(&etc);
         std::fs::set_permissions(&etc, PermissionsExt::from_mode(mode | 0o050))?;
+        changed = true;
     }
     for f in ["/etc/111/env", "/etc/111/agent.env"] {
         let p = ctx.sys(f);
@@ -156,7 +161,7 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
         0o755,
     )?;
 
-    // --- reload + enable ---
+    // --- reload, enable, start ---
     must(ctx, "systemctl", &["daemon-reload"])?;
     if journald_changed {
         // it reads its configuration when it starts; the first start of the node starts it
@@ -164,12 +169,26 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
     }
     let _ = ctx.runner.run("udevadm", &["control", "--reload"]);
     let _ = ctx.runner.run("udevadm", &["trigger"]);
-    must(
-        ctx,
-        "systemctl",
-        &["enable", "--now", "111node.service", "111node-update.path"],
-    )?;
-    Ok(())
+    // An earlier run may have ended between the flip and here: ask the daemon what it runs.
+    let installed = crate::update_helper::current_version(&ctx.layout);
+    if changed || super::verify::running_release(ctx).is_some_and(|r| Some(r) != installed) {
+        must(
+            ctx,
+            "systemctl",
+            &["enable", "111node.service", "111node-update.path"],
+        )?;
+        must(
+            ctx,
+            "systemctl",
+            &["restart", "111node-update.path", "111node.service"],
+        )
+    } else {
+        must(
+            ctx,
+            "systemctl",
+            &["enable", "--now", "111node.service", "111node-update.path"],
+        )
+    }
 }
 
 fn must(ctx: &InstallContext, program: &str, args: &[&str]) -> anyhow::Result<()> {

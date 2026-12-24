@@ -1,4 +1,4 @@
-//! Step 8 — verify: `/health` 200 within 60s, dashboard reachable on
+//! Step 8 — verify: `/health` 200 within 60s from the installed release, dashboard reachable on
 //! 127.0.0.1:11180, socket checked loopback-bound (unless LAN sharing is on),
 //! `/` checked to serve the app (a loud warning when the binary carries no UI);
 //! then the final print (NodeId + the dashboard URLs that actually bound + LAN
@@ -8,15 +8,28 @@
 
 use super::context::InstallContext;
 
-/// Poll /health until 200 or the deadline. Returns the health JSON on success.
+/// The release the daemon on this node says it runs (`/api/status`); `None` when nothing answers
+/// there, or answers without saying (loopback not trusted).
+pub fn running_release(ctx: &InstallContext) -> Option<String> {
+    let fetcher =
+        crate::util::http::Fetcher::new(std::time::Duration::from_secs(3), 1 << 20).ok()?;
+    let url = format!("{}/api/status", ctx.health_base.trim_end_matches('/'));
+    let body: serde_json::Value = serde_json::from_slice(&fetcher.get(&url).ok()?).ok()?;
+    Some(body["node"]["version"].as_str()?.to_string())
+}
+
+/// Poll /health until 200 from the release `current` names, or the deadline. Returns the health JSON on success.
 pub fn wait_healthy(ctx: &InstallContext, deadline_secs: u64) -> anyhow::Result<String> {
     let fetcher = crate::util::http::Fetcher::new(std::time::Duration::from_secs(3), 1 << 20)?;
     let health_url = format!("{}/health", ctx.health_base.trim_end_matches('/'));
     let start = std::time::Instant::now();
+    let installed = crate::update_helper::current_version(&ctx.layout);
+    let mut other = None;
     loop {
         if let Ok(body) = fetcher.get(&health_url) {
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            if v["status"] == "ok" {
+            other = running_release(ctx).filter(|r| Some(r) != installed.as_ref());
+            if v["status"] == "ok" && other.is_none() {
                 // Loopback assert: the same port must NOT answer on a
                 // non-loopback address of this host.
                 assert_loopback_only(ctx);
@@ -25,6 +38,12 @@ pub fn wait_healthy(ctx: &InstallContext, deadline_secs: u64) -> anyhow::Result<
             }
         }
         if start.elapsed().as_secs() >= deadline_secs {
+            if let Some(other) = other {
+                anyhow::bail!(
+                    "release {} is installed, but the daemon still runs {other} — check `systemctl status 111node.service`",
+                    installed.unwrap_or_default()
+                );
+            }
             anyhow::bail!(
                 "node did not become healthy within {deadline_secs}s — check `journalctl --namespace=111node -u 111node -e`"
             );

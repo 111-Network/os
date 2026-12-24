@@ -14,6 +14,7 @@ use super::layout;
 use crate::calver::Calver;
 use crate::floor::Floor;
 use crate::manifest::ChannelManifest;
+use crate::probation::Journal;
 
 /// Stage the release ([`promote`], unless it is already there, whole and only
 /// root's), point `current` and `/usr/local/bin/111` at it, set the floor, then
@@ -46,6 +47,13 @@ pub fn run(
         promote(ctx, fetcher, manifest, &release_dir)?;
     }
 
+    // A probation of another release ends here: the guard would revert this one to its `previous`.
+    let journal = ctx.state_dir().join("update.json");
+    match Journal::read(&journal) {
+        Ok(Some(j)) if j.version != release => Journal::clear(&journal)?,
+        Ok(_) => {}
+        Err(_) => layout::discard(&journal)?,
+    }
     // Flip current (single atomic unit — binary+KB can never split-brain).
     crate::update_helper::flip_current(&ctx.layout, &release)?;
     // Another release node111 could write is never reverted to.
@@ -87,6 +95,13 @@ pub fn run(
 
     presence_venv(ctx, manifest, &release_dir);
     Ok(release_dir)
+}
+
+/// Which file `current/bin/111` is, across a flip and a release put there anew.
+pub fn installed_binary(ctx: &InstallContext) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(ctx.layout.current_release().join("bin/111")).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 /// Download the payload, verify it against the manifest and put it at `release_dir`.

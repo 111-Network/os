@@ -239,15 +239,28 @@ fn script(
     s.extend([
         ("udevadm control --reload".into(), out(0, "")),
         ("udevadm trigger".into(), out(0, "")),
-        (
-            "systemctl enable --now 111node.service 111node-update.path".into(),
-            out(0, ""),
-        ),
     ]);
+    let start = "systemctl enable --now 111node.service 111node-update.path";
+    s.push((start.into(), out(0, "")));
+    if !user_exists {
+        s = restarting(s);
+    }
     if hostname_only_loopback {
         s.push(("hostname -I".into(), out(0, "127.0.0.1\n")));
     }
     s
+}
+
+/// `script` for a run that changes what the daemon starts from: it is restarted.
+fn restarting(mut script: Vec<(String, Output)>) -> Vec<(String, Output)> {
+    let start = script.iter().position(|(c, _)| c.contains("enable --now"));
+    let calls = [
+        "systemctl enable 111node.service 111node-update.path",
+        "systemctl restart 111node-update.path 111node.service",
+    ];
+    let start = start.unwrap();
+    script.splice(start..=start, calls.map(|c| (c.into(), out(0, ""))));
+    script
 }
 
 fn ctx_for<'a>(
@@ -429,8 +442,8 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
 
     // an operator's own file at that name stays
     std::fs::write(&old, "[Journal]\nCompress=no\n").unwrap();
-    let runner3 = MockRunner::new(supervise_script(&flow.layout));
-    supervise::run(&ctx_for(&flow, &runner3, &env, false), false).unwrap();
+    let runner3 = MockRunner::new(supervise_script(&flow.layout, true));
+    supervise::run(&ctx_for(&flow, &runner3, &env, false), false, false).unwrap();
     assert!(old.exists());
 }
 
@@ -529,8 +542,8 @@ fn supervise_unit_rendering_is_embedded() {
 }
 
 /// The part of [`script`] step 7 runs, without the health check after it.
-fn supervise_script(layout: &DaemonLayout) -> Vec<(String, Output)> {
-    let all = script(layout, true, false); // everything of ours is there already
+fn supervise_script(layout: &DaemonLayout, again: bool) -> Vec<(String, Output)> {
+    let all = script(layout, again, false);
     let step7 = all.iter().position(|(c, _)| c == "id node111").unwrap();
     all.into_iter().skip(step7).collect()
 }
@@ -542,16 +555,10 @@ fn supervise_script(layout: &DaemonLayout) -> Vec<(String, Output)> {
 fn no_installed_unit_re_owns_the_tree() {
     let flow = setup(None);
     let env = base_env("debian");
-    let mut first = supervise_script(&flow.layout);
-    let reload = first
-        .iter()
-        .position(|(c, _)| c == "systemctl daemon-reload");
-    let restart = "systemctl try-restart systemd-journald@111node.service";
-    first.insert(reload.unwrap() + 1, (restart.into(), out(0, "")));
-    let runner = MockRunner::new(first);
+    let runner = MockRunner::new(supervise_script(&flow.layout, false));
     let ctx = ctx_for(&flow, &runner, &env, false);
     std::fs::create_dir_all(flow.layout.state_dir()).unwrap();
-    supervise::run(&ctx, true).unwrap();
+    supervise::run(&ctx, true, false).unwrap();
     runner.assert_exhausted();
     let system = flow.fs_root.path().join("etc/systemd/system");
     let read = |name: &str| std::fs::read_to_string(system.join(name)).unwrap();
@@ -1189,7 +1196,11 @@ fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
     let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
     let install = |user_exists: bool| {
         let py = fake_python::FakePython::new();
-        let mock = MockRunner::new(without_python(script(&flow.layout, user_exists, true)));
+        let mut calls = script(&flow.layout, user_exists, true);
+        if user_exists {
+            calls = restarting(calls); // the release is put there anew
+        }
+        let mock = MockRunner::new(without_python(calls));
         let routed = fake_python::Routed::new(&mock, &py);
         let runner = Watch {
             inner: &routed,
@@ -1351,7 +1362,11 @@ fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
     let env = base_env("debian");
     let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
     let install = |user_exists: bool| {
-        let runner = MockRunner::new(script(&flow.layout, user_exists, true));
+        let mut calls = script(&flow.layout, user_exists, true);
+        if user_exists {
+            calls = restarting(calls); // it could not read its configuration
+        }
+        let runner = MockRunner::new(calls);
         let ctx = ctx_for(&flow, &runner, &env, false);
         run_with_components(&ctx, &fetcher, &harness_components())
             .unwrap_or_else(|e| panic!("install failed: {e:#}\ncalls: {:?}", runner.calls()));
@@ -1384,4 +1399,137 @@ fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
     std::fs::set_permissions(&etc, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     install(true);
     assert_eq!(who(&etc).2, 0o750);
+}
+
+/// The host around a release: a daemon that runs what `current` named when it was last started, and
+/// says so at `/api/status`.
+struct Systemd<'a> {
+    flow: &'a Flow,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Systemd<'_> {
+    fn status(&self) -> std::path::PathBuf {
+        self.flow._served.path().join("api/status")
+    }
+
+    fn says(&self, release: &str) {
+        std::fs::create_dir_all(self.status().parent().unwrap()).unwrap();
+        let body = format!(r#"{{"schema":1,"node":{{"version":"{release}"}}}}"#);
+        std::fs::write(self.status(), body).unwrap();
+    }
+
+    fn runs(&self) -> String {
+        let body = std::fs::read(self.status()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["node"]["version"].as_str().unwrap().to_string()
+    }
+
+    /// The calls that start the daemon, since the last look.
+    fn starts(&self) -> Vec<String> {
+        let mut calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        calls.retain(|c| {
+            c.contains("111node.service") && (c.contains(" restart ") || c.contains("--now"))
+        });
+        calls
+    }
+}
+
+impl Runner for Systemd<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        let starts = args.contains(&"restart") || !self.status().exists();
+        if program == "systemctl" && args.contains(&"111node.service") && starts {
+            let current = node111::update_helper::current_version(&self.flow.layout);
+            self.says(&current.unwrap());
+        }
+        let call = format!("{program} {}", args.join(" "));
+        self.calls.lock().unwrap().push(call);
+        let loopback = "127.0.0.1\n";
+        Ok(out(0, if program == "hostname" { loopback } else { "" }))
+    }
+
+    fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.run(program, args)
+    }
+}
+
+/// Lab finding 8: an install over a running node restarts the daemon when the release, a unit or the
+/// configuration changed, and only then.
+#[test]
+fn an_upgrade_restarts_the_daemon_and_a_rerun_does_not() {
+    const NEWER: &str = "2026.11.01";
+    const RESTART: &str = "systemctl restart 111node-update.path 111node.service";
+    const NO_CHANGE: &str = "systemctl enable --now 111node.service 111node-update.path";
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let ctx = ctx_for(&flow, &host, &env, false);
+    let install = || {
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}"));
+        (host.runs(), host.starts())
+    };
+    assert_eq!(install(), (RELEASE.into(), vec![RESTART.into()]));
+    assert_eq!(install(), (RELEASE.into(), vec![NO_CHANGE.into()]));
+
+    // a newer release, over an update whose probation ran out unconfirmed
+    publish(&flow, NEWER, NEWER);
+    let journal = flow.layout.state_dir().join("update.json");
+    node111::probation::Journal {
+        schema: 1,
+        pending: true,
+        version: RELEASE.into(),
+        previous: "2026.10.01".into(),
+        deadline_epoch: 1,
+        health_confirmed: false,
+    }
+    .write(&journal)
+    .unwrap();
+    let previous = flow.layout.root.join("releases/2026.10.01/bin");
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::write(previous.join("111"), "x").unwrap();
+    assert_eq!(install(), (NEWER.into(), vec![RESTART.into()]));
+    let guard = node111::update_guard::run_with(&flow.layout, &host, u64::MAX);
+    assert_eq!(guard.reverted, None, "an old probation does not undo it");
+    host.starts();
+    assert_eq!(install(), (NEWER.into(), vec![NO_CHANGE.into()]));
+
+    // the run before ended between the flip and the restart
+    host.says(RELEASE);
+    assert_eq!(install(), (NEWER.into(), vec![RESTART.into()]));
+
+    // a unit of another text
+    let unit = flow
+        .fs_root
+        .path()
+        .join("etc/systemd/system/111node.service");
+    std::fs::write(&unit, "[Service]\nStateDirectory=111\n").unwrap();
+    assert_eq!(install(), (NEWER.into(), vec![RESTART.into()]));
+
+    // a daemon that stays the old one is not a verified install
+    host.says(RELEASE);
+    let e = node111::install::verify::wait_healthy(&ctx, 0).unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains(NEWER) && e.contains(RELEASE), "{e}");
+}
+
+/// Replace the manifest `flow` serves with one of `release`, dated `date`.
+fn publish(flow: &Flow, release: &str, date: &str) {
+    let (newer, _) = served_dir_with(release, common::build_payload(), "");
+    let manifest = newer.path().join("channel-111-stable.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = text.replacen(
+        &format!("date = \"{release}\""),
+        &format!("date = \"{date}\""),
+        1,
+    );
+    std::fs::write(&manifest, text).unwrap();
+    sign_served(newer.path(), flow.port);
+    for name in ["channel-111-stable.toml", "channel-111-stable.toml.minisig"] {
+        std::fs::copy(newer.path().join(name), flow._served.path().join(name)).unwrap();
+    }
 }

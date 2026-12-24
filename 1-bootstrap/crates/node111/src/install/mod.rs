@@ -168,15 +168,17 @@ pub fn run_with_components(
     // 6. stage (payload → releases/, flip current, initial floor, symlink,
     //    presence venv — never fatal; a venv it could not build is a degrade
     //    branch)
+    let before = stage::installed_binary(ctx);
     let release_dir = stage::run(ctx, fetcher, &pre.manifest)?;
+    let replaced = stage::installed_binary(ctx) != before;
     if let Some(branch) = presence_degrade(ctx, &pre.manifest, &release_dir) {
         receipt.degrade_branches.push(branch);
     }
 
-    // 7. supervise (user, units, udev, ownership, enable --now)
-    supervise::run(ctx, pre.degraded)?;
+    // 7. supervise (user, units, udev, ownership, enable; a running daemon is restarted on what changed)
+    supervise::run(ctx, pre.degraded, replaced)?;
 
-    // 8. verify (/health ≤60s + loopback assert)
+    // 8. verify (/health ≤60s, of the installed release + loopback assert)
     verify::wait_healthy(ctx, 60)?;
 
     // 9. receipt + offer (intent stub; downloads nothing)
