@@ -930,7 +930,7 @@ fn a_revert_is_told_until_its_facts_are_kept_and_at_no_later_start() {
             stderr: String::new(),
         };
         let runner = MockRunner::new(vec![("systemctl reset-failed 111node.service", ok)]);
-        let report = update_guard::run_with(layout, &runner, 601).unwrap();
+        let report = update_guard::run_with(layout, &runner, 601);
         assert_eq!(report.reverted.as_deref(), Some(RELEASE));
         if first_start_dies {
             host.start();
