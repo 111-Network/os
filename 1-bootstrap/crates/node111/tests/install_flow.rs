@@ -1579,3 +1579,26 @@ fn an_upgrade_raises_the_floor() {
     Floor::raise(&path, &manifest).unwrap();
     assert_eq!(read(), floor("2027.01.01", RELEASE, 9));
 }
+
+/// Lab finding 11: a stop signals 111d alone, and the unit gives its ordered stop the time it may take
+/// (`daemon_main`'s end): the components one after the other, the store, then the other children together
+/// after the radio client's last write.
+#[test]
+fn the_unit_leaves_room_for_the_ordered_stop() {
+    use node111::daemon::{supervise::KILL_WAIT, CHILD_STOP_GRACE};
+    let unit = supervise::UNIT;
+    let value = |key: &str| {
+        unit.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+    };
+    assert_eq!(value("KillMode"), Some("mixed"));
+    let child = CHILD_STOP_GRACE + KILL_WAIT;
+    let store = Duration::from_secs(5);
+    let client = Duration::from_secs(5);
+    let stop = child * manifest::load_embedded().len() as u32 + store + client + child;
+    let room: u64 = value("TimeoutStopSec").unwrap().parse().unwrap();
+    assert!(
+        Duration::from_secs(room) > stop * 3 / 2,
+        "{room} s for {stop:?}"
+    );
+}

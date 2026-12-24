@@ -48,6 +48,14 @@ ProtectHome=true
 PrivateTmp=true
 PrivateDevices=false
 
+# Stop: SIGTERM goes to 111d alone, which stops its children in order (Layer 6
+# adapters and components, the store, then rnsd, the agent and the radio); what
+# is left once it is gone, or after the timeout, is killed. The ordered stop is
+# bounded at about 50 s with every component on (5 s + 2 s per child, 5 s for
+# the store); some distributions default to 45 s.
+KillMode=mixed
+TimeoutStopSec=90
+
 # Restart policy: restart always with a fixed delay (burst caps live in [Unit]).
 Restart=always
 RestartSec=5
