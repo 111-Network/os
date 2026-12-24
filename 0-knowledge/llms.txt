@@ -3,7 +3,7 @@
 # 111network Knowledge Base
 
 > The curated, AI-readable knowledge base every layer of the OS reads from.
-> It catalogs external projects, device profiles, protocols, models, recipes, and concepts, each graded candidate, testing, or proven by the three-gate rubric.
+> It catalogs external projects, device profiles, protocols, models, recipes, concepts, and repair playbooks (`playbooks/`), each graded candidate, testing, or proven by the three-gate rubric.
 > It powers the adopt-vs-build rule: if a solid project exists, we use it.
 
 1. Statuses: `proven` = verified in our own field log, `testing` = passing our smoke test, `candidate` = desk research only; the tally below counts them — until proven entries exist, the full catalog lives under Optional — read it first.

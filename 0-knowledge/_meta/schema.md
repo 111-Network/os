@@ -2,7 +2,7 @@
 
 Machine-checkable contract for every entry under `0-knowledge/`. `_meta/build.py` implements this file; where it and the locked spec (`0-knowledge/README.md`) disagree, the spec wins and this file is corrected.
 
-Scope: entry rules apply to files in the six category folders (`projects/`, `devices/`, `recipes/`, `protocols/`, `models/`, `concepts/`). `_meta/` docs are not entries; generated `llms.txt` files are checked by X-rules only.
+Scope: entry rules apply to files in the seven category folders (`projects/`, `devices/`, `recipes/`, `protocols/`, `models/`, `concepts/`, `playbooks/`). `_meta/` docs are not entries; generated `llms.txt` files are checked by X-rules only.
 
 ## §1 Rule → severity table
 
@@ -16,7 +16,7 @@ Scope: entry rules apply to files in the six category folders (`projects/`, `dev
 | F02 | Key outside the 12 known fields, or not lowercase snake_case | error |
 | F03 | Required field for the entry's category missing (§2 matrix) | error |
 | F04 | Forbidden field present, or field present-but-empty (inapplicable fields are omitted, never empty) | error |
-| F05 | `category` outside its enum, or parent folder ≠ `<category>s` | error |
+| F05 | `category` outside its enum (§2 `category`), or parent folder ≠ `<category>s` | error |
 | F06 | `status` outside {candidate, testing, proven, hold} | error |
 | F07 | `title` contains `|` or a newline | error |
 | F08 | `title` contains the word "and" — split the entry | warning |
@@ -42,7 +42,9 @@ Scope: entry rules apply to files in the six category folders (`projects/`, `dev
 | B06 | Prose wikilink not bare `[[slug]]` (pipe, alias, `#` heading, `^` block ref, or `!` embed) | error |
 | B07 | Dangling prose wikilink not registered in `_meta/planned.md` | warning |
 | B08 | Dangling wikilink case/kebab-normalizes to an existing slug (did-you-mean) | error |
-| B09 | Token budget exceeded (chars/4, frontmatter excluded): entry body >1500; non-pointer body <150; recipe >2500; `0-knowledge/AGENTS.md` >400; category index >1500; root index >1500 or >60 lines | warning |
+| B09 | Token budget exceeded (chars/4, frontmatter excluded): entry body >1500; non-pointer body <150; recipe >2500; playbook >2000; `0-knowledge/AGENTS.md` >400; category index >1500; root index >1500 or >60 lines | warning |
+| B10 | Playbook `### Checks` block missing, not one `toml` fence, not parsing with `tomllib`, or breaking grammar v1's limits; H3s under `## Details` not the playbook vocabulary (§4); `_meta/playbook-vocabulary.toml` missing | error |
+| B10 | Playbook cause id with no line under `### Causes` | warning |
 
 ### Naming
 
@@ -53,6 +55,7 @@ Scope: entry rules apply to files in the six category folders (`projects/`, `dev
 | N03 | Recipe filename not `install-<project>-on-<device>.md`, or a segment (split on the LAST `-on-`) does not resolve to an existing project/device slug | error |
 | N04 | Recipe missing `depends_on` (its project) or `runs_on` (its device) matching the filename segments | error |
 | N05 | Recipe `depends_on`/`runs_on` target not `status: proven` | warning |
+| N06 | Playbook filename not the one rendered from its `[match]`, or a `[match]` outside `_meta/playbook-vocabulary.toml` | error |
 
 ### Relations
 
@@ -64,6 +67,7 @@ Scope: entry rules apply to files in the six category folders (`projects/`, `dev
 | R04 | `supersedes` cycle | error |
 | R05 | Edge to an entry with `status: hold` | error |
 | R06 | Missing inverse edge on an asymmetric predicate | warning |
+| R07 | Playbook `depends_on` missing for a subject that is a third-party project with an entry, or naming any other entry | error |
 
 ### Staleness and generated files
 
@@ -81,7 +85,7 @@ Procedural, not lintable: renaming a file requires updating inbound links in the
 Field definitions:
 
 - `title` — string. Human-readable name. No `|`, no newline. If the name needs "and", split the entry (F08).
-- `category` — enum: `project` | `device` | `recipe` | `protocol` | `model` | `concept`. Must equal the singular of the parent folder name.
+- `category` — enum: `project` | `device` | `recipe` | `protocol` | `model` | `concept` | `playbook`. Must equal the singular of the parent folder name.
 - `status` — enum: `candidate` | `testing` | `proven` | `hold`. Lifecycle per spec §Status lifecycle. Forbidden for concept (concepts are timeless).
 - `summary` — string. ≤12 words (whitespace-split), single line, no `|`. Descriptive only — no imperatives, no superlatives, no second person (human-reviewed). If the entry has one top contraindication, the summary carries it. Feeds `llms.txt`; verbatim-equal to the first non-empty body line (B01).
 - `tags` — flow list of lowercase tokens. Filtering only — NEVER relations. No `#`, no commas inside a tag. Vocabulary in `_meta/vocabularies.md`; unseen tags warn (F11).
@@ -95,22 +99,22 @@ Field definitions:
 
 Per-category applicability matrix. R = required (present and non-empty) · O = optional (may be present, never empty) · — = forbidden (must be absent).
 
-| Field | project | device | recipe | protocol | model | concept |
-|---|---|---|---|---|---|---|
-| title | R | R | R | R | R | R |
-| category | R | R | R | R | R | R |
-| status | R | R | R | R | R | — |
-| summary | R | R | R | R | R | R |
-| tags | R | R | R | R | R | R |
-| aliases | O | O | O | O | O | O |
-| platforms | R | R | — | — | O | — |
-| upstream | R | O | — | R | O | — |
-| license | R | O | — | O | R | — |
-| last_verified | R | R | R | R | R | — |
-| sources | O | O | O | O | O | O |
-| relations | O | O | R | O | O | O |
+| Field | project | device | recipe | protocol | model | concept | playbook |
+|---|---|---|---|---|---|---|---|
+| title | R | R | R | R | R | R | R |
+| category | R | R | R | R | R | R | R |
+| status | R | R | R | R | R | — | R |
+| summary | R | R | R | R | R | R | R |
+| tags | R | R | R | R | R | R | R |
+| aliases | O | O | O | O | O | O | O |
+| platforms | R | R | — | — | O | — | — |
+| upstream | R | O | — | R | O | — | — |
+| license | R | O | — | O | R | — | — |
+| last_verified | R | R | R | R | R | — | R |
+| sources | O | O | O | O | O | O | O |
+| relations | O | O | R | O | O | O | O |
 
-Basis: spec frontmatter paragraph (`upstream`+`license` required for project; `license` required for model; `upstream` required for protocol; `platforms` required for project/device; `status`/`last_verified` forbidden for concept; inapplicable fields omitted, never present-but-empty). Recipe `relations` must include `depends_on` + `runs_on` matching its filename (N03/N04). `tags` is required with ≥1 item so the index line grammar always has keywords.
+Basis: spec frontmatter paragraph (`upstream`+`license` required for project; `license` required for model; `upstream` required for protocol; `platforms` required for project/device; `status`/`last_verified` forbidden for concept; inapplicable fields omitted, never present-but-empty). Recipe `relations` must include `depends_on` + `runs_on` matching its filename (N03/N04). Playbook `relations` carry `depends_on` only when the subject is a third-party project with an entry, and then it is required (R07); `runs_on` is optional; neither enters N06; 111's own subjects carry none. `tags` is required with ≥1 item so the index line grammar always has keywords.
 
 ## §3 YAML authoring subset
 
@@ -140,7 +144,7 @@ YAML 1.1 traps (PyYAML) to avoid:
 
 Setup:
 
-1. Slug index: basenames of all `*.md` files under the six category folders. N01 checks kebab-case shape and vault-wide uniqueness.
+1. Slug index: basenames of all `*.md` files under the seven category folders. N01 checks kebab-case shape and vault-wide uniqueness.
 2. Frontmatter: text between the first `---` line and the next `---` line; parse with PyYAML `safe_load`. Subset violations (anchors, block sequences, multi-line scalars, unquoted wikilinks surfacing as non-string nodes) are detected on the parse tree, then F01-F17 run on the loaded mapping.
 3. Body: everything after the closing `---`. Prose wikilinks are `!?\[\[([^\]]+)\]\]` matches on body lines outside fenced code blocks.
 4. Controlled lists: platforms and tags are the first token of each `- ` line under `## Platforms` / `## Tags` in `_meta/vocabularies.md`; registered placeholders are the first token of each `- ` line under `## Registry` in `_meta/planned.md`.
@@ -157,12 +161,14 @@ Checks (IDs per §1):
 - F16: `last_verified` matches `^\d{4}-\d{2}-\d{2}$` and parses as a date. F17: collect all `YYYY-MM-DD` tokens inside `## Evidence`; if any, the max must equal `last_verified`.
 - B01: first non-empty body line — `awk '/^---$/{n++; next} n==2 && NF{print; exit}' <file>` — byte-equal to `summary`.
 - B02: the H2 sequence is exactly `What it is`, `Use when`, `Do NOT use when`, `Details`, `Evidence`, `Links`, in that order, nothing else at H2.
-- B03/B04: required subsections by status — candidate/testing/proven/hold → `### Alternatives considered`; testing/proven → `### Smoke test`; proven → `### Field log`. Any other Evidence subsection present = B04 warning. Concepts (no status) require none.
+- B03/B04: required subsections by status — candidate/testing/proven/hold → `### Alternatives considered`; testing/proven → `### Smoke test`; proven → `### Field log`. Any other Evidence subsection present = B04 warning. Concepts (no status) require none. Playbooks follow the status tiers: `candidate` lint-clean with `### Alternatives considered`, `testing` adds a `### Smoke test` on a real node, `proven` a `### Field log`.
 - B05: any body line with length >120.
 - B06: wikilink inner text must match `^[a-z0-9]+(-[a-z0-9]+)*$` with no leading `!`. B07: unresolved target → must be registered in `planned.md`, else warning. B08: normalize the target (lowercase, `[_\s]+` → `-`); if it then equals an existing slug, error.
 - B09: tokens = chars/4 of the body, frontmatter excluded; compare against the §1 budgets. Pointer entries are exempt from the 150-token floor (v1 has none; a pointer is designated by human convention, no frontmatter marker).
 - N02: slug split on `-` must not contain the token `on` for project/device entries.
 - N03/N04: recipe basename split on the LAST `-on-`; left must resolve under `projects/`, right under `devices/`; `relations` must carry `depends_on: ["[[<left>]]"]` and `runs_on: ["[[<right>]]"]`. N05: both targets must be `status: proven`, else warning.
+- B10, N06 (`category: playbook` only; grammar v1 and the block layout: `9-evolution/README.md` §6.2): the H3s under `## Details` are exactly `Symptom`, `Checks`, `Causes`, `Verify`, `Undo`, in that order; `### Checks` holds one closed `toml` fence, read with `tomllib`. The filename is `repair-<subject>-<reason>.md` rendered from `[match]` (`_` written as `-`, `any` for a subject wildcard), never split; `[match]` must be a row of `_meta/playbook-vocabulary.toml`, which a node111 test generates (never hand-edited).
+- R07: the subjects that are third-party projects are `model` (`llama-cpp`), `transport` (`reticulum`) and `meshtastic` (`meshtastic`); a relation target without an entry is R02.
 - R01–R06: predicates ⊆ `_meta/predicates.md`; targets ∈ slug index; target ≠ own slug; DFS over `supersedes` edges finds no cycle; no edge target has `status: hold` (the linter cannot distinguish "new" edges, so every edge to hold is flagged); inverse check per the predicate table — symmetric predicates (`alternative_to`, `relates_to`) are satisfied by either direction.
 - S01/S02: `days = today − last_verified`; >90 = warning; >180 on `proven` = error plus a proposed-demotion note.
 - X01: every generated `llms.txt` carries the marker line verbatim: `<!-- generated by 0-knowledge/_meta/build.py — do not hand-edit -->` (canonical string, pinned here; `build.py` emits it).
