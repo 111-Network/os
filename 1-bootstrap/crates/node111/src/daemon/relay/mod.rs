@@ -64,6 +64,9 @@ pub fn start(api: &Arc<ApiState>, fabric: &Arc<FabricHandle>) {
     // builds the carrier only while its switches hold.
     crate::daemon::carrier::install(api, fabric);
     carrier_hook(api).reconfigure(&s);
+    // §9.1 (L4): the release this hub runs, when its origin missed it; nothing while it does not
+    // serve.
+    crate::daemon::updater::readmit_running(api);
     // §13.1 (D10): the `relay` frame follows this daemon's fabric (no task until a change).
     relay7::bind(api, fabric);
 }

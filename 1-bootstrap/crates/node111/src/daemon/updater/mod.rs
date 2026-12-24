@@ -25,16 +25,18 @@
 //!   raw: a refused manifest is recorded and shown as one fixed class
 //!   ([`fetch::UNVERIFIED`]), other details are [`fetch::display_safe`].
 //! - **A serving hub** admits each release it stages into `state/origin/` (D7's
-//!   `Origin::admit`, [`admit_staged`]) and then calls `relay::changed()`.
+//!   `Origin::admit`, [`admit_staged`]) and then calls `relay::changed()`; one that
+//!   could not be admitted then is tried again at the next start ([`readmit_running`]).
 
 pub mod fetch;
 pub mod hub;
 pub mod stage;
 
 use crate::daemon::dashboard::{ApiState, SharedState};
-use crate::daemon::origin::{AdmitError, Admitted, Origin as OriginStore};
+use crate::daemon::origin::{self, AdmitError, Admitted, Origin as OriginStore};
 use crate::daemon::watchdog;
 use crate::daemon::DaemonLayout;
+use crate::manifest::{MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -379,6 +381,71 @@ pub fn verb_after_stage(state_dir: PathBuf) -> AfterStageHook {
             staged,
         ));
     })
+}
+
+/// A serving hub's second try at the release it runs (§9.1, row L4). A release is admitted once,
+/// when it is staged; where that failed (a full disk, an I/O error) the hub updates all the same
+/// and every later check answers "up to date", so nothing offers the release to its origin again.
+/// `relay::start` calls this: while the hub serves, and the origin holds no release or an older
+/// one, the bundle the running release was staged in (`state/staging/<release>/`) is admitted,
+/// every byte checked again by [`OriginStore::admit`]. That bundle holds the own target's payload
+/// alone, so an older release that serves other targets too stays until their payloads are at hand
+/// (the next stage, or `111 update --from`). One blocking task and no timer; it ends after a look
+/// at the held pair when the origin is current.
+pub fn readmit_running(api: &Arc<ApiState>) {
+    if !origin::serving(api) {
+        return;
+    }
+    let (Some(cfg), Ok(rt)) = (
+        api.ext::<Arc<fetch::UpdaterConfig>>(),
+        tokio::runtime::Handle::try_current(),
+    ) else {
+        return;
+    };
+    let running = cfg.current_version;
+    let store = OriginStore::shared(api);
+    let state_dir = api.layout.state_dir();
+    rt.spawn_blocking(move || {
+        let current = || store.held_release().is_some_and(|held| held >= running);
+        let bundle = state_dir.join("staging").join(running.to_string());
+        if current() || !bundle.is_dir() {
+            return;
+        }
+        // `111 update --from`, another process, admits under this lock
+        let _lock = match stage::StagingLock::acquire(&state_dir, stage::LockWait::Wait) {
+            Ok(stage::LockTake::Taken(l)) => l,
+            Ok(stage::LockTake::Held) => return,
+            Err(e) => {
+                eprintln!("111 updater: the origin keeps what it held: staging.lock: {e}");
+                return;
+            }
+        };
+        if current() {
+            return;
+        }
+        let read = |name, max| origin::read_capped(&bundle.join(name), max as u64);
+        let manifest = read(fetch::MANIFEST_NAME, MANIFEST_MAX_BYTES);
+        let signature = read(fetch::SIGNATURE_NAME, SIGNATURE_MAX_BYTES)
+            .and_then(|b| String::from_utf8(b).ok());
+        let (Some(manifest), Some(signature)) = (manifest, signature) else {
+            return;
+        };
+        let payload = bundle.join("payload.tar.gz");
+        let admitted = match store.left_without(&manifest) {
+            Ok(lost) if !lost.is_empty() => {
+                eprintln!(
+                    "111 updater: the origin keeps what it held: {running} is staged without the \
+                     payload of {}",
+                    lost.join(", ")
+                );
+                return;
+            }
+            Ok(_) => store.admit(&manifest, &signature, &[&payload]),
+            Err(e) => Err(e),
+        };
+        report_admission(admitted);
+        crate::daemon::relay::changed();
+    });
 }
 
 /// The home hub's check (row L4, §9.3), run by [`hub::spawn`] on a rising edge of the link to a

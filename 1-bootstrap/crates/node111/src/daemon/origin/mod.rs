@@ -511,6 +511,39 @@ impl Origin {
         ChannelManifest::parse(std::str::from_utf8(&bytes).ok()?).ok()
     }
 
+    /// The release held for serving: `None` when no pair is held or the held one is torn
+    /// ([`Origin::pair_served`]). Blocking.
+    pub fn held_release(&self) -> Option<Calver> {
+        if !self.pair_served() {
+            return None;
+        }
+        self.held_manifest().map(|m| m.release())
+    }
+
+    /// The served targets, the own one aside, whose payload is held for the release served now
+    /// and would not be for the one of `manifest_bytes`, were it admitted with the own target's
+    /// payload alone (row L4's second try): their members would lose the update they can still
+    /// fetch here. `manifest_bytes` are only compared, [`Origin::admit`] verifies them. Blocking
+    /// (one `lstat` a pin).
+    pub fn left_without(&self, manifest_bytes: &[u8]) -> Result<Vec<String>, AdmitError> {
+        let targets = served_targets(relay_settings::load(&self.state_dir))?;
+        let next = std::str::from_utf8(manifest_bytes)
+            .ok()
+            .and_then(|t| ChannelManifest::parse(t).ok());
+        let held = self.held_manifest().filter(|_| self.pair_served());
+        let (Some(next), Some(held)) = (next, held) else {
+            return Ok(Vec::new());
+        };
+        let holds = |m: &ChannelManifest, t: &String| {
+            pins_for(m, std::slice::from_ref(t)).iter().any(|p| {
+                std::fs::symlink_metadata(self.dir.join(BLOB_DIR).join(&p.sha256))
+                    .is_ok_and(|f| f.is_file() && f.len() == p.size)
+            })
+        };
+        let lost = |t: &&String| holds(&held, t) && !holds(&next, t);
+        Ok(targets.iter().skip(1).filter(lost).cloned().collect())
+    }
+
     /// The size of `state/origin/` in bytes (`RelayStatus.origin.bytes`): the regular files in
     /// it and in `blob/`, walked on demand and cached until the directory changes. Blocking (a
     /// few `stat`s; a walk only after a change).
@@ -903,7 +936,7 @@ fn walk_bytes(dir: &Path) -> u64 {
 }
 
 /// A regular file of at most `max` bytes, read whole (only the manifest, ≤ 1 MiB, transiently).
-fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
     let mut f = open_read(path).ok()?;
     let m = f.metadata().ok()?;
     if !m.is_file() || m.len() > max {
