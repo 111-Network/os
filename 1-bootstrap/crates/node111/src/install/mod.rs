@@ -3,6 +3,7 @@
 
 pub mod categorize;
 pub mod context;
+pub mod layout;
 pub mod offer;
 pub mod packages;
 pub mod phone;
@@ -52,6 +53,7 @@ pub fn run(args: crate::cli::InstallArgs) -> anyhow::Result<()> {
                     preflight::PROBE_204_FALLBACK.to_string(),
                 ]
             }),
+        node_ids: crate::config::node111_ids,
         check_root: true,
     };
     let fetcher =
@@ -108,14 +110,8 @@ pub fn run_with_components(
     fetcher: &crate::util::http::Fetcher,
     components: &[crate::daemon::components::manifest::Component],
 ) -> anyhow::Result<Receipt> {
-    // 0. base tree + existing receipt (untrusted hint) + version gate
-    for d in [
-        ctx.layout.state_dir(),
-        ctx.layout.root.join("releases"),
-        ctx.layout.root.join("cache/packages"),
-    ] {
-        std::fs::create_dir_all(&d)?;
-    }
+    // 0. base tree, root's part of it root's (again) + existing receipt (untrusted hint) + version gate
+    layout::claim(&ctx.layout, (ctx.node_ids)())?;
     let prior = Receipt::read(&ctx.layout.root.join("receipt.json"))?;
 
     // 1. preflight (fetches + verifies the channel manifest)
@@ -242,7 +238,7 @@ pub fn fetch_components_with(
             chosen.push(c.clone());
         }
     }
-    std::fs::create_dir_all(ctx.layout.root.join("cache/packages"))?;
+    layout::claim_cache(&ctx.layout)?;
     let before = receipt.degrade_branches.len();
     packages::fetch_components(ctx, &chosen, fetcher, &mut receipt, out);
     // a failed fetch is this command's error, not an install degrade branch

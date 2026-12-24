@@ -25,6 +25,9 @@ pub struct InstallContext<'a> {
     pub health_base: String,
     /// HTTP-204 connectivity probe URLs (production: first-party; tests: fixture).
     pub probe_204: Vec<String>,
+    /// `node111`'s uid and gid once the user exists (production [`crate::config::node111_ids`]; asked
+    /// again after step 7 made the user).
+    pub node_ids: fn() -> Option<super::layout::Owner>,
     /// Enforce the root privilege contract (production true; tests false).
     pub check_root: bool,
 }

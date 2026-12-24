@@ -111,24 +111,17 @@ pub fn run(ctx: &InstallContext, degraded: bool) -> anyhow::Result<()> {
         }
     }
 
-    // --- ownership: node111 trees vs root trees (the security boundary) ---
-    // node111: state/, state/staging/, identity/, rns/, venvs/
-    // root:    releases/, current, cache/, receipt.json, state/update.json, state/floor.json
-    let node_dirs = [
-        ctx.layout.state_dir(),
-        ctx.layout.state_dir().join("staging"),
-        ctx.layout.identity_dir(),
-        ctx.layout.root.join("rns"),
-        ctx.layout.root.join("venvs"),
-    ];
-    for dir in &node_dirs {
-        std::fs::create_dir_all(dir)?;
-        chown_tree(ctx, dir)?;
+    // --- ownership: node111 trees vs root trees (the security boundary; `layout`) ---
+    match (ctx.node_ids)() {
+        Some(node) => super::layout::hand_over(&ctx.layout, node)?,
+        None => {
+            eprintln!(
+                "111 install: user or group node111 not found; ownership left as it is \
+                 (dev/rootless environments lack node111)"
+            );
+            super::layout::make_node_dirs(&ctx.layout)?;
+        }
     }
-    let _ = ctx.runner.run(
-        "chmod",
-        &["0700", &ctx.layout.identity_dir().to_string_lossy()],
-    );
 
     // --- /usr/local/bin/111-uninstall wrapper (spec layout) ---
     write(
@@ -158,20 +151,5 @@ fn must(ctx: &InstallContext, program: &str, args: &[&str]) -> anyhow::Result<()
         args.join(" "),
         out.stderr.trim()
     );
-    Ok(())
-}
-
-/// chown -R node111:node111 (test environments without the user just log).
-fn chown_tree(ctx: &InstallContext, dir: &std::path::Path) -> anyhow::Result<()> {
-    let out = ctx
-        .runner
-        .run("chown", &["-R", "node111:node111", &dir.to_string_lossy()])?;
-    if !out.ok() {
-        eprintln!(
-            "111 install: chown {} failed ({}); continuing — dev/rootless environments lack node111",
-            dir.display(),
-            out.stderr.trim()
-        );
-    }
     Ok(())
 }

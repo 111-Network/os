@@ -430,8 +430,8 @@ check passed, the sha256 of its name included (§7.3 (3)(e)); a half-written fil
 replaced by a pull, an import or a draft.
 
 **Paths** (owner `node111`; directories 0755, files 0644 unless noted). Every path is on the root's filesystem, except that `state/origin/` may be its own: an
-operator who keeps datasets on an attached disk mounts it at `<root>/state/origin/` (it lies under the unit's `StateDirectory`, so it stays writable under
-`ProtectSystem=strict`, `1-bootstrap/systemd/111node.service:35-36`). `incoming/` and `blob/` are always on one filesystem, checked by `st_dev` at job start
+operator who keeps datasets on an attached disk mounts it at `<root>/state/origin/` (it lies under the unit's `ReadWritePaths=/var/lib/111`, so it stays
+writable under `ProtectSystem=strict`; as built 2026-12-24, the unit no longer carries `StateDirectory`, `1-bootstrap/README.md` "On-disk layout"). `incoming/` and `blob/` are always on one filesystem, checked by `st_dev` at job start
 (a rename never crosses filesystems). §13.9 advises that layout for a Pi hub.
 
 | Path | What | Writer |

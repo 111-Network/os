@@ -19,8 +19,8 @@
 //!   check against that origin alone under a non-blocking take of the staging
 //!   lock (held ⇒ exit 75); it writes only `state/staging/<ver>/` and
 //!   `state/update-request.json` (T5), plus `state/origin/` on a serving hub. It
-//!   runs only as the node user, the owner of `state/` ([`runs_as_node_user`]:
-//!   any other user, root included, exits 2 before anything is written).
+//!   runs only as the node user ([`runs_as_node_user`]: any other user, root
+//!   included, exits 2 before anything is written).
 //! - **Foreign text** never reaches a log, the terminal or the per-origin record
 //!   raw: a refused manifest is recorded and shown as one fixed class
 //!   ([`fetch::UNVERIFIED`]), other details are [`fetch::display_safe`].
@@ -541,13 +541,13 @@ pub fn from_origin(arg: &str) -> anyhow::Result<fetch::Origin> {
     Ok(fetch::Origin::Dir { path })
 }
 
-/// `111 update --from` run by a user other than the owner of `state/` (§9.2: the verb is a
-/// oneshot run as the node user). The verb exits 2 on it, before anything is read or written.
+/// `111 update --from` run by a user other than the node user (§9.2: the verb is a oneshot run
+/// as that user). The verb exits 2 on it, before anything is read or written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotNodeUser {
     /// The node's `state/`.
     pub state_dir: PathBuf,
-    /// Its owner (the node user).
+    /// The node user of that tree.
     pub owner: u32,
     /// The effective uid of this run.
     pub euid: u32,
@@ -557,7 +557,7 @@ impl std::fmt::Display for NotNodeUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "run this as the node user, the owner of {} (uid {}), not as uid {}: \
+            "run this as the node user of {} (uid {}), not as uid {}: \
              sudo -u node111 111 update --from <directory|URL>",
             self.state_dir.display(),
             self.owner,
@@ -568,21 +568,27 @@ impl std::fmt::Display for NotNodeUser {
 
 impl std::error::Error for NotNodeUser {}
 
-/// §9.2: `111 update --from` runs as the node user, the owner of `state/` (the `node111` user
-/// on a host; the invoking user under Termux or `$NODE111_ROOT`), so every file it writes (the
-/// staging tree, the lock, the request, the per-origin record, `state/origin/`) stays one the
-/// daemon can replace. Any other effective uid `euid`, root above all, is refused
-/// ([`NotNodeUser`]); an unreadable `state/` is an error of its own.
+/// §9.2: `111 update --from` runs as the node user (the `node111` user on a host; the invoking user
+/// under Termux or `$NODE111_ROOT`), so every file it writes (the staging tree, the lock, the
+/// request, the per-origin record, `state/origin/`) stays one the daemon can replace. On a host
+/// `state/` is root's and sticky (`install::layout`) and `state/staging/` is the node user's;
+/// elsewhere one user owns both. Any other effective uid `euid`, root above all, is refused
+/// ([`NotNodeUser`]); an unreadable directory is an error of its own.
 pub fn runs_as_node_user(state_dir: &Path, euid: u32) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(state_dir).map_err(|e| {
-        anyhow::anyhow!(
-            "the node's state directory {} cannot be read: {e}",
-            state_dir.display()
-        )
-    })?;
-    let owner = meta.uid();
-    if owner != euid {
+    let stat = |dir: &Path| {
+        std::fs::metadata(dir).map_err(|e| {
+            anyhow::anyhow!("the node's directory {} cannot be read: {e}", dir.display())
+        })
+    };
+    let state = stat(state_dir)?;
+    let host = state.uid() == 0 && state.mode() & libc::S_ISVTX != 0;
+    let owner = if host {
+        stat(&state_dir.join("staging"))?.uid()
+    } else {
+        state.uid()
+    };
+    if owner != euid || (host && euid == 0) {
         return Err(NotNodeUser {
             state_dir: state_dir.to_path_buf(),
             owner,
@@ -715,7 +721,7 @@ mod tests {
         assert!(format!("{e:#}").contains("cannot be read"), "{e:#}");
     }
 
-    /// Review of row L4 (§9.2): only the owner of `state/` runs the verb; root is no exception.
+    /// Review of row L4 (§9.2): only the node user runs the verb; root is no exception.
     #[test]
     fn only_the_owner_of_state_runs_the_verb() {
         use std::os::unix::fs::MetadataExt;
@@ -739,6 +745,21 @@ mod tests {
             std::os::unix::fs::chown(dir.path(), Some(4242), Some(4242)).unwrap();
             let e = runs_as_node_user(dir.path(), 0).unwrap_err();
             assert!(e.downcast_ref::<NotNodeUser>().is_some(), "{e:#}");
+            // the installer's layout: state/ is root's and sticky, staging/ names the node user
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::chown(dir.path(), Some(0), Some(4242)).unwrap();
+            let sticky = std::fs::Permissions::from_mode(0o1775);
+            std::fs::set_permissions(dir.path(), sticky).unwrap();
+            assert!(runs_as_node_user(dir.path(), 4242).is_err(), "no staging/");
+            let staging = dir.path().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            for staging_owner in [4242, 0] {
+                std::os::unix::fs::chown(&staging, Some(staging_owner), None).unwrap();
+                let e = runs_as_node_user(dir.path(), 0).unwrap_err();
+                assert!(e.downcast_ref::<NotNodeUser>().is_some(), "{e:#}");
+            }
+            std::os::unix::fs::chown(&staging, Some(4242), None).unwrap();
+            runs_as_node_user(dir.path(), 4242).unwrap();
         }
         // no state/: an error, not a refusal of the user
         let e = runs_as_node_user(&dir.path().join("missing"), owner).unwrap_err();

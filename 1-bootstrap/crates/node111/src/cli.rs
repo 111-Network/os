@@ -284,7 +284,7 @@ pub fn main_entry(args: Vec<String>) -> i32 {
 /// `111 update --from` (Layer 7 §9.2): 0 staged or up to date, 75 while another
 /// run holds the staging lock (nothing staged), 1 refused or unreachable (a
 /// directory that cannot be read included), 2 when run by any user but the node
-/// user, the owner of `state/` (root included; nothing read or written).
+/// user (root included; nothing read or written).
 fn update_from(origin: crate::daemon::updater::fetch::Origin) -> i32 {
     use crate::daemon::updater::{self, fetch::FetchOutcome};
     let layout = crate::daemon::DaemonLayout::production();
@@ -685,6 +685,7 @@ fn identity_restore() -> anyhow::Result<()> {
         "restore aborted: old instance not confirmed retired (nothing written)"
     );
     let outcome = crate::identity::restore(&dir, &words, descriptor, true)?;
+    hand_identity_over(&dir)?;
     discard_link_key_after_restore(&crate::util::paths::root());
     println!("identity restored:");
     print_node_id(&outcome.display());
@@ -771,8 +772,17 @@ fn identity_generate(burn: bool) -> anyhow::Result<()> {
         }
         Err(e) => return Err(e),
     };
+    hand_identity_over(&dir)?;
     println!("{}", id.node_id_hex());
     Ok(())
+}
+
+/// Run as root, a verb that wrote `identity/` hands it to `node111`, or the daemon could not read it.
+fn hand_identity_over(dir: &std::path::Path) -> anyhow::Result<()> {
+    match crate::config::node111_ids() {
+        Some(node) => crate::install::layout::give(dir, node),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

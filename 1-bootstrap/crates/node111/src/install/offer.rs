@@ -1,7 +1,8 @@
 //! Step 9 — offer (dismissible): standard tier = small local model. v1 semantics
 //! (spec + user amendment): records intent in `state/offer.json` + the
 //! `/api/status` field; downloads NOTHING. Layer 3 replaces the hook. The offer
-//! is written once — an existing user choice is never overwritten.
+//! is written once — an existing user choice is never overwritten. The file is
+//! `node111`'s: root writes it here, the daemon replaces it from the dashboard.
 
 use super::context::InstallContext;
 
@@ -19,7 +20,12 @@ pub fn offer_standard(ctx: &InstallContext) -> anyhow::Result<bool> {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| "unknown".into()),
     });
-    crate::util::fs::atomic_write(&path, body.to_string().as_bytes(), 0o644)?;
+    crate::util::fs::atomic_write_owned(
+        &path,
+        body.to_string().as_bytes(),
+        0o644,
+        (ctx.node_ids)(),
+    )?;
     Ok(true)
 }
 
@@ -34,8 +40,7 @@ pub fn record_choice(ctx: &InstallContext, accept: bool) -> anyhow::Result<()> {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_else(|_| "unknown".into()),
     });
-    crate::util::fs::atomic_write(&path, body.to_string().as_bytes(), 0o644)?;
-    Ok(())
+    crate::util::fs::atomic_write_owned(&path, body.to_string().as_bytes(), 0o644, (ctx.node_ids)())
 }
 
 pub fn print_offer() {

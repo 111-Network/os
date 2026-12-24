@@ -192,7 +192,6 @@ fn script(
     hostname_only_loopback: bool,
 ) -> Vec<(String, Output)> {
     let root = layout.root.to_string_lossy().into_owned();
-    let state = layout.state_dir().to_string_lossy().into_owned();
     let cache = format!("{root}/cache/packages");
     let lock = format!("{cache}/python/rns-lock.txt");
     let tool = format!("{root}/{}", node111::install::packages::RNS_PIP_VENV);
@@ -231,16 +230,6 @@ fn script(
         ("getent group uucp".into(), out(2, "")), // absent → stripped from unit
         ("usermod -aG dialout node111".into(), out(0, "")),
     ]);
-    for dir in [
-        state.clone(),
-        format!("{state}/staging"),
-        format!("{root}/identity"),
-        format!("{root}/rns"),
-        format!("{root}/venvs"),
-    ] {
-        s.push((format!("chown -R node111:node111 {dir}"), out(0, "")));
-    }
-    s.push((format!("chmod 0700 {root}/identity"), out(0, "")));
     s.extend([
         ("systemctl daemon-reload".into(), out(0, "")),
         ("udevadm control --reload".into(), out(0, "")),
@@ -273,6 +262,7 @@ fn ctx_for<'a>(
         manifest_fallback: None,
         health_base: format!("http://127.0.0.1:{}", flow.port),
         probe_204: vec![format!("http://127.0.0.1:{}/204", flow.port)],
+        node_ids: || None,
         check_root: false,
     }
 }
@@ -511,7 +501,7 @@ fn supervise_unit_rendering_is_embedded() {
         "ExecStartPre=+/usr/local/bin/111 update-guard",
         "LogNamespace=111node",
         "ProtectSystem=strict",
-        "StateDirectory=111",
+        "ReadWritePaths=/var/lib/111",
     ] {
         assert!(unit.contains(anchor), "unit missing {anchor}");
     }
@@ -585,6 +575,7 @@ fn stage_ctx<'a>(
         manifest_fallback: None,
         health_base: String::new(),
         probe_204: Vec::new(),
+        node_ids: || None,
         check_root: false,
     }
 }
@@ -747,17 +738,12 @@ fn install_builds_the_presence_venv_from_the_pinned_lock() {
         ))
     });
     assert!(venv < download && download < install, "{calls:?}");
-    // built while the installer still holds the tree; step 7 then chowns it
+    // built while the installer still holds the tree; step 7 then hands it over
     let built = runner
         .position(&format!("python3 -m venv {}/", builds.display()))
         .unwrap();
-    let chown = runner
-        .position(&format!(
-            "chown -R node111:node111 {}/venvs",
-            root.display()
-        ))
-        .unwrap();
-    assert!(built < chown, "{:?}", runner.order());
+    let step7 = runner.position("id node111").unwrap();
+    assert!(built < step7, "{:?}", runner.order());
 
     let target = std::fs::read_link(presence::venv_dir(root)).unwrap();
     assert!(target.starts_with("presence.d"), "{target:?}");
@@ -1016,4 +1002,237 @@ fn rns_closure_is_prefetched_without_a_host_pip() {
             .join(node111::install::packages::RNS_PIP_VENV)
     )
     .is_err());
+}
+
+/// The daemon's user in the ownership tests: any uid and gid but root's.
+const NODE: (u32, u32) = (54321, 54321);
+
+fn is_root() -> bool {
+    // SAFETY: geteuid(2) cannot fail and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// uid, gid and mode of the entry itself.
+fn who(path: &Path) -> (u32, u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    (m.uid(), m.gid(), m.mode() & 0o7777)
+}
+
+/// The layout of `install::layout`: what is root's, what is `node111`'s.
+fn assert_layout(root: &Path) {
+    let (uid, gid) = NODE;
+    for shared in ["", "state"] {
+        assert_eq!(who(&root.join(shared)), (0, gid, 0o1775), "{shared:?}");
+    }
+    for dir in ["releases", "cache", "cache/packages"] {
+        assert_eq!(who(&root.join(dir)), (0, 0, 0o755), "{dir}");
+    }
+    for file in ["receipt.json", "state/floor.json"] {
+        assert_eq!(who(&root.join(file)), (0, 0, 0o644), "{file}");
+    }
+    assert_eq!(who(&root.join("current")).0, 0);
+    assert!(node111::install::layout::only_root_writes_tree(
+        &root.join("releases")
+    ));
+    assert_eq!(who(&root.join("identity")), (uid, gid, 0o700));
+    for own in ["state/staging", "state/offer.json", "rns", "venvs"] {
+        let (u, g, _) = who(&root.join(own));
+        assert_eq!((u, g), NODE, "{own}");
+    }
+    for inside in ["identity/keyset", "venvs/presence.d", "venvs/presence"] {
+        assert_eq!(who(&root.join(inside)).0, uid, "{inside}");
+    }
+}
+
+/// A runner that looks at the tree while the installer runs a build's own `bin/pip` as root.
+struct Watch<'a> {
+    inner: &'a dyn Runner,
+    venvs: std::path::PathBuf,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl Runner for Watch<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        if Path::new(program).starts_with(&self.venvs) {
+            for dir in [self.venvs.clone(), self.venvs.join("presence.d")] {
+                assert_eq!(who(&dir), (0, 0, 0o755), "{program} in {}", dir.display());
+            }
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.run(program, args)
+    }
+    fn run_as(&self, user: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.inner.run_as(user, program, args)
+    }
+    fn run_stdin(&self, program: &str, args: &[&str], input: &[u8]) -> anyhow::Result<Output> {
+        self.inner.run_stdin(program, args, input)
+    }
+}
+
+/// `sh -c script` in `dir` as [`NODE`]: did it succeed?
+fn as_node(dir: &Path, script: &str) -> bool {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .uid(NODE.0)
+        .gid(NODE.1)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Lab finding 1: a unit with `StateDirectory=` gave the whole tree to `node111`, releases and
+/// `current` included, and root runs what is there. The installer sets the owners, and a re-run puts
+/// such a tree right without running, following or trusting anything `node111` left in it.
+#[test]
+fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
+    if !is_root() {
+        eprintln!("skipped: handing a tree to another user needs root");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let payload = common::build_payload_with(&[(layer5::PRESENCE_LOCK, PRESENCE_LOCK)]);
+    let flow = setup_with(None, payload, &presence_pin(PRESENCE_LOCK));
+    let open = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(flow._node.path(), open).unwrap();
+    let env = base_env("debian");
+    let root = &flow.layout.root;
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |user_exists: bool| {
+        let py = fake_python::FakePython::new();
+        let mock = MockRunner::new(without_python(script(&flow.layout, user_exists, true)));
+        let routed = fake_python::Routed::new(&mock, &py);
+        let runner = Watch {
+            inner: &routed,
+            venvs: root.join("venvs"),
+            builds: Default::default(),
+        };
+        let mut ctx = ctx_for(&flow, &runner, &env, false);
+        ctx.node_ids = || Some(NODE);
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}\ncalls: {:?}", routed.order()));
+        mock.assert_exhausted();
+        runner.builds.into_inner()
+    };
+    assert!(install(false) > 0, "the presence venv is built");
+    assert_layout(root);
+
+    // the daemon's user cannot touch root's entries, and keeps every use of its own
+    for refused in [
+        "mv releases r",
+        "mv cache c",
+        "rm current",
+        "ln -sfn /tmp current",
+        "rm -f receipt.json",
+        "rm -f state/floor.json",
+        "mv state/floor.json state/f",
+        "echo 1 > state/floor.json",
+        "touch releases/x",
+        "mv state s",
+    ] {
+        assert!(!as_node(root, refused), "node111 may not: {refused}");
+    }
+    assert!(as_node(
+        root,
+        "echo 1 > state/n && mv state/n state/offer.json"
+    ));
+    assert!(as_node(
+        root,
+        "mkdir -p node state/heal && touch node/db node/db-wal && rm node/db-wal"
+    ));
+    assert!(as_node(root, "mv identity q && mv q identity"));
+
+    // the tree as StateDirectory= left it, and what node111 does with it
+    let victim = flow.fs_root.path().join("victim");
+    std::fs::write(&victim, b"root's").unwrap();
+    let before = who(&victim);
+    let all = std::process::Command::new("chown")
+        .args(["-hR", &format!("{}:{}", NODE.0, NODE.1)])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(all.success());
+    let evil = "#!/bin/sh\necho owned\n";
+    let sha = node111::util::hash::sha256_bytes(evil.as_bytes());
+    let plant = format!(
+        "printf '{}' > releases/{RELEASE}/bin/111 && \
+         sed -i 's|^[0-9a-f]*  bin/111$|{sha}  bin/111|' releases/{RELEASE}/share/payload.manifest && \
+         cp -r releases/{RELEASE} releases/2026.10.11 && \
+         echo '{{\"schema\":1,\"pending\":true,\"version\":\"x\",\"previous\":\"../../tmp\",\"deadline_epoch\":1,\"health_confirmed\":false}}' > state/update.json && \
+         echo '{{\"schema\":1,\"highest_release\":\"9999.12.31\",\"highest_manifest_date\":\"\",\"highest_keychain_generation\":0}}' > state/floor.json && \
+         echo x > cache/packages/python/evil.whl && \
+         ln -s {v} state/link && ln -s {v} identity/link && ln -s {v} link && \
+         rm -r venvs/presence",
+        evil.replace('\n', "\\n"),
+        v = victim.display()
+    );
+    assert!(as_node(root, &plant));
+    let release = root.join("releases").join(RELEASE);
+    node111::daemon::updater::stage::verify_tree(&release).expect("its own listing vouches for it");
+
+    assert!(install(true) > 0, "the presence venv is built again");
+    assert_layout(root);
+    assert_ne!(
+        std::fs::read_to_string(release.join("bin/111")).unwrap(),
+        evil,
+        "re-extracted from the pinned tarball"
+    );
+    assert!(
+        !root.join("releases/2026.10.11").exists(),
+        "never reverted to"
+    );
+    assert!(!root.join("state/update.json").exists());
+    let floor = node111::floor::Floor::read(&root.join("state/floor.json"));
+    assert_eq!(floor.unwrap().unwrap().highest_release, RELEASE);
+    assert!(!root.join("cache/packages/python/evil.whl").exists());
+    assert_eq!(who(&victim), before, "no link is followed");
+    assert_eq!(who(&root.join("state/link")).0, NODE.0);
+
+    // a planted link where a directory belongs: never followed. The cache's is dropped, the others
+    // are refused
+    let elsewhere = flow.fs_root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::chown(&elsewhere, Some(NODE.0), None).unwrap();
+    for name in ["cache", "releases", "state", "identity"] {
+        std::fs::remove_dir_all(root.join(name)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(name)).unwrap();
+        let claimed = node111::install::layout::claim(&flow.layout, Some(NODE));
+        if name == "cache" {
+            claimed.unwrap();
+        } else {
+            let e = format!("{:#}", claimed.unwrap_err());
+            assert!(e.contains(name), "{name}: {e}");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        assert_eq!(who(&elsewhere).0, NODE.0, "{name}: not followed");
+    }
+}
+
+/// Lab finding 1, the other way: what `sudo 111 config` and the installer write into `state/` for the
+/// daemon stays the daemon's to replace, and a file with a second name is not given away.
+#[test]
+fn what_root_gives_is_node111s_and_no_more() {
+    if !is_root() {
+        eprintln!("skipped: chown needs root");
+        return;
+    }
+    use node111::install::layout;
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("a/b")).unwrap();
+    std::fs::write(tree.join("a/b/f"), b"1").unwrap();
+    std::fs::write(dir.path().join("shadow"), b"root's").unwrap();
+    std::fs::hard_link(dir.path().join("shadow"), tree.join("a/hard")).unwrap();
+    std::os::unix::fs::symlink("/etc", tree.join("a/etc")).unwrap();
+    let e = layout::give(&tree, NODE).unwrap_err();
+    assert!(format!("{e:#}").contains("more than one name"), "{e:#}");
+    for given in ["", "a", "a/b", "a/b/f", "a/etc"] {
+        assert_eq!(who(&tree.join(given)).0, NODE.0, "{given:?}");
+    }
+    assert_eq!(who(&dir.path().join("shadow")).0, 0);
+    assert_eq!(who(Path::new("/etc")).0, 0);
 }

@@ -68,23 +68,20 @@ pub fn lan_enable_hint(termux: bool) -> String {
     }
 }
 
-/// `chown node111:node111 <path>` when running as root (no-op otherwise, and
-/// when the user does not exist). Best-effort, logged.
-pub fn chown_node111(path: &Path) {
-    if unsafe { libc::geteuid() } != 0 {
-        return;
-    }
-    let Ok(name) = std::ffi::CString::new("node111") else {
-        return;
+/// `node111`'s uid and gid, for what root hands to the daemon (the root directory and `state/` are
+/// sticky: the daemon cannot replace a file root keeps there). `None` for an ordinary user (Termux,
+/// `NODE111_ROOT`: one uid owns the tree) and before the user exists.
+pub fn node111_ids() -> Option<(u32, u32)> {
+    // SAFETY: geteuid(2) cannot fail; getpwnam(3) gets a NUL-terminated name and its answer is read
+    // at once.
+    let uid = unsafe {
+        if libc::geteuid() != 0 {
+            return None;
+        }
+        let pw = libc::getpwnam(c"node111".as_ptr());
+        (!pw.is_null()).then(|| (*pw).pw_uid)?
     };
-    let pw = unsafe { libc::getpwnam(name.as_ptr()) };
-    if pw.is_null() {
-        return;
-    }
-    let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
-    if let Err(e) = std::os::unix::fs::chown(path, Some(uid), Some(gid)) {
-        eprintln!("111: chown node111 {} failed: {e}", path.display());
-    }
+    Some((uid, node111_gid()?))
 }
 
 /// What [`set_dashboard_lan`] changed.
@@ -111,8 +108,8 @@ pub fn set_dashboard_lan(state_dir: &Path, env_file: &Path, on: bool) -> anyhow:
     f.schema = 1;
     f.lan_enabled = on;
     let path = state_dir.join(bind::SETTINGS_FILE);
-    crate::util::fs::atomic_write(&path, &serde_json::to_vec_pretty(&f)?, 0o644)?;
-    chown_node111(&path);
+    let json = serde_json::to_vec_pretty(&f)?;
+    crate::util::fs::atomic_write_owned(&path, &json, 0o644, node111_ids())?;
 
     if env_line_removed {
         write_env(env_file, &pairs)?;
@@ -237,7 +234,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             match target.as_str() {
                 "accept" | "dismiss" => {
                     let accept = target == "accept";
-                    // offer.json lives in state/ (node111-owned); write via the
+                    // offer.json lives in state/ and is the daemon's; write via the
                     // install::offer helper semantics.
                     let path = ctx_root.join("state/offer.json");
                     let body = serde_json::json!({
@@ -248,7 +245,12 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                             .format(&time::format_description::well_known::Rfc3339)
                             .unwrap_or_else(|_| "unknown".into()),
                     });
-                    crate::util::fs::atomic_write(&path, body.to_string().as_bytes(), 0o644)?;
+                    crate::util::fs::atomic_write_owned(
+                        &path,
+                        body.to_string().as_bytes(),
+                        0o644,
+                        node111_ids(),
+                    )?;
                     println!(
                         "standard tier offer: {}",
                         if accept {

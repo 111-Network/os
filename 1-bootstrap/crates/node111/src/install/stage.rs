@@ -10,32 +10,29 @@
 //! ([`presence_venv`]; never fails the install).
 
 use super::context::InstallContext;
+use super::layout;
 use crate::calver::Calver;
 use crate::floor::Floor;
 use crate::manifest::ChannelManifest;
 
-/// Download + verify + promote the release payload, then build the presence
-/// venv from it ([`presence_venv`], on both the fresh and the "already staged"
-/// path). Returns the release dir.
+/// Stage the release ([`promote`], unless it is already there, whole and only
+/// root's), point `current` and `/usr/local/bin/111` at it, set the floor, then
+/// build the presence venv from it ([`presence_venv`]). Returns the release dir.
 pub fn run(
     ctx: &InstallContext,
     fetcher: &crate::util::http::Fetcher,
     manifest: &ChannelManifest,
 ) -> anyhow::Result<std::path::PathBuf> {
-    let payload = manifest
-        .payload_for(crate::daemon::updater::fetch::TARGET_TRIPLE)
-        .ok_or_else(|| anyhow::anyhow!("manifest ships no payload for this target"))?;
-
-    let release_dir = ctx
-        .layout
-        .root
-        .join("releases")
-        .join(manifest.release().to_string());
+    let release = manifest.release().to_string();
+    let releases = ctx.layout.root.join("releases");
+    let release_dir = releases.join(&release);
     // Content probe (never mere existence): a complete prior stage verifies —
     // against its own payload manifest AND the Layer 5 pins (§19 L1), so a release
     // dir carrying an unpinned or altered bin/meshmud, panel bundle or presence
-    // lock is re-extracted from the pinned tarball, never accepted as-is.
+    // lock is re-extracted from the pinned tarball, never accepted as-is. So is
+    // one node111 could write: its payload manifest then vouches for nothing.
     if release_dir.join("bin/111").exists()
+        && layout::only_root_writes_tree(&release_dir)
         && crate::daemon::updater::stage::verify_tree(&release_dir).is_ok()
         && manifest
             .verify_layer5_tree(&release_dir, crate::daemon::updater::fetch::TARGET_TRIPLE)
@@ -45,10 +42,63 @@ pub fn run(
             "111 install: release {} already staged+verified",
             manifest.release()
         );
-        presence_venv(ctx, manifest, &release_dir);
-        return Ok(release_dir);
+    } else {
+        promote(ctx, fetcher, manifest, &release_dir)?;
     }
 
+    // Flip current (single atomic unit — binary+KB can never split-brain).
+    crate::update_helper::flip_current(&ctx.layout, &release)?;
+    // Another release node111 could write is never reverted to.
+    for entry in std::fs::read_dir(&releases)? {
+        let path = entry?.path();
+        if path != release_dir && !layout::only_root_writes_tree(&path) {
+            eprintln!(
+                "111 install: {} was writable by others: dropped",
+                path.display()
+            );
+            layout::discard(&path)?;
+        }
+    }
+
+    // First-install floor: established from THIS verified manifest (the daemon
+    // updater and helper only ever move it forward from here).
+    let floor_path = ctx.state_dir().join("floor.json");
+    if Floor::read(&floor_path)?.is_none() {
+        Floor {
+            schema: 1,
+            highest_release: manifest.release().to_string(),
+            highest_manifest_date: manifest.date().to_string(),
+            highest_keychain_generation: manifest
+                .keychain()
+                .iter()
+                .map(|k| k.generation)
+                .max()
+                .unwrap_or(0),
+        }
+        .write(&floor_path)?;
+    }
+
+    // /usr/local/bin/111 → current/bin/111
+    let link = ctx.sys("/usr/local/bin/111");
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::util::fs::replace_symlink(&ctx.layout.current_release().join("bin/111"), &link)?;
+
+    presence_venv(ctx, manifest, &release_dir);
+    Ok(release_dir)
+}
+
+/// Download the payload, verify it against the manifest and put it at `release_dir`.
+fn promote(
+    ctx: &InstallContext,
+    fetcher: &crate::util::http::Fetcher,
+    manifest: &ChannelManifest,
+    release_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let payload = manifest
+        .payload_for(crate::daemon::updater::fetch::TARGET_TRIPLE)
+        .ok_or_else(|| anyhow::anyhow!("manifest ships no payload for this target"))?;
     let tarball = fetcher.get(&payload.url)?;
     anyhow::ensure!(
         tarball.len() as u64 == payload.size,
@@ -92,38 +142,7 @@ pub fn run(
     }
     // Over a torn prior stage (failed verify above) too: `current` may point at it, so it is exchanged,
     // never removed first.
-    crate::util::fs::replace_dir(&tmp, &release_dir)?;
-
-    // Flip current (single atomic unit — binary+KB can never split-brain).
-    crate::update_helper::flip_current(&ctx.layout, &manifest.release().to_string())?;
-
-    // First-install floor: established from THIS verified manifest (the daemon
-    // updater and helper only ever move it forward from here).
-    let floor_path = ctx.state_dir().join("floor.json");
-    if Floor::read(&floor_path)?.is_none() {
-        Floor {
-            schema: 1,
-            highest_release: manifest.release().to_string(),
-            highest_manifest_date: manifest.date().to_string(),
-            highest_keychain_generation: manifest
-                .keychain()
-                .iter()
-                .map(|k| k.generation)
-                .max()
-                .unwrap_or(0),
-        }
-        .write(&floor_path)?;
-    }
-
-    // /usr/local/bin/111 → current/bin/111
-    let link = ctx.sys("/usr/local/bin/111");
-    if let Some(parent) = link.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::util::fs::replace_symlink(&ctx.layout.current_release().join("bin/111"), &link)?;
-
-    presence_venv(ctx, manifest, &release_dir);
-    Ok(release_dir)
+    crate::util::fs::replace_dir(&tmp, release_dir)
 }
 
 /// The presence reader's venv for the staged release (os/5-messaging/README.md
@@ -136,25 +155,33 @@ pub fn run(
 /// Fail closed and never fatal: no python3, a bad hash or a failed download
 /// leaves the previous venv in place and is recorded in
 /// `venvs/presence.status.json`, where the meshtastic service reads it; the
-/// node runs (without Nearby when no earlier venv exists). Step 7 hands
-/// `venvs/` to node111 afterwards.
+/// node runs (without Nearby when no earlier venv exists). The build runs its
+/// own `bin/pip` as root, so `venvs/` is root's until step 7 hands it to node111.
 pub fn presence_venv(
     ctx: &InstallContext,
     manifest: &ChannelManifest,
     release_dir: &std::path::Path,
 ) -> crate::daemon::transport::venv::presence::Outcome {
-    use crate::daemon::transport::venv::presence::{self, Mode, Outcome};
+    use crate::daemon::transport::venv::presence::{self, Mode, Outcome, PresenceVenvError};
     if manifest.presence_lock().is_none() {
         return Outcome::NotShipped;
     }
     let root = &ctx.layout.root;
-    let outcome = presence::ensure(
-        root,
-        ctx.runner,
-        &presence::lockfile(release_dir),
-        &presence::cache_dir(root),
-        Mode::Install,
-    );
+    let held =
+        layout::hold(&root.join("venvs")).and_then(|()| layout::hold(&presence::builds_dir(root)));
+    let outcome = match held {
+        Ok(()) => presence::ensure(
+            root,
+            ctx.runner,
+            &presence::lockfile(release_dir),
+            &presence::cache_dir(root),
+            Mode::Install,
+        ),
+        Err(e) => Outcome::Unavailable {
+            error: PresenceVenvError::Unsafe(format!("{e:#}")),
+            previous_kept: presence::python(root).is_file(),
+        },
+    };
     match &outcome {
         Outcome::NotShipped | Outcome::Unchanged => {}
         Outcome::Built => eprintln!("111 install: presence venv built (venvs/presence)"),
