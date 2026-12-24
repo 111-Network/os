@@ -29,7 +29,10 @@ const FINDINGS = { type: 'object', required: ['findings', 'sound'], properties: 
   sound: { type: 'array', items: { type: 'string' } } } }
 // `file`: a JSON list of findings on disk ({n, severity, where, defect, scenario, fix, check}), read by the agents themselves
 const list = (g) => (g.file ? `Read them whole, first: ${g.file}` : g.findings.map((f) => `#${f.n} ${JSON.stringify(f)}`).join('\n\n'))
-const out = await pipeline(a.groups || [],
+// One lane has one writer: the groups of a lane run one after another, the lanes in parallel.
+const lanes = {}
+for (const g of a.groups || []) (lanes[g.lane] = lanes[g.lane] || []).push(g)
+const run = (g) => pipeline([g],
   (g) => agent(`You fix CONFIRMED findings of an integrated review.\n${ctx(g)}\n\n${g.note ? `LEAD NOTE: ${g.note}\n\n` : ''}THE FINDINGS (each verified by a second reader,
 whose \`check.fix\` corrects the first proposal: prefer it):\n${list(g)}\n\nFor each: re-trace it in the code; write the test that fails today; fix; see it pass; commit. A finding you can
 refute with evidence: do not change code, say why. RETURN under 900 words: per finding FIXED (test name, file:line, commit) or REBUTTED (evidence); gates with
@@ -49,5 +52,10 @@ to end, PLAUSIBLE otherwise; most severe first; only what survives your own scru
 ${JSON.stringify(r.review.findings).slice(0, 24000)}\nVerify each against the code; fix the real ones, each with a test that fails without it; rebut the wrong ones with evidence. Re-run the gates;
 commit. RETURN per finding FIXED / REBUTTED with evidence, gates, files changed, open questions; under 700 words.`, { label: `second:${g.name}`, phase: 'Second pass', model: g.model || 'opus' })
     return { ...r, fix }
-  })
-return { groups: out }
+  }).then((r) => r[0])
+const out = await parallel(Object.values(lanes).map((gs) => async () => {
+  const done = []
+  for (const g of gs) done.push(await run(g))
+  return done
+}))
+return { groups: out.filter(Boolean).flat() }
