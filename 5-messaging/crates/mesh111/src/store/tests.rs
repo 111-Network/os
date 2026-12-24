@@ -5332,6 +5332,269 @@ fn the_lazy_pass_equals_the_eager_pass_on_random_stores() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Layer 9 §7.1 `evicts`, §7.3 rule 3, §23 "Code seams in locked crates": the
+// evictions a quota change would cause
+// ---------------------------------------------------------------------------
+
+/// Copy the files under `from` to `to`, directories included.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dst);
+        } else {
+            fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
+/// [`Store::evictions_for_quota`] on `s`, held to the read it is: no row
+/// changed, no frame in the WAL, the same database bytes, the same capacity
+/// outcome, and no transaction left open.
+fn evictions(dir: &Path, s: &Store, class: Class, bytes: u64) -> u64 {
+    let (db, wal) = (dir.join(DB_FILE), wal_of(dir));
+    truncate_wal(s, &wal);
+    let before = (fs::read(&db).unwrap(), s.conn.total_changes());
+    let state = (prune_state(s), s.store_full, s.full_classes.clone());
+    let n = s.evictions_for_quota(class, bytes).unwrap();
+    assert!(s.conn.is_autocommit(), "the read transaction ended");
+    assert_eq!(len_of(&wal), 0, "no frame in the WAL");
+    assert!(
+        before == (fs::read(&db).unwrap(), s.conn.total_changes()),
+        "the store unchanged after the read"
+    );
+    assert_eq!(
+        state,
+        (prune_state(s), s.store_full, s.full_classes.clone())
+    );
+    n
+}
+
+/// The count equals what the same quota then evicts on a copy of the store,
+/// over random stores holding every kind of §10.4 item, random standing
+/// quotas and random new ones, and the read leaves the store as it was. On
+/// the odd seeds passes ran first, so the standing quotas have nothing left
+/// to evict and the count is every item the copy's pass removes; on the
+/// even seeds the items another class's standing quota evicts are not this
+/// quota's.
+#[test]
+fn the_evictions_counted_are_the_ones_the_quota_then_makes() {
+    let quota_classes = [
+        Class::Custody,
+        Class::Transit,
+        Class::Kb,
+        Class::Update,
+        Class::Object,
+        Class::Foreign,
+    ];
+    let (mut none, mut some, mut derived, mut copies) = (0, 0, 0, 0);
+    for seed in 0..40u64 {
+        let (t, mut s) = random_store(seed);
+        let mut r = Rng::new(seed ^ 0x5A5A);
+        for c in quota_classes {
+            if r.chance(25) {
+                let q = s.class_bytes(c).unwrap() * r.below(130) / 100;
+                s.set_quota(c, Some(q)).unwrap();
+            }
+        }
+        let settled = seed % 2 == 1;
+        if settled {
+            // More than one pass: the draw gives blobs and messages classes
+            // no writer does (Custody, Foreign), whose totals leave them out.
+            while !s.prune(DiskSpace::UNKNOWN).unwrap().pruned.is_empty() {}
+        }
+        for draw in 0..4 {
+            let class = r.pick(&quota_classes);
+            let bytes = s.class_bytes(class).unwrap() * r.below(115) / 100;
+            let n = evictions(t.path(), &s, class, bytes);
+
+            let c = tempfile::tempdir().unwrap();
+            copy_tree(t.path(), c.path());
+            let (mut copy, _) = open(c.path(), 1);
+            copy.set_quota(class, Some(bytes)).unwrap();
+            let pruned = copy.prune(DiskSpace::UNKNOWN).unwrap().pruned;
+            let with_transit = class == Class::Custody && !setting_present(&s, "quota.transit");
+            let steps = |want: Class| {
+                pruned
+                    .iter()
+                    .filter(|p| p.step == PruneStep::Quota(want))
+                    .count() as u64
+            };
+            let transit = if with_transit {
+                steps(Class::Transit)
+            } else {
+                0
+            };
+            let what = format!("seed {seed}, draw {draw}: {class:?} at {bytes}");
+            assert_eq!(n, steps(class) + transit, "{what}");
+            if settled {
+                assert_eq!(n, pruned.len() as u64, "{what}");
+            }
+            *(if n == 0 { &mut none } else { &mut some }) += 1;
+            derived += transit;
+            copies += pruned
+                .iter()
+                .filter(|p| matches!(p.item, PrunedRef::RelayCopy(_)))
+                .count();
+        }
+    }
+    // The draw covers a quota that evicts nothing and one that does, the
+    // derived Transit quota and the relay backlog.
+    assert!(
+        none > 20 && some > 60 && derived > 10 && copies > 10,
+        "{none} {some} {derived} {copies}"
+    );
+}
+
+/// What is and is not counted: protected rows never, the forward rows a
+/// custody quota reaches through the derived Transit quota (Layer 7 §5.8)
+/// only while `quota.transit` is unset, the parts of one relay copy once,
+/// and no answer for a class a quota does not apply to.
+#[test]
+fn a_custody_quota_counts_the_transit_rows_its_derived_quota_evicts() {
+    let (t, mut s) = ready();
+    for i in 0..3u8 {
+        s.custody_put(&PEER, &[i; 2000]).unwrap();
+    }
+    s.custody_commit(&PEER, 3).unwrap();
+    s.custody_put(&PEER2, &[4; 2000]).unwrap(); // uncommitted
+    for i in 0..3u8 {
+        let fwd = Fwd::FromMember(PEER);
+        let q = accepted(s.custody_put_fwd(&STRANGER, &[10 + i; 2000], fwd).unwrap());
+        if i < 2 {
+            s.forward_commit(q).unwrap();
+        }
+    }
+    let held = s.class_bytes(Class::Custody).unwrap();
+    assert_eq!(held, 4 * (2000 + prune::ROW_OVERHEAD));
+    let count = |s: &Store, class, bytes| evictions(t.path(), s, class, bytes);
+    // Custody itself fits: only the quarter it leaves Transit evicts.
+    assert_eq!(count(&s, Class::Custody, i64::MAX as u64), 0);
+    assert_eq!(count(&s, Class::Custody, held), 2);
+    assert_eq!(count(&s, Class::Custody, 4500), 2 + 2);
+    assert_eq!(count(&s, Class::Custody, 0), 3 + 2, "never an open row");
+    assert_eq!(count(&s, Class::Transit, 0), 2);
+    s.set_quota(Class::Transit, Some(1 << 20)).unwrap();
+    assert_eq!(count(&s, Class::Custody, held), 0);
+    assert_eq!(count(&s, Class::Custody, held - 1), 1);
+    assert_eq!(count(&s, Class::Custody, 4500), 2);
+
+    foreign_fixture(&mut s);
+    // Three unpinned inbound rows and the handed copy (2a), then three
+    // queued copies, one of them in two parts (2b).
+    assert_eq!(count(&s, Class::Foreign, 0), 4 + 3);
+    for class in Class::ALL.into_iter().filter(|c| !c.has_quota()) {
+        assert!(matches!(
+            s.evictions_for_quota(class, 0),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+}
+
+/// The read refuses what [`Store::set_quota`] refuses, for the same reason:
+/// a count for a quota that can never be set would call that change clean.
+#[test]
+fn the_eviction_count_refuses_the_quotas_the_store_refuses() {
+    let (_t, mut s) = ready();
+    let refusal = |r: Result<(), StoreError>| r.err().map(|e| e.to_string());
+    for class in Class::ALL {
+        for bytes in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let asked = refusal(s.evictions_for_quota(class, bytes).map(|_| ()));
+            let set = refusal(s.set_quota(class, Some(bytes)));
+            assert_eq!(asked, set, "{class:?} at {bytes}");
+            assert_eq!(
+                asked.is_some(),
+                !class.has_quota() || bytes > i64::MAX as u64
+            );
+        }
+    }
+}
+
+/// A count holds no candidate whole (16 bytes a row; the Pi floor), whatever
+/// it counts and however far under what the class holds the quota is; the
+/// pass that then removes them ranks each one.
+#[test]
+fn a_count_ranks_no_whole_candidate() {
+    let (_t, mut s) = ready();
+    for i in 0..20u8 {
+        s.custody_put(&PEER, &[i; 500]).unwrap();
+        let fwd = Fwd::FromMember(PEER);
+        let q = accepted(s.custody_put_fwd(&STRANGER, &[100 + i; 500], fwd).unwrap());
+        s.forward_commit(q).unwrap();
+    }
+    s.custody_commit(&PEER, 20).unwrap();
+    foreign_fixture(&mut s); // one more committed custody row
+    prune::RANKED.set(0);
+    let half = s.class_bytes(Class::Custody).unwrap() / 2;
+    assert_eq!(s.evictions_for_quota(Class::Custody, 0).unwrap(), 21 + 20);
+    let some = s.evictions_for_quota(Class::Custody, half).unwrap();
+    assert!((1..41).contains(&some), "{some}: the steps are cut");
+    assert_eq!(s.evictions_for_quota(Class::Foreign, 0).unwrap(), 4 + 3);
+    assert_eq!(prune::RANKED.get(), 0);
+    s.set_quota(Class::Custody, Some(half)).unwrap();
+    let pruned = s.prune(DiskSpace::UNKNOWN).unwrap().pruned;
+    assert_eq!(pruned.len() as u64, some);
+    assert_eq!(prune::RANKED.get(), 21 + 20);
+}
+
+/// The accessor the daemon calls ([`crate::fabric::Fabric`]): the store's
+/// count through the actor, no event of a change, the refusal
+/// `patch_settings` gives, and the items gone only once the quota is set
+/// and a pass runs.
+#[tokio::test]
+async fn the_fabric_answers_the_evictions_of_a_quota_before_it_is_set() {
+    use crate::fabric::{Fabric, FabricError, FabricSettings, SettingsPatch};
+    use crate::sealer::Sealer;
+    let t = tempfile::tempdir().unwrap();
+    let sealer = std::sync::Arc::new(crate::test_double::TestSealer::from_label("evicts"));
+    let (store, decision) = open(t.path(), sealer.announce_last());
+    let f = Fabric::start(sealer, store, decision, FabricSettings::default()).unwrap();
+    f.with_store(|s| {
+        for i in 0..3u8 {
+            s.custody_put(&PEER, &[i; 2000]).unwrap();
+        }
+        s.custody_commit(&PEER, 3).unwrap();
+    })
+    .await
+    .unwrap();
+    let mut events = f.subscribe();
+    let rows = |f: &Fabric| {
+        let f = f.clone();
+        async move {
+            f.with_store(|s| s.custody_stats().unwrap().0)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        f.evictions_for_quota(Class::Custody, 2100).await.unwrap(),
+        2
+    );
+    assert_eq!(rows(&f).await, 3);
+    assert!(events.try_recv().is_err(), "a read changes nothing");
+    assert!(matches!(
+        f.evictions_for_quota(Class::Human, 0).await,
+        Err(FabricError::Store(StoreError::Invalid(_)))
+    ));
+    f.patch_settings(SettingsPatch {
+        quotas: vec![(Class::Custody, Some(2100))],
+        ..SettingsPatch::default()
+    })
+    .await
+    .unwrap();
+    let pruned = f.with_store(|s| s.prune(DiskSpace::UNKNOWN).unwrap().pruned);
+    assert_eq!(pruned.await.unwrap().len(), 2);
+    assert_eq!(rows(&f).await, 1);
+    f.shutdown().await.unwrap();
+    assert!(matches!(
+        f.evictions_for_quota(Class::Custody, 0).await,
+        Err(FabricError::Stopped)
+    ));
+}
+
 #[test]
 fn class_transit_is_pinned_quota_only_and_never_from_a_kind() {
     assert_eq!(Class::ALL.len(), 11);

@@ -1822,6 +1822,29 @@ impl Fabric {
     }
 }
 
+/// Layer 9 §23 "Code seams in locked crates": the evictions a quota change
+/// would cause, read before the change is made (Layer 9 §7.1 `evicts`, §7.3
+/// rule 3).
+impl Fabric {
+    /// How many stored items a quota of `bytes` for `class` would evict
+    /// ([`Store::evictions_for_quota`]): the ones the next capacity pass
+    /// removes once [`Fabric::patch_settings`] has set it. Read-only: it
+    /// removes nothing, writes nothing and sends no byte. A class that takes
+    /// no quota is the store's `Invalid` and `bytes` above `i64::MAX` its
+    /// `OutOfRange`, as in [`Fabric::patch_settings`].
+    ///
+    /// With `bytes` under what the class holds, the actor reads every row of
+    /// the class the pass could remove (600,000 rows took over a second on a
+    /// server CPU) and serves nothing else meanwhile: ask it when a change is
+    /// decided, never at each render or poll of a proposal.
+    pub async fn evictions_for_quota(&self, class: Class, bytes: u64) -> Result<u64> {
+        let n = self
+            .with_store(move |s| s.evictions_for_quota(class, bytes))
+            .await??;
+        Ok(n)
+    }
+}
+
 /// The §8.1 gate over the contacts cache: refuse this node's own NodeId and
 /// any announce whose keys differ from a pinned contact's.
 struct FabricGate {

@@ -269,6 +269,13 @@ struct Candidate {
     class: Class,
 }
 
+/// What a [`Head`] holds of a candidate: its place in the step's order (the
+/// `Ord`) and its bytes.
+trait Rank: Ord {
+    fn of(cand: Candidate, now: u64) -> Self;
+    fn bytes(&self) -> u64;
+}
+
 /// One candidate with its §10.4 weight, `size × age` (u128, no overflow),
 /// ordered as the step lists are: larger first, then older, then by item.
 /// The order is total (no two candidates share an item), so any subset of
@@ -279,14 +286,26 @@ struct Ranked {
     cand: Candidate,
 }
 
-impl Ranked {
-    fn new(cand: Candidate, now: u64) -> Self {
+impl Rank for Ranked {
+    fn of(cand: Candidate, now: u64) -> Self {
+        #[cfg(test)]
+        RANKED.set(RANKED.get() + 1);
         let age = u128::from(now.saturating_sub(cand.local_seq)) + 1;
         Ranked {
             weight: u128::from(cand.bytes) * age,
             cand,
         }
     }
+
+    fn bytes(&self) -> u64 {
+        self.cand.bytes
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The whole candidates this thread ranked: a pass's, never a count's.
+    pub(super) static RANKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Ord for Ranked {
@@ -323,6 +342,43 @@ fn key(r: &PrunedRef) -> (u8, i128, [u8; 32]) {
     }
 }
 
+/// A candidate's place in [`Ranked`]'s order without its identity: 16 bytes
+/// a row, what a count holds ([`step_count`]; the Pi floor). Two candidates
+/// of one weight and one age have the same bytes, so which of them a list
+/// takes first moves no count.
+#[derive(PartialEq, Eq)]
+struct Weight {
+    age: u64,
+    bytes: u64,
+}
+
+impl Rank for Weight {
+    fn of(cand: Candidate, now: u64) -> Self {
+        Weight {
+            age: now.saturating_sub(cand.local_seq).saturating_add(1),
+            bytes: cand.bytes,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Ord for Weight {
+    /// `Less` comes first in a step list: the heavier, then the older.
+    fn cmp(&self, o: &Self) -> Ordering {
+        let weight = |w: &Self| u128::from(w.bytes) * u128::from(w.age);
+        weight(o).cmp(&weight(self)).then(o.age.cmp(&self.age))
+    }
+}
+
+impl PartialOrd for Weight {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
 /// The head of one weight-ordered step list: the candidates a pass can
 /// reach before it has freed `need` bytes (§10.4: it takes items in order
 /// while it is still short, so it never reaches past the first whose bytes
@@ -331,17 +387,18 @@ fn key(r: &PrunedRef) -> (u8, i128, [u8; 32]) {
 /// (the heads before it already free `need`) leaves at once, so memory is
 /// bounded by the bytes to free, not the rows held. `need = None` keeps
 /// every candidate (a quota the class cannot get under, where the pass
-/// takes them all).
-struct Head {
+/// takes them all). `R` is what it holds of a candidate: [`Ranked`] for a
+/// pass, [`Weight`] for a count.
+struct Head<R> {
     only: Only,
     need: Option<u128>,
     now: u64,
     held: u128,
     /// A max-heap: its top is the last candidate of the head.
-    heap: BinaryHeap<Ranked>,
+    heap: BinaryHeap<R>,
 }
 
-impl Head {
+impl<R: Rank> Head<R> {
     fn new(only: Only, need: Option<u64>, now: u64) -> Self {
         Head {
             only,
@@ -360,10 +417,10 @@ impl Head {
             return;
         }
         self.held += u128::from(cand.bytes);
-        self.heap.push(Ranked::new(cand, self.now));
+        self.heap.push(R::of(cand, self.now));
         let Some(need) = self.need else { return };
         while let Some(last) = self.heap.peek() {
-            let b = u128::from(last.cand.bytes);
+            let b = u128::from(last.bytes());
             if self.held - b < need {
                 break;
             }
@@ -371,7 +428,9 @@ impl Head {
             self.heap.pop();
         }
     }
+}
 
+impl Head<Ranked> {
     /// The head in step order.
     fn into_vec(self) -> Vec<Candidate> {
         self.heap
@@ -454,14 +513,98 @@ fn step_list(
     need: Option<u64>,
     now: u64,
 ) -> Result<Vec<Candidate>> {
-    let mut head = Head::new(only, need, now);
-    match step {
-        Step::One => evictable(c, only, &mut head)?,
-        Step::Two => superseded(c, only, &mut head)?,
-        Step::TwoA => foreign_inbound(c, only, &mut head)?,
-        Step::TwoB => return relay_backlog(c, only, need),
+    if step == Step::TwoB {
+        let mut out = Vec::new();
+        step_feed(c, step, only, need, |cand| out.push(cand))?;
+        return Ok(out);
     }
+    let mut head = Head::<Ranked>::new(only, need, now);
+    step_feed(c, step, only, need, |cand| head.push(cand))?;
     Ok(head.into_vec())
+}
+
+/// Offer `out` the candidates of `step` under `only`: every one, in no
+/// order, for the weight-ordered steps; for step 2b the first ones in its
+/// order that free `need` bytes.
+fn step_feed(
+    c: &Connection,
+    step: Step,
+    only: Only,
+    need: Option<u64>,
+    out: impl FnMut(Candidate),
+) -> Result<()> {
+    match step {
+        Step::One => evictable(c, only, out),
+        Step::Two => superseded(c, only, out),
+        Step::TwoA => foreign_inbound(c, only, out),
+        Step::TwoB => relay_backlog(c, only, need, out),
+    }
+}
+
+/// How many candidates [`step_list`] gives and the bytes they free, none of
+/// them held whole: the same head over [`Weight`]s, and step 2b counted as
+/// it is read.
+fn step_count(
+    c: &Connection,
+    step: Step,
+    only: Only,
+    need: Option<u64>,
+    now: u64,
+) -> Result<(u64, u64)> {
+    if step == Step::TwoB {
+        let (mut items, mut bytes) = (0u64, 0u64);
+        step_feed(c, step, only, need, |cand| {
+            items += 1;
+            bytes = bytes.saturating_add(cand.bytes);
+        })?;
+        return Ok((items, bytes));
+    }
+    let mut head = Head::<Weight>::new(only, need, now);
+    step_feed(c, step, only, need, |cand| head.push(cand))?;
+    let bytes = u64::try_from(head.held).unwrap_or(u64::MAX);
+    Ok((head.heap.len() as u64, bytes))
+}
+
+/// The quota step of one class (§10.4 "Per-class quotas"): steps 1–2b
+/// restricted to `class`, in order, `evict` given each step and the bytes
+/// it must free while the class holds more than `quota` with `extra`
+/// incoming bytes counted. `evict` answers the bytes the step freed.
+/// Returns the bytes the class holds after them.
+///
+/// The pass removes the step's list ([`step_list`],
+/// [`Store::prune_inner`]), the read counts it ([`step_count`],
+/// [`Store::evictions_for_quota`]): the same items either way, because no
+/// item is in two steps, so a step's list is the same whether the steps
+/// before it removed theirs or not.
+fn quota_step(
+    c: &Connection,
+    class: Class,
+    quota: u64,
+    extra: u64,
+    mut evict: impl FnMut(Step, Option<u64>) -> Result<u64>,
+) -> Result<u64> {
+    let mut used = class_bytes(c, class)?;
+    for (step, _) in STEPS {
+        if used.saturating_add(extra) <= quota {
+            break;
+        }
+        // Bytes still to free; `None` when even an empty class stays over
+        // (the incoming item alone is over): every candidate of the class
+        // is then taken.
+        let need = used
+            .checked_add(extra)
+            .filter(|_| extra <= quota)
+            .map(|u| u - quota);
+        used = used.saturating_sub(evict(step, need)?);
+    }
+    Ok(used)
+}
+
+/// The Transit quota while `quota.transit` is unset (Layer 7 §5.8): a
+/// quarter of `base`, the custody quota when one is set, else the high
+/// watermark.
+fn derived_transit_quota(base: u64) -> u64 {
+    base / 4
 }
 
 /// The committed `custody` rows of a `fwd` range (step 1): a bounded
@@ -478,7 +621,7 @@ pub(crate) const EVICTABLE_CUSTODY_SQL: &str =
 
 /// Step 1 candidates. A committed `custody` row is [`Class::Custody`] when
 /// `fwd = 0` and [`Class::Transit`] otherwise (Layer 7 §5.3 amendment 6).
-fn evictable(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
+fn evictable(c: &Connection, only: Only, mut out: impl FnMut(Candidate)) -> Result<()> {
     if let Some((lo, hi)) = only.fwd_range() {
         let mut st = c.prepare(EVICTABLE_CUSTODY_SQL)?;
         let rows = st.query_map([lo, hi], |r| {
@@ -491,7 +634,7 @@ fn evictable(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
         })?;
         for r in rows {
             let (seq, len, local, fwd) = r?;
-            out.push(Candidate {
+            out(Candidate {
                 item: PrunedRef::Custody(to_u64(seq, "custody_seq")?),
                 bytes: to_u64(len, "custody.len")? + ROW_OVERHEAD,
                 local_seq: to_u64(local, "custody.local_seq")?,
@@ -507,24 +650,24 @@ fn evictable(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
         c,
         "public = 1 AND refetchable = 1 AND present = 1 AND pinned = 0",
         only,
-        |cand| out.push(cand),
+        &mut out,
     )?;
     message_candidates(
         c,
         "dir = 2 AND state = 3 AND pinned = 0",
         "local_seq",
         only,
-        |cand| out.push(cand),
+        &mut out,
     )
 }
 
 /// Step 2 candidates.
-fn superseded(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
+fn superseded(c: &Connection, only: Only, out: impl FnMut(Candidate)) -> Result<()> {
     blob_candidates(
         c,
         "superseded = 1 AND present = 1 AND pinned = 0 AND NOT (public = 1 AND refetchable = 1)",
         only,
-        |cand| out.push(cand),
+        out,
     )
 }
 
@@ -534,7 +677,7 @@ const FOREIGN_ROW_BYTES: &str = "octet_length(m.body) + octet_length(m.meta)";
 /// Step 2a candidates (Layer 6 §3): foreign inbound of unpinned
 /// conversations, plus relay copies already handed to a carrier (past
 /// `queued`, or `queued` with a pending handoff: may have been sent).
-fn foreign_inbound(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
+fn foreign_inbound(c: &Connection, only: Only, mut out: impl FnMut(Candidate)) -> Result<()> {
     if !only.has(Class::Foreign) {
         return Ok(());
     }
@@ -556,7 +699,7 @@ fn foreign_inbound(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
     })?;
     for r in rows {
         let (id, len, local) = r?;
-        out.push(Candidate {
+        out(Candidate {
             item: PrunedRef::Foreign(id),
             bytes: to_u64(len, "foreign.len")? + ROW_OVERHEAD,
             local_seq: to_u64(local, "foreign.local_seq")?,
@@ -570,10 +713,14 @@ fn foreign_inbound(c: &Connection, only: Only, out: &mut Head) -> Result<()> {
 /// conversations never handed (no pending handoff), one candidate per copy
 /// (all such parts), oldest first; the first copies that free `need` bytes
 /// (`None`: all).
-fn relay_backlog(c: &Connection, only: Only, need: Option<u64>) -> Result<Vec<Candidate>> {
-    let mut out = Vec::new();
+fn relay_backlog(
+    c: &Connection,
+    only: Only,
+    need: Option<u64>,
+    mut out: impl FnMut(Candidate),
+) -> Result<()> {
     if !only.has(Class::Foreign) {
-        return Ok(out);
+        return Ok(());
     }
     let mut st = c.prepare(&format!(
         "SELECT min(m.id), sum({FOREIGN_ROW_BYTES} + ?1), min(m.local_seq)
@@ -599,14 +746,14 @@ fn relay_backlog(c: &Connection, only: Only, need: Option<u64>) -> Result<Vec<Ca
         let (id, len, local) = r?;
         let bytes = to_u64(len, "foreign.len")?;
         held += u128::from(bytes);
-        out.push(Candidate {
+        out(Candidate {
             item: PrunedRef::RelayCopy(id),
             bytes,
             local_seq: to_u64(local, "foreign.local_seq")?,
             class: Class::Foreign,
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Shed one queued relay copy (step 2b): delete its queued parts, count the
@@ -946,7 +1093,7 @@ impl Store {
             Some(custody) => custody,
             None => self.watermarks()?.high,
         };
-        Ok(Some(base / 4))
+        Ok(Some(derived_transit_quota(base)))
     }
 
     /// The per-origin share of Transit (Layer 7 §5.8, D31 (6)): one eighth
@@ -964,16 +1111,51 @@ impl Store {
     /// Layer 6 §3). Clearing `quota.transit` restores its derived default
     /// (Layer 7 §5.8), never "no cap".
     pub fn set_quota(&mut self, class: Class, quota: Option<u64>) -> Result<()> {
-        if !class.has_quota() {
-            return Err(StoreError::Invalid(
-                "quotas apply to custody, transit, bulk and the foreign shaping quota",
-            ));
-        }
+        check_has_quota(class)?;
         let k = quota_key(class);
         match quota {
             Some(q) => set_u64(&self.conn, &k, q),
             None => super::del(&self.conn, &k),
         }
+    }
+
+    /// How many stored items a quota of `bytes` for `class` would evict: the
+    /// items the next pass's quota steps would remove were it set now
+    /// ([`Store::set_quota`]), counted as [`PruneReport::pruned`] counts them
+    /// (the queued parts of one relay copy are one item). Layer 9 §7.1
+    /// `evicts` and §7.3 rule 3 ask it before a quota is applied.
+    ///
+    /// A custody quota also moves the Transit quota while `quota.transit` is
+    /// unset (Layer 7 §5.8), so the forward rows that derived quota would
+    /// evict are counted too. What a pass evicts for the watermark, the disk
+    /// floor or another class's quota is not this quota's and is not counted.
+    ///
+    /// What [`Store::set_quota`] refuses is refused alike: a class that takes
+    /// no quota, and `bytes` past what a setting holds.
+    ///
+    /// Read-only: one read transaction, nothing removed and nothing written.
+    /// It reads what the quota step of a pass reads (module doc): the class
+    /// total when that is within `bytes`, else every candidate of that one
+    /// class, 16 bytes held for each one counted. The answer is the store's
+    /// now; items stored or committed before the next pass move it.
+    pub fn evictions_for_quota(&self, class: Class, bytes: u64) -> Result<u64> {
+        check_has_quota(class)?;
+        super::to_i64(bytes, "settings value")?; // as `set_quota` stores it
+        let tx = self.conn.unchecked_transaction()?;
+        let now = current_local_seq(&tx)?;
+        let mut evicted = 0u64;
+        let mut count = |class: Class, quota: u64| {
+            quota_step(&tx, class, quota, 0, |step, need| {
+                let (items, freed) = step_count(&tx, step, Only::Class(class), need, now)?;
+                evicted += items;
+                Ok(freed)
+            })
+        };
+        count(class, bytes)?;
+        if class == Class::Custody && get_u64(&tx, &quota_key(Class::Transit))?.is_none() {
+            count(Class::Transit, derived_transit_quota(bytes))?;
+        }
+        Ok(evicted)
     }
 
     /// The pending-request quota (default [`DEFAULT_REQUEST_QUOTA`]).
@@ -1088,31 +1270,22 @@ impl Store {
             // Quotas: per class with a quota, steps 1–2b restricted to it.
             for (class, quota) in &quotas {
                 let extra_here = extra_for(*class);
-                let mut used = class_bytes(tx, *class)?;
-                for (step, _) in STEPS {
-                    if used.saturating_add(extra_here) <= *quota {
-                        break;
-                    }
-                    // Bytes still to free; `None` when even an empty class
-                    // stays over (the incoming item alone is over): the
-                    // pass then takes every candidate of the class.
-                    let need = used
-                        .checked_add(extra_here)
-                        .filter(|_| extra_here <= *quota)
-                        .map(|u| u - *quota);
+                let used = quota_step(tx, *class, *quota, extra_here, |step, need| {
+                    let mut freed = 0u64;
                     for cand in step_list(tx, step, Only::Class(*class), need, now)? {
-                        if used.saturating_add(extra_here) <= *quota {
+                        if need.is_some_and(|n| freed >= n) {
                             break;
                         }
                         remove(tx, &cand.item)?;
-                        used = used.saturating_sub(cand.bytes);
+                        freed = freed.saturating_add(cand.bytes);
                         pruned.push(PrunedItem {
                             step: PruneStep::Quota(*class),
                             item: cand.item,
                             bytes: cand.bytes,
                         });
                     }
-                }
+                    Ok(freed)
+                })?;
                 // A shaping-only quota (Foreign) never refuses.
                 if used > *quota && class.is_refusable() {
                     full_classes.push(*class);
@@ -1319,6 +1492,17 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+}
+
+/// Refuse a class no quota applies to ([`Class::has_quota`]).
+fn check_has_quota(class: Class) -> Result<()> {
+    if class.has_quota() {
+        Ok(())
+    } else {
+        Err(StoreError::Invalid(
+            "quotas apply to custody, transit, bulk and the foreign shaping quota",
+        ))
     }
 }
 
@@ -1778,7 +1962,8 @@ mod tests {
     /// §10.4: the head a step list is cut to is exactly what a pass takes
     /// from the whole sorted list, for every need (from one item's worth to
     /// more than the list holds), every class filter and any read order;
-    /// with no need it is the whole sorted list of the class.
+    /// with no need it is the whole sorted list of the class. The head a
+    /// count holds ([`Weight`]) is as long and frees the same bytes.
     #[test]
     fn a_head_holds_exactly_what_the_pass_takes_from_the_sorted_list() {
         let now = 50;
@@ -1803,14 +1988,17 @@ mod tests {
                     Some(total + 1),
                 ] {
                     for reversed in [false, true] {
-                        let mut h = Head::new(only, need, now);
+                        let mut h = Head::<Ranked>::new(only, need, now);
+                        let mut w = Head::<Weight>::new(only, need, now);
                         let mut feed = all.clone();
                         if reversed {
                             feed.reverse();
                         }
                         for c in feed {
                             h.push(c);
+                            w.push(c);
                         }
+                        assert_eq!((w.heap.len(), w.held), (h.heap.len(), h.held));
                         let got = h.into_vec();
                         assert_eq!(
                             got.iter().map(|c| c.item).collect::<Vec<_>>(),
