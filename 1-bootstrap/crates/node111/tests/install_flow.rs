@@ -1262,8 +1262,8 @@ fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
          echo '{{\"schema\":1,\"highest_release\":\"9999.12.31\",\"highest_manifest_date\":\"\",\"highest_keychain_generation\":0}}' > state/floor.json && \
          sed -i 's/{RELEASE}/2999.01.01/' receipt.json && \
          echo x > cache/packages/python/evil.whl && \
-         ln -s {v} state/link && ln -s {v} identity/link && ln -s {v} link && \
-         rm -r venvs/presence",
+         ln -sf {v} state/link && ln -sf {v} identity/link && ln -sf {v} link && \
+         rm current && mkdir -p current/x && rm -r venvs/presence",
         evil.replace('\n', "\\n"),
         v = victim.display()
     );

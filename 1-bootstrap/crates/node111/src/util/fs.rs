@@ -200,18 +200,22 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 /// `linux/fs.h`.
 const RENAME_EXCHANGE: libc::c_uint = 1 << 1;
 
-/// Point the symlink `link` at `target`, replacing whatever is there, in one rename: never a moment
-/// without it.
+/// Point the symlink `link` at `target`, replacing whatever is there but a directory, in one rename:
+/// never a moment without it. As in [`atomic_write`], a temporary name that is taken is passed over:
+/// others may write the directory (the node root is `node111`'s to make entries in).
 pub fn replace_symlink(target: &Path, link: &Path) -> anyhow::Result<()> {
     let ctx = || format!("replace_symlink {}", link.display());
     let (parent, name) = link.parent().zip(link.file_name()).with_context(ctx)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(target, &tmp).with_context(ctx)?;
+    let mut n = 0u64;
+    let tmp = loop {
+        let pid = std::process::id();
+        let tmp = parent.join(format!(".{}.tmp-{pid}-{n}", name.to_string_lossy()));
+        match std::os::unix::fs::symlink(target, &tmp) {
+            Ok(()) => break tmp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(ctx),
+        }
+    };
     if let Err(e) = std::fs::rename(&tmp, link) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(ctx);

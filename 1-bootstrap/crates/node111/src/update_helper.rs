@@ -110,14 +110,7 @@ fn release_names(layout: &DaemonLayout) -> Vec<Calver> {
 /// release directory of root's ([`flip_target`]): `version` may come from a file.
 pub fn flip_current(layout: &DaemonLayout, version: &str) -> anyhow::Result<()> {
     let target = flip_target(layout, version)?;
-    let tmp = layout
-        .root
-        .join(format!(".current.tmp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(&target, &tmp)?;
-    std::fs::rename(&tmp, layout.current_release())?;
-    crate::util::fs::fsync_dir(&layout.root)?;
-    Ok(())
+    crate::util::fs::replace_symlink(&target, &layout.current_release())
 }
 
 /// Prune `releases/` to exactly `keep` entries, newest calvers first; `current`

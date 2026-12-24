@@ -97,6 +97,11 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
     claim_cache(layout)?;
     hold(&layout.root.join("releases"))?;
     shared(&layout.state_dir(), node)?;
+    // the flip replaces a link, or nothing
+    let current = layout.current_release();
+    if std::fs::symlink_metadata(&current).is_ok_and(|m| !m.is_symlink()) {
+        discard(&current)?;
+    }
     for name in ["receipt.json", "state/update.json", "state/floor.json"] {
         let path = layout.root.join(name);
         match std::fs::symlink_metadata(&path) {

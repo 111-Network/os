@@ -870,6 +870,32 @@ fn current_flips_only_to_a_release_of_roots() {
     assert_eq!(current_basename(root), "2026.10.01");
 }
 
+/// Review of lab finding 1: `node111` makes entries in the node root, so it can hold the temporary name a
+/// flip would take. Neither the helper's flip nor the guard's revert depends on one name.
+#[test]
+fn a_name_held_in_the_node_root_never_stops_a_flip() {
+    let node = tempfile::tempdir().unwrap();
+    let root = node.path();
+    make_release(root, "2026.10.01");
+    make_release(root, "2026.10.12");
+    flip_to(root, "2026.10.12");
+    let layout = layout_at(root);
+    let pid = std::process::id();
+    for held in [
+        format!(".current.tmp-{pid}"),
+        format!(".current.tmp-{pid}-0"),
+        format!(".current.tmp-{pid}-1"),
+    ] {
+        std::fs::create_dir_all(root.join(held).join("x")).unwrap();
+    }
+    update_helper::flip_current(&layout, "2026.10.01").unwrap();
+    assert_eq!(current_basename(root), "2026.10.01");
+    let links = std::fs::read_dir(root)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_symlink());
+    assert_eq!(links.count(), 1, "`current` alone: no temporary link stays");
+}
+
 /// Lab finding 2: whatever is in the journal's place, the guard succeeds (a failed `ExecStartPre=`
 /// keeps the daemon down) and leaves `current` on the release it names; a journal it refuses is gone.
 #[test]
