@@ -9,6 +9,7 @@
 #     Cargo.lock's OpenSSL on both targets.
 #   - ../5-messaging/scripts/check.sh runs its musl checks with both cross toolchains or neither,
 #     with the same pinned CC/AR as scripts/musl-env.sh.
+#   - CHECK_KEEP_GOING=1 runs every stage, names each failed one and ends RED with exit 1.
 #
 # Hermetic: check.sh + scripts/musl-env.sh on a scratch tree whose other stages are stubs, a stub
 # `cargo` that links fake test binaries (scripts/tests/fakes.sh) and logs its calls, a fake
@@ -62,6 +63,7 @@ for t in shellcheck git systemd-analyze pnpm; do stub "$t" "$T/opt"; done
 # fake binary in $FAKE/T (mesh111-lib is the mesh111 lib-test binary). Every call is logged.
 # shellcheck disable=SC2016
 stub cargo "$T/stubs" 'echo "cargo $*" >>"$FAKE/cargo.log"
+case "$1" in fmt | clippy) [ "${FAKE_FAIL:-}" != "$1" ] || exit 3 ;; esac
 case " $* " in
   *" --no-run "*)
     t=
@@ -182,6 +184,68 @@ expect_red "an aarch64 test binary with a PT_INTERP header → red" "flood-test 
 bins "" "plain test binary" "$CODEC" "plain test binary"
 expect_red "no mesh111 lib-test binary among the x86_64 ones → red" \
   "the mesh111 lib-test binary is not among the $X test binaries"
+
+# ---- CHECK_KEEP_GOING=1: every stage runs, each failed one is named, the run is red.
+bins "$CODEC" "plain test binary" "$CODEC" "plain test binary"
+run "$T/home" "$T/opt" CHECK_KEEP_GOING=1
+if [ "$RC" = 0 ] && [ "$LAST" = "ALL GREEN" ] && ! echo "$OUT" | grep -qF "FAIL:"; then
+  pass "keep-going, nothing failing → ALL GREEN"
+else
+  fail "keep-going on a clean tree (rc=$RC, last line: $LAST)"
+  show
+fi
+
+# three failures: the first stage, G2 (inside a function, after which its own "ok:" must not print) and the last
+bins "$CODEC" "plain test binary" "$OWN_STRINGS" "plain test binary"
+stub pnpm "$T/redpnpm" 'exit 1'
+run "$T/home" "$T/redpnpm:$T/opt" CHECK_KEEP_GOING=1 FAKE_FAIL=fmt
+if [ "$RC" = 1 ] && [ "$LAST" = "RED (FAILED: fmt, G2 aarch64, ui)" ] && ! echo "$OUT" | grep -q "GREEN" &&
+  echo "$OUT" | grep -qxF "FAIL: stage fmt (exit 3)" && echo "$OUT" | grep -qF "== clippy (host) ==" &&
+  echo "$OUT" | grep -qF "== presence sidecar" && ! echo "$OUT" | grep -qF "ok: 2 aarch64" &&
+  grep -qF "cargo test --workspace --quiet --target $X" "$T/fake/cargo.log"; then
+  pass "keep-going: fmt, G2 aarch64 and ui fail → every stage ran, all three named, exit 1"
+else
+  fail "keep-going with failures (rc=$RC, last line: $LAST)"
+  show
+fi
+
+run "$T/home" "$T/opt" FAKE_FAIL=fmt
+if [ "$RC" = 3 ] && ! echo "$OUT" | grep -qF "== clippy" && ! echo "$OUT" | grep -q "GREEN\|^RED"; then
+  pass "without keep-going the first failing stage stops the run with its status"
+else
+  fail "stop at the first failure (rc=$RC, last line: $LAST)"
+  show
+fi
+
+bins "$CODEC" "plain test binary" "$CODEC" "plain test binary"
+printf '%s\n' 'Restart=always' >"$B/systemd/111node.service"
+run "$T/home" "$T/opt" CHECK_KEEP_GOING=1 FAKE_FAIL=clippy
+if [ "$RC" = 1 ] && [ "$LAST" = "RED (FAILED: clippy, systemd-analyze)" ] && echo "$OUT" | grep -qF "== ui =="; then
+  pass "keep-going: a failed witness-unit assertion is named and the later stages run"
+else
+  fail "keep-going witness unit (rc=$RC, last line: $LAST)"
+  show
+fi
+printf '%s\n' 'Restart=always' 'StartLimitIntervalSec=0' 'ExecStopPost=/usr/local/bin/111 heal-witness' >"$B/systemd/111node.service"
+
+# the verify half of the same stage: no *.path unit, so its cp fails
+rm "$B/systemd/111node-update.path"
+run "$T/home" "$T/opt" CHECK_KEEP_GOING=1
+if [ "$RC" = 1 ] && [ "$LAST" = "RED (FAILED: systemd-analyze)" ] && echo "$OUT" | grep -qF "== ui =="; then
+  pass "keep-going: a failed unit copy before systemd-analyze verify is named and the later stages run"
+else
+  fail "keep-going unit copy (rc=$RC, last line: $LAST)"
+  show
+fi
+: >"$B/systemd/111node-update.path"
+
+run "$T/home" "$T/opt" CHECK_KEEP_GOING=1 T111_CHECK=l1.gate FAKE_FAIL=fmt
+if [ "$RC" != 0 ] && ! echo "$OUT" | grep -qF "== clippy" && echo "$OUT" | grep -qF "CHECK_KEEP_GOING is ignored"; then
+  pass "keep-going is ignored under verify/run.py"
+else
+  fail "keep-going under the runner (rc=$RC, last line: $LAST)"
+  show
+fi
 
 # ---- ../5-messaging/scripts/check.sh: musl checks with both toolchains or neither.
 M="$T/msg/5-messaging"

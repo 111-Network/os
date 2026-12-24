@@ -66,6 +66,19 @@ rerun_cost = "fast, ~3 s"
 strength = "C"
 needs = ["bash", "python3"]
 
+# Hermetic gate test: the harnesses end red on a broken run (abort line, DONE marker, no SKIPPED after a FAIL).
+[[check]]
+id = "x.gates.harness-honesty"
+kind = "unit"
+cmd = ["bash", "verify/tests/harness-honesty-gate.sh"]
+tier = "fast"
+layers = ["X"]
+adapter = "okfail"
+timeout_s = 300
+rerun_cost = "fast, ~2 s"
+strength = "C"
+needs = ["bash", "python3"]
+
 # The Layer 0 validator (pre-commit and CI run it). Needs PyYAML; can go red by date alone (STALE_ERROR_DAYS).
 [[check]]
 id = "l0.kb.check"
