@@ -398,8 +398,11 @@
 //!   connection lives): a `tcp` pair's put this hub's store cannot write is
 //!   answered `REJECT_FULL`, and a pair's receipt the counter store cannot
 //!   judge commits nothing (it may be a replay) but takes the row out of
-//!   flight into that wait. Residual: a hub that cannot seal at all answers
-//!   nothing, and those rows wait for the link to drop. The carrier's posted marks
+//!   flight into that wait. A hub whose counter store takes no write can
+//!   neither judge nor seal, so it cannot say even that: it ends the pair's
+//!   connection instead ([`Core::pair_unanswered`]), the rows return with the
+//!   disconnect, and the redial, which backs off while this lasts
+//!   (`tcp_lan`), is the next trigger. The carrier's posted marks
 //!   and the re-post rules live here ([`Fabric::forward_done`],
 //!   [`Fabric::forward_repost`]): §5.9 rule (1) counts **far-hub rounds**
 //!   per post: a verified frame from the far hub that arrives after a post
@@ -4384,6 +4387,14 @@ impl Core {
                 }
             }
             k if k.carries_msg_seq() => self.on_data(&opened, attributed),
+            // A new connection's first packet, attributed to nobody because
+            // the counter store could not judge it: neither it nor anything
+            // after it would be answered (Layer 7 §5.9).
+            Kind::CustodyPut | Kind::MailboxFetch if unjudged && !attributed => {
+                if let Some(ck) = &ck {
+                    self.pair_unanswered(ck, &sender);
+                }
+            }
             Kind::CustodyPut => {
                 if let Some(ck) = ck.as_ref().filter(|_| attributed) {
                     let hint = opened.inner.ext.dest_hub;
@@ -4772,10 +4783,14 @@ impl Core {
         let Some(v) = self.custody_decide(sender, Arrival::Tcp, payload, hint) else {
             return;
         };
-        if let Some(bytes) = self.ack_payload(&v) {
-            self.send_control(ck, sender, Kind::CustodyAck, bytes);
-        }
+        let answered = match self.ack_payload(&v) {
+            Some(bytes) => self.send_control(ck, sender, Kind::CustodyAck, bytes),
+            None => false,
+        };
         self.custody_after(&v);
+        if !answered {
+            self.pair_unanswered(ck, sender);
+        }
     }
 
     /// The gate on one `CUSTODY_PUT` and what it stored (synchronous: it
@@ -4945,9 +4960,11 @@ impl Core {
                 // It attributed this connection; one item-less answer
                 // attributes the other side's, never an item (a pair is
                 // never a member). A `carrier` pair gets nothing over `tcp`.
-                self.send_control(ck, sender, Kind::MailboxItem, encode_item(cursor, &[]));
                 self.fwd.retry_full.insert(*sender);
                 self.fwd.run = true;
+                if !self.send_control(ck, sender, Kind::MailboxItem, encode_item(cursor, &[])) {
+                    self.pair_unanswered(ck, sender);
+                }
             }
             return;
         }
@@ -6350,9 +6367,26 @@ impl Core {
     /// A whole `tcp` pair's outbound connection came up (module doc): one
     /// `MAILBOX_FETCH {0}` so the far side attributes it, then a run.
     fn pair_link_up(&mut self, ck: &ConnKey, node: NodeId) {
-        self.send_control(ck, &node, Kind::MailboxFetch, encode_cursor(0));
         self.fwd.retry_full.insert(node);
         self.fwd.run = true;
+        if !self.send_control(ck, &node, Kind::MailboxFetch, encode_cursor(0)) {
+            // Never attributed there, so that side could send nothing on it.
+            self.pair_unanswered(ck, &node);
+        }
+    }
+
+    /// This hub cannot answer the `tcp` pair `node` on `ck` (its counter
+    /// store takes no write, a full disk: §5.9, module doc): the connection
+    /// ends. There is no timer, so the pair would count what it sent as out,
+    /// and offer nothing more, for as long as the connection lived. A
+    /// recorded pair of any state: one that is broken or half here may be
+    /// whole there. A member's connection stays, as before (L5 §9), and so
+    /// does a pair's whose card this hub lacks: no redial brings that.
+    fn pair_unanswered(&mut self, ck: &ConnKey, node: &NodeId) {
+        let tcp = self.pair_of(node).is_some_and(|p| p.via == PairVia::Tcp);
+        if tcp && self.keys.get(node).is_some() {
+            self.hang_up(ck);
+        }
     }
 
     /// A pair's connection went: its puts in flight return to idle and are
@@ -9606,6 +9640,82 @@ mod tests {
             c.run_forwarder();
             assert_eq!(c.fwd.owed.len(), FORWARD_RESIDENT - FORWARD_WINDOW);
             assert_eq!(c.fwd.wakes, wakes + 1, "the next tick goes on");
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// Layer 7 §5.9 (review V10): a hub whose counter store takes no write
+    /// can neither judge nor seal. A `tcp` pair's connection it cannot
+    /// answer on ends: a put on an attributed one, the first put or fetch on
+    /// a new one, its own link-up fetch. A half pair's too (it may be whole
+    /// there); a member's stays, and so does one a judged replay came on.
+    #[tokio::test]
+    async fn a_pairs_connection_this_hub_cannot_answer_on_ends() {
+        let a = Arc::new(TestSealer::from_label("v10-a"));
+        let h = Arc::new(TestSealer::from_label("v10-h"));
+        let m = Arc::new(TestSealer::from_label("v10-m"));
+        let half = PairedHub {
+            theirs: false,
+            ..peer_pair(h.node_id(), PairVia::Tcp)
+        };
+        let far = TestSealer::from_label("v10-far");
+        let whole = [&*a, &far].map(|n| peer_pair(n.node_id(), PairVia::Tcp));
+        let b = hub_with("v10-b", vec![whole[0], half, whole[1]]);
+        for (who, trust) in [(&a, Trust::Oob), (&h, Trust::Oob), (&m, Trust::Enrolled)] {
+            pin_on(&b, who, trust).await;
+        }
+        let (keys, sealer) = (b.sealer.keys(), b.sealer.clone());
+        let put = encode_put(&m.node_id(), &[0x31u8; 120]);
+        b.f.call(move |c| {
+            let inbound = |c: &mut Core| {
+                let ck: ConnKey = (usize::MAX, PeerAddr::Opaque(b"in".to_vec()));
+                c.conns.insert(ck.clone(), Conn::default());
+                ck
+            };
+            let send = |c: &mut Core, from: &TestSealer, ck: &ConnKey, kind, body: &[u8]| {
+                c.on_sealed(Some(ck.clone()), &control(from, &keys, kind, body.to_vec()));
+                c.conns.contains_key(ck)
+            };
+            // the seal alone fails (the commit came due on the answer)
+            sealer.fail_send.store(true, Ordering::SeqCst);
+            for (who, stays) in [(&a, false), (&h, false), (&m, true)] {
+                let ck = dialed(c, who, true);
+                assert_eq!(send(c, who, &ck, Kind::CustodyPut, &put), stays);
+            }
+            let ck = inbound(c);
+            assert!(!send(c, &a, &ck, Kind::MailboxFetch, &encode_cursor(0)));
+            // nor is anything judged: a new connection's first packet
+            sealer.fail_observe.store(true, Ordering::SeqCst);
+            for (kind, body) in [
+                (Kind::CustodyPut, put.clone()),
+                (Kind::MailboxFetch, encode_cursor(0)),
+            ] {
+                let ck = inbound(c);
+                assert!(send(c, &m, &ck, kind, &body), "{kind:?}: a member's");
+                assert!(!send(c, &a, &ck, kind, &body), "{kind:?}: a pair's");
+            }
+            // this hub's own dial: its fetch cannot be sent
+            let ck = dialed(c, &a, false);
+            c.pair_link_up(&ck, a.node_id());
+            assert!(!c.conns.contains_key(&ck));
+            // a pair with no card here: not the counter store's failure
+            let ck = dialed(c, &far, false);
+            c.pair_link_up(&ck, far.node_id());
+            assert!(c.conns.contains_key(&ck));
+            // the store writes again: answered, and a judged replay on
+            // another connection changes nothing
+            sealer.fail_send.store(false, Ordering::SeqCst);
+            sealer.fail_observe.store(false, Ordering::SeqCst);
+            let ck = dialed(c, &a, true);
+            c.outq.clear();
+            let pkt = control(&a, &keys, Kind::CustodyPut, put.clone());
+            c.on_sealed(Some(ck.clone()), &pkt);
+            let status = acks_to(c, &a, keys).pop().map(|r| r.status);
+            assert!(status.is_some_and(|s| s.is_held()), "{status:?}");
+            let other = inbound(c);
+            c.on_sealed(Some(other.clone()), &pkt);
+            assert!(c.conns.contains_key(&ck) && c.conns.contains_key(&other));
         })
         .await
         .expect("actor");

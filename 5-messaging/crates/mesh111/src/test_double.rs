@@ -36,6 +36,8 @@ pub struct TestSealer {
     seq: Mutex<u64>,
     /// `observe_counter` fails while set (the counter store's disk is full).
     pub fail_observe: AtomicBool,
+    /// `next_send_counter` fails while set (the same disk: nothing seals).
+    pub fail_send: AtomicBool,
 }
 
 impl TestSealer {
@@ -49,6 +51,7 @@ impl TestSealer {
             announce: Mutex::new(0),
             seq: Mutex::new(0),
             fail_observe: AtomicBool::new(false),
+            fail_send: AtomicBool::new(false),
         }
     }
 
@@ -220,6 +223,9 @@ impl Sealer for TestSealer {
     }
 
     fn next_send_counter(&self, peer: &NodeId) -> Result<u64, SealerError> {
+        if self.fail_send.load(Ordering::SeqCst) {
+            return Err(SealerError::Counters("disk full".into()));
+        }
         let mut m = self
             .send
             .lock()

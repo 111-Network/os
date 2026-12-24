@@ -44,6 +44,7 @@ pub struct Ident {
     windows: Mutex<HashMap<NodeId, ReceiveWindow>>,
     announce_counter: Mutex<u64>,
     restore_pending: AtomicBool,
+    disk_full: AtomicBool,
     log: Mutex<Vec<(Key32, Vec<u8>)>>,
     forgotten: Mutex<Vec<Key32>>,
 }
@@ -70,6 +71,7 @@ impl Ident {
             windows: Mutex::new(HashMap::new()),
             announce_counter: Mutex::new(1),
             restore_pending: AtomicBool::new(false),
+            disk_full: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
             forgotten: Mutex::new(Vec::new()),
         })
@@ -90,6 +92,19 @@ impl Ident {
     /// Simulate the identity holder's `RestoreFloorRequired`.
     pub fn set_restore_pending(&self, v: bool) {
         self.restore_pending.store(v, Ordering::SeqCst);
+    }
+
+    /// The counters file takes no write, as past a due batch commit on a
+    /// full disk (L2 §6.5): nothing seals, no new counter is judged.
+    pub fn set_disk_full(&self, v: bool) {
+        self.disk_full.store(v, Ordering::SeqCst);
+    }
+
+    fn commit_counters(&self) -> Result<(), SealerError> {
+        if self.disk_full.load(Ordering::SeqCst) {
+            return Err(SealerError::Counters("disk full".into()));
+        }
+        Ok(())
     }
 
     /// Every packet this identity sealed to `recipient` (oldest first).
@@ -161,6 +176,7 @@ impl Sealer for Ident {
         let mut m = self.send.lock().unwrap();
         let c = m.entry(*peer).or_insert(0);
         *c += 1;
+        self.commit_counters()?;
         Ok(*c)
     }
 
@@ -168,7 +184,10 @@ impl Sealer for Ident {
         let mut m = self.windows.lock().unwrap();
         let w = m.entry(*peer).or_default();
         Ok(match w.offer(counter) {
-            Ok(()) => Freshness::Fresh,
+            Ok(()) => {
+                self.commit_counters()?;
+                Freshness::Fresh
+            }
             Err(_) => Freshness::Stale,
         })
     }

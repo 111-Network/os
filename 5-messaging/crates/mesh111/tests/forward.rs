@@ -39,7 +39,7 @@ use mesh111::envelope::{
 };
 use mesh111::fabric::{
     Fabric, FabricError, FabricEvent, FabricSettings, ForwardDone, PairView, SettingsPatch,
-    FORWARD_CACHE, FORWARD_RESIDENT,
+    FORWARD_CACHE, FORWARD_RESIDENT, FORWARD_WINDOW,
 };
 use mesh111::ids::MsgSeq;
 use mesh111::link::tcp_lan::{
@@ -846,6 +846,36 @@ async fn reject_full_keeps_the_row_for_its_pair_and_retries_on_events_only() {
     until_state(&m.f, id2, MsgState::Delivered, 20).await;
     until_state(&m.f, id3, MsgState::Delivered, 20).await;
     assert_eq!(inbox(&dd.f, m.id()).await.len(), 3);
+}
+
+/// §5.9 (review V10): the far hub's whole disk is full, its counters file
+/// included: it can judge nothing and seal no answer, `REJECT_FULL` neither.
+/// More rows than one window wait at the pair; once that hub writes again
+/// they all go, with nothing but the pair's own redial to start them,
+/// whichever side holds the dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pair_whose_hub_could_seal_nothing_takes_its_rows_once_it_can() {
+    for full_dials in [true, false] {
+        let d = Dirs::new();
+        let a = hub(&d, "hub-a").await;
+        let b = hub(&d, "hub-b").await;
+        let (shows, dials) = if full_dials { (&a, &b) } else { (&b, &a) };
+        pair(shows, dials, PairRole::Peer, PairVia::Tcp).await;
+        let m = member(&d, "mary", &a, false).await;
+        let dd = member(&d, "dave", &b, false).await;
+        b.ident.set_disk_full(true);
+        let mut raw = Raw::open(a.addr, &m.ident, &a).await;
+        let rows = FORWARD_WINDOW as u32 + 8;
+        for i in 0..rows {
+            let hint = Some(prefix(&b.id()));
+            assert_eq!(raw.put(&dd.id(), &numbered(i), hint).await, Accepted);
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(protected(&a.f).await, u64::from(rows), "nothing is lost");
+        b.ident.set_disk_full(false);
+        until(10, || async { (protected(&a.f).await == 0).then_some(()) }).await;
+        assert_eq!(a.f.status().await.unwrap().counters.forward_refused, 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
