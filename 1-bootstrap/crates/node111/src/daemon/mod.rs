@@ -1152,14 +1152,20 @@ async fn daemon_main() -> anyhow::Result<()> {
     watchdog::ready();
 
     // signals: SIGTERM/SIGINT → graceful; voluntary exit(0) = Layer 9 primitive
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = stop_signal()?;
+    // Layer 9 (`os/9-evolution/README.md` §3.1, row D10): the observer, now that the supervised
+    // children exist (`Supervised` and the components are in ext). It has the stop signal as its
+    // own, registered after the daemon's so none is lost: a child the same `systemctl stop`
+    // signalled opens no incident (§3.4 rule 2)
+    let observer = heal::observer::spawn(&dashboard.api, Arc::clone(&tick_fn), stop_signal()?);
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        _ = sigterm.recv() => {},
+        () = stop => {},
         _ = restart.notified() => {
             eprintln!("111 daemon: restart requested from the dashboard — exiting 0 for the supervisor");
         },
     }
+    // Layer 9 (§3.4 rule 2): before any child is stopped
+    observer.stop().await;
     dashboard.stop();
     // Layer 6: adapters off, component children joined (before rnsd stops below)
     layer6.shutdown().await;
@@ -1177,6 +1183,20 @@ async fn daemon_main() -> anyhow::Result<()> {
     );
     eprintln!("111 daemon: shutting down");
     Ok(())
+}
+
+/// Resolves at the first SIGTERM or SIGINT the daemon gets after this call, whenever it is first
+/// awaited. Each call has its own: a second waiter takes no signal from the first.
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = int.recv() => {},
+        }
+    })
 }
 
 /// Daemon start, before the Meshtastic module is built (os/5-messaging/
