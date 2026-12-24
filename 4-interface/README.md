@@ -24,6 +24,23 @@ locked text is unchanged; a one-line pointer sits next to each sentence that is 
   and stays out of `openapi.yaml`.
 - **The D21 map amendment, recorded now and made in v1.1** (Layer 7 §10.5, for Layer 8): an exempt "map" bucket in the budget gate, on the fonts
   precedent (Leaflet, PMTiles and protomaps-leaflet, loaded only where the node lists a tile set). v1 ships no map: the D21 budgets stay as they are.
+  *[Layer 8 (D34, D38) moves the map and its bucket into its own v1; see the Layer 8 amendments below.]*
+
+**Layer 8 amendments (D34, D38):** one additive block (below); apart from "storage (L8)" leaving §15's deferred list, the locked text is unchanged, with a
+one-line pointer beside each sentence that is superseded or qualified (`os/8-storage/README.md` §10, §15.4, §21, §22; recorded here by Layer 8 task K5;
+the binding form of every `/api/v1` route is `api/openapi.yaml`).
+
+- **`/settings/l8`, "Storage"** (§6.7): replaces the structure-only layer page, in two lazy chunks (the `/settings/l6` and `/settings/l7` precedent):
+  `l8` (Disk, Space set aside, Datasets, Export, Credits) and `l8-hub` (Publishing and Serving), which the page imports only on a node with `hub_role`,
+  so a member never downloads the hub-only sections. Layer 8's lazy allowance is 12 KB gzip for its chunks, its storage adapter and its proposal card
+  together (a default, measured at build), inside the 256 KB lazy budget of §2, which is not raised.
+- **The `map` bucket** (§2): the budget gate gains an exempt `map` bucket on the fonts precedent, on its own line, outside the 256 KB lazy budget and the
+  64 KB per-chunk cap, for one lazy chunk `map` that loads only where `GET /api/v1/tiles` lists a tile set. Its figure is recorded with the change to the
+  gate (Layer 8 task U6).
+- **`/api/status` is gated** (§11): it is gated as `/api/v1/*` is (§11, §11.1), else `401 unauthenticated`; `/health` needs no session. No dataset route
+  under `/api/v1` is open. The dataset files a hub offers without a session are Layer 8 §16.7's read-only `/origin/v1/*` routes (Layer 7 §9.1's posture,
+  beside `/health`), each served only while its switches are on (§9.5, §16.7).
+- **The Map tab** (§6.4): the map is a tab in Nearby, beside Layer 7's radar, and ships in Layer 8's v1, not in v1.1 (Layer 8 §10).
 
 The dashboard is the node's face: a local, offline-first web app served by `111d` itself, opened in any
 browser. Two things are the core and are always one tap away: **Overview** (is my node OK, who is
@@ -49,6 +66,7 @@ browser ──http──> 111d  :80 (best-effort) + :11180          (axum, Rust,
                    └─ relay ──> 111-agent :11182  (/v1/chat, /v1/chat/history, /v1/agent/*)
                                    └──> llama-server :11181
 ```
+*[Layer 8 (§22 item 14): in the diagram above, `/api/status` is gated as `/api/v1/*` is (§11); see the Layer 8 amendments at the top.]*
 
 - **Single origin.** The UI only ever talks to the origin that served it. `111d` relays to
   `111-agent`; the browser never sees `:11182` or `:11181`.
@@ -89,7 +107,8 @@ app, css) and **lazy** (chunks `index.html` neither loads nor preloads: the view
 plus **64 KB per lazy chunk** so one on-demand dependency can never eat the lazy budget. The gate reads
 `dist/index.html` to tell eager from lazy; the total is printed for information. (Layer 4 shipped with a single
 200 KB total; Layer 5's Messages/Contacts views and the lazy jsQR decoder moved it.) Fonts reported separately. The mock adapter is excluded from
-production builds (`import.meta.env.DEV` gate + dynamic import), so fixtures never ship.
+production builds (`import.meta.env.DEV` gate + dynamic import), so fixtures never ship. *[Layer 8 adds an exempt `map` bucket; see the Layer 8
+amendments at the top.]*
 
 ## 3. Design system (binding)
 
@@ -262,12 +281,12 @@ and pairing records; the UI only reads it and edits aliases.
 Other people's nodes around you. v1 shows what `111d` knows (`transport_state`: joined/isolated/
 none/degraded) as one sentence + a reserved canvas with the ASCII radar placeholder ("radar and
 map views arrive with Layer 7"), and "Ask the agent who is nearby". No fake peers.
-*[Layer 7 (D30-D32) delivers the radar in v1; the map is v1.1, see the Layer 7 amendments at the top.]*
+*[Layer 7 (D30-D32) delivers the radar in v1; the map is v1.1, see the Layer 7 amendments at the top.]* *[Layer 8 (D34, D38) moves the map, a Nearby tab, into its own v1; see the Layer 8 amendments at the top.]*
 
 > **Layer 5 delivers (D20, 2026-10-14):** the real list, grouped by source ("heard via Meshtastic on {board alias}"), from
 > `GET /api/v1/nearby` + SSE `nearby` (`os/5-messaging/README.md` §14): name, short name, SNR/RSSI, hops, position, channel
 > utilization, and `last_heard` shown as a hint. Names are untrusted RF-origin strings, rendered as text only. No fake peers; a
-> Meshtastic node is never a contact, and "Message them" is not offered until a bridge exists. Radar and map stay Layer 7. *[Layer 7 (D30-D32) delivers the radar in v1; the map is v1.1, see the Layer 7 amendments at the top.]*
+> Meshtastic node is never a contact, and "Message them" is not offered until a bridge exists. Radar and map stay Layer 7. *[Layer 7 (D30-D32) delivers the radar in v1; the map is v1.1, see the Layer 7 amendments at the top.]* *[Layer 8 (D34, D38) moves the map, a Nearby tab, into its own v1; see the Layer 8 amendments at the top.]*
 >
 > **As built (U2):** one panel per source headed by the daemon's label ("heard via Meshtastic on <board>"; if it is empty the heading
 > is built from the board's alias in the device list, then a plain "heard via Meshtastic"). Each node: display name (long, else short,
@@ -406,6 +425,7 @@ Layer pages: plain title first, `Layer N` second — Knowledge L0 · Install & u
 L2 · Intelligence L3 · Interface L4 · Messaging L5 · Transport L6 · Relay & presence L7 · Storage L8
 · Repairs L9. Each: one-paragraph description, the status fields that layer owns today (from
 `/status`), "configurable here (coming)", "Ask the agent". Structure only this cycle.
+*[Layer 8 replaces the `/settings/l8` structure page with its Storage page; see the Layer 8 amendments at the top.]*
 
 > **Layer 5 delivers (D20, 2026-10-14):** `/settings/l5` "Messaging & Data" gets real rows (`os/5-messaging/README.md` §16): home hub
 > (the enrolled hub's card; enroll by QR or code) · "Let a node use this hub" (offer code, hub-role toggle, LAN listener) · custody
@@ -636,7 +656,7 @@ Additive; binding form `api/openapi.yaml`, semantics in `os/5-messaging/README.m
   Max-Age=15552000` and stores `sha256(token)` in `state/dashboard-sessions.json`
   (`{hash, created, last_seen, peer}`); `EventSource` and `fetch` send it automatically. Without a
   valid session every `/api/v1/*` call is `401 unauthenticated` (static assets and `/` still serve,
-  so the SPA can show `/pair`). Loopback-only routes (`settings.lan_enabled`, `settings.offer`)
+  so the SPA can show `/pair`). *[Layer 8 (§22 item 14): `/api/status` and `/v1` are gated as `/api/v1/*` is; `/health` needs no session; see the Layer 8 amendments at the top.]* Loopback-only routes (`settings.lan_enabled`, `settings.offer`)
   answer `403 loopback_only` to paired LAN sessions.
 - **Rate limit:** 5 failed pairs per peer per minute → `429 rate_limited`; 20 failures total →
   the code rotates and the rotation is logged.
@@ -714,8 +734,8 @@ non-loopback address, chat relay streams `token`/`done`, `/events` replays on `L
 
 Device-connection core — pairing phones to each other over Wi-Fi/BLE, BLE device pairing, analog
 radio modems, device drivers (`os/plan/cross-layer/devices.md`, Layer 6 opener) · Nearby radar/map (L7) ·
-Messaging (L5) · peers/transports/bridges/gateway detail panels (L6/L7) · storage (L8) ·
+Messaging (L5) · peers/transports/bridges/gateway detail panels (L6/L7) ·
 automatic proposal application (L9 consumes `decisions/`) · per-layer settings panels · TLS ·
 `.111` DNS on hub/AP · Cmd-K palette (action registry seam exists) · e2e browser tests · i18n
 (logical properties in place) · PWA · identity backed-up marker (Layer 2 amendment) · Meshtastic
-native control panel beyond status (needs meshtasticd API work in Layer 6). *[Layer 5 (D20) delivers Messaging (§6.5) and hosts the Meshtastic web client as a panel (§6.6); Nearby radar/map stay Layer 7.]*
+native control panel beyond status (needs meshtasticd API work in Layer 6). *[Layer 5 (D20) delivers Messaging (§6.5) and hosts the Meshtastic web client as a panel (§6.6); Nearby radar/map stay Layer 7.]* *[Layer 8 (D34, D38) delivers storage (`/settings/l8`) and the map; see the Layer 8 amendments at the top.]*
