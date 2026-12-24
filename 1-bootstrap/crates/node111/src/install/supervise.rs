@@ -5,7 +5,8 @@
 use super::context::InstallContext;
 use std::os::unix::fs::PermissionsExt;
 
-const UNIT: &str = include_str!("../../../../systemd/111node.service");
+/// The daemon's unit. Every `111` binary carries it.
+pub const UNIT: &str = include_str!("../../../../systemd/111node.service");
 const UPDATE_PATH: &str = include_str!("../../../../systemd/111node-update.path");
 const UPDATE_SERVICE: &str = include_str!("../../../../systemd/111node-update.service");
 const JOURNALD_NS: &str = include_str!("../../../../systemd/journald.111node.conf");
@@ -30,7 +31,7 @@ fn present_groups(ctx: &InstallContext) -> Vec<String> {
 pub const JOURNALD_CONF: &str = "/etc/systemd/journald@111node.conf";
 /// Where it was installed first; systemd reads nothing there.
 pub const JOURNALD_CONF_OLD: &str = "/etc/systemd/journald.111node.conf";
-/// The namespace's journald (its sockets carry the same instance name).
+/// The namespace's journald.
 pub const JOURNALD_UNIT: &str = "systemd-journald@111node.service";
 
 /// Write one file of ours; whether it was not there with this content yet.
