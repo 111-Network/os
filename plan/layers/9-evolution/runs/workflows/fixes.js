@@ -3,7 +3,8 @@ export const meta = {
   description: 'Fix confirmed review findings in isolated worktrees: one group of findings per lane (author with a failing test first, independent read-only review, one fix pass); every fix is its own commit in the lane, the lead lands them',
   phases: [{ title: 'Fix', detail: 'one author per group of findings' }, { title: 'Review', detail: 'read-only, adversarial' }, { title: 'Second pass', detail: 'what the review found' }],
 }
-// args: { groups: [{ name, lane, model, file | findings: [...], note }], facts, sp, repo }
+// args: { groups: [{ name, lane, model, file | findings: [...], note, start: 'review', report }], facts, sp, repo }; start 'review': the fixes are committed in
+// the lane already (an earlier session's author), report is its report or where to read it
 const a = args || {}
 const SP = a.sp, REPO = a.repo || '/home/user/os'
 const ctx = (g) => `YOUR TREE IS ${SP}/wt/${g.lane}, a git worktree of the 111network mesh OS that only you write (a detached HEAD at the branch head). Never touch
@@ -33,7 +34,7 @@ const list = (g) => (g.file ? `Read them whole, first: ${g.file}` : g.findings.m
 const lanes = {}
 for (const g of a.groups || []) (lanes[g.lane] = lanes[g.lane] || []).push(g)
 const run = (g) => pipeline([g],
-  (g) => agent(`You fix CONFIRMED findings of an integrated review.\n${ctx(g)}\n\n${g.note ? `LEAD NOTE: ${g.note}\n\n` : ''}THE FINDINGS (each verified by a second reader,
+  (g) => g.start === 'review' ? (g.report || '(its report is lost: judge the code alone)') : agent(`You fix CONFIRMED findings of an integrated review.\n${ctx(g)}\n\n${g.note ? `LEAD NOTE: ${g.note}\n\n` : ''}THE FINDINGS (each verified by a second reader,
 whose \`check.fix\` corrects the first proposal: prefer it):\n${list(g)}\n\nFor each: re-trace it in the code; write the test that fails today; fix; see it pass; commit. A finding you can
 refute with evidence: do not change code, say why. RETURN under 900 words: per finding FIXED (test name, file:line, commit) or REBUTTED (evidence); gates with
 their result lines; files changed; what the board or spec needs in one line each; open questions.`, { label: `fix:${g.name}`, phase: 'Fix', model: g.model || 'opus' }),
