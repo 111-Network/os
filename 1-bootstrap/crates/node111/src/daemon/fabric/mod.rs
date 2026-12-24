@@ -160,7 +160,9 @@ use crate::daemon::relay::settings::{
 };
 use crate::daemon::services::probe::Provider;
 use crate::daemon::services::FabricFacts;
-use crate::daemon::DaemonLayout;
+use crate::daemon::storage::migrate;
+use crate::daemon::storage::settings::StorageStore;
+use crate::daemon::{watchdog, DaemonLayout};
 use crate::identity::Identity;
 use axum::http::StatusCode;
 use id111::keyset::NodeId;
@@ -803,10 +805,14 @@ async fn boot_with(
         restore_floor_set: false,
     };
     let dir = cfg.fabric_dir.clone();
+    // Layer 8 §13.6 (1): the copy and the migration run in here, inside the daemon's start.
+    let root = cfg.state_dir.parent().unwrap_or(&cfg.state_dir).to_owned();
     let want_hubs = recover.is_some() && persisted.fabric.home_hub.is_none();
     let (store, decision, enrolled) = tokio::task::spawn_blocking(move || {
+        let _window = watchdog::start_window();
         let _one = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (store, decision) = Store::open_with(&dir, &provider, &params)?;
+        let copy = migrate::copy_for(&root, StorageStore::Fabric);
+        let (store, decision) = Store::open_with_copy(&dir, &provider, &params, copy)?;
         let enrolled = if want_hubs {
             enrolled_contacts(&store)
         } else {
@@ -2819,6 +2825,86 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The store of the last release (schema v4) under `dir`, as its clean end left it.
+    async fn a_v4_store(dir: &Path, api: &Arc<ApiState>) {
+        let identity = crate::identity::generate(&dir.join("identity")).unwrap();
+        let secret = sealer::store_secret_from(&identity.keyset().to_bytes()).unwrap();
+        let keys = ModeS::new(secret, identity.node_id.to_bytes());
+        let h = start(test_cfg(dir), Some(identity), api).await;
+        assert!(h.running(), "{:?}", h.down_reason());
+        h.shutdown().await;
+        drop(h);
+        let key = mesh111::keys::KeyProvider::store_key(&keys).unwrap();
+        let db = dir.join(FABRIC_DIR).join(mesh111::store::DB_FILE);
+        let conn = mesh111::store::open_encrypted(&db, &key).unwrap();
+        conn.execute_batch(
+            "DROP TABLE custody_totals;
+             DROP TRIGGER custody_totals_insert;
+             DROP TRIGGER custody_totals_delete;
+             DROP TRIGGER custody_totals_update;
+             DROP INDEX custody_open_by_dest;
+             DROP INDEX custody_forward_open;
+             DROP INDEX custody_committed;
+             DROP INDEX custody_forward_open_by_dest;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        conn.close().map_err(|(_, e)| e).unwrap();
+    }
+
+    /// Layer 8 §13.6 (1), (5) (row D17): the boot copies the last release's store before it migrates
+    /// it, but under an accepted `update_without_copy` for this release and store, and all of it
+    /// runs while the unit's start timeout is extended.
+    #[test]
+    fn the_boot_migrates_the_store_in_the_starts_window_and_copies_it_first() {
+        use crate::daemon::storage::settings as storage;
+        let name = "the_boot_migrates_the_store_in_the_starts_window_and_copies_it_first";
+        if let Some(sent) = watchdog::testing::notified(module_path!(), name) {
+            // two boots after the first STATUS, each extending as it begins and as it ends
+            let from = sent.iter().position(|m| m == "STATUS=boots").unwrap();
+            let extends = |m: &&String| m.starts_with("EXTEND_TIMEOUT_USEC=");
+            assert_eq!(sent[from..].iter().filter(extends).count(), 4, "{sent:?}");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut roots = Vec::new();
+            for skip in [false, true] {
+                let t = tempfile::tempdir().unwrap();
+                let dir = t.path();
+                let api = test_api(dir);
+                a_v4_store(dir, &api).await;
+                std::os::unix::fs::symlink("releases/2026.12.1", dir.join("current")).unwrap();
+                if skip {
+                    let consent = storage::UpdateWithoutCopy {
+                        release: "2026.12.1".into(),
+                        store: StorageStore::Fabric,
+                        hash: "a".repeat(64),
+                    };
+                    storage::update(&dir.join("state"), |s| {
+                        s.record_update_without_copy(&consent)
+                    })
+                    .unwrap();
+                }
+                migrate::at_start(&DaemonLayout {
+                    root: dir.to_path_buf(),
+                    etc: dir.join("etc"),
+                });
+                roots.push((t, api, skip));
+            }
+            let _ = sd_notify::notify(false, &[sd_notify::NotifyState::Status("boots")]);
+            for (t, api, skip) in roots {
+                let identity = crate::identity::load(&t.path().join("identity")).unwrap();
+                let h = start(test_cfg(t.path()), Some(identity), &api).await;
+                assert!(h.running(), "{:?}", h.down_reason());
+                let copy = t.path().join("fabric/store.db.pre-v5");
+                assert_eq!(copy.exists(), !skip);
+                h.shutdown().await;
+            }
+            watchdog::ready();
+        });
     }
 
     fn inbound(conv: i64, i: u32) -> ForeignInsert {

@@ -1,6 +1,6 @@
 //! Layer 8 (`os/8-storage/README.md` §2.1, §2.2 rules 1 to 9, §3 J1, J4, J8; §22 D2; row D2): the
-//! node-state store `<root>/node/state.db`. Row D17 adds the migration window (§13.6 (1)) and row
-//! D18 the integrity checks the unclean signal starts (§13.7).
+//! node-state store `<root>/node/state.db`, and its migration window (§13.6 (1); row D17). Row D18
+//! adds the integrity checks the unclean signal starts (§13.7).
 //!
 //! **What it is** (§2.2 rules 1 and 6): a second SQLCipher file beside the fabric's, `node/` 0700
 //! and its files 0600, owned by the daemon's user (`node111`), which only `111d` opens while it
@@ -45,19 +45,33 @@
 //!
 //! **No clean record** (rule 9): unlike the fabric store, nothing marks a clean close; a non-empty
 //! `state.db-wal` found by a `stat` before an open is the unclean signal
-//! ([`NodeState::take_unclean`], handed to row D18's checks).
+//! ([`NodeState::take_unclean`], handed to row D18's checks). [`UNCLEAN_FILE`] stands in for it once a
+//! migration's copy has emptied that WAL.
+//!
+//! **The migration window** (§13.6 (1); §2.2 rule 7; [`NodeState::migrate_at_start`], from
+//! [`start`]). A start opens a `state.db` that stands, reads `PRAGMA user_version` and, when it is
+//! this build's, closes it again. The means: the open of the reads above, which commits nothing, and
+//! a close that checkpoints nothing a crash left, so the file and its WAL are as they were (G13
+//! (13)). An older file is copied (mesh111's `copy_before_migration`, right before `migrate_with`;
+//! none under an accepted `update_without_copy`), migrated, and closed by the next idle pass. Nothing
+//! else migrates it: a copy or a migration that fails leaves the store closed for the run
+//! ([`Reason::NotMigrated`]) and the next start tries again, as it does for the fabric's, so none ever
+//! runs after `READY=1` and a disk that fails one is not written full again at every use.
+//! `storage/migrate.rs` tells what a start finds after a kill at each step, and deletes the copy once
+//! the release is confirmed.
 //!
 //! **When it does not open** (rule 8): no key, a newer `user_version`, or a file that does not open
 //! with this node's key (a damaged file, a plaintext one, another node's): the store stays closed
 //! with a [`Reason`] every caller reads ([`NodeState::status`]'s `unavailable`, and
 //! [`StateError::Unavailable`] from every call), and a refused open writes nothing. A failure a
 //! later use may not meet (an I/O error, a full disk) reads the same way until the next use
-//! retries the open.
+//! retries the open, or at a due migration until the next start.
 //!
 //! [`start`] runs once, from `daemon/mod.rs`, before the fabric boots: it builds the store's handle,
 //! makes it [`current`] for the callers that hold none (the pass, the start's own steps), then the
-//! J2 fold, the legacy import and the spool sweep, in that order (rows D4, D8, D6); D17 adds the
-//! migration window there (the copy and the migration before the daemon reports health).
+//! migration window, the J2 fold, the legacy import and the spool sweep, in that order (rows D17,
+//! D4, D8, D6), all of it while the unit's start timeout is extended
+//! ([`watchdog::start_window`](crate::daemon::watchdog::start_window)).
 //!
 //! **Never adds** (§1 rule 2): an open file on an idle node (closed on the first idle pass), a
 //! timer, a task, a write on a read-only open, a clean record, a key on disk.
@@ -68,19 +82,23 @@ pub mod schema;
 pub mod service;
 pub mod spool;
 
-use crate::daemon::fabric::sealer;
+use crate::daemon::fabric::{disk_space, sealer};
 use crate::daemon::housekeeping::PassCtx;
-use crate::daemon::DaemonLayout;
+use crate::daemon::storage::migrate;
+use crate::daemon::storage::settings::StorageStore;
+use crate::daemon::{watchdog, DaemonLayout};
 use crate::identity::Identity;
+use crate::util::fs::fsync_dir;
 use mesh111::keys::{KeyProvider, StoreKey, NODE_STATE_KDF_TAG};
-use mesh111::store::{open_encrypted, StoreError};
+use mesh111::store::schema::migrate_with;
+use mesh111::store::{copy_before_migration, open_encrypted, MigrationCopy, StoreError};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -89,6 +107,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 pub const DIR: &str = "node";
 /// The store's file inside [`DIR`] (§2.2 rule 1), 0600.
 pub const DB_FILE: &str = "state.db";
+/// Beside [`DB_FILE`], an empty 0600 file: the last run ended uncleanly, and a migration's copy has
+/// emptied the WAL that said so (§13.6 (1), §13.7). It stands until the store's next clean close, as
+/// the WAL would have: a kill in the window never hides a check that is due.
+pub const UNCLEAN_FILE: &str = "state.db.unclean";
 /// The kernel's id of this boot (§2.2 rule 4: `boot_id` beside `seq`).
 pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// The most of [`BOOT_ID_PATH`] read (a UUID is 36 characters and a newline).
@@ -137,11 +159,15 @@ pub enum Reason {
     /// The open failed for a reason a later use may not meet (an I/O error, a full disk, a busy
     /// file): retried at the next use.
     OpenFailed(String),
+    /// An older release's file that this start could not migrate, for a reason the next one may not
+    /// meet (§13.6 (1): only a start migrates it). The file is whole.
+    NotMigrated(String),
 }
 
 impl Reason {
     /// Whether the store stays closed with this reason for the rest of the daemon's run (no key, a
-    /// newer schema, a file that does not open), or retries the open at its next use.
+    /// newer schema, a file that does not open, one not migrated), or retries the open at its next
+    /// use.
     pub fn is_sticky(&self) -> bool {
         !matches!(self, Reason::OpenFailed(_))
     }
@@ -159,6 +185,13 @@ impl Reason {
                  another node's)"
                     .into(),
             ),
+            // the store is as it was: only damage the copy met in it is the file's
+            StoreError::CopyFailed(inner) => match &**inner {
+                StoreError::Sql(rusqlite::Error::SqliteFailure(f, _)) if !transient(f.code) => {
+                    Reason::Refused(e.to_string())
+                }
+                _ => Reason::OpenFailed(e.to_string()),
+            },
             StoreError::Io(_) => Reason::OpenFailed(e.to_string()),
             StoreError::Sql(rusqlite::Error::SqliteFailure(f, _)) if transient(f.code) => {
                 Reason::OpenFailed(e.to_string())
@@ -167,6 +200,15 @@ impl Reason {
                 Reason::OpenFailed(e.to_string())
             }
             other => Reason::Refused(other.to_string()),
+        }
+    }
+
+    /// This reason for a file whose migration is due: what a later use may not meet waits for the next
+    /// start.
+    fn at_a_migration(self) -> Reason {
+        match self {
+            Reason::OpenFailed(why) => Reason::NotMigrated(why),
+            other => other,
         }
     }
 
@@ -217,6 +259,11 @@ impl fmt::Display for Reason {
             ),
             Reason::Refused(why) => write!(f, "node/state.db does not open: {why}"),
             Reason::OpenFailed(why) => write!(f, "node/state.db could not be opened: {why}"),
+            Reason::NotMigrated(why) => write!(
+                f,
+                "node/state.db could not be migrated to this release: {why}; the next start tries \
+                 again"
+            ),
         }
     }
 }
@@ -380,6 +427,18 @@ struct Meta {
     totals: Option<Totals>,
 }
 
+/// What an open is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// A use that only reads: it never migrates a file never written (§2.2 rule 9).
+    Read,
+    /// A write: it creates the store.
+    Write,
+    /// The daemon's start (§13.6 (1)): the one use that migrates an older file. The store stays open
+    /// only when a migration was due.
+    Start,
+}
+
 /// What a use finds.
 enum Found {
     /// The connection is open.
@@ -387,6 +446,8 @@ enum Found {
     /// Nothing was ever written: no `state.db`, an empty one, or one whose first write's
     /// migration did not commit (a read sees an empty store, and writes nothing).
     Absent,
+    /// At the daemon's start: the file is at this build's version, and closed again.
+    Current,
 }
 
 /// What one `stat` finds at `state.db` before a use that only reads (§2.2 rules 7 and 9).
@@ -409,6 +470,8 @@ enum Opened {
     /// A use that only reads found a file never written ([`schema::Held::Unwritten`]): the
     /// connection was closed again with the file and its WAL as they were.
     Unwritten,
+    /// The daemon's start found the file at this build's version: closed again the same way.
+    Current,
 }
 
 /// Serializes the opens of every node-state store in the process (one per daemon; tests open
@@ -422,12 +485,16 @@ static OPEN_LOCK: Mutex<()> = Mutex::new(());
 pub struct NodeState {
     path: PathBuf,
     key: Option<StoreKey>,
+    /// The build's migration list ([`schema::MIGRATIONS`]).
+    migrations: &'static [&'static str],
     conn: Mutex<Option<Connection>>,
     meta: Mutex<Meta>,
     is_open: AtomicBool,
     used: AtomicBool,
     holds: AtomicUsize,
     unclean: AtomicBool,
+    /// [`UNCLEAN_FILE`] stands: the next clean close removes it.
+    marked: AtomicBool,
     stopping: AtomicBool,
     boot_id: OnceLock<Vec<u8>>,
 }
@@ -446,22 +513,39 @@ impl NodeState {
     /// derived once, here. A custody that answers no key (Mode T) leaves the store unavailable for
     /// the run. Nothing is opened, read or written.
     pub fn new(root: &Path, keys: &dyn KeyProvider) -> NodeState {
-        match keys.key_for(NODE_STATE_KDF_TAG) {
-            Ok(key) => NodeState::build(db_path(root), Some(key), None),
-            Err(e) => NodeState::build(db_path(root), None, Some(Reason::NoKey(e.to_string()))),
-        }
+        NodeState::new_as(root, keys, schema::MIGRATIONS)
+    }
+
+    /// [`NodeState::new`] for the build whose migration list is `migrations` ([`start_as`]).
+    pub fn new_as(
+        root: &Path,
+        keys: &dyn KeyProvider,
+        migrations: &'static [&'static str],
+    ) -> NodeState {
+        let (key, unavailable) = match keys.key_for(NODE_STATE_KDF_TAG) {
+            Ok(key) => (Some(key), None),
+            Err(e) => (None, Some(Reason::NoKey(e.to_string()))),
+        };
+        NodeState::build(root, key, unavailable, migrations)
     }
 
     /// The store under `root` with no key (`why`: no identity is loaded): unavailable for the run
     /// (§2.2 rule 8).
     pub fn without_key(root: &Path, why: &str) -> NodeState {
-        NodeState::build(db_path(root), None, Some(Reason::NoKey(why.to_string())))
+        let why = Reason::NoKey(why.to_string());
+        NodeState::build(root, None, Some(why), schema::MIGRATIONS)
     }
 
-    fn build(path: PathBuf, key: Option<StoreKey>, unavailable: Option<Reason>) -> NodeState {
+    fn build(
+        root: &Path,
+        key: Option<StoreKey>,
+        unavailable: Option<Reason>,
+        migrations: &'static [&'static str],
+    ) -> NodeState {
         NodeState {
-            path,
+            path: db_path(root),
             key,
+            migrations,
             conn: Mutex::new(None),
             meta: Mutex::new(Meta {
                 unavailable,
@@ -471,6 +555,7 @@ impl NodeState {
             used: AtomicBool::new(false),
             holds: AtomicUsize::new(0),
             unclean: AtomicBool::new(false),
+            marked: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             boot_id: OnceLock::new(),
         }
@@ -539,9 +624,9 @@ impl NodeState {
         let _busy = self.busy();
         blocking(|| {
             let mut slot = self.lock_conn();
-            let found = self.prepare(&mut slot, false)?;
+            let found = self.prepare(&mut slot, Use::Read)?;
             let totals = match found {
-                Found::Absent => {
+                Found::Absent | Found::Current => {
                     let empty = Totals::new();
                     self.meta().totals = Some(empty.clone());
                     empty
@@ -565,9 +650,9 @@ impl NodeState {
         let _busy = self.busy();
         blocking(|| {
             let mut slot = self.lock_conn();
-            let res = match self.prepare(&mut slot, false)? {
-                Found::Absent => {
-                    let mem = empty_store()?;
+            let res = match self.prepare(&mut slot, Use::Read)? {
+                Found::Absent | Found::Current => {
+                    let mem = empty_store(self.migrations)?;
                     query_only(&mem, f).0
                 }
                 Found::Open => match slot.as_ref() {
@@ -602,7 +687,7 @@ impl NodeState {
         let _busy = self.busy();
         blocking(|| {
             let mut slot = self.lock_conn();
-            self.prepare(&mut slot, true)?;
+            self.prepare(&mut slot, Use::Write)?;
             let boot_id = self.boot_id();
             let res = match slot.as_mut() {
                 Some(conn) => transact(conn, durability, boot_id, f),
@@ -618,6 +703,22 @@ impl NodeState {
             self.settle(&mut slot);
             out
         })
+    }
+
+    /// §13.6 (1), §2.2 rule 7: the migration window, at the daemon's start ([`start`]) and before any
+    /// other use. A file this build's schema is newer than is copied and migrated, and left open for
+    /// the next idle pass to close; any other is left as it is. Whatever happens the start goes on:
+    /// a store that does not open, or could not be migrated, is [`NodeState::unavailable`] with its
+    /// reason. With no `state.db` nothing is opened.
+    pub fn migrate_at_start(&self) {
+        let _busy = self.busy();
+        blocking(|| {
+            let mut slot = self.lock_conn();
+            if let Err(e) = self.prepare(&mut slot, Use::Start) {
+                eprintln!("111 daemon: {e}");
+            }
+            self.settle(&mut slot);
+        });
     }
 
     /// A turn or an operation in flight (§2.2 rule 7): a use on every pass until the [`Hold`] is
@@ -709,24 +810,24 @@ impl NodeState {
             .get_or_init(|| read_boot_id(Path::new(BOOT_ID_PATH)))
     }
 
-    /// The store ready for a use: open, or (`create` false) absent; else the reason it does not
+    /// The store ready for a use: open, or (but for a write) absent; else the reason it does not
     /// open. A sticky reason is answered without touching the file. A use that only reads opens
     /// no file that holds nothing (absent or empty, one `stat`) and migrates none (§2.2 rule 9).
-    fn prepare(&self, slot: &mut Option<Connection>, create: bool) -> Result<Found, StateError> {
+    fn prepare(&self, slot: &mut Option<Connection>, why: Use) -> Result<Found, StateError> {
         if let Some(r) = self.sticky() {
             return Err(StateError::Unavailable(r));
         }
         if slot.is_some() {
             return Ok(Found::Open);
         }
-        if !create && self.on_disk() != OnDisk::Present {
+        if why != Use::Write && self.on_disk() != OnDisk::Present {
             return Ok(Found::Absent);
         }
         let Some(key) = self.key.as_ref() else {
             return Err(self.fail(Reason::NoKey("no key was derived".into())));
         };
         let want_totals = self.meta().totals.is_none();
-        match self.open_now(key, want_totals, create) {
+        match self.open_now(key, want_totals, why) {
             Ok(Opened::Ready(conn, totals)) => {
                 *slot = Some(conn);
                 self.is_open.store(true, SeqCst);
@@ -740,6 +841,10 @@ impl NodeState {
             Ok(Opened::Unwritten) => {
                 self.meta().unavailable = None;
                 Ok(Found::Absent)
+            }
+            Ok(Opened::Current) => {
+                self.meta().unavailable = None;
+                Ok(Found::Current)
             }
             Err(r) => Err(self.fail(r)),
         }
@@ -763,51 +868,154 @@ impl NodeState {
         }
     }
 
-    /// The open (§2.2 rules 1, 3, 4, 7, 8 and 9): `node/` 0700, the unclean signal by one `stat`
-    /// of the WAL, mesh111's `open_encrypted`, what the file holds ([`schema::held`]), the schema,
-    /// the totals at the first open after the start. A use that only reads (`create` false)
-    /// never migrates: a file never written is closed again as it was ([`Opened::Unwritten`]),
-    /// and only a write migrates it. A file at version 0 that holds tables is refused (rule 8).
-    /// A refused open writes nothing to the file: a WAL a crash left stays as it was.
-    fn open_now(&self, key: &StoreKey, want_totals: bool, create: bool) -> Result<Opened, Reason> {
+    /// The open (§2.2 rules 1, 3, 4, 7, 8 and 9): `node/` 0700, the unclean signal (a `stat` of the
+    /// WAL and one of [`UNCLEAN_FILE`]), mesh111's `open_encrypted`, what the file holds
+    /// ([`schema::held`]), the copy and the migration of an older one at the start and at no other use
+    /// (§13.6 (1)), the totals at the first open. A use that only reads never migrates a file never
+    /// written: it is closed again as it was ([`Opened::Unwritten`]), and only a write migrates it;
+    /// the start closes a current one the same way ([`Opened::Current`]), its signal left for the
+    /// first use.
+    /// A file at version 0 that holds tables is refused (rule 8). A refused open writes nothing to
+    /// the file: a WAL a crash left stays as it was.
+    fn open_now(&self, key: &StoreKey, want_totals: bool, why: Use) -> Result<Opened, Reason> {
         let _one = OPEN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(dir) = self.path.parent() {
             ensure_dir(dir).map_err(|e| Reason::OpenFailed(format!("node/: {e}")))?;
         }
         let wal = companion(&self.path, "-wal");
         let crashed = fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
-        if crashed {
+        let marked = fs::symlink_metadata(self.unclean_file()).is_ok();
+        self.marked.store(marked, SeqCst);
+        let opened = self.open_as(key, want_totals, why, crashed);
+        if (crashed || marked) && !matches!(opened, Ok(Opened::Current)) {
             self.unclean.store(true, SeqCst);
         }
-        let conn = open_encrypted(&self.path, key).map_err(|e| Reason::of_open(&e))?;
-        let ready = match schema::held(&conn) {
-            Ok(schema::Held::Unwritten) if !create => {
+        opened
+    }
+
+    /// [`NodeState::open_now`] once the signal is read (`crashed`: a WAL a crash left stands).
+    fn open_as(
+        &self,
+        key: &StoreKey,
+        want_totals: bool,
+        why: Use,
+        crashed: bool,
+    ) -> Result<Opened, Reason> {
+        let writes = self.migrations.len() as i64;
+        let mut conn = open_encrypted(&self.path, key).map_err(|e| Reason::of_open(&e))?;
+        let found = schema::held(&conn).and_then(|held| Ok((held, user_version(&conn)?)));
+        let due = matches!(found, Ok((schema::Held::Versioned, v)) if 0 < v && v < writes);
+        let refused = match found {
+            Ok((schema::Held::Unwritten, _)) if why != Use::Write => {
                 close_untouched(conn, crashed);
                 return Ok(Opened::Unwritten);
             }
-            Ok(schema::Held::Unversioned) => Err(Reason::Refused(UNVERSIONED.into())),
-            Ok(schema::Held::Unwritten | schema::Held::Versioned) => {
-                (|| -> Result<Option<Totals>, Reason> {
-                    schema::migrate(&conn).map_err(|e| Reason::of_open(&e))?;
-                    conn.pragma_update(None, "recursive_triggers", true)
-                        .map_err(|e| Reason::of_open(&StoreError::from(e)))?;
-                    if !want_totals {
-                        return Ok(None);
-                    }
-                    schema::read_totals(&conn)
-                        .map(Some)
-                        .map_err(Reason::of_state)
-                })()
+            Ok((schema::Held::Versioned, v)) if why == Use::Start && v == writes => {
+                close_untouched(conn, crashed);
+                return Ok(Opened::Current);
             }
-            Err(e) => Err(Reason::of_open(&e)),
+            Ok((schema::Held::Unversioned, _)) => Some(Reason::Refused(UNVERSIONED.into())),
+            Ok((_, v)) if due && why != Use::Start => Some(Reason::NotMigrated(format!(
+                "it is at version {v}, this release writes {writes}, and only a start migrates it"
+            ))),
+            Ok(_) if due => {
+                conn = self
+                    .copied(conn, key, crashed)
+                    .map_err(Reason::at_a_migration)?;
+                None
+            }
+            Ok(_) => None,
+            Err(e) => Some(Reason::of_open(&e)),
         };
+        let ready = refused.map_or_else(|| self.migrated(&conn, want_totals), Err);
         match ready {
             Ok(totals) => Ok(Opened::Ready(conn, totals)),
             Err(r) => {
                 close_untouched(conn, crashed);
-                Err(r)
+                Err(if due { r.at_a_migration() } else { r })
             }
         }
+    }
+
+    /// The schema at this build's version, and the totals when they are asked for.
+    fn migrated(&self, conn: &Connection, want_totals: bool) -> Result<Option<Totals>, Reason> {
+        migrate_with(conn, self.migrations).map_err(|e| Reason::of_open(&e))?;
+        conn.pragma_update(None, "recursive_triggers", true)
+            .map_err(|e| Reason::of_open(&StoreError::from(e)))?;
+        if !want_totals {
+            return Ok(None);
+        }
+        schema::read_totals(conn)
+            .map(Some)
+            .map_err(Reason::of_state)
+    }
+
+    /// §13.6 (1): the store kept as it is in `state.db.pre-v<N>`, right before it migrates to N, and
+    /// the connection to migrate. The copy empties the WAL a crash left, so [`UNCLEAN_FILE`] says it
+    /// from before then. A copy the disk has no room for is not begun: every start would fill the disk
+    /// with it first. Refused, the store is as it was.
+    fn copied(
+        &self,
+        conn: Connection,
+        key: &StoreKey,
+        crashed: bool,
+    ) -> Result<Connection, Reason> {
+        let copy = migrate::copy_for(self.root(), StorageStore::NodeState);
+        if copy == MigrationCopy::Take {
+            let first = self.room_for_copy().and_then(|()| match crashed {
+                true => self.mark_unclean(),
+                false => Ok(()),
+            });
+            if let Err(why) = first {
+                close_untouched(conn, crashed);
+                return Err(Reason::OpenFailed(why));
+            }
+        }
+        copy_before_migration(conn, &self.path, key, self.migrations, copy)
+            .map_err(|e| Reason::of_open(&e))
+    }
+
+    /// Whether the disk holds one more `state.db` (its WAL folded in). What a cut copy left goes first:
+    /// it would keep its room for as long as the store stays closed. A finished copy that stands is not
+    /// taken again.
+    fn room_for_copy(&self) -> Result<(), String> {
+        let done = companion(&self.path, &format!(".pre-v{}", self.migrations.len()));
+        for cut in [".tmp-wal", ".tmp-shm", ".tmp"] {
+            let _ = fs::remove_file(companion(&done, cut));
+        }
+        let len = |p: &Path| fs::symlink_metadata(p).map_or(0, |m| m.len());
+        let needed = len(&self.path) + len(&companion(&self.path, "-wal"));
+        let Some(disk) = disk_space(self.path.parent().unwrap_or(&self.path)) else {
+            return Ok(());
+        };
+        let free = disk.free;
+        if needed <= free || done.exists() {
+            return Ok(());
+        }
+        Err(format!(
+            "no room for the copy a migration keeps first ({needed} bytes, {free} free)"
+        ))
+    }
+
+    /// [`UNCLEAN_FILE`] made, and made to last.
+    fn mark_unclean(&self) -> Result<(), String> {
+        let file = self.unclean_file();
+        let made = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file);
+        match made {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("{UNCLEAN_FILE}: {e}"));
+            }
+            _ => self.marked.store(true, SeqCst),
+        }
+        fsync_dir(file.parent().unwrap_or(&file)).map_err(|e| format!("node/: {e:#}"))
+    }
+
+    fn unclean_file(&self) -> PathBuf {
+        self.path.with_file_name(UNCLEAN_FILE)
     }
 
     /// After a use: a stopping daemon closes the store at once.
@@ -820,7 +1028,14 @@ impl NodeState {
     fn close(&self, slot: &mut Option<Connection>) {
         if let Some(conn) = slot.take() {
             self.is_open.store(false, SeqCst);
-            close_conn(conn);
+            self.close_clean(conn);
+        }
+    }
+
+    /// A clean close ([`close_conn`]), which takes [`UNCLEAN_FILE`] with it as it does the WAL.
+    fn close_clean(&self, conn: Connection) {
+        if close_conn(conn) && self.marked.swap(false, SeqCst) {
+            let _ = fs::remove_file(self.unclean_file());
         }
     }
 }
@@ -829,7 +1044,7 @@ impl Drop for NodeState {
     fn drop(&mut self) {
         let slot = self.conn.get_mut().unwrap_or_else(PoisonError::into_inner);
         if let Some(conn) = slot.take() {
-            close_conn(conn);
+            self.close_clean(conn);
         }
     }
 }
@@ -846,14 +1061,22 @@ fn close_untouched(conn: Connection, crashed: bool) {
 }
 
 /// A close (§2.2 rule 7): `wal_checkpoint(TRUNCATE)`, then the connection's close, which as the
-/// file's last connection removes the empty `-wal` and the `-shm`.
-fn close_conn(conn: Connection) {
-    if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+/// file's last connection removes the empty `-wal` and the `-shm`. Whether both succeeded.
+fn close_conn(conn: Connection) -> bool {
+    let folded = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    if let Err(e) = &folded {
         eprintln!("111 state: node/state.db: the checkpoint at close failed: {e}");
     }
-    if let Err((_, e)) = conn.close() {
+    let closed = conn.close();
+    if let Err((_, e)) = &closed {
         eprintln!("111 state: node/state.db did not close: {e}");
     }
+    folded.is_ok() && closed.is_ok()
+}
+
+/// The file's `PRAGMA user_version`.
+fn user_version(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
 /// `f` on `conn` with `query_only` on (§2.2 rule 9), and whether the connection is as it was
@@ -915,12 +1138,14 @@ where
     res
 }
 
-/// An empty v1 store in memory: what a read sees before anything was ever written (§2.2 rule 9:
-/// the read creates no file).
-fn empty_store() -> Result<Connection, StateError> {
+/// An empty store in memory at the build's schema: what a read sees before anything was ever
+/// written (§2.2 rule 9: the read creates no file).
+fn empty_store(migrations: &[&str]) -> Result<Connection, StateError> {
     let conn = Connection::open_in_memory()?;
-    conn.execute_batch(schema::V1)?;
-    conn.pragma_update(None, "user_version", schema::SCHEMA_VERSION)?;
+    for sql in migrations {
+        conn.execute_batch(sql)?;
+    }
+    conn.pragma_update(None, "user_version", migrations.len() as i64)?;
     Ok(conn)
 }
 
@@ -1005,7 +1230,7 @@ fn parse_boot_id(text: &[u8]) -> Option<[u8; 16]> {
 /// Runs `f`, which waits on the disk, without holding a runtime worker (the A1 pattern,
 /// `A/src/store.rs`): under `block_in_place` on a worker of a multi-thread runtime, in place
 /// anywhere else (a current-thread runtime, the blocking pool, a plain thread).
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
         Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
@@ -1063,18 +1288,33 @@ impl Drop for Started {
 /// handle under `layout.root`, keyed from `identity`, the identity handle the daemon holds
 /// (§2.2 rule 2: `key_for("111/node-state/v1")` of its Mode S custody,
 /// [`sealer::node_state_keys`], outside `fabric::boot`; no identity, no key), made [`current`];
-/// then the J2 files folded into `heal/`, the legacy agent files imported, the spool swept, in
-/// that order; after an import that left a proposal's or a task's file, no sweep of this run
-/// unlinks one that stands now ([`spool::keep_standing`]). Nothing is opened until a use.
+/// then the migration window (§13.6 (1): [`migrate::at_start`], [`NodeState::migrate_at_start`]),
+/// the J2 files folded into `heal/`, the legacy agent files imported, the spool swept, in that
+/// order; after an import that left a proposal's or a task's file, no sweep of this run unlinks one
+/// that stands now ([`spool::keep_standing`]). A store at this build's version is closed again, and
+/// nothing is created, until a use. The unit's start timeout is extended all the while.
 pub fn start(layout: &DaemonLayout, identity: Option<&Identity>) -> Started {
+    start_as(layout, identity, schema::MIGRATIONS)
+}
+
+/// [`start`] of the build whose migration list is `migrations`: a test stands in for the next
+/// release with a longer one, as mesh111's `migrate_with` lets it.
+pub fn start_as(
+    layout: &DaemonLayout,
+    identity: Option<&Identity>,
+    migrations: &'static [&'static str],
+) -> Started {
+    let _window = watchdog::start_window();
     let store = Arc::new(match identity.map(sealer::node_state_keys) {
-        Some(Ok(keys)) => NodeState::new(&layout.root, &keys),
+        Some(Ok(keys)) => NodeState::new_as(&layout.root, &keys, migrations),
         Some(Err(e)) => {
             NodeState::without_key(&layout.root, &format!("the identity's store secret: {e}"))
         }
         None => NodeState::without_key(&layout.root, "no identity is loaded"),
     });
     *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&store));
+    migrate::at_start(layout);
+    store.migrate_at_start();
     heal::fold_at_start(layout);
     if legacy::import_at_start(layout).leaves_spool_files() {
         spool::keep_standing(&layout.root);
@@ -1085,10 +1325,12 @@ pub fn start(layout: &DaemonLayout, identity: Option<&Identity>) -> Started {
     Started { store }
 }
 
-/// §4.3 step 7: the node-state store closes if no operation used it since the previous pass
-/// (§2.2 rule 7; [`NodeState::on_pass`]). No store started: nothing.
-pub fn on_pass(_ctx: &PassCtx) {
+/// §4.3 step 7: what a confirmed release no longer needs goes ([`migrate::on_pass`], §13.6 (2)), and
+/// the node-state store closes if no operation used it since the previous pass (§2.2 rule 7;
+/// [`NodeState::on_pass`]). No store started: nothing.
+pub fn on_pass(ctx: &PassCtx) {
     if let Some(store) = current() {
+        migrate::on_pass(ctx, &store);
         store.on_pass();
     }
 }
@@ -1398,6 +1640,29 @@ mod tests {
         ];
         for e in &retried {
             assert!(!Reason::of_open(e).is_sticky(), "{e}");
+        }
+        // §13.6 (1): a migration's copy that failed is the disk's or the moment's reason, not the
+        // store's; only damage the copy met in the store closes it for the run
+        let sqlite = |code| {
+            StoreError::Sql(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        let copy_failed = |e| StoreError::CopyFailed(Box::new(e));
+        for e in [
+            StoreError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            StoreError::Invalid("another connection writes the store: it cannot be copied"),
+            StoreError::Corrupt("the migration copy's user_version"),
+            sqlite(rusqlite::ffi::SQLITE_FULL),
+            sqlite(rusqlite::ffi::SQLITE_BUSY),
+        ] {
+            let why = Reason::of_open(&copy_failed(e));
+            assert!(matches!(why, Reason::OpenFailed(_)), "{why}");
+        }
+        for code in [rusqlite::ffi::SQLITE_CORRUPT, rusqlite::ffi::SQLITE_NOTADB] {
+            let why = Reason::of_open(&copy_failed(sqlite(code)));
+            assert!(matches!(why, Reason::Refused(_)), "{why}");
         }
         assert_eq!(
             Reason::of_open(&sticky[1]).to_string(),
