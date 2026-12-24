@@ -1602,3 +1602,26 @@ fn the_unit_leaves_room_for_the_ordered_stop() {
         "{room} s for {stop:?}"
     );
 }
+
+/// Lab finding 1: `sudo 111 identity generate` (and `restore`) writes key files into `identity/`, which
+/// is node111's: through a link there root would write them wherever node111 says.
+#[test]
+fn an_identity_verb_writes_through_no_link() {
+    let (root, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let generate = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_111"))
+            .args(["identity", "generate"])
+            .env("NODE111_ROOT", root.path())
+            .output()
+            .unwrap()
+    };
+    let dir = root.path().join("identity");
+    std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+    let refused = generate();
+    assert!(!refused.status.success());
+    let says = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(says.contains("is a link"), "{says}");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    std::fs::remove_file(&dir).unwrap();
+    assert!(generate().status.success());
+}

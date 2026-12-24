@@ -785,6 +785,9 @@ fn from_staged_bundle_checked_exactly_as_an_internet_one() {
 /// A uid that is neither root nor whoever runs the tests: `node111` in the tests below.
 const NODE: u32 = 54321;
 
+/// What is planted in the node root, and what it is called.
+type Shape = (&'static str, fn(&Path));
+
 fn is_root() -> bool {
     // SAFETY: geteuid(2) cannot fail and touches no memory.
     unsafe { libc::geteuid() == 0 }
@@ -871,7 +874,7 @@ fn current_flips_only_to_a_release_of_roots() {
 /// keeps the daemon down) and leaves `current` on the release it names; a journal it refuses is gone.
 #[test]
 fn a_bad_journal_reverts_nothing_and_never_stops_the_daemon() {
-    let shapes: [(&str, fn(&Path)); 6] = [
+    let shapes: [Shape; 6] = [
         ("a path", |root| {
             expired_journal(root, "../../../tmp");
         }),
@@ -986,18 +989,18 @@ fn mkfifo(path: &Path) {
 #[test]
 fn the_helper_reads_only_a_bounded_bundle_under_staging() {
     const BUNDLE: &str = "state/staging/2026.10.12";
-    let grow = |path: PathBuf| {
+    fn grow(path: PathBuf) {
         let f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         f.set_len(8 << 30).unwrap(); // sparse: read whole, it would not fit in memory
-    };
-    let shapes: [(&str, &dyn Fn(&Path)); 10] = [
-        ("request refused", &|r| {
+    }
+    let shapes: [Shape; 10] = [
+        ("request refused", |r| {
             mkfifo(&r.join("state/update-request.json"))
         }),
-        ("request refused", &|r| {
+        ("request refused", |r| {
             grow(r.join("state/update-request.json"))
         }),
-        ("request refused", &|r| {
+        ("request refused", |r| {
             let moved = r.join("bundle");
             std::fs::rename(r.join(BUNDLE), &moved).unwrap();
             let req = r.join("state/update-request.json");
@@ -1006,27 +1009,27 @@ fn the_helper_reads_only_a_bounded_bundle_under_staging() {
             let text = text.replace(from.to_str().unwrap(), to.to_str().unwrap());
             std::fs::write(req, text).unwrap();
         }),
-        ("2026.10.12 unreadable", &|r| {
+        ("2026.10.12 unreadable", |r| {
             std::fs::rename(r.join(BUNDLE), r.join("bundle")).unwrap();
             std::os::unix::fs::symlink(r.join("bundle"), r.join(BUNDLE)).unwrap();
         }),
-        ("state/staging unreadable", &|r| {
+        ("state/staging unreadable", |r| {
             std::fs::rename(r.join("state/staging"), r.join("s")).unwrap();
             std::os::unix::fs::symlink(r.join("s"), r.join("state/staging")).unwrap();
         }),
-        ("staged channel-111-stable.toml", &|r| {
+        ("staged channel-111-stable.toml", |r| {
             mkfifo(&r.join(BUNDLE).join("channel-111-stable.toml"))
         }),
-        ("staged channel-111-stable.toml", &|r| {
+        ("staged channel-111-stable.toml", |r| {
             grow(r.join(BUNDLE).join("channel-111-stable.toml"))
         }),
-        ("staged channel-111-stable.toml.minisig", &|r| {
+        ("staged channel-111-stable.toml.minisig", |r| {
             grow(r.join(BUNDLE).join("channel-111-stable.toml.minisig"))
         }),
-        ("staged payload.tar.gz", &|r| {
+        ("staged payload.tar.gz", |r| {
             mkfifo(&r.join(BUNDLE).join("payload.tar.gz"))
         }),
-        ("staged payload.tar.gz", &|r| {
+        ("staged payload.tar.gz", |r| {
             grow(r.join(BUNDLE).join("payload.tar.gz"))
         }),
     ];

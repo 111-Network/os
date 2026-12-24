@@ -92,9 +92,7 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
     std::fs::create_dir_all(&layout.root)?;
     shared_root(layout, node)?;
     for rel in NODE_DIRS {
-        let path = layout.root.join(rel);
-        let link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
-        anyhow::ensure!(!link, "{} is a link: remove it", path.display());
+        refuse_link(&layout.root.join(rel))?;
     }
     claim_cache(layout)?;
     hold(&layout.root.join("releases"))?;
@@ -110,6 +108,13 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Root writes into a directory of `node111`'s only where it is one, not through a link to elsewhere.
+pub fn refuse_link(path: &Path) -> anyhow::Result<()> {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    anyhow::ensure!(!link, "{} is a link: remove it", path.display());
     Ok(())
 }
 

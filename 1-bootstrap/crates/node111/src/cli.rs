@@ -661,6 +661,7 @@ fn identity_restore() -> anyhow::Result<()> {
         "identity restore requires an interactive terminal (words are never read from a pipe)"
     );
     let dir = identity_dir();
+    crate::install::layout::refuse_link(&dir)?;
     if crate::identity::is_live(&dir) {
         return Err(crate::identity::IdentityError::Exists.into());
     }
@@ -761,6 +762,7 @@ fn identity_commission(loopback_test: bool) -> anyhow::Result<()> {
 /// error — never a silent re-key. Prints exactly one line: the NodeId hex.
 fn identity_generate(burn: bool) -> anyhow::Result<()> {
     let dir = identity_dir();
+    crate::install::layout::refuse_link(&dir)?;
     let id = match crate::identity::load(&dir) {
         Ok(id) => id,
         Err(e) if crate::identity::is_missing(&e) => {
