@@ -320,10 +320,7 @@ pub fn admit_staged(
     state_dir: &Path,
     staged: &fetch::Staged<'_>,
 ) -> Result<Admitted, AdmitError> {
-    let targets = crate::daemon::relay::settings::load(state_dir)
-        .settings
-        .origin_targets()
-        .to_vec();
+    let targets = origin::served_targets(crate::daemon::relay::settings::load(state_dir))?;
     let mut blobs: Vec<PathBuf> = vec![staged.payload.to_path_buf()];
     blobs.extend(staged.other_blobs(&targets));
     let refs: Vec<&Path> = blobs.iter().map(PathBuf::as_path).collect();
@@ -369,7 +366,10 @@ pub fn daemon_after_stage(api: Arc<ApiState>) -> AfterStageHook {
 /// daemon's `Origin::bytes` sees the write by its directory stamps; no frame is sent from here.
 pub fn verb_after_stage(state_dir: PathBuf) -> AfterStageHook {
     Arc::new(move |staged: &fetch::Staged<'_>| {
-        let s = crate::daemon::relay::settings::load(&state_dir).settings;
+        let s = match crate::daemon::relay::settings::load(&state_dir).known() {
+            Ok(s) => s,
+            Err(why) => return report_admission(Err(AdmitError::Io(why))),
+        };
         let roles =
             crate::daemon::fabric::RelayRoles::from_settings(&s, crate::config::on_termux());
         if !roles.origin_serve {

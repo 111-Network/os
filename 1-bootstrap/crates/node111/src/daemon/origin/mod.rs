@@ -47,6 +47,7 @@ pub mod termux;
 use crate::calver::Calver;
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::fabric::FabricHandle;
+use crate::daemon::relay::settings as relay_settings;
 use crate::daemon::updater::fetch::PAYLOAD_MAX_BYTES;
 use crate::floor::Floor;
 use crate::manifest::{ChannelManifest, MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
@@ -309,8 +310,7 @@ impl Origin {
             pubkey: crate::daemon::updater::MANIFEST_PUBKEY.trim(),
             floor,
         };
-        let settings = crate::daemon::relay::settings::load(&self.state_dir).settings;
-        let targets = settings.origin_targets().to_vec();
+        let targets = served_targets(relay_settings::load(&self.state_dir))?;
         self.admit_with(&trust, &targets, manifest_bytes, signature, blobs)
     }
 
@@ -605,6 +605,14 @@ struct PairStamp([Option<FileStamp>; 2]);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `origin.targets` (the own target first) from the settings as loaded. Refused while
+/// `state/relay.json` cannot be read: its defaults name the own target alone, and an admission on
+/// them would remove the held payloads of the others.
+pub fn served_targets(loaded: relay_settings::Loaded) -> Result<Vec<String>, AdmitError> {
+    let s = loaded.known().map_err(AdmitError::Io)?;
+    Ok(s.origin_targets().to_vec())
 }
 
 /// Temporary blob files removed on a refusal.
@@ -1223,6 +1231,28 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, AdmitError::Unverified(_)), "{e}");
         assert!(!o.dir().exists());
+    }
+
+    /// An admission never runs on the default targets of a `relay.json` nobody could read (it
+    /// would remove what the hub holds for the others); on an invalid one it does (§6.3: all
+    /// defaults).
+    #[test]
+    fn unknown_targets_admit_nothing() {
+        let loaded = |unreadable| relay_settings::Loaded {
+            settings: Default::default(),
+            invalid: Some(relay_settings::Invalid {
+                why: "Input/output error (os error 5)".into(),
+                moved_to: None,
+                unreadable,
+            }),
+        };
+        let e = served_targets(loaded(true)).unwrap_err();
+        assert!(matches!(&e, AdmitError::Io(_)), "{e:?}");
+        assert!(
+            e.to_string().contains("relay.json cannot be read now"),
+            "{e}"
+        );
+        assert_eq!(served_targets(loaded(false)).unwrap().len(), 1);
     }
 
     #[test]

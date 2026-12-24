@@ -22,7 +22,11 @@
 //! has another schema, an unknown key or any value outside its range reads as **all defaults (all
 //! off: no carrier, no consent, no serving)** and is **moved aside** to `relay.json.invalid-<n>`
 //! (never deleted; a symlink is moved itself, never followed), its path logged once. Fail closed:
-//! no consent survives an invalid file, so every switch asks again.
+//! no consent survives an invalid file, so every switch asks again. A file that **cannot be read
+//! now** for a reason that may pass (no descriptor left; an I/O error, for its first minute) is not
+//! invalid yet: it reads as all off, stays where it is, and [`update`] refuses to write over it, so
+//! the next read finds it whole. One this node may not read (its owner or mode), or whose I/O error
+//! lasts, is invalid: moved aside unread, and the switches can be set again.
 //!
 //! **Secrets are write-only (§6.3, §13.1).** `carrier.ntfy.token` and `carrier.ntfy.topic_secret`
 //! are held in [`Secret`] (zeroized on drop, `Debug` prints only whether one is set); the file is
@@ -39,6 +43,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use crate::daemon::carrier::ntfy::{TOPIC_LEN, TOPIC_PREFIX};
@@ -89,6 +94,9 @@ pub const MAX_WINDOW_SLOTS: usize = 288;
 pub const MAX_BOOT_ID: usize = 64;
 /// Attempts at a free `relay.json.invalid-<n>` name.
 const MOVE_ASIDE_TRIES: u32 = 1000;
+/// How long reads of the file may fail with an I/O error before it counts as invalid: a fault
+/// that passes (a bus reset, a card back in its slot) is over by then.
+const READ_FAULT_GRACE: Duration = Duration::from_secs(60);
 
 /// Serialises every read-modify-write of the file in this process ([`update`]).
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -1320,110 +1328,200 @@ pub struct Loaded {
 pub struct Invalid {
     /// Why (log-safe: no value from the file).
     pub why: String,
-    /// Where it was moved (`None`: the move failed, or not even its metadata could be read; it
-    /// stays in place and the next write replaces it).
+    /// Where it was moved (`None`: the move failed, or it is `unreadable`; it stays in place).
     pub moved_to: Option<PathBuf>,
+    /// It could not be read and is still in place: what it holds is not known, so [`update`]
+    /// writes nothing over it.
+    pub unreadable: bool,
+}
+
+impl Loaded {
+    /// The settings, for a caller that acts on what they say: `Err` (log-safe) while the file
+    /// could not be read, since the defaults are then not what the owner set.
+    pub fn known(self) -> Result<RelaySettings, String> {
+        match self.invalid {
+            Some(i) if i.unreadable => Err(format!("{RELAY_FILE} cannot be read now ({})", i.why)),
+            _ => Ok(self.settings),
+        }
+    }
+}
+
+/// Why [`read_capped`] gave no text.
+enum ReadFail {
+    /// The file could not be opened or read.
+    Io(std::io::Error),
+    /// It was read and is no settings file (log-safe).
+    Content(&'static str),
+}
+
+/// A file here that gives no settings and is still in place.
+#[derive(Default)]
+struct Trouble {
+    /// The line last logged about it: a load repeats none.
+    said: String,
+    /// The first of the I/O errors its reads have failed with since.
+    fault_since: Option<Instant>,
+}
+
+/// Per file (one in the daemon); its entry goes once the file is read, absent or moved aside.
+static TROUBLE: Mutex<BTreeMap<PathBuf, Trouble>> = Mutex::new(BTreeMap::new());
+
+fn trouble() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Trouble>> {
+    TROUBLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Log `line` about the file at `p`, unless it is what was said last.
+fn say_once(p: &Path, line: String) {
+    let mut t = trouble();
+    let t = t.entry(p.to_path_buf()).or_default();
+    if t.said != line {
+        eprintln!("{line}");
+        t.said = line;
+    }
+}
+
+/// May a later read work where this one failed with `e`? Yes for what is no fact about the file
+/// (no descriptor or memory left, a rename between two calls); no when the file itself refuses
+/// (its owner or mode, a symlink swapped in); for any other fault, until reads have failed for
+/// [`READ_FAULT_GRACE`].
+fn may_pass(p: &Path, e: &std::io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(
+            libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOENT | libc::EINTR | libc::EAGAIN,
+        ) => true,
+        Some(libc::EACCES | libc::EPERM | libc::ELOOP) => false,
+        _ => {
+            let mut t = trouble();
+            let t = t.entry(p.to_path_buf()).or_default();
+            t.fault_since.get_or_insert_with(Instant::now).elapsed() < READ_FAULT_GRACE
+        }
+    }
 }
 
 /// Move the invalid file aside (never deleted; a symlink is moved itself, never followed).
-fn move_aside(state_dir: &Path) -> Option<PathBuf> {
-    let from = path(state_dir);
+fn move_aside(state_dir: &Path) -> Result<PathBuf, String> {
     for n in 1..=MOVE_ASIDE_TRIES {
         let to = state_dir.join(format!("{RELAY_FILE}.invalid-{n}"));
         if std::fs::symlink_metadata(&to).is_ok() {
             continue;
         }
-        return match std::fs::rename(&from, &to) {
-            Ok(()) => Some(to),
-            Err(e) => {
-                eprintln!("111 relay: cannot move {} aside: {e}", from.display());
-                None
-            }
-        };
+        return std::fs::rename(path(state_dir), &to)
+            .map(|()| to)
+            .map_err(|e| e.to_string());
     }
-    eprintln!(
-        "111 relay: cannot move {} aside: no free {RELAY_FILE}.invalid-<n> name",
-        from.display()
-    );
-    None
+    Err(format!("no free {RELAY_FILE}.invalid-<n> name"))
 }
 
 /// Load `state/relay.json`: absent ⇒ the defaults (nothing is written); invalid ⇒ the defaults
-/// and the file moved aside (module doc). Never creates the file.
+/// and the file moved aside; unreadable now ⇒ the defaults and the file left as it is (module doc).
+/// Never creates the file.
 pub fn load(state_dir: &Path) -> Loaded {
+    load_with(state_dir, read_capped)
+}
+
+/// [`load`] with the read given (a test fails it there; production passes [`read_capped`]).
+fn load_with(
+    state_dir: &Path,
+    read: impl FnOnce(&Path) -> Result<Zeroizing<String>, ReadFail>,
+) -> Loaded {
     let p = path(state_dir);
-    let invalid = |why: String| {
-        let moved_to = move_aside(state_dir);
-        match &moved_to {
-            Some(to) => eprintln!(
-                "111 relay: {} invalid ({why}); moved to {}; everything off",
-                p.display(),
-                to.display()
+    let all_off = |why: String, moved_to: Option<PathBuf>, unreadable: bool| Loaded {
+        settings: RelaySettings::default(),
+        invalid: Some(Invalid {
+            why,
+            moved_to,
+            unreadable,
+        }),
+    };
+    let invalid = |why: String, unread: bool| {
+        let moved_to = match move_aside(state_dir) {
+            Ok(to) => {
+                trouble().remove(&p);
+                eprintln!(
+                    "111 relay: {} invalid ({why}); moved to {}; everything off",
+                    p.display(),
+                    to.display()
+                );
+                Some(to)
+            }
+            Err(e) => {
+                say_once(
+                    &p,
+                    format!(
+                        "111 relay: {} invalid ({why}); it cannot be moved aside ({e}); \
+                         everything off",
+                        p.display()
+                    ),
+                );
+                None
+            }
+        };
+        // bytes nobody read are never written over
+        let unreadable = unread && moved_to.is_none();
+        all_off(why, moved_to, unreadable)
+    };
+    let failed = |e: std::io::Error| {
+        if !may_pass(&p, &e) {
+            return invalid(format!("unreadable: {e}"), true);
+        }
+        say_once(
+            &p,
+            format!(
+                "111 relay: {} unreadable ({e}); left in place, everything off",
+                p.display()
             ),
-            None => eprintln!("111 relay: {} invalid ({why}); everything off", p.display()),
-        }
-        Loaded {
-            settings: RelaySettings::default(),
-            invalid: Some(Invalid { why, moved_to }),
-        }
+        );
+        all_off(e.to_string(), None, true)
     };
     let meta = match std::fs::symlink_metadata(&p) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            trouble().remove(&p);
             return Loaded {
                 settings: RelaySettings::default(),
                 invalid: None,
-            }
-        }
-        Err(e) => {
-            // Not even its metadata: leave it in place, run with all off.
-            eprintln!(
-                "111 relay: {} unreadable ({e}); everything off",
-                p.display()
-            );
-            return Loaded {
-                settings: RelaySettings::default(),
-                invalid: Some(Invalid {
-                    why: e.to_string(),
-                    moved_to: None,
-                }),
             };
         }
+        Err(e) => return failed(e),
     };
     if !meta.file_type().is_file() || meta.len() > MAX_FILE {
-        return invalid("not a small regular file".into());
+        return invalid("not a small regular file".into(), false);
     }
-    let text = match read_capped(&p) {
+    let text = match read(&p) {
         Ok(t) => t,
-        Err(e) => return invalid(e),
+        Err(ReadFail::Io(e)) => return failed(e),
+        Err(ReadFail::Content(why)) => return invalid(why.into(), false),
     };
     match decode(&text) {
-        Ok(settings) => Loaded {
-            settings,
-            invalid: None,
-        },
-        Err(e) => invalid(e.to_string()),
+        Ok(settings) => {
+            trouble().remove(&p);
+            Loaded {
+                settings,
+                invalid: None,
+            }
+        }
+        Err(e) => invalid(e.to_string(), false),
     }
 }
 
 /// Read at most [`MAX_FILE`] bytes (the file may grow between the metadata check and the read),
 /// without following a symlink swapped in meanwhile.
-fn read_capped(p: &Path) -> Result<Zeroizing<String>, String> {
+fn read_capped(p: &Path) -> Result<Zeroizing<String>, ReadFail> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(p)
-        .map_err(|e| e.to_string())?;
+        .map_err(ReadFail::Io)?;
     let mut buf = Zeroizing::new(Vec::new());
     f.take(MAX_FILE + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+        .map_err(ReadFail::Io)?;
     if buf.len() as u64 > MAX_FILE {
-        return Err("not a small regular file".into());
+        return Err(ReadFail::Content("not a small regular file"));
     }
-    let text = std::str::from_utf8(&buf).map_err(|_| "not UTF-8".to_string())?;
+    let text = std::str::from_utf8(&buf).map_err(|_| ReadFail::Content("not UTF-8"))?;
     Ok(Zeroizing::new(text.to_string()))
 }
 
@@ -1437,13 +1535,25 @@ pub fn save(state_dir: &Path, s: &RelaySettings) -> anyhow::Result<()> {
 /// defaults, as [`load`]), apply `change`, and write only when the settings differ from what was
 /// loaded (and no file is created while they are still the defaults of an absent file). Returns
 /// the settings after the change and whether a write happened. A `change` that fails leaves the
-/// file untouched.
+/// file untouched; a file that could not be read is left untouched too, with
+/// [`UpdateError::Write`] and `change` not run.
 pub fn update<E>(
     state_dir: &Path,
     change: impl FnOnce(&mut RelaySettings) -> Result<(), E>,
 ) -> Result<(RelaySettings, bool), UpdateError<E>> {
+    update_with(state_dir, read_capped, change)
+}
+
+/// [`update`] with the read given ([`load_with`]).
+fn update_with<E>(
+    state_dir: &Path,
+    read: impl FnOnce(&Path) -> Result<Zeroizing<String>, ReadFail>,
+    change: impl FnOnce(&mut RelaySettings) -> Result<(), E>,
+) -> Result<(RelaySettings, bool), UpdateError<E>> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let before = load(state_dir).settings;
+    let before = load_with(state_dir, read)
+        .known()
+        .map_err(UpdateError::Write)?;
     let mut after = before.clone();
     change(&mut after).map_err(UpdateError::Change)?;
     if after == before {
@@ -1782,6 +1892,113 @@ mod tests {
         );
         assert!(d.join("relay.json.invalid-1").exists());
         assert!(load(d).settings.lan_record());
+    }
+
+    /// Settings with something to lose, written under `d`: them and the file's bytes.
+    fn stored(d: &Path) -> (RelaySettings, Vec<u8>) {
+        let mut on = RelaySettings::default();
+        on.set_gateway_enabled(true);
+        on.set_ntfy_token(Some(Zeroizing::new("tk_owner".into())))
+            .unwrap();
+        on.set_consent_hash(ConsentKind::CarrierEnable, Some(HASH))
+            .unwrap();
+        save(d, &on).unwrap();
+        (on, std::fs::read(path(d)).unwrap())
+    }
+
+    /// A read that fails with `errno`.
+    fn fails(errno: i32) -> impl Fn(&Path) -> Result<Zeroizing<String>, ReadFail> + Copy {
+        move |_| Err(ReadFail::Io(std::io::Error::from_raw_os_error(errno)))
+    }
+
+    fn lan_on(s: &mut RelaySettings) -> Result<(), SettingsError> {
+        s.set_lan_record(true);
+        Ok(())
+    }
+
+    /// Integrated review (V10), carrier 15: a read that fails says nothing about the file. It is
+    /// not moved aside, nothing is written over it, and the next read finds every setting.
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let (mut on, bytes) = stored(d);
+        // no descriptor left (EMFILE), an I/O error; as often as it is asked
+        for errno in [libc::EMFILE, libc::EIO, libc::EIO] {
+            let l = load_with(d, fails(errno));
+            assert_eq!(l.settings, RelaySettings::default(), "fail closed");
+            let i = l.invalid.clone().expect("reported");
+            assert!(i.unreadable && i.moved_to.is_none(), "{i:?}");
+            assert!(l.known().is_err(), "a reader sees they are not the owner's");
+            let mut ran = false;
+            let r = update_with(d, fails(errno), |s| {
+                ran = true;
+                lan_on(s)
+            });
+            assert!(matches!(r, Err(UpdateError::Write(_))), "{r:?}");
+            assert!(!ran, "the change is not run on settings nobody read");
+            assert_eq!(entries(d), [RELAY_FILE], "nothing moved, nothing added");
+            assert_eq!(std::fs::read(path(d)).unwrap(), bytes);
+        }
+        let (s, wrote) = update(d, lan_on).unwrap();
+        on.set_lan_record(true);
+        assert!(
+            wrote && s == on,
+            "the next write starts from what was there"
+        );
+        assert!(!trouble().contains_key(&path(d)), "over once it was read");
+    }
+
+    /// §6.3: a file that stays unreadable never locks the owner out of the switches. One this
+    /// node may not read is moved aside at once, one whose I/O error lasts after
+    /// [`READ_FAULT_GRACE`]; its bytes are kept, and the same write works.
+    #[test]
+    fn a_file_that_stays_unreadable_is_moved_aside() {
+        for (errno, lasting) in [(libc::EACCES, false), (libc::EIO, true)] {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            let (_, bytes) = stored(d);
+            if lasting {
+                assert!(update_with(d, fails(errno), lan_on).is_err());
+                let mut t = trouble();
+                let since = &mut t.get_mut(&path(d)).unwrap().fault_since;
+                *since = since.unwrap().checked_sub(READ_FAULT_GRACE);
+                assert!(since.is_some());
+            }
+            let (s, wrote) = update_with(d, fails(errno), lan_on).unwrap();
+            assert!(wrote && s.lan_record());
+            assert!(!s.gateway_enabled(), "from all off");
+            assert_eq!(s.consent_hash(ConsentKind::CarrierEnable), None);
+            let aside = d.join("relay.json.invalid-1");
+            assert_eq!(std::fs::read(aside).unwrap(), bytes, "kept, never deleted");
+            assert_eq!(load(d).settings, s);
+        }
+    }
+
+    /// No descriptor left is never the file's fault, however long it lasts; a file that cannot be
+    /// moved aside unread is not written over; one line is logged for as long as nothing changes.
+    #[test]
+    fn an_unread_file_still_in_place_is_never_written_over() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        let (_, bytes) = stored(d);
+        assert!(load_with(d, fails(libc::EIO)).invalid.unwrap().unreadable);
+        {
+            let mut t = trouble();
+            let since = &mut t.get_mut(&path(d)).unwrap().fault_since;
+            *since = since.unwrap().checked_sub(READ_FAULT_GRACE);
+        }
+        assert!(update_with(d, fails(libc::EMFILE), lan_on).is_err());
+        assert_eq!(entries(d), [RELAY_FILE]);
+        // every free name taken: the move fails
+        for n in 1..=MOVE_ASIDE_TRIES {
+            std::fs::write(d.join(format!("{RELAY_FILE}.invalid-{n}")), b"x").unwrap();
+        }
+        assert!(update_with(d, fails(libc::EACCES), lan_on).is_err());
+        assert_eq!(std::fs::read(path(d)).unwrap(), bytes);
+        let said = trouble()[&path(d)].said.clone();
+        assert!(said.contains("cannot be moved aside"), "{said}");
+        assert!(!said.contains("tk_owner"));
     }
 
     #[test]

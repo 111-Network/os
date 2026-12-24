@@ -714,6 +714,12 @@ component.
 `state/relay.json` also keeps state that is not a setting: the drain's last id per topic (§6.2), the consent hashes and the metered window (§12). With
 `carrier.kind = "none"` or `gateway.enabled = false` nothing is constructed: no socket, task, thread, file write or netlink subscription.
 
+*As built (V10, carrier 15; additive):* a `state/relay.json` that cannot be read **now**, for a reason that may pass, is not invalid yet: a node with no file
+descriptor left, or an I/O error in its first minute. It reads as all off, stays in place, and every write is refused (500, nothing changed), so the next
+read finds every setting; an admission into `state/origin/` (§9.1) is refused meanwhile, since the default `origin.targets` would drop the other targets'
+payloads. A file this node may not read (its owner or mode), or whose I/O error lasts longer, is invalid as above: moved aside, and the switches can be set
+again.
+
 ### 6.4 The KB entry and the smoke log
 
 `0-knowledge/projects/ntfy.md` enters as `candidate` (desk research, `0-knowledge/README.md:93`) with the unread gates recorded. The adopt-vs-build rule's
