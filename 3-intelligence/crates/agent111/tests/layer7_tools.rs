@@ -45,6 +45,8 @@ const RELAY_LABEL: &str = "UNTRUSTED: hosts, hub labels and link names in the re
 const LAYER7_TOOLS: [&str; 3] = ["presence.read", "gateway.read", "relay.propose"];
 /// The three tools Layer 8 appends, in the storage §16.5 order.
 const LAYER8_TOOLS: [&str; 3] = ["storage.read", "encyclopedia.search", "storage.propose"];
+/// The two tools Layer 9 appends, in the evolution §18.3 order.
+const LAYER9_TOOLS: [&str; 2] = ["incident.read", "service.log"];
 
 // ------------------------------------------------------------- stub 111d
 
@@ -314,9 +316,14 @@ fn schemas_are_the_three_new_tools_in_section_13_3_order() {
         .iter()
         .map(|s| s["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 23, "Layer 8 appends three (storage §16.5)");
+    assert_eq!(
+        names.len(),
+        25,
+        "Layer 8 appends three (storage §16.5), Layer 9 two (evolution §18.3)"
+    );
     assert_eq!(&names[17..20], LAYER7_TOOLS);
-    assert_eq!(&names[20..], LAYER8_TOOLS);
+    assert_eq!(&names[20..23], LAYER8_TOOLS);
+    assert_eq!(&names[23..], LAYER9_TOOLS);
     let by_name = |n: &str| all.iter().find(|s| s["function"]["name"] == n).unwrap();
     for n in LAYER7_TOOLS {
         let s = by_name(n);

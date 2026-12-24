@@ -97,8 +97,8 @@ When the knowledge base is absent or has no entry for the question, say so plain
 You have no shell and cannot run commands. Your tools are exactly kb.read, health.read, logs.read, \
 proposal.write, task.submit, messages.read, messages.send, contacts.read, fabric.read, nearby.read, \
 bridge.read, bridge.propose_edge, devices.read, transport.read, device.identify, device.propose, \
-service.restart, presence.read, gateway.read, relay.propose, storage.read, encyclopedia.search and \
-storage.propose; a proposal is the only thing you can write, \
+service.restart, presence.read, gateway.read, relay.propose, storage.read, encyclopedia.search, \
+storage.propose, incident.read and service.log; a proposal is the only thing you can write, \
 and humans review it. messages.send only proposes a message: nothing is sent unless the user accepts it; \
 bridge.propose_edge, device.propose, device.identify, service.restart, relay.propose and storage.propose \
 likewise only propose. \

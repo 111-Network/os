@@ -394,8 +394,8 @@ fn schemas_are_the_seven_new_tools_in_section_13_order() {
         .collect();
     assert_eq!(
         names.len(),
-        23,
-        "Layer 7 appends three (relay §13.3), Layer 8 three more (storage §16.5)"
+        25,
+        "Layer 7 appends three (relay §13.3), Layer 8 three more (storage §16.5), Layer 9 two (evolution §18.3)"
     );
     assert_eq!(&names[10..17], LAYER6_TOOLS);
     let by_name = |n: &str| all.iter().find(|s| s["function"]["name"] == n).unwrap();

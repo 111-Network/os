@@ -187,6 +187,20 @@ impl Client {
         tools: &[serde_json::Value],
         on_delta: &mut dyn FnMut(&str),
     ) -> anyhow::Result<Reply> {
+        self.chat_stream_as(messages, tools, None, on_delta)
+    }
+
+    /// [`chat_stream`](Self::chat_stream) with the OpenAI `response_format`
+    /// passed through as it is (Layer 9 §5.2): llama-server turns its JSON
+    /// schema into a grammar the reply is held to. Without one the key is not
+    /// sent. The reply is still the server's: whoever reads it checks it.
+    pub fn chat_stream_as(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[serde_json::Value],
+        response_format: Option<&serde_json::Value>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> anyhow::Result<Reply> {
         let url = format!("{}/v1/chat/completions", self.base.trim_end_matches('/'));
         let mut body = serde_json::json!({
             "model": self.model_id,
@@ -195,6 +209,9 @@ impl Client {
         });
         if !tools.is_empty() {
             body["tools"] = serde_json::Value::Array(tools.to_vec());
+        }
+        if let Some(format) = response_format {
+            body["response_format"] = format.clone();
         }
 
         let mut resp = self

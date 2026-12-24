@@ -358,7 +358,7 @@ fn grounded_flow_reads_kb_then_answers() {
 
     let chats = model.chats();
     assert_eq!(chats.len(), 2);
-    // Request 1: system prompt = preamble + category + KB index; all 23 tools.
+    // Request 1: system prompt = preamble + category + KB index; all 25 tools.
     let first = chats[0]["messages"].as_array().unwrap();
     assert_eq!(roles(first), ["system", "user"]);
     let system = first[0]["content"].as_str().unwrap();
@@ -368,7 +368,7 @@ fn grounded_flow_reads_kb_then_answers() {
         system.contains("Alpha Project"),
         "KB index missing: {system}"
     );
-    assert_eq!(chats[0]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(chats[0]["tools"].as_array().unwrap().len(), 25);
     // Request 2: carries the tool result with the fixture entry's marker.
     let second = chats[1]["messages"].as_array().unwrap();
     let tool = second
@@ -1392,10 +1392,11 @@ fn bare_state(kb_dir: &Path) -> (Arc<AppState>, tempfile::TempDir) {
 }
 
 #[test]
-fn schemas_are_exactly_the_twenty_three_tools() {
+fn schemas_are_exactly_the_twenty_five_tools() {
     // Layer 3's five, the five Layer 5 adds (messaging §17), the seven
     // Layer 6 adds (transport §13), the three Layer 7 adds (relay §13.3), the
-    // three Layer 8 adds (storage §16.5).
+    // three Layer 8 adds (storage §16.5), the two Layer 9 adds (evolution
+    // §18.3).
     let names: Vec<String> = tools::schemas()
         .iter()
         .map(|s| s["function"]["name"].as_str().unwrap().to_string())
@@ -1426,6 +1427,8 @@ fn schemas_are_exactly_the_twenty_three_tools() {
             "storage.read",
             "encyclopedia.search",
             "storage.propose",
+            "incident.read",
+            "service.log",
         ]
     );
 }
