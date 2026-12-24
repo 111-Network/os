@@ -1,0 +1,40 @@
+{"world":"peer","peer":"alice","announced":false}
+{"world":"peer","peer":"bob","announced":true}
+{"out":{"type":"ready","dest":"@dest","pubkey":"@pubkey","instance":"111"}}
+{"out":{"type":"link","state":"up"}}
+{"in":{"type":"announce"}}
+{"in":{"type":"name","display":"Hilltop"}}
+{"in":{"type":"send","id":"m1","to":"@alice","text":"hello é"}}
+{"out":{"type":"state","id":"m1","state":"queued","reason":"peer_unannounced"}}
+{"world":"announce","peer":"alice","name":"Alicé"}
+{"out":{"type":"heard","dest":"@alice","name":"Alicé"}}
+{"world":"lib","send":"m1","do":"sending"}
+{"out":{"type":"state","id":"m1","hash":"@h1","state":"sent"}}
+{"world":"lib","send":"m1","do":"deliver"}
+{"out":{"type":"state","id":"m1","hash":"@h1","state":"delivered"}}
+{"in":{"type":"send","id":"m2","to":"@bob","text":"[n/AB] hi","fields":{"relay":{"v":1,"net":"meshtastic","id":"AB","mid":"00ff"}}}}
+{"out":{"type":"state","id":"m2","hash":"@h2","state":"queued"}}
+{"world":"lib","send":"m2","do":"sending"}
+{"out":{"type":"state","id":"m2","hash":"@h2","state":"sent"}}
+{"world":"lib","send":"m2","do":"fail"}
+{"out":{"type":"state","id":"m2","hash":"@h2","state":"sent","reason":"transmitted, not confirmed"}}
+{"world":"announce","peer":"bob","name":null}
+{"out":{"type":"heard","dest":"@bob","name":null}}
+{"in":{"type":"send","id":"m3","to":"@bob","text":"no"}}
+{"out":{"type":"state","id":"m3","hash":"@h3","state":"queued"}}
+{"world":"lib","send":"m3","do":"reject"}
+{"out":{"type":"state","id":"m3","hash":"@h3","state":"failed","reason":"rejected"}}
+{"in":{"type":"send","id":"m4","to":"@bob","text":"stop"}}
+{"out":{"type":"state","id":"m4","hash":"@h4","state":"queued"}}
+{"world":"lib","send":"m4","do":"cancel"}
+{"out":{"type":"state","id":"m4","hash":"@h4","state":"failed","reason":"cancelled"}}
+{"in_raw":"not json"}
+{"world":"inbound","peer":"alice","hash":"@h5","content":"a reply","signed":true,"fields":{"251":"111.relay","252":{"v":1,"net":"meshtastic","id":"AB","mid":"00ff"}}}
+{"out":{"type":"msg","hash":"@h5","src":"@alice","name":"Alicé","text":"a reply","claim_ts":1700000000.5,"signed":true,"why_unsigned":null,"fields":{"251":"111.relay","252":{"v":1,"net":"meshtastic","id":"AB","mid":"00ff"},"relay":{"v":1,"net":"meshtastic","id":"AB","mid":"00ff"}}}}
+{"world":"inbound","peer":"bob","hash":"@h6","content":"unproven","signed":false,"reason":"source_unknown"}
+{"out":{"type":"msg","hash":"@h6","src":"@bob","name":null,"text":"unproven","claim_ts":1700000000.5,"signed":false,"why_unsigned":"source_unknown","fields":{}}}
+{"world":"link","online":false}
+{"out":{"type":"link","state":"down"}}
+{"world":"link","online":true}
+{"out":{"type":"link","state":"up"}}
+{"in":{"type":"quit"}}

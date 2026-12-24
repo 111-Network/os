@@ -343,7 +343,7 @@ covered_by = "l1.gate"
 strength = "C"
 needs = ["python3"]
 
-# The LXMF helper's 128 tests on a fake RNS/LXMF surface (tests/_support.py, the first fake of L6-X:rns-lxmf-api, which
+# The LXMF helper's 130 tests on a fake RNS/LXMF surface (tests/_support.py, the first fake of L6-X:rns-lxmf-api, which
 # mirrors the libraries: the helper, side a, is under test, so a record reads it first). The same tests drive the helper's
 # stdio protocol as the daemon would, hence the second seam, whose first fake is node111's own fake sidecar (it belongs to
 # bridge_lxmf, which faces the seam from the other side: that is why the primary seam here is not the protocol one).
@@ -3438,12 +3438,13 @@ mirrors = "a"
 seam = "L3-L4:agent-events"
 parity = "none"
 
-# hand-written to the helper's README protocol; shares only that text with lxmf_sidecar.py (N6 adds a parity transcript)
+# hand-written to the helper's README protocol; the helper's tests/fixtures/protocol.jsonl is replayed against it and
+# against lxmf_sidecar.py (tests/test_protocol.py, N6)
 [[fake]]
 path = "1-bootstrap/crates/node111/tests/fake_lxmf_sidecar.py"
 mirrors = "b"
 seam = "L6-L6:lxmf-sidecar"
-parity = "none"
+parity = "l6.lxmf-sidecar"
 
 # hand-written from the netns spike notes; admits Madmail verbs the real core never ran
 [[fake]]

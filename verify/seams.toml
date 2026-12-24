@@ -1260,10 +1260,10 @@ id = "L6-L6:lxmf-sidecar"
 status = "built"
 spec = ["6-transport/README.md §6"]
 a = { layer = 6, files = ["1-bootstrap/crates/node111/src/daemon/bridge/lxmf.rs", "1-bootstrap/crates/node111/src/daemon/supervise.rs"] }
-b = { layer = 6, files = ["6-transport/sidecars/lxmf-sidecar/lxmf_sidecar.py"] }
+b = { layer = 6, files = ["6-transport/sidecars/lxmf-sidecar/lxmf_sidecar.py", "6-transport/sidecars/lxmf-sidecar/tests/", "1-bootstrap/crates/node111/tests/fake_lxmf_sidecar.py"] }
 read_first = "b"
 symptom = "LXMF is dead: the network shows adapter_down; the component state is not running"
-gap = "The cargo fake (fake_lxmf_sidecar.py) and the helper's own tests share only the README text (N6)."
+gap = "Both the helper and the cargo fake replay one transcript, on a fake RNS; bridge_lxmf.rs still scripts a second `queued` line after `heard` that the helper never sends."
 
 [[seam]]
 id = "L6-L6:simplex"

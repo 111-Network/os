@@ -61,8 +61,10 @@ const at = (tape: string, i: number, event?: string) => `${tape} frame #${i}${ev
 
 describe("recorded tapes exist", () => {
   it("has the events and chat recordings (deleting them would turn this gate off)", () => {
-    expect(tapes.filter((t) => kindOf(t) === "events").length).toBeGreaterThanOrEqual(3);
-    expect(tapes.filter((t) => kindOf(t) === "chat").length).toBeGreaterThanOrEqual(3);
+    // Counted in ui/test/tapes alone: another layer's tapes must not stand in for a deleted one.
+    const own = tapes.filter((t) => dirOf.get(t) === UI_DIR);
+    expect(own.filter((t) => kindOf(t) === "events").length).toBeGreaterThanOrEqual(3);
+    expect(own.filter((t) => kindOf(t) === "chat").length).toBeGreaterThanOrEqual(3);
   });
 
   it("has the Layer 6 recordings (the bridge and network_message frames)", () => {

@@ -18,7 +18,7 @@ component.
 | `requirements.in` | the two exact top-level pins: `rns==1.5.7`, `lxmf==1.2.1` |
 | `lxmf-sidecar-lock.txt` | the hash-locked closure (6 packages, 167 hashes: every file PyPI publishes for each pin); `pip install --require-hashes -r` |
 | `gen_lock.py` | produces / verifies the lock and writes the same bytes to `1-bootstrap/crates/node111/assets/components/lxmf.lock.txt` (embedded in the signed binary beside `lxmf.toml`) |
-| `run-tests.sh`, `tests/` | offline tests (128) with a fake `RNS`/`LXMF` surface; no network, no hardware |
+| `run-tests.sh`, `tests/` | offline tests (130) with a fake `RNS`/`LXMF` surface; no network, no hardware |
 | `LICENSE-NOTE.md` | why there is no licence file yet |
 
 ## Run
