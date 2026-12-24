@@ -672,5 +672,9 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   now say so. Should it stop there too? (2) the pinned sentence "A mailbox node saved it and will hold it for them" (Layer 5 §9) also shows for an
   item a hub only offers to its paired hubs: reword it? (3) the pinned, hashed carrier consent text says "Nothing is sent while this switch is off",
   which is true of the carrier only: rewording it asks every user for consent again.
+- **Layer 8 owner questions (built as described until answered):** (1) with the node-state store unavailable, `GET /api/v1/proposals` answers an
+  empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
+  `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
+  takes any value from 1 byte: a floor of 64 KiB?
 - **Layers 8 and 9 are locked (D38, D39)**: Layer 8's board is written (T0 next); Layer 9's board comes next; no Layer 9 code before its board.
 - **The cross-layer test system (D36, D37)**: building per `plan/cross-layer/test-system/TASKS.md`.
