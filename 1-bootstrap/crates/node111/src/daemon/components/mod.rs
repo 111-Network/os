@@ -53,6 +53,7 @@ pub mod runner;
 use crate::daemon::dashboard::api_v1::Problem;
 use crate::daemon::ports::{Owner, PortBusy, PortTable};
 use crate::daemon::services::ServiceId;
+use crate::daemon::storage::walk::component_changed;
 use crate::daemon::supervise::{BackoffPolicy, ChildControl, ChildSpec, PipedIo};
 use crate::util::run::Runner;
 use axum::http::StatusCode;
@@ -559,6 +560,7 @@ impl Components {
         let c = self.get(id).cloned().ok_or(EnableError::Unknown)?;
         let mut runners = self.inner.runners.lock().await;
         let result = self.enable_locked(&c, ack, extra_args, &mut runners).await;
+        component_changed(self.root());
         match &result {
             Ok(_) => self.forget(&c.id),
             Err(e) => self.remember(&c.id, e),
@@ -975,6 +977,7 @@ impl Components {
                 c.id
             );
         }
+        component_changed(self.root());
         self.forget(&c.id);
         Some(self.status_with(&c, None))
     }
@@ -988,8 +991,10 @@ impl Components {
         }
         let root = self.root().to_path_buf();
         let comp = c.clone();
-        tokio::task::spawn_blocking(move || registry::remove_files(&root, &comp))
-            .await
+        let removed =
+            tokio::task::spawn_blocking(move || registry::remove_files(&root, &comp)).await;
+        component_changed(self.root());
+        removed
             .map_err(|e| RemoveError::Io(e.to_string()))?
             .map_err(|e| RemoveError::Io(e.to_string()))?;
         Ok(self.status_with(&c, None))
@@ -1002,7 +1007,9 @@ impl Components {
         if runners.contains_key(&c.id) {
             return Err(RemoveError::Running);
         }
-        registry::remove_cache(self.root(), &c).map_err(|e| {
+        let removed = registry::remove_cache(self.root(), &c);
+        component_changed(self.root());
+        removed.map_err(|e| {
             RemoveError::Io(if e.kind() == std::io::ErrorKind::PermissionDenied {
                 format!("{e}: cache/packages/ is root-owned; remove it as root",)
             } else {
