@@ -362,6 +362,11 @@
 //!   one page of evictions. The view's
 //!   `pending` counts resident rows; `Store::forward_stats` has the totals.
 //!   A non-hub node holds the empty structure only.
+//! - **An end the store failed to write** (a commit on an `ACCEPTED`, a
+//!   refused mark; a full disk) is owed in memory, never put again: each
+//!   run, and each put before its room is judged, writes at most one window
+//!   of them (`Core::settle_owed`); a restart loses the list and puts the
+//!   row again (`DUPLICATE` commits it), as before.
 //! - **The hub role off** (a `custody_opt_in` node keeps member custody):
 //!   the records stay in `paired_hubs` and forward nothing, the resident
 //!   rows leave memory and wait in the store (never refused), no pair is
@@ -2558,6 +2563,11 @@ struct Forwarder {
     wake: bool,
     /// The pending map `pkt_ref → (custody_seq, target)` of puts out.
     pending: HashMap<[u8; 16], (u64, NodeId)>,
+    /// Ended rows whose end the store failed to write (§5.8; a full disk),
+    /// by `custody_seq`; `true`: refused. No longer resident and never read
+    /// back in; [`Core::settle_owed`] writes them. At [`FORWARD_RESIDENT`]
+    /// the forwarder waits for the store ([`Core::run_forwarder`]).
+    owed: BTreeMap<u64, bool>,
     /// The hit cache `dest → pair`.
     cache: HitCache,
     /// Sealed `CUSTODY_ACK`s owed to each `carrier` pair.
@@ -2638,6 +2648,12 @@ impl Forwarder {
 
     fn set_state(&mut self, seq: u64, state: Turn) {
         self.mutate(seq, |r| r.state = state);
+    }
+
+    /// The protected stored row `seq` is not to be read in: it is resident,
+    /// or it ended and only its mark is owed.
+    fn known(&self, seq: u64) -> bool {
+        self.rows.contains_key(&seq) || self.owed.contains_key(&seq)
     }
 
     /// The put of row `seq` is no longer out: its pending entry goes.
@@ -4796,6 +4812,11 @@ impl Core {
                     None
                 }
             };
+            if fwd.is_some() {
+                // Ended rows still count as protected: written off before
+                // the room for this one is judged (§5.8).
+                self.settle_owed();
+            }
             match fwd {
                 None => (CustodyStatus::RejectUnknownDest, 0),
                 Some(fwd) => match self.store.custody_put_fwd(dest.as_bytes(), &item, fwd) {
@@ -6648,7 +6669,7 @@ impl Core {
         let n = page.len();
         for h in page {
             self.fwd.loaded = self.fwd.loaded.max(h.custody_seq);
-            if !self.fwd.rows.contains_key(&h.custody_seq) {
+            if !self.fwd.known(h.custody_seq) {
                 self.fwd.insert(h.custody_seq, Self::head_row(&h));
             }
         }
@@ -6686,7 +6707,7 @@ impl Core {
         let mut moved = 0;
         let mut blocked = false;
         for h in &heads {
-            if !self.fwd.rows.contains_key(&h.custody_seq) {
+            if !self.fwd.known(h.custody_seq) {
                 let size = usize::try_from(h.len).unwrap_or(usize::MAX);
                 let turn = self.first_target(pairs, &h.dest, h.fwd.code(), None, size);
                 if turn.is_some_and(|t| up.contains(&t)) {
@@ -6740,21 +6761,49 @@ impl Core {
     /// runs. The mailbox is unbounded and at most one self-wake is queued
     /// at a time; were the send to fail (the actor is going), the next
     /// input resumes the probe.
+    ///
+    /// The ends the store failed to write come first ([`Core::settle_owed`];
+    /// more of them than one window wake the next tick the same way). While
+    /// a full window's worth ([`FORWARD_RESIDENT`]) is owed no pass runs and
+    /// the run stays asked for: what it would end could not be kept.
     fn run_forwarder(&mut self) {
         self.fwd.read_on = false;
-        for _ in 0..FORWARD_PASSES {
-            if !std::mem::take(&mut self.fwd.run) {
-                return;
+        let owed = self.fwd.run && self.settle_owed();
+        if self.fwd.owed.len() < FORWARD_RESIDENT {
+            for _ in 0..FORWARD_PASSES {
+                if !std::mem::take(&mut self.fwd.run) {
+                    break;
+                }
+                self.forward_pass();
             }
-            self.forward_pass();
         }
-        if self.fwd.run && self.fwd.read_on && !self.fwd.wake {
+        if (owed || self.fwd.run && self.fwd.read_on) && !self.fwd.wake {
             self.fwd.wake = self.control.send(Input::Continue).is_ok();
             #[cfg(test)]
             {
                 self.fwd.wakes += u64::from(self.fwd.wake);
             }
         }
+    }
+
+    /// Write the commits and refused marks the store failed to write (Layer
+    /// 7 §5.8), oldest first: at most one window of them, up to the first it
+    /// fails again. `true`: the store takes them and more are left.
+    fn settle_owed(&mut self) -> bool {
+        for _ in 0..FORWARD_WINDOW {
+            let Some((&seq, &refused)) = self.fwd.owed.first_key_value() else {
+                return false;
+            };
+            let Ok(marked) = self.store.forward_commit(seq) else {
+                self.counters.errors += 1;
+                return false;
+            };
+            self.fwd.owed.remove(&seq);
+            if refused && marked {
+                self.counters.forward_refused += 1;
+            }
+        }
+        !self.fwd.owed.is_empty()
     }
 
     /// One pass, bounded by what changed: page rows in while the
@@ -7020,13 +7069,17 @@ impl Core {
         PutOutcome::Sent
     }
 
-    /// The refused mark (§5.8): `committed = 1`, step-1 evictable, counted.
+    /// The refused mark (§5.8): `committed = 1`, step-1 evictable, counted
+    /// (once written: owed while the store fails).
     fn refuse_row(&mut self, seq: u64) {
         self.fwd.untrack(seq);
         match self.store.forward_refuse(seq) {
             Ok(true) => self.counters.forward_refused += 1,
             Ok(false) => {}
-            Err(_) => self.counters.errors += 1,
+            Err(_) => {
+                self.counters.errors += 1;
+                self.fwd.owed.insert(seq, true);
+            }
         }
         self.fabric_changed();
     }
@@ -7054,7 +7107,10 @@ impl Core {
         if status.is_held() {
             let row = self.fwd.untrack(seq);
             if self.store.forward_commit(seq).is_err() {
+                // Owed, not put again: the pair would answer DUPLICATE and
+                // the commit fail again, at network speed.
                 self.counters.errors += 1;
+                self.fwd.owed.insert(seq, false);
             }
             if let Some(r) = row {
                 // The hit's own entry and the one it dropped for room each
@@ -9461,6 +9517,98 @@ mod tests {
             .await
             .expect("actor");
         }
+    }
+
+    /// Layer 7 §5.8 (review V10): a commit or a refused mark the store failed
+    /// to write is owed, never forgotten: the row is not put again
+    /// meanwhile, and a later forwarder run, or a put that needs the room,
+    /// writes it (without it the row stayed protected, counting against its
+    /// origin's share, until a restart).
+    #[tokio::test]
+    async fn an_end_the_store_failed_to_write_is_owed_and_written_later() {
+        let pn = NodeId::from([0xb1; 32]);
+        let h = hub_with("v10-owed", vec![peer_pair(pn, PairVia::Tcp)]);
+        let m = TestSealer::from_label("v10-owed-m");
+        pin_on(&h, &m, Trust::Enrolled).await;
+        let mid = m.node_id();
+        h.f.call(move |c| {
+            let ro = |c: &Core, on: bool| {
+                c.store
+                    .conn
+                    .pragma_update(None, "query_only", on)
+                    .expect("pragma");
+            };
+            let committed = |c: &Core, s: u64| {
+                let r = c.store.forward_item(s).expect("store").expect("row");
+                r.committed
+            };
+            let out = |c: &mut Core, tag: u32| {
+                let (seq, row) = hold(c, BEHIND, tag, 200, None);
+                let pref = row.pkt_ref;
+                c.track_forward(seq, row);
+                c.run_forwarder();
+                c.fwd.pending.insert(pref, (seq, pn));
+                c.fwd.set_state(seq, Turn::InFlight);
+                let receipt = CustodyReceipt {
+                    status: CustodyStatus::Accepted,
+                    custody_seq: 1,
+                    pkt_ref: pref,
+                };
+                let ack = CustodyAck {
+                    receipt,
+                    custody_sig: None,
+                };
+                (seq, ack)
+            };
+            conn_up(c, pn);
+            let ((a, ack), (b, _), (d, late)) = (out(c, 1), out(c, 2), out(c, 3));
+            ro(c, true);
+            c.on_forward_ack(&pn, &ack);
+            c.refuse_row(b);
+            // the floor moves back below them: still not offered again
+            c.fwd.loaded = 0;
+            c.fwd.more = true;
+            c.run_forwarder();
+            assert!(!c.fwd.rows.contains_key(&a) && !c.fwd.rows.contains_key(&b));
+            assert!(!committed(c, a) && !committed(c, b));
+            assert_eq!(c.counters.forward_refused, 0, "not marked yet");
+            // the store takes writes again: the next run writes both
+            ro(c, false);
+            c.fwd.run = true;
+            c.run_forwarder();
+            assert!(committed(c, a) && committed(c, b));
+            assert_eq!(c.counters.forward_refused, 1, "counted once");
+            assert!(c.fwd.owed.is_empty());
+            // and so does a put, before its room is judged
+            ro(c, true);
+            c.on_forward_ack(&pn, &late);
+            c.fwd.run = false;
+            ro(c, false);
+            let put = encode_put(&mid, &[0x32u8; 120]);
+            let v = c.custody_decide(&mid, Arrival::Tcp, &put, None);
+            assert_eq!(
+                v.expect("a verdict").receipt.status,
+                CustodyStatus::Accepted
+            );
+            assert!(committed(c, d));
+            // a store that takes none for long: the owed ends are bounded
+            // (the forwarder waits), then drain a window a tick
+            c.fwd
+                .owed
+                .extend((0..FORWARD_RESIDENT as u64).map(|i| (FILLER_BASE + i, false)));
+            ro(c, true);
+            c.fwd.run = true;
+            c.run_forwarder();
+            assert!(c.fwd.run, "the run is still asked for");
+            assert_eq!(c.fwd.owed.len(), FORWARD_RESIDENT);
+            ro(c, false);
+            let wakes = c.fwd.wakes;
+            c.run_forwarder();
+            assert_eq!(c.fwd.owed.len(), FORWARD_RESIDENT - FORWARD_WINDOW);
+            assert_eq!(c.fwd.wakes, wakes + 1, "the next tick goes on");
+        })
+        .await
+        .expect("actor");
     }
 
     /// M4e (F1, §5.5, module doc "The resident window"): the window is
