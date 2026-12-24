@@ -11,6 +11,9 @@
 //!   the body is streamed in [`CHUNK`]-sized reads: a request costs one
 //!   `fstat` and a bounded buffer, not the whole file in memory plus a hash
 //!   (P1 review m4).
+//! - One byte range per request (Layer 8 §7.1): [`serve_ranged`], the Range arm,
+//!   answers for a bundle file here and for the files of the origin's and the
+//!   tiles' routes. Only bundle files keep the [`MAX_FILE_BYTES`] cap.
 //! - **SPA fallback for non-API paths only**: a missing path whose last segment
 //!   has no extension (a client route) or that a browser navigates to
 //!   (`Accept: text/html`) serves the bundle's root `index.html`. Under an API
@@ -29,11 +32,12 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
+use std::io::SeekFrom;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 /// Largest bundle file served (a larger one is a packaging error).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -175,8 +179,8 @@ pub fn etag_of(meta: &std::fs::Metadata) -> String {
     format!("\"{hex}\"")
 }
 
-/// The file's bytes as a body stream: at most `len` bytes in [`CHUNK`]-sized
-/// reads (a file that shrinks mid-stream ends early — the declared length
+/// The file's bytes from its cursor on as a body stream: at most `len` bytes in
+/// [`CHUNK`]-sized reads (a file that shrinks mid-stream ends early — the declared length
 /// then makes hyper close the connection; one that grows is cut at `len`).
 fn file_body(file: tokio::fs::File, len: u64) -> Body {
     let stream = futures_util::stream::unfold((file, len), |(mut file, left)| async move {
@@ -207,6 +211,151 @@ fn file_body(file: tokio::fs::File, len: u64) -> Body {
     Body::from_stream(stream)
 }
 
+/// What a `416` carries (Layer 8 §7.1 (2)); the caller's choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeRefusal {
+    /// A problem+json body, code `range_not_satisfiable`: `/api/v1` and a panel
+    /// listener.
+    Problem,
+    /// No body: `/origin/v1/`.
+    Empty,
+}
+
+/// What a request's `Range` asks of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// No range, or one in a unit we do not know (ignored, RFC 9110 §14.2).
+    Whole,
+    /// `first..=last`, inside the file.
+    Part { first: u64, last: u64 },
+    /// Past the end, two or more ranges, or a `bytes` range that is not one:
+    /// `416`, never a guess and never the whole file (RFC 9110 §15.5.17).
+    Refused,
+}
+
+/// `1*DIGIT`, a numeral past `u64` read as `u64::MAX` (RFC 9110 §14.1.2 warns of
+/// the overflow). `None` for anything else, a sign and inner whitespace included.
+fn digits(s: &[u8]) -> Option<u64> {
+    (!s.is_empty() && s.iter().all(u8::is_ascii_digit)).then(|| {
+        s.iter().fold(0u64, |n, d| {
+            n.saturating_mul(10).saturating_add(u64::from(d - b'0'))
+        })
+    })
+}
+
+/// One range-spec (`a-b`, `a-`, `-n`) of a file of `size` bytes. `None` = refused.
+fn part_of(spec: &[u8], size: u64) -> Option<Asked> {
+    let dash = spec.iter().position(|b| *b == b'-')?;
+    let (from, to) = (&spec[..dash], &spec[dash + 1..]);
+    if from.is_empty() {
+        return match (digits(to)?, size) {
+            (0, _) => None,
+            // the last n bytes of nothing: no Content-Range can name them
+            (_, 0) => Some(Asked::Whole),
+            (n, _) => Some(Asked::Part {
+                first: size.saturating_sub(n),
+                last: size - 1,
+            }),
+        };
+    }
+    let first = digits(from)?;
+    let last = if to.is_empty() { u64::MAX } else { digits(to)? };
+    (first <= last && first < size).then(|| Asked::Part {
+        first,
+        last: last.min(size - 1),
+    })
+}
+
+/// Read `Range` against the version `etag` of a file of `size` bytes: one `bytes`
+/// range or none. `If-Range` (RFC 9110 §13.1.5) lets the range stand only when it is
+/// exactly this version's tag: a date never matches (we send no `Last-Modified`),
+/// nor does a weak tag.
+fn asked(req_headers: &HeaderMap, size: u64, etag: &str) -> Asked {
+    let mut versions = req_headers.get_all(header::IF_RANGE).iter();
+    let same = versions.all(|v| v.as_bytes().trim_ascii() == etag.as_bytes());
+    let mut lines = req_headers.get_all(header::RANGE).iter();
+    let line = lines.next().map_or(&b""[..], HeaderValue::as_bytes);
+    let unit = line.get(..6).unwrap_or(b"");
+    if !same || !unit.eq_ignore_ascii_case(b"bytes=") {
+        return Asked::Whole;
+    }
+    let mut specs = line[6..]
+        .split(|b| *b == b',')
+        .map(<[u8]>::trim_ascii)
+        .filter(|s| !s.is_empty());
+    match (specs.next(), specs.next(), lines.next()) {
+        (Some(one), None, None) => part_of(one, size).unwrap_or(Asked::Refused),
+        _ => Asked::Refused,
+    }
+}
+
+/// The Range arm (Layer 8 §7.1): the answer for one freshly opened regular file. `meta`
+/// is the open handle's own, so the tag, the length and the range describe exactly the
+/// bytes streamed, whatever happens to the path meanwhile. `304` for a matching
+/// `If-None-Match`; `206` for one byte range; `416` for a range past the end and for
+/// two or more; else `200` and the whole file, an `If-Range` mismatch included.
+///
+/// Always `Content-Length`, never compressed or chunked. The caller resolved the
+/// path, answers GET and HEAD only, holds any size cap and sets `Cache-Control`.
+pub async fn serve_ranged(
+    mut file: tokio::fs::File,
+    meta: &std::fs::Metadata,
+    content_type: &'static str,
+    req_headers: &HeaderMap,
+    refusal: RangeRefusal,
+) -> Response {
+    let size = meta.len();
+    let etag = etag_of(meta);
+    let tagged = |mut r: Response| {
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            r.headers_mut().insert(header::ETAG, v);
+        }
+        r
+    };
+    let refuse = |status: StatusCode, code, title: &str| match refusal {
+        RangeRefusal::Problem => Problem::new(status, code, title).into_response(),
+        RangeRefusal::Empty => status.into_response(),
+    };
+    let not_modified = req_headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
+    if not_modified {
+        return tagged(StatusCode::NOT_MODIFIED.into_response());
+    }
+    let (status, first, len, range) = match asked(req_headers, size, &etag) {
+        Asked::Whole => (StatusCode::OK, 0, size, None),
+        Asked::Part { first, last } => {
+            let named = HeaderValue::try_from(format!("bytes {first}-{last}/{size}"));
+            let len = last - first + 1;
+            (StatusCode::PARTIAL_CONTENT, first, len, named.ok())
+        }
+        Asked::Refused => {
+            let title = "one byte range inside the file";
+            let status = StatusCode::RANGE_NOT_SATISFIABLE;
+            let mut r = refuse(status, "range_not_satisfiable", title);
+            if let Ok(v) = HeaderValue::try_from(format!("bytes */{size}")) {
+                r.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return r;
+        }
+    };
+    if first > 0 && file.seek(SeekFrom::Start(first)).await.is_err() {
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        return refuse(status, "internal", "file unavailable");
+    }
+    let mut r = (status, file_body(file, len)).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(v) = range {
+        h.insert(header::CONTENT_RANGE, v);
+    }
+    tagged(r)
+}
+
 async fn file_response(path: &Path, rel: &str, req_headers: &HeaderMap) -> Response {
     let unavailable = || {
         Problem::new(
@@ -227,29 +376,10 @@ async fn file_response(path: &Path, rel: &str, req_headers: &HeaderMap) -> Respo
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return unavailable();
     }
-    let etag = etag_of(&meta);
-    let not_modified = req_headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
-    let mut resp = if not_modified {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let mut r = Response::new(file_body(file, meta.len()));
-        let h = r.headers_mut();
-        h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(content_type_for(rel)),
-        );
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(meta.len()));
-        r
-    };
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, v);
-    }
+    let ctype = content_type_for(rel);
+    let mut resp = serve_ranged(file, &meta, ctype, req_headers, RangeRefusal::Problem).await;
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
 }
 
@@ -429,6 +559,84 @@ mod tests {
             );
             assert_ne!(t, "<html>root</html>", "{p}");
         }
+    }
+
+    #[test]
+    fn a_range_is_one_range_inside_the_file_or_refused() {
+        let ask = |lines: &[&[u8]], size: u64| {
+            let mut h = HeaderMap::new();
+            for l in lines {
+                h.append(header::RANGE, HeaderValue::from_bytes(l).unwrap());
+            }
+            asked(&h, size, "\"v\"")
+        };
+        let part = |first, last| Asked::Part { first, last };
+        let huge = "9".repeat(4000);
+        for (range, want) in [
+            ("bytes=0-0", part(0, 0)),
+            ("bytes=2-5", part(2, 5)),
+            ("bytes=9-", part(9, 9)),
+            ("bytes=0-", part(0, 9)),
+            ("bytes=-3", part(7, 9)),
+            ("bytes=-10", part(0, 9)),
+            // a last position or a suffix past the file is the rest of it
+            ("bytes=4-10", part(4, 9)),
+            ("bytes=-11", part(0, 9)),
+            ("bytes=4-18446744073709551615", part(4, 9)),
+            ("bytes=4-18446744073709551616", part(4, 9)),
+            (&format!("bytes=4-{huge}"), part(4, 9)),
+            (&format!("bytes=-{huge}"), part(0, 9)),
+            (&format!("bytes={}4-5", "0".repeat(4000)), part(4, 5)),
+            // the unit in any case, whitespace and empty elements around the one
+            ("BYTES=2-5", part(2, 5)),
+            ("bytes= 2-5\t", part(2, 5)),
+            ("bytes=,2-5, ,", part(2, 5)),
+            // past the end, reversed, nothing
+            ("bytes=10-", Asked::Refused),
+            ("bytes=10-12", Asked::Refused),
+            (&format!("bytes={huge}-"), Asked::Refused),
+            (&format!("bytes={huge}-{huge}"), Asked::Refused),
+            (&format!("bytes={huge}-5"), Asked::Refused),
+            ("bytes=5-2", Asked::Refused),
+            ("bytes=-0", Asked::Refused),
+            // two or more, overlapping or not
+            ("bytes=0-1,4-5", Asked::Refused),
+            ("bytes=0-1, 0-1", Asked::Refused),
+            ("bytes=0-1,x", Asked::Refused),
+            (&format!("bytes=0-0{}", ",0-0".repeat(4000)), Asked::Refused),
+            // not a range
+            ("bytes=", Asked::Refused),
+            ("bytes=,", Asked::Refused),
+            ("bytes=-", Asked::Refused),
+            ("bytes=5", Asked::Refused),
+            ("bytes=--5", Asked::Refused),
+            ("bytes=-5-", Asked::Refused),
+            ("bytes=1-2-3", Asked::Refused),
+            ("bytes=+1-2", Asked::Refused),
+            ("bytes=1 -2", Asked::Refused),
+            ("bytes=0x1-2", Asked::Refused),
+            // a unit we do not know is ignored
+            ("", Asked::Whole),
+            ("bytes", Asked::Whole),
+            ("bytes 0-1", Asked::Whole),
+            ("items=0-1", Asked::Whole),
+        ] {
+            let shown = &range[..range.len().min(40)];
+            assert_eq!(ask(&[range.as_bytes()], 10), want, "{shown:?}");
+        }
+        assert_eq!(ask(&[], 10), Asked::Whole);
+        assert_eq!(ask(&[b"bytes=0-1", b"bytes=4-5"], 10), Asked::Refused);
+        assert_eq!(ask(&[b"bytes=\xff-\xfe"], 10), Asked::Refused);
+        assert_eq!(ask(&[b"\xff\xff\xff\xff\xff\xff=1"], 10), Asked::Whole);
+        // an empty file: no byte to name
+        assert_eq!(ask(&[b"bytes=0-"], 0), Asked::Refused);
+        assert_eq!(ask(&[b"bytes=0-0"], 0), Asked::Refused);
+        assert_eq!(ask(&[b"bytes=-1"], 0), Asked::Whole);
+        // the largest file there is
+        assert_eq!(
+            ask(&[b"bytes=-1"], u64::MAX),
+            part(u64::MAX - 1, u64::MAX - 1)
+        );
     }
 
     #[tokio::test]

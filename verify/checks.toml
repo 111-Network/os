@@ -995,6 +995,27 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 8 row D22, the Range arm (8-storage/README.md §7.1; G15 (3)'s Range half): one byte range of a file over real
+# loopback sockets, through a real panel listener and through the arm as the origin's and the tiles' routes call it: 206,
+# bytes=-n, 416 past the end and for two ranges with each caller's body, an If-Range mismatch 200, Content-Length always,
+# never compressed or chunked, HEAD, a file replaced or cut short while it is served. The primary seam is the panels' (its
+# side b holds the arm, daemon/panels/static.rs). No fake: strength I. It reads no dist, so it takes no ui-dist lock.
+[[check]]
+id = "l1.node111.range"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "range"]
+tier = "slow"
+layers = [1, 4, 5, 8]
+seams = ["L4-L5:panels", "L7-L8:move-datasets"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test range -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
 # Row D6 (landed ffc1419; its review, row D6b, is open): pairing through the real dashboard app and the CLI, two hubs with
 # the real identity handle and fabric on loopback: the bundle round trip, the complement matrix (409 pair_role_mismatch),
 # needs_hub, loopback only, the pair_plain warning, a lan pair running plain, two hubs paired end to end inside TLS 1.3,
