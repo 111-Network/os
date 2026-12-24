@@ -857,7 +857,7 @@ gap = "Rows D8 and D9 landed: a hub's registry row carries the offload role (bit
 
 [[seam]]
 id = "L3-L8:agent-state"
-status = "stub"
+status = "built"
 spec = ["8-storage/README.md §2.3", "8-storage/README.md §2.4", "8-storage/README.md §2.5", "3-intelligence/README.md State ← Layer 8"]
 a = { layer = 3, files = [
   "3-intelligence/crates/agent111/src/chat.rs",
@@ -871,7 +871,7 @@ b = { layer = 8, files = [
 ] }
 read_first = "a"
 symptom = "a chat turn is answered but not kept: the chat view says 'History is not being saved: <reason>' or GET /api/v1/chat/history answers 503 store_unavailable; a proposal stays in agent/proposals/ and GET /api/v1/proposals does not list it"
-gap = "None: a T0 stub; rows D3, D5, D6, D8 and A1 build it, and G13 prints SKIPPED."
+gap = "The history, the turns' settling, the spool, the decisions and the legacy import are built and checked (node_state, decision_store, api_v1_messages, smoke.sh, devices.sh); G13 on a real node is row V2 and prints SKIPPED until it."
 
 [[seam]]
 id = "L3-L9:code-drafts"
