@@ -1080,6 +1080,8 @@ pub fn start(layout: &DaemonLayout, identity: Option<&Identity>) -> Started {
         spool::keep_standing(&layout.root);
     }
     spool::sweep(layout);
+    // §4.4, row D11: the `agent` class's reclaimer
+    crate::daemon::storage::reclaim::start(&store);
     Started { store }
 }
 

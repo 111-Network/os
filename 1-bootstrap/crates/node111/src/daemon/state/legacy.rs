@@ -137,14 +137,14 @@ const ROOM: u64 = 3;
 const WAL_ROOM: u64 = 4 << 20;
 /// A proposal's state until its decision completes (§4.4: "never an undecided proposal"): the
 /// state the spool's ingest writes (row D6).
-const UNDECIDED: &str = "undecided";
+pub(crate) const UNDECIDED: &str = "undecided";
 /// The tasks' namespace (§2.2 rule 5).
-const TASKS_NS: &str = SPOOL[1];
+pub(crate) const TASKS_NS: &str = SPOOL[1];
 /// The agent's finished task states (`A/src/store.rs` `TaskState`; an orphan is marked `failed`):
 /// only a task in one of them is taken (§2.5 "every finished").
-const FINISHED: [&str; 3] = ["done", "failed", "refused"];
+pub(crate) const FINISHED: [&str; 3] = ["done", "failed", "refused"];
 /// A task the agent still runs: it stays in `agent/tasks/` (§2.4 rule 3).
-const RUNNING: &str = "running";
+pub(crate) const RUNNING: &str = "running";
 /// What a cut text ends with: the agent's marker (`A/src/chat.rs` `CUT_MARKER`) byte for byte, so
 /// the model reads one note whoever cut the text (row D5's note).
 const CUT_MARKER: &str = "\n[cut by 111-agent: the rest of this text was too long to keep]";
