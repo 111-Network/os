@@ -1205,6 +1205,31 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 9 row D8, the AGENT_OP codec (9-evolution/README.md §12.1; §24 D30; G23 (9)'s codec half): src/daemon/heal/delegate/
+# cbor.rs's encoding of a diagnose, a diagnosis and a refuse equals the deterministic encoding (RFC 8949 §4.2.1) the test
+# writes by hand; keys out of order, a duplicate key, an indefinite length and a non-shortest integer, at the top and nested,
+# each refused as its form though ciborium alone reads them; an unknown schema or op, a cut or 1,025 B payload refused; each
+# cap of §12.1 held at its value and refused one over by both directions (the reason at 32 B, the lead's default, and a
+# release at 14 B, a respin's calver); a literal or narrative holding a bidi, invisible or line-breaking character refused
+# both ways; a component id over 24 B and more than 8 ruled-out causes refused by name, never cut; req_id
+# 8 bytes from the OS random source; a full diagnose's size printed for G23 (1). Layer 9's side alone, no peer and no
+# send_op: strength C. Rows D42, D43 and D54 add the member, the consumer and the run to the same file.
+[[check]]
+id = "l1.node111.heal_delegate"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_delegate"]
+tier = "slow"
+layers = [1, 9]
+seams = ["L5/7-L9:fix-sharing-delegation"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_delegate -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "C"
+needs = ["cargo"]
+
 # Layer 9 row D3, the one vocabulary (9-evolution/README.md §3.4, §6.3; G25 (5)'s drift half): a source scan of the row
 # constructors in src/daemon/services/mod.rs finds every reason literal published in state error, and the test fails on one
 # the compiled table (src/daemon/heal/vocab.rs) lacks, on a row no constructor publishes any more and on a code that is not a
