@@ -4,6 +4,7 @@
 //!   started from changed). No sudoers, no polkit (spec §Supervision).
 
 use super::context::InstallContext;
+use anyhow::Context;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// The daemon's unit. Every `111` binary carries it.
@@ -44,6 +45,18 @@ fn write(ctx: &InstallContext, absolute: &str, content: &str, mode: u32) -> anyh
     }
     crate::util::fs::atomic_write(&path, content.as_bytes(), mode)?;
     Ok(changed)
+}
+
+/// Does an installed unit still carry `StateDirectory=`, as both did at first? systemd then gives the
+/// node root to the unit's user at every start. True until step 7 has replaced both.
+pub fn units_re_own_the_tree(ctx: &InstallContext) -> bool {
+    ["111node.service", "111node-update.service"]
+        .iter()
+        .any(|unit| {
+            let path = ctx.sys("/etc/systemd/system").join(unit);
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            text.lines().any(|l| l.starts_with("StateDirectory="))
+        })
 }
 
 /// Remove the namespace configuration a former installer left at [`JOURNALD_CONF_OLD`], when it is ours.
@@ -116,6 +129,9 @@ pub fn run(ctx: &InstallContext, degraded: bool, replaced: bool) -> anyhow::Resu
         )?;
     }
 
+    // before the owners are set: until here a start of either old unit re-owns the tree
+    must(ctx, "systemctl", &["daemon-reload"])?;
+
     // --- minimal config env (/etc/111/env, 0640 root:node111) ---
     // Written only when absent: a re-run/upgrade must not wipe `111 config`
     // choices (e.g. DASHBOARD_LAN). Ownership is (re)asserted every run —
@@ -154,6 +170,13 @@ pub fn run(ctx: &InstallContext, degraded: bool, replaced: bool) -> anyhow::Resu
             super::layout::make_node_dirs(&ctx.layout)?;
         }
     }
+    // An old unit started since step 6 gave the release away: root's guard must not run it.
+    if let Some(release) = crate::update_helper::current_version(&ctx.layout) {
+        crate::update_helper::flip_target(&ctx.layout, &release).context(
+            "the release changed hands while this ran (the old 111node.service started): \
+             run `111 install` again",
+        )?;
+    }
 
     // --- /usr/local/bin/111-uninstall wrapper (spec layout) ---
     write(
@@ -163,8 +186,7 @@ pub fn run(ctx: &InstallContext, degraded: bool, replaced: bool) -> anyhow::Resu
         0o755,
     )?;
 
-    // --- reload, enable, start ---
-    must(ctx, "systemctl", &["daemon-reload"])?;
+    // --- enable, start ---
     if journald_changed {
         // it reads its configuration when it starts; the first start of the node starts it
         let _ = ctx.runner.run("systemctl", &["try-restart", JOURNALD_UNIT]);

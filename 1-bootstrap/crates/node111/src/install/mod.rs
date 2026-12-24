@@ -113,7 +113,8 @@ pub fn run_with_components(
 ) -> anyhow::Result<Receipt> {
     crate::util::fs::daemon_readable_umask();
     // 0. base tree, root's part of it root's (again) + existing receipt (untrusted hint) + version gate
-    layout::claim(&ctx.layout, (ctx.node_ids)())?;
+    let re_owned = supervise::units_re_own_the_tree(ctx);
+    layout::claim(&ctx.layout, (ctx.node_ids)(), re_owned)?;
     let prior = Receipt::read(&ctx.layout.root.join("receipt.json"))?;
 
     // 1. preflight (fetches + verifies the channel manifest)

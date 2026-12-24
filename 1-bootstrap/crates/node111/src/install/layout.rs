@@ -88,14 +88,31 @@ pub fn discard(path: &Path) -> std::io::Result<()> {
 /// could have written there is not trusted: a receipt, journal or floor that is not root's is dropped
 /// (the stage step sets the floor from the verified manifest), a cache is dropped and downloaded again, and a
 /// release is re-extracted by the stage step. `node` is `None` on a first install, before the user is.
-pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
+///
+/// `re_owned` ([`super::supervise::units_re_own_the_tree`]): the old units gave the whole tree to
+/// `node111`, and back to root, at every start, so an owner does not tell who wrote a file. Everything
+/// that is root's here then counts as written by `node111`.
+pub fn claim(layout: &DaemonLayout, node: Option<Owner>, re_owned: bool) -> anyhow::Result<()> {
     std::fs::create_dir_all(&layout.root)?;
     shared_root(layout, node)?;
     for rel in NODE_DIRS {
         refuse_link(&layout.root.join(rel))?;
     }
+    if re_owned {
+        discard(&layout.root.join("cache"))?;
+    }
     claim_cache(layout)?;
-    hold(&layout.root.join("releases"))?;
+    let releases = layout.root.join("releases");
+    hold(&releases)?;
+    if re_owned {
+        // a mode that is not [`only_root_writes`]: the stage step extracts it again, or drops it
+        for entry in std::fs::read_dir(&releases)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                set(&entry.path(), 0, 0o775)?;
+            }
+        }
+    }
     shared(&layout.state_dir(), node)?;
     // the flip replaces a link, or nothing
     let current = layout.current_release();
@@ -105,10 +122,10 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>) -> anyhow::Result<()> {
     for name in ["receipt.json", "state/update.json", "state/floor.json"] {
         let path = layout.root.join(name);
         match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() && only_root_writes(&m) => {}
+            Ok(m) if !re_owned && m.is_file() && only_root_writes(&m) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => {
-                eprintln!("111 install: {name} was not root's own file: dropped");
+                eprintln!("111 install: {name} may not be what root wrote: dropped");
                 discard(&path)?;
             }
         }

@@ -68,7 +68,7 @@ fn canonical(name: &str) -> Option<Calver> {
 /// The directory `current` may point at for `version`: `releases/<calver>`, a real directory, and as
 /// root one that only root can write, down to its last file (root runs `current/bin/111`). An ordinary
 /// user (Termux, a test run) owns the whole tree: there the owner is not asked for.
-fn flip_target(layout: &DaemonLayout, version: &str) -> anyhow::Result<PathBuf> {
+pub fn flip_target(layout: &DaemonLayout, version: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
         canonical(version).is_some(),
         "{version:?} is not the name of a release"

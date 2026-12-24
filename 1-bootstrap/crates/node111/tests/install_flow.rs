@@ -1177,6 +1177,16 @@ fn as_node(dir: &Path, script: &str) -> bool {
         .success()
 }
 
+/// What systemd did with the tree under a unit with `StateDirectory=`.
+fn chown_all(root: &Path, owner: (u32, u32)) {
+    let done = std::process::Command::new("chown")
+        .args(["-hR", &format!("{}:{}", owner.0, owner.1)])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(done.success());
+}
+
 /// Lab finding 1: a unit with `StateDirectory=` gave the whole tree to `node111`, releases and
 /// `current` included, and root runs what is there. The installer sets the owners, and a re-run puts
 /// such a tree right without running, following or trusting anything `node111` left in it.
@@ -1246,12 +1256,6 @@ fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
     let victim = flow.fs_root.path().join("victim");
     std::fs::write(&victim, b"root's").unwrap();
     let before = who(&victim);
-    let all = std::process::Command::new("chown")
-        .args(["-hR", &format!("{}:{}", NODE.0, NODE.1)])
-        .arg(root)
-        .status()
-        .unwrap();
-    assert!(all.success());
     let evil = "#!/bin/sh\necho owned\n";
     let sha = node111::util::hash::sha256_bytes(evil.as_bytes());
     let plant = format!(
@@ -1267,27 +1271,38 @@ fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
         evil.replace('\n', "\\n"),
         v = victim.display()
     );
-    assert!(as_node(root, &plant));
     let release = root.join("releases").join(RELEASE);
-    node111::daemon::updater::stage::verify_tree(&release).expect("its own listing vouches for it");
+    let unit = "etc/systemd/system/111node-update.service";
+    for given_back in [false, true] {
+        chown_all(root, NODE);
+        assert!(as_node(root, &plant));
+        node111::daemon::updater::stage::verify_tree(&release)
+            .expect("its own listing vouches for it");
+        if given_back {
+            // by the update helper's unit: every owner is root, and the unit alone tells
+            chown_all(root, (0, 0));
+            let old = "[Service]\nStateDirectory=111\n";
+            std::fs::write(flow.fs_root.path().join(unit), old).unwrap();
+        }
 
-    assert!(install(true) > 0, "the presence venv is built again");
-    assert_layout(root);
-    assert_ne!(
-        std::fs::read_to_string(release.join("bin/111")).unwrap(),
-        evil,
-        "re-extracted from the pinned tarball"
-    );
-    assert!(
-        !root.join("releases/2026.10.11").exists(),
-        "never reverted to"
-    );
-    assert!(!root.join("state/update.json").exists());
-    let floor = node111::floor::Floor::read(&root.join("state/floor.json"));
-    assert_eq!(floor.unwrap().unwrap().highest_release, RELEASE);
-    assert!(!root.join("cache/packages/python/evil.whl").exists());
-    assert_eq!(who(&victim), before, "no link is followed");
-    assert_eq!(who(&root.join("state/link")).0, NODE.0);
+        assert!(install(true) > 0, "the presence venv is built again");
+        assert_layout(root);
+        assert_ne!(
+            std::fs::read_to_string(release.join("bin/111")).unwrap(),
+            evil,
+            "re-extracted from the pinned tarball"
+        );
+        assert!(
+            !root.join("releases/2026.10.11").exists(),
+            "never reverted to"
+        );
+        assert!(!root.join("state/update.json").exists());
+        let floor = node111::floor::Floor::read(&root.join("state/floor.json"));
+        assert_eq!(floor.unwrap().unwrap().highest_release, RELEASE);
+        assert!(!root.join("cache/packages/python/evil.whl").exists());
+        assert_eq!(who(&victim), before, "no link is followed");
+        assert_eq!(who(&root.join("state/link")).0, NODE.0);
+    }
 
     // a planted link where a directory belongs: never followed. The cache's is dropped, the others
     // are refused
@@ -1297,7 +1312,7 @@ fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
     for name in ["cache", "releases", "state", "identity"] {
         std::fs::remove_dir_all(root.join(name)).unwrap();
         std::os::unix::fs::symlink(&elsewhere, root.join(name)).unwrap();
-        let claimed = node111::install::layout::claim(&flow.layout, Some(NODE));
+        let claimed = node111::install::layout::claim(&flow.layout, Some(NODE), false);
         if name == "cache" {
             claimed.unwrap();
         } else {
@@ -1521,6 +1536,54 @@ fn an_upgrade_restarts_the_daemon_and_a_rerun_does_not() {
     let e = node111::install::verify::wait_healthy(&ctx, 0).unwrap_err();
     let e = e.to_string();
     assert!(e.contains(NEWER) && e.contains(RELEASE), "{e}");
+}
+
+/// A host whose daemon starts under the old unit in the middle of an install: `node111` has the tree
+/// again when step 7 begins.
+struct TakenBack<'a>(&'a Systemd<'a>);
+
+impl Runner for TakenBack<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        if program == "id" {
+            chown_all(&self.0.flow.layout.root, NODE);
+        }
+        self.0.run(program, args)
+    }
+
+    fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.run(program, args)
+    }
+}
+
+/// Review of lab finding 1: until step 7 replaces it, the old unit can hand the staged release to
+/// `node111`. Such a run does not end as an install, and the next one puts the tree right.
+#[test]
+fn a_release_taken_back_during_the_install_is_not_installed() {
+    if !is_root() {
+        eprintln!("skipped: handing a tree to another user needs root");
+        return;
+    }
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |runner: &dyn Runner| {
+        let mut ctx = ctx_for(&flow, runner, &env, false);
+        ctx.node_ids = || Some(NODE);
+        run_with_components(&ctx, &fetcher, &harness_components())
+    };
+    let e = install(&TakenBack(&host)).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("run `111 install` again"),
+        "{e:#}"
+    );
+    assert!(host.starts().is_empty(), "root's guard runs nothing of it");
+    install(&host).unwrap();
+    let releases = flow.layout.root.join("releases");
+    assert!(node111::install::layout::only_root_writes_tree(&releases));
 }
 
 /// Replace the manifest `flow` serves with one of `release`, dated `date`.
