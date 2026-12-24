@@ -144,6 +144,11 @@ minisign -S -s <release-secret-key> -m dist/channel-111-stable.toml
 sha256sum dist/channel-111-stable.toml > dist/channel-111-stable.toml.sha256
 ```
 
+`--min-upgrade-from`: a self-update replaces `releases/<ver>` and `current`, nothing else. The units,
+the udev rule and the journal namespace's configuration (`1-bootstrap/systemd/`) reach a node only
+with `111 install`, so the release must run under those of every release from this one on. Below it
+the node refuses the update and asks for a reinstall.
+
 Round-trip check: `cargo test generated_manifest_parses` must pass on the
 generated file (it runs gen-manifest.py + the T2 parser); so must
 `cargo test --test manifest_layer5` (the Layer 5 sections and the generator's cross-check).
