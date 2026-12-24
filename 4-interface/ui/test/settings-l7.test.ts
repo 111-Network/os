@@ -22,7 +22,7 @@ import { CONSENT_ACTIONS, type ConsentRequired, type RelaySettingsPatch, type Re
 import type { Proposal } from "../src/lib/api/sse.gen";
 import { ModeProvider, resetModeForTests } from "../src/lib/mode";
 import { acceptRunsConsent, decideProposal, ProposalCards } from "../src/views/agent/proposals";
-import { actionWord, runConsent } from "../src/views/messages/net/consent";
+import { actionWord, ConsentPanel, runConsent } from "../src/views/messages/net/consent";
 import ServicesView from "../src/views/services";
 import { pairFacts, pairLinkState } from "../src/views/services/fabric-model";
 import { RelaySettings } from "../src/views/settings/l7";
@@ -35,7 +35,8 @@ import { relayActionSentence } from "../src/views/agent/proposal-body";
 import { MeteredSection } from "../src/views/settings/l7/metered";
 import { PairingSection } from "../src/views/settings/l7/pairing";
 import { HeartbeatLine, HEARTBEAT_OPTS, PresenceSection } from "../src/views/settings/l7/presence";
-import { UpdatesSection } from "../src/views/settings/l7/updates";
+import { acceptWithoutCopy, UpdatesSection } from "../src/views/settings/l7/updates";
+import type { CallState as StorageCallState, WriteDeps as StorageWriteDeps } from "../src/views/settings/l8/model";
 import {
   answerText,
   bundleSummary,
@@ -982,7 +983,10 @@ describe("every section renders its controls' consent dialogs (the helper in its
     for (const f of readdirSync(dir)) {
       const src = readFileSync(join(dir, f), "utf8");
       if (f !== "actions.ts") {
-        expect(src, `${f}: the adapter and the consent flow are reached through actions.ts only`).not.toMatch(/\b(patchSettings|checkCarrier|flushCarrier|dismissHubOffer|useConsentFlow|pairWith|carrierCall)\b/);
+        expect(src, `${f}: the adapter is reached through actions.ts only`).not.toMatch(/\b(patchSettings|checkCarrier|flushCarrier|dismissHubOffer|pairWith|carrierCall)\b/);
+        // updates.tsx has Layer 8's one write (`/storage/update-without-copy`): its own consent flow, with its dialog rendered.
+        if (f === "updates.tsx") expect(count(src, "useConsentFlow()"), f).toBe(count(src, "{dialog ?"));
+        else expect(src, `${f}: the consent flow is reached through actions.ts only`).not.toContain("useConsentFlow");
         expect(src, `${f}: no adapter call`).not.toMatch(/\b(?:relay|adapter|r)\.(?:pair|pairOffer|unpair|fabric|decide)\b/);
         if (f !== "updates.tsx") expect(src, `${f}: reads go through the store`).not.toMatch(/\bgetRelay\b/);
       }
@@ -1092,6 +1096,145 @@ describe("a relay proposal card: accepting runs the consent round trip, dismissi
     expect(out).toContain('data-testid="relay-card"');
     expect(out).toContain("turn on the gateway through ntfy");
     expect(out).toContain("Mark accepted");
+  });
+});
+
+// ------------------------------------------------------------------------------------------- an update refused for space
+
+describe("an update refused for space (os/8-storage/README.md §13.6 (5), §21 L7 (6))", () => {
+  const RELEASE = "2026.12.01";
+  async function refused(release = RELEASE, last_result: "refused_space" | "up_to_date" = "refused_space"): Promise<MockAdapter> {
+    const a = createMockAdapter({ scenario: "hub", clock: new FakeClock(NOW), tokenDelayMs: 0 });
+    made.push(a);
+    a.mock.state.status.update.last_result = last_result;
+    a.mock.storageControl.refuseUpdateForSpace(release, "node_state", 41_000_000);
+    apiStore.attach(a);
+    apiStore.attachRelay(async () => a.mock.relay);
+    apiStore.attachStorage(async () => a.mock.storage);
+    await flush(30);
+    await apiStore.refreshRelay();
+    await apiStore.refreshStorage();
+    return a;
+  }
+  const section = () => html(h(UpdatesSection, { relay: apiStore.getState().relay!, hubGate: false }));
+
+  it("names the release, the store and the bytes needed, and offers the update without a copy to any session", async () => {
+    await refused();
+    const out = section();
+    expect(out).toContain("Update refused for space");
+    expect(out).toContain(`Release ${RELEASE} was refused`);
+    expect(out).toContain(esc("a rollback copy of the agent's history and repair records (41.0 MB needed)"));
+    expect(out).toContain("Update without a rollback copy");
+    expect(out).not.toMatch(/<button[^>]* (aria-)?disabled=[^>]*>Update without/);
+  });
+
+  it("shows nothing of it unless the node says `refused_space`", async () => {
+    await refused(RELEASE, "up_to_date");
+    expect(section()).not.toContain("Update refused");
+  });
+
+  it("says the refusal before the notice is read", async () => {
+    await refused();
+    apiStore.reset();
+    const a = made[made.length - 1]!;
+    a.mock.state.status.update.last_result = "refused_space";
+    apiStore.attach(a);
+    apiStore.attachRelay(async () => a.mock.relay);
+    await flush(30);
+    await apiStore.refreshRelay();
+    const out = section();
+    expect(out).toContain("Update refused for space");
+    expect(out).toContain("not reported yet");
+    expect(out).not.toContain("Update without a rollback copy");
+    expect(out).toMatch(/<button[^>]*>[^]{0,120}?Read again/);
+  });
+
+  it("says the node names none once `/storage` is read without a notice", async () => {
+    const a = await refused();
+    const real = await a.mock.storage.status();
+    apiStore.attachStorage(async () => ({ ...a.mock.storage, status: async () => ({ ...real, notices: [] }) }));
+    await apiStore.refreshStorage();
+    const out = section();
+    expect(out).toContain("The node names no refused release.");
+    expect(out).not.toContain("not reported yet");
+    expect(out).toMatch(/<button[^>]*>[^]{0,120}?Read again/);
+  });
+
+  it("gives each release's row its own id, for one store too", async () => {
+    const a = await refused();
+    a.mock.storageControl.refuseUpdateForSpace("2026.12.15", "node_state", 42_000_000);
+    await apiStore.refreshStorage();
+    const ids = [...section().matchAll(/ id="(update-refused[^"]*-label)"/g)].map((m) => m[1]);
+    expect(ids.length).toBe(2);
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  // Static markup runs no effect and no click: the wiring is read from the source (`watchStorage` itself: layer8-views).
+  it("reads `/storage` when it shows and after each later check, and its buttons are wired", () => {
+    const src = readFileSync(join(__dirname, "../src/views/settings/l7/updates.tsx"), "utf8");
+    expect(src).toContain("useEffect(() => watchStorage(apiStore, true), [checked]);");
+    expect(src).toContain("<RefusedForSpace checked={update.last_check} />");
+    expect(src).toContain("acceptWithoutCopy({ attempt, storage: getStorage, set, refresh: () => void apiStore.refreshStorage(), unauthenticated: redirectIfUnauthenticated,");
+    expect(src).toContain("onClick={accept}");
+    expect(src).toContain("onClick={() => void apiStore.refreshStorage()}");
+  });
+
+  it("draws a node's release name as cleaned text, never as markup", async () => {
+    await refused("<img src=x>\u202e9");
+    const out = section();
+    expect(out).toContain("&lt;img src=x&gt;");
+    expect(out).not.toContain("<img");
+    expect(out).not.toContain("\u202e");
+  });
+
+  it("the consent round trip: the node's text with its figures, then 204 on the repeat with its hash; a no records nothing", async () => {
+    const a = await refused();
+    const sent: (string | undefined)[] = [];
+    const storage = {
+      ...a.mock.storage,
+      acceptUpdateWithoutCopy: (release: string, store: "fabric" | "node_state", hash?: string) => {
+        sent.push(hash);
+        return a.mock.storage.acceptUpdateWithoutCopy(release, store, hash);
+      },
+    };
+    const asked: ConsentRequired[] = [];
+    const states: StorageCallState[] = [];
+    const deps = (answer: boolean): StorageWriteDeps => ({
+      attempt: (call) =>
+        runConsent(
+          (hash) => call(hash),
+          async (c) => {
+            asked.push(c);
+            return answer;
+          },
+        ),
+      storage: async () => storage,
+      set: (s) => void states.push(s),
+      refresh: () => void refreshes++,
+      unauthenticated: () => false,
+      errorText: problemDetail,
+    });
+    let refreshes = 0;
+    // a paired session, not the node itself: this route is not loopback only
+    a.mock.state.auth.loopback = false;
+
+    expect(await acceptWithoutCopy(deps(false), RELEASE, "node_state")).toBe(false);
+    expect(sent).toEqual([undefined]);
+    expect(states[states.length - 1]).toMatchObject({ pending: false, error: null, note: null });
+
+    expect(await acceptWithoutCopy(deps(true), RELEASE, "node_state")).toBe(true);
+    const c = asked[1]!;
+    expect(c).toMatchObject({ action: "update_without_copy", subject: `${RELEASE}:node_state`, facts: { needed: 41_000_000 } });
+    expect(sent).toEqual([undefined, undefined, c.hash]);
+    expect(states[states.length - 1]!.note).toContain("Recorded");
+    const dialog = html(h(ConsentPanel, { consent: c, onConfirm: () => undefined, onCancel: () => undefined }));
+    expect(dialog).toContain(esc(c.warning_text));
+    expect(dialog).toMatch(/data-testid="consent-facts">Needed: 41\.0 MB; free now: [\d.]+ [KMGT]?B\./);
+
+    // a release no notice names is refused by the node, and its words are shown
+    expect(await acceptWithoutCopy(deps(true), "2000.01.01", "node_state")).toBe(false);
+    expect(states[states.length - 1]!.error).toContain("No update was refused");
+    expect(refreshes, "after the no, the write and the refusal").toBe(3);
   });
 });
 

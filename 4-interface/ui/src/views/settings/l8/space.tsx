@@ -200,11 +200,11 @@ function AsideRow({ aside, loopback }: { aside: SetAside; loopback: boolean }) {
   );
 }
 
-function RefusedRow({ release, store, needed }: { release: string; store: "fabric" | "node_state"; needed: number }) {
+function RefusedRow({ id, release, store, needed }: { id: string; release: string; store: "fabric" | "node_state"; needed: number }) {
   const call = useStorageCall();
   const name = cleanPeerText(release);
   return (
-    <Row id={`refused-${store}`} label="Update refused for space" help={`Release ${name} was refused: there is no room to keep a rollback copy of ${storeWords(store)} (${formatBytes(needed)} needed).`}>
+    <Row id={id} label="Update refused for space" help={`Release ${name} was refused: there is no room to keep a rollback copy of ${storeWords(store)} (${formatBytes(needed)} needed).`}>
       <Button size="sm" loading={call.busy} onClick={() => void call.run((s, hash) => s.acceptUpdateWithoutCopy(release, store, hash), "Recorded. The node installs it at its next update check.")}>
         Update without a rollback copy
       </Button>
@@ -305,8 +305,8 @@ export function SpaceSection({ storage, loopback, hub }: { storage: StorageStatu
           <Note>{classLabel(c.id)}: the export offer is answered; room is made at the node's next pass.</Note>
         </div>
       ))}
-      {refusedUpdates(storage.notices).map((n) => (
-        <RefusedRow key={`${n.release}:${n.store}`} release={n.release} store={n.store} needed={n.needed_bytes ?? 0} />
+      {refusedUpdates(storage.notices).map((n, i) => (
+        <RefusedRow key={`${n.release}:${n.store}`} id={`refused-${i}`} release={n.release} store={n.store} needed={n.needed_bytes ?? 0} />
       ))}
       {setAside(storage.notices).map((a) => (
         <AsideRow key={a.file} aside={a} loopback={loopback} />

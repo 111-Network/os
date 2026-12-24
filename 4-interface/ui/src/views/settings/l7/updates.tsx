@@ -1,19 +1,28 @@
 // Settings, Relay & presence, Updates (os/7-relay/README.md §9, §9.3, §9.5 T4, §12): the order the origins are tried in and what each last
 // answered, the internet check switch, "serve updates for" (this hub as an origin, and the targets it holds), the `111 update --from`
 // instruction for a node with no network, and "newest release seen: <calver> from <origin>". Every url and detail is a node's or a
-// server's string: cleaned and drawn as text.
-import { useEffect, useId, useState, type FormEvent } from "react";
+// server's string: cleaned and drawn as text. An update the node refused for space (os/8-storage/README.md §13.6 (5), §21 L7 (6)) is shown
+// first, with the consent that installs it without a rollback copy.
+import { useEffect, useId, useState, useSyncExternalStore, type FormEvent } from "react";
+import { redirectIfUnauthenticated } from "../../../app/AuthGate";
 import { Button } from "../../../components/button";
 import { CopyButton } from "../../../components/copy-button";
 import { Input } from "../../../components/input";
 import { Panel } from "../../../components/panel";
+import { formatBytes as sizeText } from "../../../lib/api/bridge";
 import { formatBytes } from "../../../lib/api/fabric";
-import { getRelay } from "../../../lib/api";
+import { apiStore, getRelay, getStorage } from "../../../lib/api";
+import { useStatus } from "../../../lib/api/hooks";
+import { cleanPeerText } from "../../../lib/api/messages";
 import type { RelayStatus, UpdateOrigin } from "../../../lib/api/types";
+import { useConsentFlow } from "../../messages/net/consent";
 import { plain } from "../../nearby/model";
 import { ageAgoText } from "../../services/model";
 import { PeerText } from "../../services/shared";
-import { FEEDBACK, Row } from "../row";
+import { IDLE, refusedUpdates, runStorageWrite, storeWords, type WriteDeps } from "../l8/model";
+import { watchStorage } from "../l8/watch";
+import { problemText } from "../model";
+import { Feedback, FEEDBACK, Row } from "../row";
 import { useRelayCall } from "./actions";
 import { CallOutput } from "./call-view";
 import {
@@ -93,12 +102,71 @@ function TargetsRow({ targets, gated }: { targets: readonly string[]; gated: boo
   );
 }
 
+/**
+ * `POST /storage/update-without-copy`: asked once without a hash, repeated with the hash of the text the person read. A write that did not
+ * happen reads `/storage` again: the notice on the page may be an older one.
+ */
+export async function acceptWithoutCopy(deps: WriteDeps, release: string, store: "fabric" | "node_state"): Promise<boolean> {
+  const ok = await runStorageWrite(deps, (s, hash) => s.acceptUpdateWithoutCopy(release, store, hash), "Recorded. The node installs it at its next update check.");
+  if (!ok) deps.refresh();
+  return ok;
+}
+
+/** One refused release and store, behind the node's consent text with its figures under it. */
+function RefusedRow({ id, release, store, needed }: { id: string; release: string; store: "fabric" | "node_state"; needed: number | undefined }) {
+  const { dialog, attempt, pending } = useConsentFlow();
+  const [state, set] = useState(IDLE);
+  const accept = () =>
+    void acceptWithoutCopy({ attempt, storage: getStorage, set, refresh: () => void apiStore.refreshStorage(), unauthenticated: redirectIfUnauthenticated, errorText: problemText }, release, store);
+  const room = needed === undefined ? "" : ` (${sizeText(needed)} needed)`;
+  return (
+    <Row id={id} label="Update refused for space" help={`Release ${cleanPeerText(release)} was refused: there is no room to keep a rollback copy of ${storeWords(store)}${room}.`}>
+      <Button size="sm" loading={state.pending || pending} onClick={accept}>
+        Update without a rollback copy
+      </Button>
+      {dialog ? <div className="mt-3">{dialog}</div> : null}
+      <Feedback text={state.error} problem />
+      <Feedback text={state.note} />
+    </Row>
+  );
+}
+
+/**
+ * `last_result: refused_space`: the release, the store and the bytes are `/storage`'s `update_refused_space` notices, read through the lazy
+ * storage adapter only while the node says so, and again after each later check.
+ */
+function RefusedForSpace({ checked }: { checked: string | null | undefined }) {
+  const get = () => apiStore.getState().storage;
+  const storage = useSyncExternalStore(apiStore.subscribe, get, get);
+  useEffect(() => watchStorage(apiStore, true), [checked]);
+  const notices = refusedUpdates(storage?.notices ?? []);
+  if (notices.length === 0) {
+    return (
+      <Row id="update-refused" label="Update refused for space" help="The node refused the last update: there is no room to keep a rollback copy.">
+        <p className={`mb-2 text-muted-foreground ${FEEDBACK}`}>{storage === null ? "The release is not reported yet." : "The node names no refused release."}</p>
+        <Button size="sm" onClick={() => void apiStore.refreshStorage()}>
+          Read again
+        </Button>
+      </Row>
+    );
+  }
+  return (
+    <>
+      {notices.map((n, i) => (
+        <RefusedRow key={`${n.release}:${n.store}`} id={`update-refused-${i}`} release={n.release} store={n.store} needed={n.needed_bytes} />
+      ))}
+    </>
+  );
+}
+
 export function UpdatesSection({ relay, hubGate }: { relay: RelayStatus; hubGate: boolean }) {
   const origins = useOrigins(`${relay.updates.check_internet}|${relay.origin.serve}`);
+  const update = useStatus()?.update;
   const seen = newestSeen(origins ?? []);
   const targets = Array.isArray(relay.origin.targets) ? relay.origin.targets : [];
   return (
     <Panel title="updates" suffix="origins" flush>
+      {update?.last_result === "refused_space" ? <RefusedForSpace checked={update.last_check} /> : null}
       <Row id="origins" label="Where updates come from" help="Tried in this order. Your hub counts only while it serves update files. Every file is checked against the 111 release key whichever origin it came from.">
         {origins === null ? (
           <p className={`text-muted-foreground ${FEEDBACK}`}>Not reported yet.</p>
