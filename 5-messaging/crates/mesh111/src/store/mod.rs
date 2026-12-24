@@ -14,6 +14,11 @@
 //!   (`node/state.db`), its export verb and its migration copy. It takes no
 //!   epoch decision and never reads or erases the clean record;
 //!   [`schema::migrate_with`] runs a caller's own migration list.
+//! - **The migration copy (Layer 8 §13.6 (1), amending §10.3):** before an
+//!   older store migrates, the file as it was is kept as
+//!   `store.db.pre-v<N>` ([`copy_before_migration`], [`MigrationCopy`]): what
+//!   the update guard puts back when a release fails. A copy that fails
+//!   refuses the open and leaves the store as it was.
 //! - **Clean-shutdown record (§10.1):** `settings.clean = 1` **and** the L2
 //!   `announce_last`, written by [`Store::close`]; [`Store::open`] reads both,
 //!   then erases `clean` durably so a crash in this run is seen next time.
@@ -83,6 +88,7 @@ pub mod tx;
 mod tests;
 
 pub use blobs::BlobRow;
+pub use copy::{copy_before_migration, MigrationCopy};
 pub use foreign::{
     EdgeConsent, EdgeCounter, EdgeNew, EdgeOversize, EdgeRow, ForeignAuth, ForeignConversationRow,
     ForeignDir, ForeignInsert, ForeignKind, ForeignMessageRow, ForeignSend, ForeignState,
@@ -132,6 +138,9 @@ pub enum StoreError {
     Pragma(&'static str),
     #[error("schema version {found} is newer than this build ({supported})")]
     SchemaTooNew { found: i64, supported: i64 },
+    /// Layer 8 §13.6 (1): the store is as it was, at its old version.
+    #[error("no copy could be kept before the migration, so the store was not migrated: {0}")]
+    CopyFailed(#[source] Box<StoreError>),
     #[error("restore pending: nothing is sealed until the restore floor is set")]
     RestorePending,
     #[error("no epoch minted for this run yet")]
@@ -261,22 +270,47 @@ impl Store {
         provider: &dyn KeyProvider,
         params: &OpenParams,
     ) -> Result<(Store, EpochDecision)> {
+        Store::open_with_copy(dir, provider, params, MigrationCopy::Take)
+    }
+
+    /// [`Store::open_with`], the caller saying whether a due migration keeps
+    /// a copy first (Layer 8 §13.6 (1)): [`MigrationCopy::Skip`] only for a
+    /// store under an accepted `update_without_copy` (§13.6 (5)).
+    pub fn open_with_copy(
+        dir: &Path,
+        provider: &dyn KeyProvider,
+        params: &OpenParams,
+        copy: MigrationCopy,
+    ) -> Result<(Store, EpochDecision)> {
         let key = provider.store_key()?;
-        Store::open(dir, &key, params)
+        Store::open_copying(dir, &key, params, copy)
     }
 
     /// Open (or create) `dir/store.db` and `dir/blobs/`, apply the §10.1
-    /// pragmas, migrate the schema (and re-create any missing schema v5
-    /// trigger, index or fixed totals key, [`schema::heal`]; an index it
-    /// cannot re-create is counted in `heal_failed`, never fatal), and
-    /// decide the §4 epoch for this run.
+    /// pragmas, migrate the schema (an older store is first kept as
+    /// `store.db.pre-v<N>`, or the open is refused as
+    /// [`StoreError::CopyFailed`], Layer 8 §13.6 (1); then re-create any
+    /// missing schema v5 trigger, index or fixed totals key,
+    /// [`schema::heal`]; an index it cannot re-create is counted in
+    /// `heal_failed`, never fatal), and decide the §4 epoch for this run.
     ///
     /// The clean-shutdown record is consumed: after this returns, a crash
     /// leaves it absent, so the next open mints.
     pub fn open(dir: &Path, key: &StoreKey, params: &OpenParams) -> Result<(Store, EpochDecision)> {
+        Store::open_copying(dir, key, params, MigrationCopy::Take)
+    }
+
+    fn open_copying(
+        dir: &Path,
+        key: &StoreKey,
+        params: &OpenParams,
+        copy: MigrationCopy,
+    ) -> Result<(Store, EpochDecision)> {
         // `dir` 0700 when absent, `store.db` 0600, the key and the §10.1
         // pragmas: the Layer 8 §2.7 S2 seam is this open's first half.
-        let conn = open_encrypted(&dir.join(DB_FILE), key)?;
+        let db = dir.join(DB_FILE);
+        let conn = open_encrypted(&db, key)?;
+        let conn = copy::copy_before_fabric_migration(conn, &db, key, copy)?;
         schema::migrate(&conn)?;
         let heal_failed = schema::heal(&conn)?;
 
