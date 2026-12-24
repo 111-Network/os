@@ -71,6 +71,7 @@ use crate::daemon::fabric::json::{hex as node_hex, parse_node_id};
 use crate::daemon::heal::action::Action;
 use crate::daemon::heal::incident::Fingerprint;
 use crate::daemon::heal::playbook::grammar::MAX_CAUSE_ID;
+use crate::daemon::heal::text::misleads;
 use crate::install::categorize::Category;
 use id111::keyset::{verify_strict_tagged, NodeId};
 use mesh111::envelope::MAX_PACKET_LEN;
@@ -576,61 +577,21 @@ struct Fields {
 }
 
 /// 1 to `max` bytes on one line (§11.1: `diagnosis` is the cause's one-line text), no character
-/// [`misleads`] names.
+/// that [`misleads`].
 fn line_ok(s: &str, max: usize) -> bool {
-    !s.is_empty() && s.len() <= max && !s.chars().any(misleads)
+    !s.is_empty() && s.len() <= max && !misleads(s)
 }
 
 /// No [`misleads`] character in any string of `v`, keys included: an action's words are shown as
-/// the peer's ("their words, not checked", §11.4 step 6), and row D4's type refuses control
-/// characters only.
+/// the peer's ("their words, not checked", §11.4 step 6), and an unknown field's text is judged by
+/// no type.
 fn words_ok(v: &Value) -> bool {
     match v {
-        Value::String(s) => !s.chars().any(misleads),
+        Value::String(s) => !misleads(s),
         Value::Array(a) => a.iter().all(words_ok),
-        Value::Object(o) => o
-            .iter()
-            .all(|(k, v)| !k.chars().any(misleads) && words_ok(v)),
+        Value::Object(o) => o.iter().all(|(k, v)| !misleads(k) && words_ok(v)),
         Value::Null | Value::Bool(_) | Value::Number(_) => true,
     }
-}
-
-/// The one rule for a peer's text (§11.4: shown preformatted; §19: it is data): a character that
-/// makes a human read other text than the bytes say. The body holding one is refused, never
-/// stripped, since its bytes are signed. Every string of a schema-1 body a human reads is held to
-/// it (`diagnosis`, `not_verified`, `actions`; the others are ASCII words, ids and hex), so no
-/// renderer or terminal has to. It is:
-/// - a second line or a terminal's escape: the C0 and C1 controls (the tab and U+0085 included),
-///   U+2028 and U+2029;
-/// - a character drawn as nothing or that reorders its neighbours: Unicode's
-///   `Default_Ignorable_Code_Point` (the bidi marks, embeddings, overrides and isolates; the
-///   zero-width characters and U+FEFF; the soft hyphen, the fillers, the variation selectors and
-///   the tags) and the interlinear annotation characters U+FFF9 to U+FFFB.
-///
-/// The joiners (U+200C, U+200D) and U+FE0F are in it, so a text spelled with them (an emoji
-/// sequence, some Persian and Indic words) is refused here and by [`NewFix::build`] alike.
-pub fn misleads(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{115f}'..='\u{1160}'
-                | '\u{17b4}'..='\u{17b5}'
-                | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fffb}'
-                | '\u{1bca0}'..='\u{1bca3}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e0fff}'
-        )
 }
 
 /// 1 to `max` printable ASCII bytes (`heal::incident`'s word).

@@ -452,7 +452,7 @@ impl<'de> Deserialize<'de> for RelPath {
     }
 }
 
-/// `log_contains`'s literal: 1 to [`MAX_LITERAL`] B, no control character (the tail is
+/// `log_contains`'s literal: 1 to [`MAX_LITERAL`] B, no hidden character (the tail is
 /// sanitised), matched as a substring, no regex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLiteral(pub String);

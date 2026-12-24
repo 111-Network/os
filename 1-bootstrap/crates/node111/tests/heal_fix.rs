@@ -810,7 +810,7 @@ fn body_an_incident_is_exactly_its_three_fields() {
 }
 
 /// An action's words are the peer's too ("their words, not checked", §11.4 step 6): the text rule
-/// holds in every string of `actions`, which row D4's type checks for control characters only.
+/// holds in every string of `actions`.
 #[test]
 fn body_an_actions_words_are_held_to_the_text_rule() {
     let with_text = |s: &str| {
@@ -844,12 +844,13 @@ fn body_an_actions_words_are_held_to_the_text_rule() {
             assert_eq!(at(&action), Err(FixError::Invalid("actions")), "{action:?}");
         }
     }
-    // The same rule on what this node builds, so it never sends what a receiver refuses.
+    // The action's own type holds the rule too, so this node never builds what a receiver refuses.
+    assert!(Text::<160>::new("a\u{202e}b").is_err());
     let mut f = fix_quota();
     f.actions = vec![Action::Advise {
-        text: Text::new("a\u{202e}b").unwrap(),
+        text: Text::new("می\u{200c}خواهم").unwrap(),
     }];
-    assert_eq!(f.build(), Err(FixError::Invalid("actions")));
+    assert!(f.build().is_ok());
 }
 
 #[test]

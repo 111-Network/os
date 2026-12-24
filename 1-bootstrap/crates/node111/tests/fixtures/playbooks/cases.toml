@@ -118,6 +118,11 @@ verdict = "accept"
 renders = "repair-model-child-exit.md"
 
 [[case]]
+file = "accept-text-joiners.md"
+verdict = "accept"
+renders = "repair-model-child-exit.md"
+
+[[case]]
 file = "accept-transport-actions.md"
 verdict = "accept"
 renders = "repair-transport-child-exit.md"
@@ -526,6 +531,16 @@ rule = "ids"
 file = "reject-when-undefined.md"
 verdict = "reject"
 rule = "ids"
+
+[[case]]
+file = "reject-text-joiner-in-a-command.md"
+verdict = "reject"
+rule = "value"
+
+[[case]]
+file = "reject-text-reordered.md"
+verdict = "reject"
+rule = "value"
 
 [[case]]
 file = "reject-within-events.md"

@@ -1033,9 +1033,32 @@ def _check_text(what: str, s, maximum: int) -> str:
         raise _at_refusal(what)
     if s == "" or len(s.encode()) > maximum:
         raise _val(f"{what} of 1 to {maximum} bytes")
-    if any(ord(c) < 32 or 0x7f <= ord(c) < 0xa0 for c in s):
-        raise _val(f"{what} holds a control character")
+    if _misleads(s):
+        raise _val(f"{what} holds a hidden or control character")
     return s
+
+
+# node111's heal/text.rs: the C0 and C1 controls, U+2028/9, Default_Ignorable_Code_Point, U+FFF9-FFFB
+_HIDDEN = re.compile(
+    "[\x00-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+
+
+def _misleads(s: str) -> bool:
+    """A character that makes a human read other text than the bytes say. The joiners and U+FE0F are
+    text directly after a visible character outside ASCII (Persian, Indic scripts, emoji)."""
+    before = ""
+    for c in s:
+        if c in "\u200c\u200d\ufe0f" and before:
+            bad = (before.isascii() or bool(_HIDDEN.match(before))) \
+                and not (before == "\ufe0f" and c == "\u200d")
+        else:
+            bad = bool(_HIDDEN.match(c))
+        if bad:
+            return True
+        before = c
+    return False
 
 
 def _fields(t, spec: dict, required: tuple = (), what: str = "a table") -> dict:

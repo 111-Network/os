@@ -73,9 +73,9 @@
 //!
 //! Static data and parsing only: nothing is sent, read, opened or spawned here.
 
-use crate::daemon::heal::fix::body::misleads;
 use crate::daemon::heal::incident::{Fingerprint, Severity};
 use crate::daemon::heal::playbook::grammar;
+use crate::daemon::heal::text::misleads;
 use ciborium::value::{Integer, Value};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -597,7 +597,7 @@ fn is_release(s: &str) -> bool {
 /// One line of at most `max` bytes (`min` 0 or 1), no character [`misleads`] names: a human reads
 /// it on the other node (§11.4, §19).
 fn is_line(s: &str, min: usize, max: usize) -> bool {
-    (min..=max).contains(&s.len()) && !s.chars().any(misleads)
+    (min..=max).contains(&s.len()) && !misleads(s)
 }
 
 /// No item twice.

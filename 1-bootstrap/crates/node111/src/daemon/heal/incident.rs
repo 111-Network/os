@@ -140,6 +140,7 @@
 //! below is under 1 KiB), at most [`RECORD_MAX`] serialised.
 
 use crate::daemon::components::manifest::is_component_id;
+use crate::daemon::heal::text::{clean, misleads};
 use crate::daemon::heal::vocab::{self, VocabRow, ANY, CHILD_EXIT};
 use crate::daemon::health::{Components as HealthComponents, TransportHealth};
 use crate::daemon::services::{log as service_log, ServiceId, ServiceState};
@@ -1125,10 +1126,7 @@ impl Explanation {
     fn valid(&self) -> bool {
         word_ok(&self.task_id, TASK_ID_MAX)
             && self.text.len() <= EXPLANATION_MAX
-            && !self
-                .text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
+            && clean(&self.text, &['\n', '\t']) == self.text
     }
 
     /// The task that wrote it.
@@ -1398,9 +1396,9 @@ fn word_ok(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// `min` to `max` bytes with no control character.
+/// `min` to `max` bytes with no character that misleads its reader ([`misleads`]).
 fn text_ok(s: &str, min: usize, max: usize) -> bool {
-    s.len() >= min && s.len() <= max && !s.chars().any(char::is_control)
+    s.len() >= min && s.len() <= max && !misleads(s)
 }
 
 /// A cause id: 1 to 24 of `[a-z0-9_]` (§6.2's `[[cause]] id`, and `unknown`).
@@ -2284,7 +2282,7 @@ impl Incidents {
     }
 
     /// The explanation of an `explain` task (§5.2): the task id (1 to 64 bytes) and the model's
-    /// text, control characters but newlines and tabs stripped, cut to [`EXPLANATION_MAX`].
+    /// text, hidden and control characters but newlines and tabs stripped, cut to [`EXPLANATION_MAX`].
     pub fn set_explanation(
         &mut self,
         id: &IncidentId,
@@ -2294,16 +2292,13 @@ impl Incidents {
         if !word_ok(task_id, TASK_ID_MAX) {
             return Err(TableError::Invalid("explanation.task_id"));
         }
-        let clean: String = text
-            .chars()
-            .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
-            .collect();
+        let text = clean(text, &['\n', '\t']);
         let i = self.position_of(id)?;
         let now = self.change();
         let inc = &mut self.held[i];
         inc.record.explanation = Some(Explanation {
             task_id: task_id.to_string(),
-            text: cut(&clean, EXPLANATION_MAX),
+            text: cut(&text, EXPLANATION_MAX),
         });
         inc.held.touched = now;
         Ok(())

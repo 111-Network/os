@@ -18,7 +18,7 @@
 //!   decoder reading the hand encoding); a literal holding a line break is no literal;
 //! - a respin's release (`YYYY.MM.DD.N`) travels in a request and in a reply;
 //! - a literal or a narrative holding a second line, a bidi or an invisible character (the rule
-//!   `fix::body::misleads` holds a peer's fix to) is refused by both, other scripts' text is not;
+//!   `text::misleads` holds a peer's fix to) is refused by both, other scripts' text is not;
 //! - what an incident record can hold and the wire cannot (a component id over 24 B, more than 8
 //!   ruled-out causes) is refused by name, never cut;
 //! - `req_id` is 8 bytes from the OS random source;
