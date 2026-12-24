@@ -10,7 +10,7 @@
 #                                                   writes 7-relay/verify/logs/ntfy-smoke-<calver>-stub.md
 #
 # G10 (row V4). One user + net + pid namespace (`unshare -rnpf`, so everything dies with it) holds the bridge l7g10wan
-# (10.111.71.0/24) and five network namespaces, each its own `NODE111_ROOT`:
+# (10.111.71.0/24) and seven network namespaces, each its own `NODE111_ROOT` (LH and M are the leaf-hub phase's, last item below):
 #   NTFY .1  the stub server (python3, stdlib)       G .11 / GP .12  the two gateway hubs, a real `111 daemon` each
 #   LG   10.111.70.11 on G's LAN (G .1)              LGP 10.111.80.11 on G′'s LAN (G′ .1): members of G and of G′
 # G and GP enrol at nothing but each other once (a `carrier` pair's enrolment rides tcp-lan, §4.6 step 3), then the two
@@ -40,13 +40,19 @@
 #      again) resumes. The licensed-board refusal has no wire source in v1 (a note, see DEFECTS FOUND in the row's
 #      report). Switch off: strace on every daemon thread sees no connect() to the stub while events fire (the same
 #      strace sees it while the switch is on: the positive control).
+#   8  the leaf-hub path (§5.1 rows 2 and 3, §15 G10 item 2): LH, a hub paired `leaf` to G on its own LAN, with a member M that
+#      cannot reach G. With the G-LH link down M reads relayed/forwarding from LH alone (LH holds the row, G none, no post);
+#      link up: G holds a forward row (fwd = 2) and makes one drain-post-drain, M reads relayed on 5 of 5 reads until the far
+#      ACK, the far member LGP holds it once, the ACK returns G′ -> reverse topic -> G -> LH -> M (`delivered`), no hub keeps a
+#      row, and neither LH nor M ever has a socket or a request at the stub. G10_NEG=leafpeer (LH paired `peer`: LH has no
+#      gateway pair and refuses at its own gate) turns the leaf items FAIL.
 #   7  writes logs/ntfy-smoke-<calver>-stub.md (a stub run is never the real server's name): this run's section
 #      "## End-to-end between two gateway hubs in netns (G10)" and the records, keeping P1's sections when its file exists.
 #
 # Env: BIN111 (the `111` binary; else $CARGO_TARGET_DIR/{release,debug}/111) · G10_SETTLE (3 s: how long an expected
 # non-event is watched) · G10_QUIET (10 s: the window of item 1's "no request until an event") · TMPDIR for the scratch
-# root · G10_KEEP=1 keeps it · G10_STOP_AFTER=<phase> (a dev knob, refused under REQUIRE_G10=1) · G10_NEG=<name> negative
-# controls: `poll` (a stray GET from G's address in item 1's quiet window: the "no request until an event" line must turn FAIL; the run exits 1).
+# root · G10_KEEP=1 keeps it · G10_STOP_AFTER=<phase> and G10_ONLY_LEAF=1 (dev knobs, refused under REQUIRE_G10=1) · G10_NEG=<name> negative
+# controls: `leafpeer` (LH paired `peer`, see 8), `die` (see the code), `poll` (a stray GET from G's address in item 1's quiet window: the "no request until an event" line must turn FAIL; the run exits 1).
 # the jq filters and the wait_for conditions are single-quoted on purpose (jq variables, eval'd conditions)
 # shellcheck disable=SC2016,SC2034,SC2013,SC2015,SC2329
 set -u
@@ -661,17 +667,17 @@ inner() {
   cleanup_inner() {
     local p
     for p in "${SNIFFP[@]}" "${STUBP[@]}"; do kill "$p" 2>/dev/null; done
-    for n in G GP LG LGP; do
+    for n in G GP LG LGP LH M; do
       p=${DPID[$n]:-}
       [ -n "$p" ] && kill -TERM "$p" 2>/dev/null
     done
     for _ in $(seq 1 50); do
       local alive=0
-      for n in G GP LG LGP; do kill -0 "${DPID[$n]:-0}" 2>/dev/null && alive=1; done
+      for n in G GP LG LGP LH M; do kill -0 "${DPID[$n]:-0}" 2>/dev/null && alive=1; done
       [ "$alive" = 0 ] && break
       sleep 0.2
     done
-    for n in G GP LG LGP; do
+    for n in G GP LG LGP LH M; do
       p=${DPID[$n]:-}
       [ -n "$p" ] && kill -KILL "$p" 2>/dev/null
     done
@@ -723,10 +729,25 @@ inner() {
       built=0
     fi
   done
+  # the leaf-hub LANs (V4): G (.1, its eth2) with the leaf hub LH (.11), then LH (.1, its eth1) with its member M (.11)
+  for pair in "G LH $L7_G10_LAN_IP_G2 $L7_G10_IP_LH $L7_G10_VETH_LH eth2 eth0" "LH M $L7_G10_LAN_IP_LH $L7_G10_IP_M $L7_G10_VETH_M eth1 eth0"; do
+    local hif lif
+    read -r hub leaf hubip leafip vl hif lif <<<"$pair"
+    vh=${vl}x
+    if ip link add "$vl" type veth peer name "$vh" &&
+      ip link set "$vl" netns "${HOLD[$leaf]}" && ip link set "$vh" netns "${HOLD[$hub]}" &&
+      nx "$leaf" ip link set "$vl" name "$lif" && nx "$hub" ip link set "$vh" name "$hif" &&
+      nx "$leaf" ip addr add "$leafip/24" dev "$lif" && nx "$hub" ip addr add "$hubip/24" dev "$hif" &&
+      nx "$leaf" ip link set "$lif" up && nx "$hub" ip link set "$hif" up && nx "$leaf" ip link set lo up && nx "$hub" ip link set lo up; then
+      :
+    else
+      built=0
+    fi
+  done
   # a default route through the WAN port, so a metered rule that names the interface of the default route matches eth0
   nx G ip route add default via "$L7_G10_IP_NTFY" dev eth0 && nx GP ip route add default via "$L7_G10_IP_NTFY" dev eth0 || built=0
   if [ "$built" = 1 ]; then
-    ok "five netns: NTFY ${IPS[NTFY]}, G ${IPS[G]} + LAN $L7_G10_LAN_IP_G (LG $L7_G10_IP_LG), GP ${IPS[GP]} + LAN $L7_G10_LAN_IP_GP (LGP $L7_G10_IP_LGP) on $L7_G10_WAN_BR $L7_G10_WAN_NET"
+    ok "seven netns (LH and M are the leaf-hub phase's): NTFY ${IPS[NTFY]}, G ${IPS[G]} + LAN $L7_G10_LAN_IP_G (LG $L7_G10_IP_LG), GP ${IPS[GP]} + LAN $L7_G10_LAN_IP_GP (LGP $L7_G10_IP_LGP) on $L7_G10_WAN_BR $L7_G10_WAN_NET"
   else
     fail "the topology could not be built"
     return
@@ -942,6 +963,13 @@ items() {
   NLOGMAP[main]=$NLOG
   FACTS=$W/facts
   selftest
+  if [ "${G10_ONLY_LEAF:-}" = 1 ]; then
+    TAB="" TBA="" # the selftest left its own names
+    note "G10_ONLY_LEAF=1 (a dev knob): only the leaf-hub phase runs"
+    leaf_phase "$MARK"
+    finish_run
+    return
+  fi
 
   # ================================================================== item 1, trigger 1: a Forward event
   echo "== item 1: a Forward event (a message arrives at G for a member of G′)"
@@ -1132,6 +1160,7 @@ items() {
   fact "teardown_5b=$((SECONDS - t5a)) s after the switch (stub keepalive 5 s)"
   [ "${G10_STOP_AFTER:-}" = fiveb ] && return
   items_more "$MARK"
+  leaf_phase "$MARK"
   [ -n "${G10_STOP_AFTER:-}" ] || true
   finish_run
   write_log
@@ -1431,6 +1460,158 @@ EOF
     '[ "$(sent_n stub-mesh)" = "$sm0" ] && [ "$(sent_n stub-app)" = "$sa0" ]'
 }
 
+# ---- the leaf-hub path (§5.1 rows 2 and 3; §15 G10 item 2: the leaf member's `relayed` at hop 1): LH, a hub paired `leaf` to G on a
+# second LAN of G, with a member M; M sends to LGP (G′'s member). LH holds a forward row for its gateway G, G holds one (fwd = 2)
+# for the carrier, G′ delivers to LGP; the ACK comes back LGP -> G′ -> reverse topic -> G -> LH -> M.
+pair_rec_ok() { # X Y -> 0 when X's record of Y has ours and theirs
+  jq -e --arg f "${NID[$2]}" '[.paired_hubs[]? | select(.node_id == $f and .ours == true and .theirs == true)] | length == 1' "${ROOT[$1]}/fabric/settings" >/dev/null 2>&1
+}
+leaf_pair_whole() { pair_rec_ok G LH && pair_rec_ok LH G; }
+leaf_unpair() {
+  api G DELETE "/api/v1/relay/paired/${NID[LH]}"
+  api LH DELETE "/api/v1/relay/paired/${NID[G]}"
+  sleep 2
+}
+leaf_phase() {
+  local MARK=$1 n try mid txt nl0 nls code card cg cgp clg cm s samples="" i first
+  echo "== the leaf-hub path: M under LH, LH paired leaf to G, M -> LGP"
+  use_log main
+  nls=$(nlines)
+  for n in LH M; do
+    ROOT[$n]=$W/root-$n
+    g6_make_root "${ROOT[$n]}" ""
+    NID[$n]=$(g6_identity "${ROOT[$n]}" "$BIN")
+    [ -n "${NID[$n]}" ] || {
+      fail "$n: no identity ($(head -c 200 "${ROOT[$n]}/identity.log"))"
+      return 0
+    }
+  done
+  g6_fabric_settings "${ROOT[LH]}" '{"schema":1,"hub_role":true,"listen_lan":true}'
+  g6_fabric_settings "${ROOT[M]}" '{"schema":1}'
+  for n in LH M; do
+    printf '{"schema":1,"updates":{"check_internet":false}}\n' >"${ROOT[$n]}/state/relay.json"
+    chmod 600 "${ROOT[$n]}/state/relay.json"
+  done
+  start_node LH || return 0
+  start_node M || return 0
+  ok "leaf-hub phase: two more real daemons up: LH ${NID[LH]:0:8} (hub, LAN $L7_G10_IP_LH / $L7_G10_LAN_IP_LH), M ${NID[M]:0:8} (member, $L7_G10_IP_M)"
+
+  # M enrols at LH over LH's own LAN (a member, never at G)
+  api LH POST /api/v1/fabric/hub/offer '{}'
+  code=$(jget .code)
+  card=$(jget .card.text)
+  api M POST /api/v1/fabric/hub/enroll "$(jq -nc --arg a "$L7_G10_LAN_IP_LH:$PORT" --arg c "$code" --arg k "$card" '{address: $a, code: $c, card: $k}')"
+  t "leaf-hub phase: M enrolled at LH ($L7_G10_LAN_IP_LH:$PORT) and reachable" '[ "$ST" = 200 ] && jb ".enrolled == true and .reachable == true" && [ "$(jget .node_id)" = "${NID[LH]}" ]'
+  if nx M timeout 3 bash -c "exec 3<>/dev/tcp/${IPS[G]}/$PORT" 2>/dev/null || nx M timeout 3 bash -c "exec 3<>/dev/tcp/$L7_G10_LAN_IP_G2/$PORT" 2>/dev/null; then
+    fail "leaf-hub phase: M can open G's fabric port: M is not under LH alone"
+  else
+    ok "leaf-hub phase: M cannot open G's fabric port (WAN ${IPS[G]} or LAN $L7_G10_LAN_IP_G2): its only hub is LH, so a relayed state at M is LH's"
+  fi
+
+  # LH <-> G: G records LH as leaf, LH records G as gateway (the same pair dance as forward.sh's pair_hubs, X = G, Y = LH)
+  local ok_pair=0 bg_ blh rl=leaf rg=gateway
+  if [ "${G10_NEG:-}" = leafpeer ]; then # the negative control: a peer pair, not a leaf pair. It proves the leaf items can turn red, NOT G's §5.1
+    # last-row refusal: M's hint names G′, no pair of LH, and LH has no gateway pair, so LH refuses at its own gate (§5.2 member branch) and never sends.
+    rl=peer rg=peer
+    note "G10_NEG=leafpeer: LH is paired as a peer (no gateway pair): LH itself refuses M's put at its own gate and sends nothing to G; the leaf-hub items must FAIL (this is not a test of G's refusal of a peer's put)"
+  fi
+  for try in 1 2 3; do
+    api LH POST /api/v1/relay/pair/offer "$(jq -nc --arg r "$rg" '{role: $r, via: "tcp"}')"
+    blh=$(bundle_set_address "$(jget .bundle.text)" "$L7_G10_IP_LH:$PORT")
+    api G POST /api/v1/relay/pair/offer "$(jq -nc --arg r "$rl" '{role: $r, via: "tcp"}')"
+    bg_=$(bundle_set_address "$(jget .bundle.text)" "$L7_G10_LAN_IP_G2:$PORT")
+    api G POST /api/v1/relay/pair "$(jq -nc --arg b "$blh" --arg r "$rl" '{bundle: $b, role: $r, via: "tcp"}')"
+    s=$ST
+    sleep 2
+    api LH POST /api/v1/relay/pair "$(jq -nc --arg b "$bg_" --arg r "$rg" '{bundle: $b, role: $r, via: "tcp"}')"
+    note "leaf-hub phase: pairing attempt $try: G scanned LH's bundle (HTTP $s), LH scanned G's (HTTP $ST)"
+    if wait_for 40 'leaf_pair_whole'; then ok_pair=1 && break; fi
+    leaf_unpair
+  done
+  if [ "$ok_pair" != 1 ]; then
+    fail "leaf-hub phase: LH <-> G never became a whole pair"
+    return 0
+  fi
+  relay G
+  first=$(jget --arg f "${NID[LH]}" '[.paired_hubs[]? | select(.node_id == $f)] | first | "\(.role)/\(.via)"')
+  relay LH
+  t "leaf-hub phase: G records LH as leaf over tcp ($first) and LH records G as gateway over tcp ($(jget --arg f "${NID[G]}" '[.paired_hubs[]? | select(.node_id == $f)] | first | "\(.role)/\(.via)"'))" \
+    '[ "$first" = leaf/tcp ] && [ "$(jget --arg f "${NID[G]}" "[.paired_hubs[]? | select(.node_id == \$f)] | first | \"\(.role)/\(.via)\"")" = gateway/tcp ]'
+
+  # M and LGP hold each other's card; M also holds G′'s (the hint names G′)
+  api G GET /api/v1/contacts/me/card
+  cg=$(jget .text)
+  api GP GET /api/v1/contacts/me/card
+  cgp=$(jget .text)
+  api LGP GET /api/v1/contacts/me/card
+  clg=$(jget .text)
+  api M GET /api/v1/contacts/me/card
+  cm=$(jget .text)
+  api M POST /api/v1/contacts "$(jq -nc --arg c "$clg" '{card: $c}')"
+  t "leaf-hub phase: M holds LGP's card (the hint names G′)" '[ "$ST" = 200 ] && jb ".has_key == true"'
+  api LGP POST /api/v1/contacts "$(jq -nc --arg c "$cm" '{card: $c}')"
+  t "leaf-hub phase: LGP holds M's card" '[ "$ST" = 200 ] && jb ".has_key == true"'
+  api M POST /api/v1/contacts "$(jq -nc --arg c "$cgp" '{card: $c}')"
+  t "leaf-hub phase: M holds G′'s own card" '[ "$ST" = 200 ]'
+  : "$cg"
+
+  # the message: M -> LGP (two hubs and a carrier away)
+  use_log main
+  txt="$MARK leaf"
+  nl0=$(nlines)
+  # hop 1 alone first (G9's technique, forward.sh "A answered ACCEPTED while B was away"): the G-LH link is down, so only LH can
+  # have answered; M must read relayed/forwarding from LH's ACCEPTED while LH holds the row (pending 1), G holds none and posted nothing
+  nx LH ip link set eth0 down
+  send M LGP "$txt"
+  mid=$MID
+  tw 30 "leaf-hub phase: with the G-LH link down M reads relayed/forwarding from LH alone (hop 1: LH's ACCEPTED earns it)" '[ "$(mstate M LGP "$mid")" = relayed/forwarding ]'
+  sleep "${G10_SETTLE:-3}"
+  t "leaf-hub phase: link down: LH holds the row for G (its pair with G shows pending 1), G holds none (pending 1 toward G′ is 0), G made no post, M still reads relayed/forwarding" \
+    '[ "$(pend LH G)" = 1 ] && [ "$(pend G GP)" = 0 ] && [ "$(count_after "$nl0" G post AB)" = 0 ] && [ "$(mstate M LGP "$mid")" = relayed/forwarding ]'
+  t "leaf-hub phase: link down: the far member has nothing" '[ "$(nrecv LGP M "$txt")" = 0 ]'
+  nx LH ip link set eth0 up
+  wait_for 90 '[ "$(reqs_after "$nl0" | grep -c "^G .* post$")" -ge 1 ]'
+  if [ -z "$TAB" ]; then # only a dev run (G10_ONLY_LEAF) gets here without item 1's topics
+    TAB=$(reqs_after "$nl0" | awk '$1 == "G" && $6 == "post" { print $3; exit }')
+    TBA=$(reqs_after "$nl0" | awk '$1 == "G" && $6 == "poll" { print $3; exit }')
+  fi
+  tw 90 "leaf-hub phase: G holds a forward row for it (its pair with G′ shows pending 1) after LH forwarded it" '[ "$(pend G GP)" = 1 ]'
+  tw 30 "leaf-hub phase: G posted it on the G→G′ topic (the stub saw a G post)" '[ "$(count_after "$nl0" G post AB)" -ge 1 ]'
+  quiet_log
+  # exactly one post for the leaf-originated row (fwd = 2); the other requests are drains of the reverse topic only: the G-LH link coming back is
+  # a netlink event at G (its eth2 carrier), a round of its own, so the shape is not asserted whole here (item 1 asserts it per event)
+  t "leaf-hub phase: G made exactly one post for the leaf-originated row, and every other request of the window is a drain of the reverse topic ([$(seq_after "$nl0")])" \
+    '[ "$(seq_after "$nl0" | tr " " "\n" | grep -c "^G:post:AB$")" = 1 ] && [ "$(seq_after "$nl0" | tr " " "\n" | grep -vc "^G:poll:BA$\|^G:post:AB$")" = 0 ]'
+  fact "leaf_seq=$(seq_after "$nl0")"
+  # until the far ACK: M reads relayed/forwarding every time it is read, and never anything else (no `delivered`, no `sent`)
+  for i in 1 2 3 4 5; do
+    samples="$samples $(mstate M LGP "$mid")"
+    sleep 1
+  done
+  note "leaf-hub phase: M's state on 5 reads before the far ACK:$samples"
+  t "leaf-hub phase: with the far ACK not yet returned M reads relayed/forwarding on each of 5 reads (never delivered, sent or failed)" \
+    '[ "$(tr " " "\n" <<<"$samples" | grep -c "^relayed/forwarding$")" = 5 ]'
+  t "leaf-hub phase: G holds the row meanwhile (pending 1)" '[ "$(pend G GP)" = 1 ]'
+  t "leaf-hub phase: the far member has nothing yet (G′ has not been told to flush)" '[ "$(nrecv LGP M "$txt")" = 0 ]'
+  # LH took its hop: it holds no row for G any more (G answered ACCEPTED and holds the forward row), so `relayed` was LH's alone
+  t "leaf-hub phase: LH's own pair with G holds no row (G took custody at hop 1; the row that remains is G's)" '[ "$(pend LH G)" = 0 ]'
+  nl0=$(nlines)
+  flush_now GP
+  quiet_log
+  note "leaf-hub phase: after G′'s flush: requests $(seq_after "$nl0"); LGP copies $(nrecv LGP M "$txt"); G pending $(pend G GP); M reads $(mstate M LGP "$mid")"
+  t "leaf-hub phase: G′ flushed and delivered it to LGP exactly once" '[ "$(nrecv LGP M "$txt")" = 1 ]'
+  t "leaf-hub phase: G′ posted the ack on the reverse topic" '[ "$(count_after "$nl0" GP post BA)" -ge 1 ]'
+  t "leaf-hub phase: G has not drained the ack yet: it still holds the row and M still reads relayed/forwarding" '[ "$(pend G GP)" = 1 ] && [ "$(mstate M LGP "$mid")" = relayed/forwarding ]'
+  tw 120 "leaf-hub phase: the far ACK returned the same way (reverse topic, G, LH): M reads delivered" 'pump; [ "$(mstate M LGP "$mid")" = delivered/- ]'
+  note "leaf-hub phase: at the end: LGP copies $(nrecv LGP M "$txt"); pending G $(pend G GP), G′ $(pend GP G), LH $(pend LH G); G′ posts to the reverse topic $(count_after "$nl0" GP post BA)"
+  t "leaf-hub phase: the far member holds it once and no hub holds a forward row (G, G′, LH)" \
+    '[ "$(nrecv LGP M "$txt")" = 1 ] && [ "$(pend G GP)" = 0 ] && [ "$(pend GP G)" = 0 ] && [ "$(pend LH G)" = 0 ]'
+  # topology premise (harness-built, not a daemon check): LH and M have no route to the stub's network; what is observed of the daemons is
+  # no socket toward it and no request of theirs in the log
+  t "leaf-hub phase: LH and M hold no socket toward the stub ($(nx LH ss -tanH dst "${IPS[NTFY]}" 2>/dev/null | wc -l)/$(nx M ss -tanH dst "${IPS[NTFY]}" 2>/dev/null | wc -l)), have no route to it (premise), and every request in its log since this phase began is G's or G′'s (and there are some)" \
+    '! nx LH ip route get "${IPS[NTFY]}" >/dev/null 2>&1 && ! nx M ip route get "${IPS[NTFY]}" >/dev/null 2>&1 && [ "$(nx LH ss -tanH dst "${IPS[NTFY]}" 2>/dev/null | wc -l)" = 0 ] && [ "$(nx M ss -tanH dst "${IPS[NTFY]}" 2>/dev/null | wc -l)" = 0 ] && [ "$(reqs_after "$nls" | grep -vc "^GP\? ")" = 0 ] && [ "$(reqs_after "$nls" | grep -c "^GP\? ")" -ge 1 ]'
+}
+
 # ---- the log of item 7 and the end-of-run checks
 out_to_other() { nx "$1" nft list chain inet g10 out 2>/dev/null | grep -o 'packets [0-9]*' | head -1 | cut -d' ' -f2 | grep . || echo -1; }
 finish_run() {
@@ -1487,7 +1668,7 @@ a("## End-to-end between two gateway hubs in netns (G10)")
 a("")
 a("Run %s by `7-relay/verify/carrier.sh` (row V4, gate G10) against `stub-ntfy.py`, the stdlib stand-in (never a real ntfy server: no `NTFY_BIN` on this box;" % stamp)
 a("the real-server items are marked \"not run from this box\" in the owner-server section above, and this file keeps the `-stub` name).")
-a("Two real `111 daemon` gateways G and G′ (debug build), each with a member (LG, LGP), in five network namespaces; G and G′ enrolled once over tcp-lan,")
+a("Two real `111 daemon` gateways G and G′ (debug build), each with a member (LG, LGP), and a leaf hub LH (paired `leaf` to G) with its member M, in seven network namespaces; G and G′ enrolled once over tcp-lan,")
 a("then their bridge ports were isolated so that the only host both reach is the stub. A sniffer on each gateway's eth0 saw no frame addressed to the other.")
 a("")
 a("Request sequence of the first delivery (the stub's access log, the first rows; the topics are named by direction):")
@@ -1509,6 +1690,7 @@ for k, label in [
     ("teardown_5b", "the 5B thread's teardown after the switch back to 5A"),
     ("posts_total", "POST requests of G and G′ in the main run"),
     ("max_body", "the largest POST body of the main run"),
+    ("leaf_seq", "leaf-hub phase (M under LH paired leaf to G, M to LGP: relayed at hop 1, the far ACK back the same way): the stub's requests from the send, with the G-LH link up again"),
 ]:
     if k in facts:
         a("- %s: %s" % (label, facts[k]))
@@ -1584,7 +1766,7 @@ if [ "${1:-}" = --inner ]; then
 fi
 
 if [ "${REQUIRE_G10:-0}" = 1 ]; then
-  for k in G10_STOP_AFTER G10_SETTLE G10_QUIET G10_NEG; do
+  for k in G10_STOP_AFTER G10_SETTLE G10_QUIET G10_NEG G10_ONLY_LEAF; do
     if [ -n "${!k:-}" ]; then
       printf 'FAIL: REQUIRE_G10=1 refuses the dev knob %s=%s (it drops or weakens part of the gate)\n' "$k" "${!k}"
       echo "G10: 1 FAIL"

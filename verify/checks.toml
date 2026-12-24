@@ -2796,8 +2796,10 @@ rerun_cost = "ns, about 7 min (eight daemons, restarts of hubs with the redial b
 strength = "R"
 needs = ["bash", "userns", "netns", "python3", "ip", "nsenter", "curl", "jq", "nft", "ss", "git", "cargo"]
 
-# G10 the ntfy carrier through stub-ntfy.py in five namespaces. Row V4 (--smoke is l7.g10-smoke).
-# Two real `111 daemon` gateways G and G' (each with a member) in a user + net + pid namespace; the stub in a fifth netns; after the
+# G10 the ntfy carrier through stub-ntfy.py in seven namespaces. Row V4 (--smoke is l7.g10-smoke).
+# Two real `111 daemon` gateways G and G' (each with a member) and, for the leaf-hub phase, a leaf hub LH paired leaf to G with a
+# member M (relayed at hop 1 from LH alone, the far ACK back the same way), in a user + net + pid namespace; the stub in its own
+# netns; after the
 # one-off enrolment the two gateway ports are isolated on the bridge, so the stub is the only path. 5A (no request until an event; the
 # drain-post-drain on a Forward event, a route event and Flush now; idle afterwards), the commit on the far ack only, 5B (one stream, one
 # thread, a stub restart), re-posts counted, a dropped ack healed, 4,096 B / 2,937 B / 413 / 429, a third client, the metered cap, the
@@ -2813,7 +2815,7 @@ seams = ["L1-L7:carrier-ntfy", "L5-L7:forwarder-handoff"]
 adapter = "okfail"
 lock = "verify"
 timeout_s = 1800
-rerun_cost = "ns, about 8 min (four daemons, enrolment and pairing, a netlink debounce of 2 s after each route event, the 5B phase, the strace windows; needs a built 111)"
+rerun_cost = "ns, about 9 min (six daemons: four, then LH and M for the leaf-hub phase; enrolment and pairing, a netlink debounce of 2 s after each route event, the 5B phase, the strace windows; needs a built 111)"
 strength = "R"
 needs = ["bash", "userns", "netns", "python3", "ip", "nsenter", "curl", "jq", "ss", "strace"]
 

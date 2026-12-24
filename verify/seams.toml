@@ -501,7 +501,7 @@ a = { layer = 1, files = ["1-bootstrap/crates/node111/src/daemon/carrier/ntfy.rs
 b = { layer = 7, files = ["7-relay/verify/stub-ntfy.py", "7-relay/carriers/ntfy/server.yml"] }
 read_first = "a"
 symptom = "cross-island custody is stuck: 409 metered_cap, RelayStatus.carrier"
-gap = "G10 (carrier.sh, row V4, REQUIRE_G10=1 GREEN) runs two real gateways against stub-ntfy.py, the stdlib stand-in, which is unverified against a real ntfy server: NTFY_BIN is unset on this box, so the real-server items are SKIPPED (REQUIRE_NTFY=1 makes them a FAIL), and D12 waits for the owner-run smoke log."
+gap = "G10 (carrier.sh, row V4, REQUIRE_G10=1 GREEN) runs two real gateways and a paired leaf hub against stub-ntfy.py, the stdlib stand-in, which is unverified against a real ntfy server: NTFY_BIN is unset on this box, so the real-server items are SKIPPED (REQUIRE_NTFY=1 makes them a FAIL), and D12 waits for the owner-run smoke log."
 
 [[seam]]
 id = "L1-L7:origin"
