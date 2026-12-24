@@ -1068,7 +1068,12 @@ async fn hub_offer_enroll_send_and_every_route() {
     let r = b.post(&format!("/api/v1/messages/{qid}/retry"), json!({}));
     check_op("retryMessage", &r);
     assert_eq!(r.json()["state"], "queued");
-    assert_eq!(r.json()["reason_code"], "waiting_for_key");
+    // why it waits is known a moment later: the fabric looks at a peer's queue after it has answered
+    until(10, "the reason it waits", || {
+        let r = b.get(&format!("/api/v1/messages/threads/{stranger}"));
+        (r.json()["messages"][0]["reason_code"] == "waiting_for_key").then_some(())
+    })
+    .await;
     // cancelMessage (lead's additive route): an own message that has not
     // left ⇒ 202, still `queued`, `reason_code: cancelled` (§4 tombstone)
     let r = b.post(&format!("/api/v1/messages/{qid}/cancel"), json!({}));

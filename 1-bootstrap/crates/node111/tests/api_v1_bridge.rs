@@ -2767,22 +2767,32 @@ notice = "Test notice for {id}. You install it."
     all.pop().unwrap()
 }
 
+/// Four free ports below the range the kernel hands out for port 0: a test may wait for a listener that
+/// must not open, and a port it let go of could be another test's a moment later.
+fn quiet_ports() -> node111::daemon::bridge::deltachat::RelayPorts {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let first = 20_000 + 4 * ((std::process::id() * 61 + n) % 2_500) as u16;
+        let held: Vec<_> = (first..first + 4)
+            .map_while(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok())
+            .collect();
+        if held.len() == 4 {
+            return node111::daemon::bridge::deltachat::RelayPorts {
+                smtp: first,
+                submission: first + 1,
+                imap: first + 2,
+                https: first + 3,
+            };
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_deltachat_seam_renders_the_relay_requires_its_listener_and_attaches_the_core() {
-    use node111::daemon::bridge::deltachat::{DcConfig, RelayPaths, RelayPorts};
+    use node111::daemon::bridge::deltachat::{DcConfig, RelayPaths};
     use node111::daemon::dashboard::api_v1::bridge::ComponentAdapters;
-    let ports = {
-        let l: Vec<std::net::TcpListener> = (0..4)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let p: Vec<u16> = l.iter().map(|l| l.local_addr().unwrap().port()).collect();
-        RelayPorts {
-            smtp: p[0],
-            submission: p[1],
-            imap: p[2],
-            https: p[3],
-        }
-    };
+    let ports = quiet_ports();
     let core = w3_core();
     let relay = w3_decl(
         "madmail",
@@ -2947,20 +2957,9 @@ struct DcRig {
 }
 
 async fn dc_rig(mute: &str, call: Duration) -> DcRig {
-    use node111::daemon::bridge::deltachat::{DcConfig, RelayPaths, RelayPorts};
+    use node111::daemon::bridge::deltachat::{DcConfig, RelayPaths};
     use node111::daemon::dashboard::api_v1::bridge::ComponentAdapters;
-    let ports = {
-        let l: Vec<std::net::TcpListener> = (0..4)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let p: Vec<u16> = l.iter().map(|l| l.local_addr().unwrap().port()).collect();
-        RelayPorts {
-            smtp: p[0],
-            submission: p[1],
-            imap: p[2],
-            https: p[3],
-        }
-    };
+    let ports = quiet_ports();
     let core = w3_core();
     let relay = w3_decl(
         "madmail",
