@@ -73,7 +73,9 @@
 //! - **Unpair** ([`unpair`], §13.1 `DELETE /relay/paired/{node_id}`): the attempt in flight for
 //!   the hub is dropped, `Fabric::unpair` drops the record and returns the forward rows held for it
 //!   to the other targets (M4's `drop_pair` → `fwd.orphan`), and the half and its pinned key go
-//!   ([`FabricHandle::forget_pair_link`]), so the next handshake from that hub is refused.
+//!   ([`FabricHandle::sync_settings`], [`FabricHandle::forget_pair_link`]), so the next handshake
+//!   from that hub is refused. It is answered only once `fabric/settings` holds no row for the
+//!   hub (a restart would bring a lost removal back); a write that failed is `500 internal`.
 //!
 //! **Never adds** (row D6): a dial, a record, a key or a task on a node without the hub role:
 //! both routes answer `409 needs_hub` before anything is minted, pinned or started. On a hub the
@@ -83,7 +85,7 @@
 
 use crate::daemon::dashboard::api_v1::Problem;
 use crate::daemon::fabric::settings::{dial_refusal, LinkSpki, PairLink, PairTable};
-use crate::daemon::fabric::{self, json, FabricHandle};
+use crate::daemon::fabric::{self, json, FabricHandle, SyncError};
 use crate::daemon::relay;
 use crate::daemon::relay::consent::{self, ConsentRequired, ProblemWith};
 use crate::daemon::relay::linkkey::LinkKey;
@@ -802,7 +804,8 @@ pub async fn pair_within(
 
 /// `DELETE /relay/paired/{node_id}`: drop the attempt in flight for the hub, the fabric's
 /// record (`Fabric::unpair`: the forward rows held for it return to the other targets) and this
-/// hub's half with its pinned key. Idempotent.
+/// hub's half with its pinned key, off the disk before it returns. Idempotent: after a write
+/// that failed the same call writes again.
 pub async fn unpair(
     h: &Arc<FabricHandle>,
     attempts: &Arc<PairAttempts>,
@@ -820,9 +823,26 @@ pub async fn unpair(
         forget_unless_recorded(h, far).await;
         return Err(fabric::problem(&e));
     }
+    // the record and its half leave `fabric/settings` in one write, which the pump's own (of the
+    // same `Settings` event) would otherwise make at some time after the answer
+    let saved = h.sync_settings().await;
+    // a half with no record (an abandoned attempt)
     h.forget_pair_link(&far).await;
     drop(inflight);
-    Ok(())
+    match saved {
+        Ok(_) => Ok(()),
+        Err(SyncError::Fabric(e)) => Err(fabric::problem(&e)),
+        Err(SyncError::NotSaved(e)) => Err(Problem::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The unpairing could not be saved.",
+        )
+        .detail(format!(
+            "The hub is unpaired in this run, but its row is still in the settings file, so a \
+             restart would pair it again. Free disk space and send the same request again; any \
+             settings change that is saved removes the row too. ({e})"
+        ))),
+    }
 }
 
 /// Row D6b: why a half pinning `spki` for `far` would be refused: another hub's half in the pair

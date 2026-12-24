@@ -938,7 +938,7 @@ describe("every section renders its controls' consent dialogs (the helper in its
     expect(count(out, 'data-testid="consent-confirm"')).toBe(panels);
   };
 
-  it("presence (a line per transport), gateway (check/flush, toggle, carrier, secrets), paired hubs (show, pair, one per pair), discovery (three), updates (two switches and the targets), metered", async () => {
+  it("presence (a line per transport), gateway (check/flush, toggle, carrier, secrets), paired hubs (show, pair, unpair), discovery (three), updates (two switches and the targets), metered", async () => {
     const relay = await ready();
     shows(seeded(h(PresenceSection, { relay })), 2);
     shows(seeded(h(GatewaySection, { relay, hubGate: false })), 4);
@@ -947,6 +947,14 @@ describe("every section renders its controls' consent dialogs (the helper in its
     shows(seeded(h(UpdatesSection, { relay, hubGate: false })), 3);
     shows(seeded(h(MeteredSection, { relay })), 1);
     shows(seeded(h(RelaySettings)), 16);
+  });
+
+  it("an unpairing that was not saved still says so once its row is gone (review V10)", async () => {
+    const relay = { ...(await ready()), paired_hubs: [] };
+    const state = { pending: false, error: "The unpairing could not be saved.", note: null };
+    const out = html(h(RelayCallSeed.Provider, { value: { state } }, h(PairingSection, { relay, hubGate: false })));
+    expect(count(out, 'data-testid="paired-hub"')).toBe(0);
+    expect(count(out, state.error), "show, pair and unpair").toBe(3);
   });
 
   it("without a consent no section shows a panel", async () => {

@@ -4919,7 +4919,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": ["node_id"],
-    "errors": [403]
+    "errors": [403,500]
   },
   "checkRelayCarrier": {
     "method": "POST",

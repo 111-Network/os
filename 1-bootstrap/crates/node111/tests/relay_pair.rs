@@ -953,6 +953,24 @@ async fn a_lan_pair_on_a_test_net_address_runs_plain_with_no_consent() {
     assert_eq!(a.unpair(&b.id).status, 204);
 }
 
+/// Review V10: `204` says the pairing is off the disk; a settings write that fails (a full disk;
+/// the test runs as root on some boxes, so a directory stands in the file's place) is `500
+/// internal`, and the same request again writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpairing_that_is_not_written_answers_500() {
+    let a = node(true).await;
+    let far = NodeId::from([0xb7; 32]);
+    let file = node111::daemon::fabric::settings::path(&a.layout.root.join("fabric"));
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir(&file).unwrap();
+    let r = a.unpair(&far);
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(r.json()["code"], "internal");
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(a.unpair(&far).status, 204);
+    assert!(file.is_file());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_hubs_pair_inside_tls_and_unpair() {
     let a = node(true).await;

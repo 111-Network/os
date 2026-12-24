@@ -13,7 +13,8 @@
 //!   bad_request` (already paired with that hub), `400` for a malformed body or bundle, `502
 //!   upstream_error` when the far hub refuses the code within the first wait.
 //! - `DELETE /api/v1/relay/paired/{node_id}` → `204`, idempotent: the pair and its pinned key
-//!   are forgotten; the forward rows held for it return to the other targets.
+//!   are forgotten, on disk too; the forward rows held for it return to the other targets. `500
+//!   internal` when the settings file could not be written: the same request writes it again.
 //!
 //! All three are loopback-only (I15: `403 loopback_only` on a LAN session, like their Layer 5
 //! siblings); the agent's bearer is refused on each (`401`, the global write gate in

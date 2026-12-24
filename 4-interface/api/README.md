@@ -150,7 +150,8 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
 - **Layer 7 additions (Relay & Presence; `os/7-relay/README.md` §13, D30–D32) — additive under `/api/v1`:**
   - *Routes:* `GET /relay` (`RelayStatus`), `PATCH /relay/settings` (a partial merge; the same keys, secrets as write-only strings),
     `POST /relay/pair/offer` (`{role, via}` → `{bundle, code, link_spki}`; dismissed with `DELETE /fabric/hub/offer`), `POST /relay/pair`
-    (`{bundle, role, via, lan?, accept_warning?}` → 202 `PairedHub`), `DELETE /relay/paired/{node_id}` (204, idempotent),
+    (`{bundle, role, via, lan?, accept_warning?}` → 202 `PairedHub`), `DELETE /relay/paired/{node_id}` (204, idempotent;
+    500 `internal` when it could not be saved: the same request retries),
     `POST /relay/carrier/check`, `POST /relay/carrier/flush` (202 `{schema, started}`), `GET /registry` (`{schema, rows}`),
     `POST /registry/browse` (202, a DNS-SD browse of at most 5 s), `POST /nearby/hops` (202; a program spawn, so a POST), `GET /update/origins`
     (`{schema, origins}` in the order they are tried). Lists use the `{schema, <plural>}` envelope; single resources are bare.

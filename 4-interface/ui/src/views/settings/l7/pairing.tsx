@@ -20,7 +20,7 @@ import { FEEDBACK, Feedback, Row } from "../row";
 import { ScanBox } from "../messaging";
 import { OFFER_GONE_TEXT, offerStep } from "../messaging-model";
 import { QrCanvas } from "../qr";
-import { useRelayCall } from "./actions";
+import { useRelayCall, type RelayCall } from "./actions";
 import { CallOutput } from "./call-view";
 import {
   bundleSummary,
@@ -268,8 +268,7 @@ function PairForm({ gated }: { gated: boolean }) {
   );
 }
 
-function PairedRow({ hub }: { hub: PairedHub }) {
-  const call = useRelayCall();
+function PairedRow({ hub, call }: { hub: PairedHub; call: RelayCall }) {
   const name = plain(hub.label, 24);
   return (
     <li className="flex flex-col gap-2 border-b border-border py-3 first:pt-0 last:border-b-0 last:pb-0" data-testid="paired-hub">
@@ -288,13 +287,14 @@ function PairedRow({ hub }: { hub: PairedHub }) {
       </div>
       <p className={`text-muted-foreground ${FEEDBACK}`}>{pairFacts(hub).join(" · ")}</p>
       {hub.tls === "plain" ? <p className={`text-foreground ${FEEDBACK}`}>This link is not encrypted. You accepted that when you paired.</p> : null}
-      <CallOutput call={call} />
     </li>
   );
 }
 
 export function PairingSection({ relay, hubGate }: { relay: RelayStatus; hubGate: boolean }) {
   const pairs = Array.isArray(relay.paired_hubs) ? relay.paired_hubs : [];
+  // held here, not in the row: an unpairing that could not be saved drops its row and still has to say so
+  const unpair = useRelayCall();
   return (
     <Panel title="paired hubs" suffix="pair with another hub" flush>
       <Row id="paired-list" label="Paired hubs" help={hubGate ? HUB_ONLY_TEXT : "A pair forwards only when both hubs hold it. A link over the open internet is encrypted with each hub's own key; a link you marked as a LAN runs as it is."}>
@@ -305,10 +305,11 @@ export function PairingSection({ relay, hubGate }: { relay: RelayStatus; hubGate
         ) : (
           <ul className="flex flex-col" data-testid="paired-list">
             {pairs.map((p) => (
-              <PairedRow key={p.node_id} hub={p} />
+              <PairedRow key={p.node_id} hub={p} call={unpair} />
             ))}
           </ul>
         )}
+        <CallOutput call={unpair} />
       </Row>
       <Row id="pair-show" label="Show my bundle" help={PAIR_STEPS}>
         <ShowBundle gated={hubGate} />

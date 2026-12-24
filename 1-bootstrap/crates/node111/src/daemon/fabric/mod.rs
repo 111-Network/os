@@ -577,6 +577,28 @@ impl std::fmt::Display for ReannounceError {
 
 impl std::error::Error for ReannounceError {}
 
+/// Why [`FabricHandle::sync_settings`] could not say the fabric's settings
+/// are on disk.
+#[derive(Debug)]
+pub enum SyncError {
+    /// The fabric did not answer: nothing was applied or written.
+    Fabric(FabricError),
+    /// Applied in this run, but `fabric/settings` was not written (a full
+    /// disk): it holds the previous settings, which a restart reads.
+    NotSaved(String),
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncError::Fabric(e) => write!(f, "{e}"),
+            SyncError::NotSaved(e) => write!(f, "settings not saved: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
 impl RelayRoles {
     /// The switches as `r` holds them (`termux`: this node runs on Termux,
     /// where 5B runs as 5A).
@@ -1353,8 +1375,8 @@ impl FabricHandle {
     /// Persist a settings change (the peers list and the daemon's pairing
     /// halves kept), apply it to the listener, re-mint the own announce when
     /// its `appdata` changed, and reconcile the pair dials (Layer 7 §4.6
-    /// step 5). Returns the settings as persisted (a replaced home-hub
-    /// address over the fabric's copy, §7.7).
+    /// step 5). Returns the settings as applied (a replaced home-hub
+    /// address over the fabric's copy, §7.7), and whether they are on disk.
     ///
     /// `s` may be older than what this handle last applied (a route's
     /// `sync_settings` and the pump race; M5b F2). So when `s` lacks a pair
@@ -1373,7 +1395,7 @@ impl FabricHandle {
     /// written under `persist`, so both follow the changes in one order.
     /// A home-hub address the §7.7 override leaves is released under
     /// `persist`, and only when [`FabricHandle::releasable`].
-    async fn on_settings(&self, s: FabricSettings) -> FabricSettings {
+    async fn on_settings(&self, s: FabricSettings) -> (FabricSettings, Result<(), SyncError>) {
         let one = self.persist.lock().await;
         let mut s = s;
         let records_differ = self.persisted.lock().is_ok_and(|p| {
@@ -1388,12 +1410,14 @@ impl FabricHandle {
                     .any(|h| !has(&p.fabric.paired_hubs, &h.node_id))
         });
         if records_differ {
-            let Some(f) = self.fabric() else { return s };
+            let Some(f) = self.fabric() else {
+                return (s, Err(SyncError::Fabric(FabricError::Stopped)));
+            };
             match f.settings().await {
                 Ok(current) => s = current,
                 Err(e) => {
                     eprintln!("111 fabric: settings not re-read ({e}); nothing persisted");
-                    return s;
+                    return (s, Err(SyncError::Fabric(e)));
                 }
             }
         }
@@ -1416,9 +1440,9 @@ impl FabricHandle {
                 self.bump_pair_generation();
                 (p.clone(), settings::encoded(&p))
             }
-            Err(_) => return s,
+            Err(_) => return (s, Err(SyncError::Fabric(FabricError::Stopped))),
         };
-        self.write_settings(&bytes);
+        let saved = self.write_settings(&bytes);
         if let (Some(a), Some(tcp)) = (stale, self.tcp()) {
             if self.releasable(&snapshot, a) {
                 Dialer::release(tcp, a);
@@ -1429,15 +1453,18 @@ impl FabricHandle {
         // a failed re-mint is logged inside; the next settings change tries again
         let _ = self.refresh_announce().await;
         self.reconcile_pair_dials().await;
-        s
+        (s, saved)
     }
 
     /// Write `fabric/settings` from bytes built under the `persisted` lock;
-    /// the caller holds `persist` (the write order is the change order).
-    fn write_settings(&self, text: &str) {
-        if let Err(e) = settings::save_encoded(&self.cfg.fabric_dir, text) {
+    /// the caller holds `persist` (the write order is the change order). A
+    /// failure is logged here, and returned for a caller that answers a
+    /// route on it; the next successful write heals the file.
+    fn write_settings(&self, text: &str) -> Result<(), SyncError> {
+        settings::save_encoded(&self.cfg.fabric_dir, text).map_err(|e| {
             eprintln!("111 fabric: settings not saved: {e:#}");
-        }
+            SyncError::NotSaved(format!("{e:#}"))
+        })
     }
 
     /// `s` with this run's replaced home-hub address put over the fabric's
@@ -1684,7 +1711,7 @@ impl FabricHandle {
             (recorded || folded).then(|| settings::encoded(&p))
         };
         if let Some(b) = bytes {
-            self.write_settings(&b);
+            let _ = self.write_settings(&b); // logged
         }
         drop(one);
         self.reconcile_pair_dials().await;
@@ -1710,7 +1737,7 @@ impl FabricHandle {
             Err(_) => return false,
         };
         if let Some(b) = bytes {
-            self.write_settings(&b);
+            let _ = self.write_settings(&b); // logged
         }
         drop(one);
         self.reconcile_pair_dials().await;
@@ -1863,7 +1890,7 @@ impl FabricHandle {
             }
             Err(_) => return Ok(true),
         };
-        self.write_settings(&bytes);
+        let _ = self.write_settings(&bytes); // logged
         if let Some(old) = shown.address {
             if self.releasable(&snapshot, old) {
                 Dialer::release(tcp, old);
@@ -2056,12 +2083,16 @@ impl FabricHandle {
 
     /// Persist and apply the fabric's current settings now — the enroll
     /// route calls it before answering, so `home_hub` is on disk when the
-    /// member reports itself enrolled (the `Settings` event writes the same
-    /// values again).
-    pub async fn sync_settings(&self) -> Result<FabricSettings, FabricError> {
-        let f = self.fabric().ok_or(FabricError::Stopped)?;
-        let s = f.settings().await?;
-        Ok(self.on_settings(s).await)
+    /// member reports itself enrolled, and an unpairing, so its record is
+    /// off the disk (the `Settings` event writes the same values again).
+    /// `Ok` only when they are written.
+    pub async fn sync_settings(&self) -> Result<FabricSettings, SyncError> {
+        let f = self
+            .fabric()
+            .ok_or(SyncError::Fabric(FabricError::Stopped))?;
+        let s = f.settings().await.map_err(SyncError::Fabric)?;
+        let (s, saved) = self.on_settings(s).await;
+        saved.map(|()| s)
     }
 
     /// Apply a settings patch now (the route answers after the listener
@@ -2072,7 +2103,7 @@ impl FabricHandle {
     ) -> Result<FabricSettings, FabricError> {
         let f = self.fabric().ok_or(FabricError::Stopped)?;
         let s = f.patch_settings(patch).await?;
-        Ok(self.on_settings(s).await)
+        Ok(self.on_settings(s).await.0)
     }
 
     async fn contact_frame(&self, id: NodeId, change: ContactChange) -> Option<Value> {
@@ -2207,7 +2238,7 @@ impl FabricHandle {
             self.recheck_rehome_after_lag().await;
             batch.retain(|e| !matches!(e, FabricEvent::Settings(_)));
             if let Err(e) = self.sync_settings().await {
-                eprintln!("111 fabric: settings not re-read after the lag: {e}");
+                eprintln!("111 fabric: settings not synced after the lag: {e}");
             }
             batch.push(FabricEvent::Fabric);
         }
@@ -2239,7 +2270,7 @@ impl FabricHandle {
             }
         }
         if let Some(s) = new_settings {
-            self.on_settings(s).await;
+            let _ = self.on_settings(s).await; // a failed write is logged
             fabric = true;
         }
         for ev in batch {
@@ -3493,7 +3524,7 @@ mod tests {
             paired_hubs: Vec::new(),
             ..current.clone()
         };
-        let applied = h.on_settings(older.clone()).await;
+        let (applied, _) = h.on_settings(older.clone()).await;
         assert_eq!(applied.paired_hubs, current.paired_hubs);
         assert_eq!(h.persisted().fabric.paired_hubs, current.paired_hubs);
         assert_eq!(h.pair_table().read().unwrap().len(), 1);
@@ -3510,7 +3541,7 @@ mod tests {
             }));
             let h = Arc::clone(&h2);
             jobs.push(tokio::spawn(async move {
-                h.on_settings(older).await;
+                h.on_settings(older).await.1.unwrap();
             }));
         }
         for j in jobs {
@@ -3611,6 +3642,70 @@ mod tests {
         for h in [m, hub] {
             h.shutdown().await;
         }
+    }
+
+    /// Layer 7 §13.1 (review V10): an unpairing is answered only once its
+    /// record is off the disk, whatever the event pump does (it is stopped
+    /// here: a kill between the answer and its write), and a write that
+    /// failed is told to the caller, whose retry writes again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unpairing_is_answered_only_once_its_record_is_off_the_disk() {
+        use crate::daemon::relay::pair::{unpair, PairAttempts};
+        use mesh111::fabric::{PairRole, PairVia, PairedHub};
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path());
+        let identity = crate::identity::generate(&dir.path().join("identity")).unwrap();
+        let (one, two) = (NodeId::from([0xb1; 32]), NodeId::from([0xb2; 32]));
+        let fabric_dir = dir.path().join(FABRIC_DIR);
+        std::fs::create_dir_all(&fabric_dir).unwrap();
+        let record = |node_id| PairedHub {
+            node_id,
+            role: PairRole::Peer,
+            via: PairVia::Carrier,
+            ours: true,
+            theirs: true,
+        };
+        let seeded = settings::Persisted {
+            fabric: FabricSettings {
+                hub_role: true,
+                paired_hubs: vec![record(one), record(two)],
+                ..FabricSettings::default()
+            },
+            ..settings::Persisted::default()
+        };
+        settings::save(&fabric_dir, &seeded).unwrap();
+        let h = start(lo_cfg(dir.path(), true), Some(identity), &api).await;
+        assert!(h.running(), "{:?}", h.down_reason());
+        let gone = Arc::downgrade(&api);
+        drop(api);
+        assert!(
+            gone.upgrade().is_none(),
+            "the pump writes nothing from here"
+        );
+        let recorded = || {
+            let now = settings::load(&fabric_dir, true, true).persisted.fabric;
+            now.paired_hubs
+                .iter()
+                .map(|h| h.node_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recorded(), vec![one, two]);
+        let attempts = Arc::new(PairAttempts::default());
+        unpair(&h, &attempts, one).await.unwrap();
+        assert_eq!(recorded(), vec![two], "off the disk at the answer");
+        // the write fails (a full disk; this box runs as root, so a
+        // directory in the file's place stands for it)
+        let (file, aside) = (settings::path(&fabric_dir), dir.path().join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let p = unpair(&h, &attempts, two).await.unwrap_err();
+        assert_eq!((p.status, p.code), (500, "internal"));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        assert_eq!(recorded(), vec![two], "what a restart would bring back");
+        unpair(&h, &attempts, two).await.unwrap();
+        assert!(recorded().is_empty(), "the same request again wrote it");
+        h.shutdown().await;
     }
 
     /// M5c S1: a pump lag alone keeps the §7.7 override and its dial (the
@@ -3827,8 +3922,8 @@ mod tests {
         assert!(!on_disk().contains("paired_hubs"), "{}", on_disk());
         let late = h.fabric().unwrap().settings().await.unwrap();
         assert!(late.paired_hubs.is_empty());
-        h.on_settings(older).await;
-        h.on_settings(late).await;
+        h.on_settings(older).await.1.unwrap();
+        h.on_settings(late).await.1.unwrap();
         let table = h.pair_table().read().unwrap().clone();
         assert_eq!(table, vec![at("127.0.0.1:30")], "the fresh half survives");
         assert_eq!(h.persisted().pairs, table);

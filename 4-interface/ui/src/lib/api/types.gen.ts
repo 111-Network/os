@@ -5851,7 +5851,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Unpaired */
+            /** @description Unpaired, on disk too */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -5859,6 +5859,8 @@ export interface operations {
                 content?: never;
             };
             403: components["responses"]["Problem"];
+            /** @description internal: the hub is unpaired in this run, but `fabric/settings` could not be written (a full disk), so a restart would pair it again: the same request again retries the write */
+            500: components["responses"]["Problem"];
         };
     };
     checkRelayCarrier: {
