@@ -39,6 +39,8 @@
 //! `GET /fabric` carries every mesh111 counter under `counters`; the
 //! contract's `hub_not_yours` names the `sent` case of §9.
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use mesh111::link::lossy::{self, EndSpec, LossyConfig, LossyEnd};
 use mesh111::link::{LinkId, LinkKind, PathProfile};
@@ -50,6 +52,7 @@ use node111::daemon::dashboard::{
 use node111::daemon::fabric::cli::{self as fcli, FabricCmd};
 use node111::daemon::fabric::{self, json as fjson, FabricConfig, FabricHandle};
 use node111::daemon::housekeeping::{self, Housekeeping};
+use node111::daemon::state::{service::StateService, Durability, StateError};
 use node111::daemon::DaemonLayout;
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
@@ -546,6 +549,7 @@ async fn node(o: Opts) -> Node {
     let dash: SharedState = Arc::new(RwLock::new(DashboardState::new("2026.10.14")));
     dash.write().unwrap().node_id = Some(id.clone());
     let api = ApiState::new(dash, ApiConfig::new(layout.clone(), false));
+    api.insert_ext(common::state_service(&layout.root));
     let fabric = fabric::start(test_config(&layout, o), Some(identity), &api).await;
     assert!(fabric.running(), "{:?}", fabric.down_reason());
     api.insert_ext(Arc::clone(&fabric));
@@ -1465,11 +1469,13 @@ async fn message_proposals_are_checked_then_applied_once() {
     let r = decide(&a, "prop-ok", "accepted");
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["decision"]["decision"], "accepted");
-    let file: Value = serde_json::from_str(
-        &std::fs::read_to_string(a.layout.root.join("agent/decisions/prop-ok.json")).unwrap(),
-    )
-    .unwrap();
-    let mid = file["applied"]["message_id"].as_str().unwrap().to_string();
+    let svc = a.api.ext::<StateService>().unwrap();
+    let rec = common::decision(&svc, "prop-ok").unwrap();
+    let mid = rec["applied"]["message_id"].as_str().unwrap().to_string();
+    let one = a.get("/api/v1/proposals/prop-ok");
+    check_op("getProposal", &one);
+    assert_eq!(one.json()["decision"]["applied"]["message_id"], mid);
+    assert_eq!(one.json()["decision"], r.json()["decision"]);
     let t = thread_of(&a, &bid);
     let msgs = t["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 1, "exactly one message: {msgs:?}");
@@ -1484,22 +1490,24 @@ async fn message_proposals_are_checked_then_applied_once() {
     // proposal decided, `applied.pending` — a retried accept, in this or any
     // later daemon, never sends it.
     write_proposal(&a, "prop-crash", Some(&aid), &format!("to: {bid}\n\nonce"));
-    std::fs::write(
-        a.layout.root.join("agent/decisions/prop-crash.json"),
-        json!({"schema": 1, "decision": "accepted", "at": "2026-10-15T08:00:00Z",
-               "applied": {"pending": true}})
-        .to_string(),
-    )
-    .unwrap();
+    let pending = json!({"schema": 1, "decision": "accepted", "at": "2026-10-15T08:00:00Z"});
+    svc.decision_begin("prop-crash", &pending).unwrap();
     decide(&a, "prop-crash", "accepted").problem(409, "already_decided");
     assert_eq!(thread_of(&a, &bid)["messages"].as_array().unwrap().len(), 1);
     // the record is written before the send: no record, no send
     write_proposal(&a, "prop-ro", Some(&aid), &format!("to: {bid}\n\nnever"));
-    let decisions = a.layout.root.join("agent/decisions");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&decisions, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let sql = |sql: &str| {
+        let ran = svc.store().write(Durability::Normal, |w| {
+            w.tx().execute_batch(sql).map_err(StateError::from)
+        });
+        ran.unwrap();
+    };
+    sql(
+        "CREATE TRIGGER no_decision BEFORE INSERT ON records WHEN NEW.ns = 'agent/decisions' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    );
     let r = decide(&a, "prop-ro", "accepted");
-    std::fs::set_permissions(&decisions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    sql("DROP TRIGGER no_decision");
     r.problem(500, "internal");
     assert_eq!(thread_of(&a, &bid)["messages"].as_array().unwrap().len(), 1);
     assert!(a.get("/api/v1/proposals/prop-ro").json()["decision"].is_null());

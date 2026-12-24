@@ -25,6 +25,7 @@
 //! No test imports Reticulum or starts Python except the Meshtastic step's
 //! fake presence reader (the Layer 5 harness; needs `python3`).
 
+mod common;
 mod fake_rnodeconf;
 
 use fake_rnodeconf::FakeRnodeconf;
@@ -57,6 +58,7 @@ use node111::daemon::meshtastic::shim::ShimConfig;
 use node111::daemon::meshtastic::{Meshtastic, MeshtasticConfig};
 use node111::daemon::ports::PortTable;
 use node111::daemon::services::{ServiceId, Supervised};
+use node111::daemon::state::service::StateService;
 use node111::daemon::supervise::{BackoffPolicy, ChildControl};
 use node111::daemon::transport::config;
 use node111::daemon::transport::interfaces::{self, IfKind, IfOwner, Interface};
@@ -1632,7 +1634,7 @@ struct ApplierNode {
     spine: Arc<Spine>,
     helpers_ok: Arc<AtomicBool>,
     region_breaks: Arc<AtomicBool>,
-    decisions: PathBuf,
+    state: StateService,
 }
 
 /// A text rnstatus reading listing the shared instance and `ifaces`.
@@ -1684,7 +1686,7 @@ impl ApplierNode {
         spine.write_config().unwrap();
         log.lock().unwrap().clear();
         ApplierNode {
-            decisions: root.join("agent/decisions"),
+            state: common::state_service(&root),
             _dir: dir,
             root,
             log,
@@ -1714,7 +1716,7 @@ impl ApplierNode {
             Arc::new(Shots {
                 log: Arc::clone(&self.log),
             }),
-            Arc::new(DecisionFile::new(self.decisions.clone())),
+            Arc::new(DecisionFile::new(self.state.clone())),
             ApplierConfig {
                 probe_window: window,
                 probe_interval: Duration::from_millis(20),
@@ -1751,8 +1753,7 @@ impl ApplierNode {
     }
 
     fn decision(&self, id: &str) -> Option<Value> {
-        let b = std::fs::read(self.decisions.join(format!("{id}.json"))).ok()?;
-        Some(serde_json::from_slice(&b).unwrap())
+        common::decision(&self.state, id)
     }
 }
 

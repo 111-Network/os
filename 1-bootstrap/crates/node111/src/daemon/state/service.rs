@@ -55,7 +55,8 @@
 //! decided ([`ServiceError::AlreadyDecided`]: "the record on disk is the guard");
 //! [`decision_complete`](StateService::decision_complete) replaces it with the result;
 //! [`decision_reopen`](StateService::decision_reopen) removes a pending record whose apply was
-//! refused before anything ran.
+//! refused before anything ran. A decision with nothing to apply is the first two in one
+//! transaction ([`Ops::decide`]): it guards no action, so it never stands pending.
 //!
 //! **Reclaim** (J9, J3, §4.4): [`StateService::reclaim`] calls the [`Reclaimer`] each owning module
 //! registered for the class's namespaces ([`StateService::register`], its order) and Layer 8's
@@ -722,6 +723,16 @@ impl<'a> Ops<'a> {
         put_raw(self.w, ns, id, state, body).map(Some)
     }
 
+    /// J9's `decision_begin(id, pending)` and `decision_complete(id, None)`, both inside the
+    /// transaction: a decision with nothing to apply (§2.4 rule 5: the pending record guards an
+    /// action), whole or not there. The record's bytes.
+    pub(crate) fn decide(&self, id: &str, pending: &Value) -> Result<Vec<u8>, ServiceError> {
+        begin_in(self.w, id, &pending_body(id, pending)?)?;
+        complete_in(self.w, id, None)?;
+        let held = get_in(self.w.tx(), DECISIONS_NS, id)?;
+        held.map(|r| r.body).ok_or(ServiceError::NotFound)
+    }
+
     /// J9's `get`, inside the transaction.
     pub fn get(&self, ns: &str, id: &str) -> Result<Option<Record>, ServiceError> {
         check_ns(ns)?;
@@ -1034,20 +1045,9 @@ impl StateService {
     /// Written whatever the class's state.
     pub fn decision_begin(&self, id: &str, pending: &Value) -> Result<i64, ServiceError> {
         enter()?;
-        check_id(id)?;
-        let Value::Object(fields) = pending else {
-            return Err(ServiceError::Invalid("a decision record is a JSON object"));
-        };
-        let mut fields = fields.clone();
-        fields.insert("applied".into(), json!({ "pending": true }));
-        let body = Value::Object(fields).to_string().into_bytes();
-        check_body(&body)?;
-        self.store.write(Durability::Full, |w| {
-            if exists(w.tx(), DECISIONS_NS, id)? {
-                return Err(ServiceError::AlreadyDecided);
-            }
-            put_raw(w, DECISIONS_NS, id, PENDING, &body)
-        })
+        let body = pending_body(id, pending)?;
+        self.store
+            .write(Durability::Full, |w| begin_in(w, id, &body))
     }
 
     /// J9 `decision_complete(id, applied)` (`FULL`): the pending record's `applied` replaced with
@@ -1064,31 +1064,8 @@ impl StateService {
         if self.nothing_held()? {
             return Err(ServiceError::NotFound);
         }
-        self.store.write(Durability::Full, |w| {
-            let held: Option<(String, Vec<u8>)> = w
-                .tx()
-                .prepare_cached(STATE_AND_BODY)?
-                .query_row(params![DECISIONS_NS, id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let Some((state, body)) = held else {
-                return Err(ServiceError::NotFound);
-            };
-            if state != PENDING {
-                return Err(ServiceError::NotPending);
-            }
-            let mut fields = decision_fields(&body)?;
-            match applied {
-                Some(v) => {
-                    fields.insert("applied".into(), v.clone());
-                }
-                None => {
-                    fields.remove("applied");
-                }
-            }
-            let body = Value::Object(fields).to_string().into_bytes();
-            check_body(&body)?;
-            put_raw(w, DECISIONS_NS, id, DECIDED, &body)
-        })
+        self.store
+            .write(Durability::Full, |w| complete_in(w, id, applied))
     }
 
     /// J9 `decision_reopen(id)`: a pending record whose apply was refused before anything ran is
@@ -1468,6 +1445,55 @@ fn pragma_i64(c: &Connection, name: &'static str) -> Result<i64, ServiceError> {
             .map_err(|_| ServiceError::State(StateError::Corrupt(name))),
         _ => Err(ServiceError::State(StateError::Corrupt(name))),
     }
+}
+
+/// The record [`StateService::decision_begin`] writes for `id`: `pending`'s fields, `applied:
+/// {pending: true}`.
+fn pending_body(id: &str, pending: &Value) -> Result<Vec<u8>, ServiceError> {
+    check_id(id)?;
+    let Value::Object(fields) = pending else {
+        return Err(ServiceError::Invalid("a decision record is a JSON object"));
+    };
+    let mut fields = fields.clone();
+    fields.insert("applied".into(), json!({ "pending": true }));
+    let body = Value::Object(fields).to_string().into_bytes();
+    check_body(&body)?;
+    Ok(body)
+}
+
+/// [`StateService::decision_begin`] in `w`'s transaction.
+fn begin_in(w: &Writer<'_>, id: &str, body: &[u8]) -> Result<i64, ServiceError> {
+    if exists(w.tx(), DECISIONS_NS, id)? {
+        return Err(ServiceError::AlreadyDecided);
+    }
+    put_raw(w, DECISIONS_NS, id, PENDING, body)
+}
+
+/// [`StateService::decision_complete`] in `w`'s transaction.
+fn complete_in(w: &Writer<'_>, id: &str, applied: Option<&Value>) -> Result<i64, ServiceError> {
+    let held: Option<(String, Vec<u8>)> = w
+        .tx()
+        .prepare_cached(STATE_AND_BODY)?
+        .query_row(params![DECISIONS_NS, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((state, body)) = held else {
+        return Err(ServiceError::NotFound);
+    };
+    if state != PENDING {
+        return Err(ServiceError::NotPending);
+    }
+    let mut fields = decision_fields(&body)?;
+    match applied {
+        Some(v) => {
+            fields.insert("applied".into(), v.clone());
+        }
+        None => {
+            fields.remove("applied");
+        }
+    }
+    let body = Value::Object(fields).to_string().into_bytes();
+    check_body(&body)?;
+    put_raw(w, DECISIONS_NS, id, DECIDED, &body)
 }
 
 /// A decision record's fields (the service's own JSON object), the size checked before the parse.

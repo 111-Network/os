@@ -40,9 +40,11 @@
 //! - **A decided proposal never reads open** (§2.4 rule 5: "the record on disk is the guard"),
 //!   wherever the import stops: every decision that reads is recorded before any proposal is, so
 //!   the store never takes a proposal ahead of its decision; and a decision's file moves only after
-//!   the proposals', never while its proposal's file stands beside it. The proposal is set `decided`
-//!   with its decision (row D3's note: only a decided proposal can be reclaimed), whichever of the
-//!   two the store held first ([`decide_proposal`]).
+//!   the proposals', never while its proposal's file stands beside it. A decision's file the store
+//!   did not take keeps its proposal's here too ([`Why::Decision`]), and the spool and the decision
+//!   call leave that proposal alone ([`decision_waits`]). The proposal is set `decided` with its
+//!   decision (row D3's note: only a decided proposal can be reclaimed), whichever of the two the
+//!   store held first ([`decide_proposal`]).
 //! - **The J7 ring**, after the agent's files: its lines in file order in one `FULL` transaction,
 //!   each a record `{"ns": "heal/…", "id", "state", "body"}` as J9's `put` takes it (`body` any
 //!   JSON value, stored compact): a record the store held before this import is left as it is
@@ -72,7 +74,15 @@
 //! **When it runs** ([`import_at_start`], from `state::start` after the J2 fold and before the
 //! spool sweep, T0's order): at every start, since the files come back with a revert. A spool file
 //! the agent wrote while `111d` was down is taken the same way (by id, as the spool would, and
-//! moved rather than unlinked).
+//! moved rather than unlinked). After an import that stopped, or kept a proposal's or a task's file
+//! ([`Report::leaves_spool_files`]), the spool takes the files that still stand and unlinks none of
+//! them until the next start ([`super::spool::keep_standing`]): an older release, reverted to, finds
+//! every one.
+//!
+//! **A decision this release records** on a proposal whose v0 file stands (the kept one, or one the
+//! import left) is written beside that file too ([`keep_decision`]), before the action: the update
+//! guard moves both back (§13.6 (3)), and the older release reads the proposal decided and applies
+//! nothing twice. The import after that finds the record by its id.
 //!
 //! **Never adds** (§1 rule 2): work at a start with no legacy file beyond one `lstat` and one
 //! `readdir` per directory and two `lstat`s for the ring (no store is opened), a timer, a task, a
@@ -88,7 +98,7 @@ use crate::daemon::dashboard::api_v1::relay::{
 };
 use crate::daemon::fabric::disk_space;
 use crate::daemon::DaemonLayout;
-use crate::util::fs::fsync_dir;
+use crate::util::fs::{atomic_write, fsync_dir};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::cmp::Reverse;
@@ -227,6 +237,9 @@ pub enum Why {
     Refused(String),
     /// The conversation's head in the store is not one this file extends.
     Head(&'static str),
+    /// A proposal whose decision's file stands with no record in the store ([`decision_waits`]):
+    /// it never reads open.
+    Decision,
     /// Its legacy place holds a file already, which a move would overwrite: nothing is taken.
     Held,
     /// The records are written and the move failed: the next start's repeat moves it.
@@ -243,6 +256,7 @@ impl fmt::Display for Why {
             Why::Store(why) => write!(f, "the node-state store refused: {why}"),
             Why::Refused(why) => write!(f, "the state service refused it: {why}"),
             Why::Head(why) => write!(f, "its conversation's head {why}"),
+            Why::Decision => f.write_str("its decision's file was not imported"),
             Why::Held => f.write_str("a file of its name was imported before and is still kept"),
             Why::Move(why) => write!(f, "imported, not moved: {why}"),
         }
@@ -317,6 +331,14 @@ impl Report {
         }
     }
 
+    /// Whether a proposal's or a task's file may still stand where the spool takes it: the import
+    /// stopped, or kept one (a task the agent still runs is the spool's by §2.4 rule 3).
+    pub fn leaves_spool_files(&self) -> bool {
+        let spools = [Kind::Proposal, Kind::Task].map(|k| format!("agent/{}/", k.sub()));
+        let spooled = |k: &Kept| spools.iter().any(|dir| k.path.starts_with(dir));
+        self.stopped.is_some() || (self.kept.iter()).any(|k| k.why != Why::Running && spooled(k))
+    }
+
     /// Whether the import met nothing (no legacy file stood).
     pub fn is_empty(&self) -> bool {
         *self == Report::default()
@@ -363,10 +385,11 @@ impl Report {
 /// The legacy import at start (§2.5), from `state::start` after the J2 fold and before the spool
 /// sweep (T0's order), into the store `state::start` made current. Whatever happens the start goes
 /// on; what stays is logged ([`Report::log`]).
-pub fn import_at_start(layout: &DaemonLayout) {
-    if let Some(store) = super::current() {
-        import(&layout.root, &store).log();
-    }
+pub fn import_at_start(layout: &DaemonLayout) -> Report {
+    let report = super::current().map(|store| import(&layout.root, &store));
+    let report = report.unwrap_or_default();
+    report.log();
+    report
 }
 
 /// One import (§2.5) of the legacy files under `root` into `store`: the four agent directories in
@@ -374,6 +397,83 @@ pub fn import_at_start(layout: &DaemonLayout) {
 /// standing nothing is opened or written.
 pub fn import(root: &Path, store: &Arc<NodeState>) -> Report {
     Run::new(root, store).all()
+}
+
+/// Whether `agent/decisions/<id>.json` stands: one `lstat`. Such a file is a decision of an older
+/// release (this one writes there only beside a proposal's file the import left, its record in the
+/// store first: [`keep_decision`]), so with no record of `id` the proposal is decided and waits for
+/// the next start's import: never ingested, never decided again.
+pub fn decision_waits(root: &Path, id: &str) -> bool {
+    valid_id(id) && stands(&root.join(Kind::Decision.places(id).0))
+}
+
+/// Where an older release looks for the decision of `id`: beside each v0 file of the proposal that
+/// stands, the one kept under [`LEGACY_DIR`] and one the import left in the spool.
+fn decision_files(root: &Path, id: &str) -> Vec<PathBuf> {
+    if !valid_id(id) {
+        return Vec::new();
+    }
+    let ((spooled, kept), (beside, legacy)) =
+        (Kind::Proposal.places(id), Kind::Decision.places(id));
+    [(spooled, beside), (kept, legacy)]
+        .into_iter()
+        .filter(|(proposal, _)| stands(&root.join(proposal)))
+        .map(|(_, decision)| root.join(decision))
+        .collect()
+}
+
+/// §13.6 (3): the decision of `id` as the store holds it, written in the v0 shape (`{schema,
+/// decision, at, applied?}`, 0600, atomic) beside every v0 file of its proposal; two `lstat`s and
+/// nothing more when none stands. An error (names and reasons only) means a revert could read the
+/// proposal open: the caller applies nothing then.
+pub fn keep_decision(svc: &StateService, id: &str) -> Result<(), String> {
+    let root = svc.store().root();
+    if decision_files(root, id).is_empty() {
+        return Ok(());
+    }
+    let held = svc.get(DECISIONS_NS, id).map_err(|e| e.to_string())?;
+    write_decision(
+        root,
+        id,
+        held.ok_or("the store holds no such decision")?.body,
+    )
+}
+
+/// [`keep_decision`] for the record `body` of `id`, its transaction not committed yet
+/// (`proposals::decide`): with an error the caller rolls it back and drops what was written
+/// ([`drop_decision`]).
+pub fn write_decision(root: &Path, id: &str, mut body: Vec<u8>) -> Result<(), String> {
+    body.push(b'\n');
+    for file in decision_files(root, id) {
+        write_kept(root, &file, &body).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// `file` written under its 0700 directories, a link in their place never followed.
+fn write_kept(root: &Path, file: &Path, body: &[u8]) -> Result<(), String> {
+    let dir = file.parent().unwrap_or(root);
+    if dir.starts_with(root.join(LEGACY_DIR)) {
+        heal::prepare_dir(&root.join(LEGACY_DIR)).map_err(|e| e.to_string())?;
+    }
+    heal::prepare_dir(dir).map_err(|e| e.to_string())?;
+    atomic_write(file, body, 0o600).map_err(|e| format!("{e:#}"))
+}
+
+/// The files [`keep_decision`] wrote removed: before the refused decision's record is
+/// (`decision_reopen`; while one stands the record does), or after the transaction of one that
+/// applied nothing failed ([`write_decision`]).
+pub fn drop_decision(root: &Path, id: &str) -> Result<(), String> {
+    for file in decision_files(root, id) {
+        match fs::remove_file(&file) {
+            // an error with nothing there (no such file, no such directory) removes as much
+            Err(e) if fs::symlink_metadata(&file).is_ok() => {
+                return Err(format!("{}: {e}", file.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether something stands at the ring's path: two `lstat`s, `state/heal/` a directory (a link in
@@ -389,7 +489,7 @@ fn stands(path: &Path) -> bool {
 }
 
 /// Whether `free` bytes hold one transaction over a file of `len` bytes ([`ROOM`], [`WAL_ROOM`]).
-fn room_for(len: u64, free: u64) -> bool {
+pub(super) fn room_for(len: u64, free: u64) -> bool {
     len.saturating_mul(ROOM).saturating_add(WAL_ROOM) <= free
 }
 
@@ -652,10 +752,13 @@ impl<'a> Run<'a> {
     }
 
     /// A proposal (§2.4 rule 2's insert by id), decided in the same transaction when its decision
-    /// is.
+    /// is; one whose decision's file was not imported stays.
     fn proposal(&mut self, id: &str, src: &Path) -> Result<Took, Why> {
         let (bytes, ident) = read_small(src)?;
         check_proposal(&bytes, id)?;
+        if decision_waits(self.root, id) && self.svc.get(DECISIONS_NS, id)?.is_none() {
+            return Err(Why::Decision);
+        }
         let wrote =
             self.svc
                 .store()
@@ -1919,6 +2022,8 @@ mod tests {
         seed(root, "agent/proposals/p-big.json", &big);
         seed(root, "agent/decisions/p-q.json", &decision("maybe", None));
         seed(root, "agent/decisions/p-r.json", b"[1, 2]");
+        // decided, by a file that says no more what: its proposal never reads open
+        seed(root, "agent/proposals/p-r.json", &proposal("p-r"));
         seed(root, "agent/tasks/t-new.json", &task("t-new", "paused"));
         seed(root, "agent/tasks/t-other.json", &task("t-else", "done"));
         seed(root, "agent/proposals/p-ok.json", &proposal("p-ok"));
@@ -1951,9 +2056,11 @@ mod tests {
             assert!(!why.to_string().contains("title of"), "{why}");
         }
         assert_eq!(r.of(Kind::Proposal).imported, 1, "p-ok only");
+        assert_eq!(kept(&r, "agent/proposals/p-r.json"), Some(&Why::Decision));
+        assert!(root.join("agent/proposals/p-r.json").exists());
         assert!(s.get(PROPOSALS_NS, "p-ok").unwrap().is_some());
         for id in [
-            "p-link", "p-bad", "p-array", "p-other", "p-else", "p-short", "p-big",
+            "p-link", "p-bad", "p-array", "p-other", "p-else", "p-short", "p-big", "p-r",
         ] {
             assert!(s.get(PROPOSALS_NS, id).unwrap().is_none(), "{id}");
         }
@@ -2060,9 +2167,19 @@ mod tests {
         s.get(ns, id).unwrap().map(|r| r.state)
     }
 
+    /// The proposals release N-1's route lists open: a file under `agent/proposals/` with no decision
+    /// that reads beside it (that route's `read_decision`).
+    fn older_open(root: &Path) -> Vec<String> {
+        let read = |kind: Kind, id: &str| fs::read(root.join(kind.places(id).0)).ok();
+        files(&Kind::Proposal.dir(root))
+            .iter()
+            .filter_map(|name| Kind::Proposal.id_of(OsStr::new(name)))
+            .filter(|id| read(Kind::Decision, id).is_none_or(|b| DecisionFile::parse(&b).is_err()))
+            .collect()
+    }
+
     #[test]
     fn a_store_error_anywhere_leaves_no_decided_proposal_open() {
-        use crate::daemon::dashboard::api_v1::proposals::{list, StatusFilter};
         for (ns, id) in [
             (DECISIONS_NS, "p-1"),
             (DECISIONS_NS, "p-2"),
@@ -2081,13 +2198,9 @@ mod tests {
             fail_at(&st, ns, id);
             let r = import(root, &st);
             assert!(r.stopped.is_some(), "{at}: {r:?}");
-            // the file route, which knows a decision only by its file beside the proposal's
-            let layout = DaemonLayout {
-                root: root.to_path_buf(),
-                etc: root.join("etc"),
-            };
-            let open = list(&layout, StatusFilter::Open);
-            assert!(open.iter().all(|p| p.id == "p-3"), "{at}: {open:?}");
+            // the older release's route, which knows a decision only by its file
+            let open = older_open(root);
+            assert!(open.iter().all(|id| id == "p-3"), "{at}: {open:?}");
             // the store, which knows one only by its record
             for p in ["p-1", "p-2"] {
                 if state_of(&s, PROPOSALS_NS, p).is_some() {
@@ -2120,8 +2233,8 @@ mod tests {
 
     #[test]
     fn a_decision_decides_the_proposal_a_sweep_took_before_it() {
-        // the import stopped at the decisions, then the spool's sweep of the same start took every
-        // proposal: inserted undecided, unlinked (§2.4 rule 2)
+        // the import stopped at the decisions, and the store holds every proposal undecided from an
+        // earlier run (reverted since; the spool leaves such a file: `state/spool.rs`)
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         seed_decided(root);

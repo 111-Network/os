@@ -25,8 +25,8 @@
 //! of the file as the earlier actions leave it (a region set by an earlier
 //! action counts for a later upsert); a refusal there writes nothing and the
 //! proposal stays open. Then the decision record is written **pending**
-//! (`applied: {pending: true, actions}`, the Layer 5 §15 pattern) before the
-//! first effect, and per action: **snapshot** (`interfaces.toml` and
+//! (`applied: {pending: true}`, the Layer 5 §15 pattern; in the node-state store,
+//! `os/8-storage/README.md` §2.4 rule 5) before the first effect, and per action: **snapshot** (`interfaces.toml` and
 //! `rns/config` bytes plus the parsed file) → **apply** → **probe** →
 //! **keep**, or **revert** (the snapshot restored through the spine — which
 //! `--detach`es / `--attach`es back or restarts rnsd again — and the TOML
@@ -60,23 +60,26 @@ use super::{valid_id, MAX_FACT};
 use crate::daemon::components::consent::ProblemWith;
 use crate::daemon::components::registry::ComponentState;
 use crate::daemon::components::Components;
+use crate::daemon::dashboard::api_v1::proposals::{self, BeginError};
+use crate::daemon::dashboard::api_v1::relay::{state_service, store_unavailable};
 use crate::daemon::dashboard::api_v1::Problem;
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::ports::{port_key, Owner, PortBusy};
 use crate::daemon::services::ServiceId;
+use crate::daemon::state::service::{ServiceError, StateService};
+use crate::daemon::state::StateError;
 use crate::daemon::transport::config;
 use crate::daemon::transport::interfaces::{
     self, IfKind, IfOwner, Interface, InterfacesFile, Invalid,
 };
 use crate::daemon::transport::posture::{ApplyError as SpineError, RnsdChild, Spine};
 use crate::daemon::transport::rnstatus::InterfaceFacts;
-use crate::daemon::DaemonLayout;
 use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::future::Future;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -487,6 +490,9 @@ pub enum ApplyError {
     OneShot(ProblemWith),
     /// The decision record could not be written (`500`).
     Record(String),
+    /// The node-state store that holds the decision records is unavailable, with why: nothing
+    /// was applied (`503 store_unavailable`; Layer 8 §2.4 rule 5).
+    Unavailable(String),
 }
 
 impl ApplyError {
@@ -507,6 +513,7 @@ impl ApplyError {
                 )
                 .detail(e.clone()),
             ),
+            ApplyError::Unavailable(why) => ProblemWith::new(store_unavailable(why.clone())),
         }
     }
 }
@@ -576,84 +583,65 @@ impl DeviceLookup for DeviceRegistry {
 /// Where the decision is recorded (the Layer 5 `applied: {pending: true}`
 /// pattern). Production: [`DecisionFile`].
 pub trait DecisionRecord: Send + Sync {
-    /// Record the acceptance with `applied = pending`; `Err(None)` when a
-    /// decision already exists, `Err(Some(why))` when it cannot be written.
-    fn begin(&self, proposal_id: &str, pending: &Value) -> Result<(), Option<String>>;
+    /// Record the acceptance with `applied: {pending: true}`:
+    /// [`ApplyError::AlreadyDecided`] when a decision already exists,
+    /// [`ApplyError::Unavailable`] or [`ApplyError::Record`] when it cannot be written.
+    fn begin(&self, proposal_id: &str) -> Result<(), ApplyError>;
     /// Replace the pending record with the result.
     fn finish(&self, proposal_id: &str, applied: &Value) -> Result<(), String>;
     /// Remove the pending record (a refusal before any effect).
     fn reopen(&self, proposal_id: &str);
 }
 
-/// `agent/decisions/<id>.json` in the shape `proposals.rs` reads
-/// (`{schema: 1, decision, at, applied}`; dir 0700, file 0600, atomic). A
-/// present file — valid or not — is a decision: fail closed, never a
+/// The decision record in the node-state store (`agent/decisions`; Layer 8 §2.4 rule 5, where this
+/// type keeps its name), through the three calls the proposals route writes with
+/// (`proposals::{begin, complete, reopen}` over J9's): a present record is a decision, never a
 /// second apply.
 pub struct DecisionFile {
-    dir: PathBuf,
+    /// `None`: no store was started, which reads as unavailable.
+    svc: Option<StateService>,
 }
 
 impl DecisionFile {
-    pub fn new(dir: PathBuf) -> Self {
-        DecisionFile { dir }
+    pub fn new(svc: StateService) -> Self {
+        DecisionFile { svc: Some(svc) }
     }
 
-    /// The daemon's decisions dir (`proposals::decisions_dir`).
-    pub fn production(layout: &DaemonLayout) -> Self {
-        Self::new(crate::daemon::dashboard::api_v1::proposals::decisions_dir(
-            layout,
-        ))
+    /// The daemon's node-state store (`state::start` runs before the applier is built, `N/mod.rs`).
+    pub fn production(api: &ApiState) -> Self {
+        DecisionFile {
+            svc: state_service(api),
+        }
     }
-
-    fn path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{id}.json"))
-    }
-
-    fn write(&self, id: &str, at: &str, applied: &Value) -> Result<(), String> {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| e.to_string())?;
-        let body = json!({"schema": 1, "decision": "accepted", "at": at, "applied": applied});
-        crate::util::fs::atomic_write(&self.path(id), format!("{body}\n").as_bytes(), 0o600)
-            .map_err(|e| format!("{e:#}"))
-    }
-
-    fn at_of(&self, id: &str) -> Option<String> {
-        let f = std::fs::File::open(self.path(id)).ok()?;
-        let mut buf = Vec::new();
-        f.take(64 * 1024).read_to_end(&mut buf).ok()?;
-        let v: Value = serde_json::from_slice(&buf).ok()?;
-        v.get("at")?.as_str().map(str::to_string)
-    }
-}
-
-fn rfc3339_now() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
 impl DecisionRecord for DecisionFile {
-    fn begin(&self, proposal_id: &str, pending: &Value) -> Result<(), Option<String>> {
-        if std::fs::symlink_metadata(self.path(proposal_id)).is_ok() {
-            return Err(None);
+    fn begin(&self, proposal_id: &str) -> Result<(), ApplyError> {
+        let Some(svc) = &self.svc else {
+            return Err(ApplyError::Unavailable(
+                "The node-state store was not started.".into(),
+            ));
+        };
+        match proposals::begin(svc, proposal_id, "accepted") {
+            Ok(_) => Ok(()),
+            Err(BeginError::Store(ServiceError::AlreadyDecided)) => Err(ApplyError::AlreadyDecided),
+            Err(BeginError::Store(ServiceError::State(StateError::Unavailable(r)))) => {
+                Err(ApplyError::Unavailable(r.to_string()))
+            }
+            Err(e) => Err(ApplyError::Record(e.to_string())),
         }
-        // display only: no ordering decision reads it
-        self.write(proposal_id, &rfc3339_now(), pending)
-            .map_err(Some)
     }
 
     fn finish(&self, proposal_id: &str, applied: &Value) -> Result<(), String> {
-        let at = self.at_of(proposal_id).unwrap_or_else(rfc3339_now);
-        self.write(proposal_id, &at, applied)
+        match &self.svc {
+            Some(svc) => proposals::complete(svc, proposal_id, applied).map_err(|e| e.to_string()),
+            None => Err("no node-state store".into()),
+        }
     }
 
     fn reopen(&self, proposal_id: &str) {
-        if let Err(e) = std::fs::remove_file(self.path(proposal_id)) {
-            eprintln!("111 applier: {proposal_id}: the pending record stays: {e}");
+        if let Some(svc) = &self.svc {
+            proposals::reopen(svc, proposal_id, "its first action was refused");
         }
     }
 }
@@ -963,7 +951,7 @@ impl Applier {
             Arc::new(SpineProbe::new(spine, rnsd, helpers)),
             reg,
             Arc::new(DaemonOneShots::new(api)),
-            Arc::new(DecisionFile::production(&api.layout)),
+            Arc::new(DecisionFile::production(api)),
             ApplierConfig::default(),
         ))
     }
@@ -994,13 +982,7 @@ impl Applier {
         let plan = self.plan(actions).map_err(ApplyError::Refused)?;
         let label = id.unwrap_or("an unrecorded change");
         if let Some(id) = id {
-            let names: Vec<&str> = actions.iter().map(Action::name).collect();
-            let pending = json!({"pending": true, "actions": names});
-            match self.record.begin(id, &pending) {
-                Ok(()) => {}
-                Err(None) => return Err(ApplyError::AlreadyDecided),
-                Err(Some(e)) => return Err(ApplyError::Record(e)),
-            }
+            self.record.begin(id)?;
         }
         let mut results: Vec<ActionResult> = Vec::new();
         let mut stopped = false;

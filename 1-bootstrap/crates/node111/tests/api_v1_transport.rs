@@ -13,6 +13,8 @@
 //!   passphrase only here; `401` for the bearer and for an unpaired LAN peer;
 //! - `PATCH /bridge/settings` hands `order` to the spine (validated first).
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use node111::daemon::bridge::{Bridge, BridgeConfig};
 use node111::daemon::dashboard::api_v1::auth::DaemonToken;
@@ -23,6 +25,7 @@ use node111::daemon::dashboard::{
 use node111::daemon::devices::store;
 use node111::daemon::fabric::{self, FabricConfig};
 use node111::daemon::housekeeping;
+use node111::daemon::state::service::StateService;
 use node111::daemon::transport::config;
 use node111::daemon::transport::interfaces;
 use node111::daemon::transport::posture::{BoxFut, RnsdChild, Spine};
@@ -555,6 +558,7 @@ async fn node(lan_sharing: bool) -> Node {
     acfg.persist_auth = false;
     acfg.trust_loopback = true;
     let api = ApiState::new(dash, acfg);
+    api.insert_ext(common::state_service(&layout.root));
     api.set_own_addrs(vec!["127.0.0.1".parse().unwrap(), OWN_LAN.parse().unwrap()]);
     api.insert_ext(Arc::new(TransportApi {
         spine: Arc::clone(&spine),
@@ -607,7 +611,7 @@ impl Node {
 
     /// The device core's applier in ext, as the daemon wires it (`Applier::production`'s
     /// parts, with no device registry): the spine, a probe over the spine and this rnsd,
-    /// the decision records under `agent/decisions`, a short probe window.
+    /// the decision records in the node-state store, a short probe window.
     fn install_applier(&self) {
         use node111::daemon::devices::applier::{Applier, ApplierConfig, DecisionFile, SpineProbe};
         let probe = SpineProbe::new(
@@ -620,7 +624,7 @@ impl Node {
             Arc::new(probe),
             Arc::new(NoDevices),
             Arc::new(NoShots),
-            Arc::new(DecisionFile::new(self.decisions())),
+            Arc::new(DecisionFile::production(&self.api)),
             ApplierConfig {
                 probe_window: Duration::from_secs(2),
                 probe_interval: Duration::from_millis(20),
@@ -629,8 +633,8 @@ impl Node {
         self.api.insert_ext(applier);
     }
 
-    fn decisions(&self) -> std::path::PathBuf {
-        self.spine.layout().root.join("agent/decisions")
+    fn state(&self) -> StateService {
+        self.api.ext::<StateService>().unwrap()
     }
 
     /// `interfaces.toml` and `rns/config` as they are on disk.
@@ -1002,13 +1006,7 @@ async fn f3_posture_patches_go_through_the_applier_and_a_failed_restart_reverts(
     assert_eq!(n.spine.file().order.networks[..2], ["111", "lxmf"]);
 
     // the PATCH is no proposal: no decision record stays
-    let left: Vec<String> = std::fs::read_dir(n.decisions())
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let left = decisions(&n);
     assert!(left.is_empty(), "{left:?}");
 }
 
@@ -1029,15 +1027,10 @@ fn impatient(port: u16, method: &str, path: &str, body: &Value, patience: Durati
     let _ = conn.shutdown(std::net::Shutdown::Both);
 }
 
-/// Every file name under `agent/decisions` (none when the directory is absent).
-fn decision_names(n: &Node) -> Vec<String> {
-    std::fs::read_dir(n.decisions())
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+/// The id of every decision record in the node-state store.
+fn decisions(n: &Node) -> Vec<String> {
+    let page = n.state().list("agent/decisions", None, None, 100).unwrap();
+    page.items.into_iter().map(|r| r.id).collect()
 }
 
 /// Wait (bounded) until `interfaces.toml` and `rns/config` read `want` again.
@@ -1103,7 +1096,7 @@ async fn v5_1_a_client_that_disconnects_mid_apply_never_cancels_the_revert() {
     // the revert's own restart has run once the bytes are back; let it settle
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(n.files(), before);
-    assert!(decision_names(&n).is_empty(), "{:?}", decision_names(&n));
+    assert!(decisions(&n).is_empty(), "{:?}", decisions(&n));
     let v = n.get("/api/v1/transport").json();
     assert_eq!(v["posture"]["enable_transport"], true, "{v}");
 
@@ -1121,7 +1114,7 @@ async fn v5_1_a_client_that_disconnects_mid_apply_never_cancels_the_revert() {
         "{v}"
     );
     assert_eq!(n.files(), before);
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
 }
 
 /// V5-1: an accepted `device` proposal whose tab goes away mid-apply is applied, probed
@@ -1160,13 +1153,9 @@ async fn v5_1_a_device_proposal_accepted_from_a_tab_that_leaves_is_finished() {
         "reverted byte-exact"
     );
     // the record is finished once the loop ends (after the revert)
-    let rec_path = n.decisions().join(format!("{id}.json"));
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let rec = loop {
-        let rec: Value = std::fs::read_to_string(&rec_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(Value::Null);
+        let rec = common::decision(&n.state(), id).unwrap_or(Value::Null);
         if rec["applied"]["pending"].is_null() && !rec.is_null() {
             break rec;
         }
@@ -1245,7 +1234,7 @@ async fn item5_apply_unrecorded_runs_the_loop_and_writes_no_record() {
         .unwrap();
     assert!(r.applied && !r.reverted, "{r:?}");
     assert_eq!(n.spine.file().radio.region.as_deref(), Some("EU_868"));
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
     // not kept: the posture whose probe never sees the shared instance, reverted
     let before = {
         let _ = before;
@@ -1265,7 +1254,7 @@ async fn item5_apply_unrecorded_runs_the_loop_and_writes_no_record() {
         assert!(!r.applied && r.reverted, "{r:?}");
     }
     assert_eq!(n.files(), before, "byte-exact");
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
     // refused before anything runs
     n.take_log();
     assert!(matches!(
@@ -1278,5 +1267,5 @@ async fn item5_apply_unrecorded_runs_the_loop_and_writes_no_record() {
         Err(ApplyError::Refused(_))
     ));
     assert!(n.take_log().is_empty());
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
 }

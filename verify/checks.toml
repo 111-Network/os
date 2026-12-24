@@ -1337,6 +1337,29 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 8 row D7, the decision protocol over the node-state store (8-storage/README.md §2.4 rule 5, §3 J9; G13 (12)): the
+# real proposals routes and Layer 6's real applier over a real SQLCipher store: the pending record before the action and its
+# result after, read through GET /api/v1/proposals/{id}; a refused apply reopened; no file under agent/decisions/; a pending
+# decision kept by a reclaim; 503 store_unavailable with nothing applied; and the test binary run again as a daemon killed
+# (kill -9) inside the apply, its store reopened with its key: the record reads {pending: true} and a retried accept answers
+# already_decided (the crash half of Layer 6's G5, 6-transport/verify/devices.sh). The one-shot the proposals carry is a stub
+# and the store's key a fixed one: strength F.
+[[check]]
+id = "l1.node111.decision_store"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "decision_store"]
+tier = "slow"
+layers = [1, 3, 6, 8]
+seams = ["L3-L8:agent-state", "L1-L8:state-service"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test decision_store -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
 # THE node111 --lib TESTS, SPLIT BY MODULE PATH. One `cargo test -p node111 --lib` runs them all (in a gate run too: l1.gate's
 # one cargo test prints them under the single binary `unittests src/lib.rs`), and the libtest adapter gives each test to
 # the unit whose filter (a substring of the test's path, the longest wins) it contains, and to the unit with no filter when

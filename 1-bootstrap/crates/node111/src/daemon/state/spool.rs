@@ -17,13 +17,9 @@
 //! from `state::start`, after the J2 fold and the legacy import), every (re)subscription to the
 //! agent's events (the relay replays only the last 50, so an event missed while unsubscribed is
 //! made good whatever its timestamp), and before `GET /api/v1/proposals`, `GET
-//! /api/v1/proposals/{id}` and the decision route answer (row D7 calls it), so a file whose event
-//! was missed, or one a harness seeded with no agent running, is ingested and listed.
-//!
-//! **Which kinds this release takes** ([`HANDED_OVER`]): tasks. A take unlinks the file, and until
-//! row D7 the proposals routes, the relay's `proposal` frame and the appliers read a proposal from
-//! `agent/proposals/<id>.json` only: one taken before they read the store would leave the human
-//! nothing to list or decide. D7 adds proposals in the commit that moves those readers.
+//! /api/v1/proposals/{id}` and the decision route answer (`N/dashboard/api_v1/proposals.rs`), so a
+//! file whose event was missed, or one a harness seeded with no agent running, is ingested and
+//! listed.
 //!
 //! **How** (each take): only `<valid id>.json` ([`spool_id`]), never a `.tmp-` name; read as
 //! untrusted bytes with the proposals route's rules (a regular file, never a link, at most
@@ -33,7 +29,7 @@
 //! file's name and whose `state` is the agent's. Then J9's spool
 //! [`ingest`](StateService::ingest): the record inserted by id (`INSERT OR IGNORE`) in one
 //! transaction committed `synchronous = FULL`, its body the file's bytes as the agent wrote them,
-//! its state [`UNDECIDED`] for a proposal (row D7 sets it decided when its decision completes) or
+//! its state [`UNDECIDED`] for a proposal (the decision routes mark it decided with its record) or
 //! the task's own; and only then the file unlinked, if it is still the file that was read (its
 //! device and inode). A crash between the commit and the unlink leaves the file, and its next take
 //! finds the id in the store, writes nothing and unlinks it ([`Taken::Repeated`]).
@@ -46,6 +42,13 @@
 //! name and the parser's line and column, never its content. A proposal of an unknown kind stays
 //! because no route shows or decides one (`502`): in the store it would be undecided, and so kept
 //! from every reclaim, for good; its file is taken by the release that knows the kind.
+//!
+//! **What the legacy import left** (row D8; `state/legacy.rs`). A proposal whose decision's file
+//! `agent/decisions/<id>.json` still stands with no record in the store was decided under an older
+//! release: it stays, counted, never ingested, or it would read open and be applied twice. And
+//! after an import that stopped, or kept such a file, the files that stand then are ingested and
+//! not unlinked for the rest of the run ([`keep_standing`]; [`Taken::Stays`]): the next start's
+//! import keeps them under `agent/legacy-v0/`, where a revert finds them.
 //!
 //! **A sweep's work is bounded** ([`MAX_REMEMBERED`]), whatever the agent leaves: a file it leaves
 //! is read once and costs its `fstat` while it is unchanged, and past that many files left it opens
@@ -62,7 +65,8 @@
 //! the spool is empty (a sweep of an empty spool is two `readdir`: the store is not opened). The
 //! only memory is the names of the files left per node root (at most [`MAX_REMEMBERED`]).
 
-use super::service::{StateService, PROPOSALS_NS, SPOOL};
+use super::legacy;
+use super::service::{ServiceError, StateService, DECISIONS_NS, PROPOSALS_NS, SPOOL};
 use crate::daemon::dashboard::api_v1::proposals::KINDS;
 use crate::daemon::DaemonLayout;
 use serde::Deserialize;
@@ -88,7 +92,7 @@ pub const TASKS_NS: &str = SPOOL[1];
 /// record. A larger file is unreadable, its bytes never read.
 pub const MAX_FILE: u64 = 1 << 20;
 /// A proposal's state from its ingest until its decision completes (§4.4: "never an undecided
-/// proposal"); row D7 sets it decided.
+/// proposal"); the decision marks it [`DECIDED`](super::service::DECIDED).
 pub const UNDECIDED: &str = "undecided";
 /// A task the agent is still running (`A/src/store.rs` `TaskState`): it stays in `tasks/`
 /// (§2.4 rule 3).
@@ -108,11 +112,6 @@ pub const HANDS_OVER: [&str; 5] = [
     "task.orphaned",
     "task.refused",
 ];
-
-/// The kinds this release hands over, at every moment of §2.4 rule 2: a kind joins in the commit
-/// that makes its readers read the store, since a take unlinks the file they read (module doc).
-/// Nothing in `111d` reads a task's file. Row D7 makes this `&Kind::ALL`.
-pub const HANDED_OVER: &[Kind] = &[Kind::Task];
 
 /// The most files left (unreadable ones and running tasks) remembered per node root. Past it a
 /// sweep opens no file it does not know and counts it ([`unreadable`]) from its name.
@@ -182,9 +181,13 @@ pub enum Taken {
     /// The store held its id already (a crash between commit and unlink, or a second take of the
     /// same file): nothing written, the file unlinked.
     Repeated,
+    /// Taken before in this run and not unlinked: the legacy import left it ([`keep_standing`]).
+    /// Nothing read, nothing written.
+    Stays,
     /// A `running` task: it stays in `tasks/` (§2.4 rule 3).
     Running,
-    /// It does not parse: it stays, counted (§2.4 rule 4).
+    /// It does not parse, or its decision waits for the legacy import: it stays, counted (§2.4
+    /// rule 4).
     Unreadable(Unreadable),
     /// The store did not take it (unavailable, or a write that failed): it stays, and so does
     /// every file after it in a sweep.
@@ -194,10 +197,12 @@ pub enum Taken {
 /// What one sweep ([`sweep_with`]) did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Swept {
-    /// Files ingested now, each then unlinked.
+    /// Files ingested now, each then unlinked (but one [`keep_standing`] holds).
     pub ingested: u64,
-    /// Files whose id the store held already, unlinked with nothing written.
+    /// Files whose id the store held already, unlinked with nothing written (the same but).
     pub repeated: u64,
+    /// Files taken before in this run that [`keep_standing`] holds.
+    pub stays: u64,
     /// Running tasks left in `tasks/`.
     pub running: u64,
     /// Files that do not parse, left and counted, with those past [`MAX_REMEMBERED`] not opened.
@@ -219,6 +224,11 @@ struct Stamp {
 }
 
 impl Stamp {
+    /// The file it names: its device and inode.
+    fn file(&self) -> FileId {
+        (self.dev, self.ino)
+    }
+
     fn of(m: &fs::Metadata) -> Stamp {
         Stamp {
             dev: m.dev(),
@@ -228,6 +238,9 @@ impl Stamp {
         }
     }
 }
+
+/// A file's device and inode: the file itself, whatever takes its name after it.
+type FileId = (u64, u64);
 
 /// What a file the spool left was found to be (§2.4 rules 3 and 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +261,9 @@ struct Seen {
     beyond: u64,
     /// Whether the log says there are any.
     told: bool,
+    /// The files the legacy import left ([`keep_standing`]), never unlinked in this run; its stamp
+    /// for one taken since.
+    held: BTreeMap<FileId, Option<Stamp>>,
 }
 
 impl Seen {
@@ -276,6 +292,16 @@ impl Seen {
         }
         self.left.insert(key, left);
         true
+    }
+
+    /// Whether the file at `path` is one the legacy import left, taken since and unchanged: one
+    /// `lstat`, and none in a run whose import left nothing.
+    fn stays(&self, path: &Path) -> bool {
+        !self.held.is_empty()
+            && fs::symlink_metadata(path).is_ok_and(|m| {
+                let now = Stamp::of(&m);
+                self.held.get(&now.file()) == Some(&Some(now))
+            })
     }
 
     fn forget(&mut self, kind: Kind, id: &str) {
@@ -432,6 +458,9 @@ fn parse_error(e: serde_json::Error) -> Unreadable {
 /// Why a file found unreadable and unchanged since is still unreadable (it was not read again).
 const UNCHANGED: &str = "unchanged since it was found unreadable";
 
+/// Why a proposal decided under an older release stays ([`decided_before`]).
+const WAITS: &str = "its decision under agent/decisions/ is not imported yet";
+
 /// What opening a spool file found.
 enum Opened {
     /// No such file.
@@ -509,16 +538,23 @@ fn unlink_read(path: &Path, read: Stamp) {
     }
 }
 
-/// Take one spool file (§2.4 rules 2 to 4): read, parse, ingest by id `FULL`, then unlink; see
-/// [`Taken`] for what stays. `known`: what it was left as before, so an unchanged one is not read
-/// again. Also the stamp it was read at. `id` must be a valid id (checked again here: a path is
-/// built from it).
+/// Whether proposal `id` was decided under an older release and its decision is not in the store
+/// (row D8): it would read open there.
+fn decided_before(svc: &StateService, root: &Path, id: &str) -> Result<bool, ServiceError> {
+    Ok(legacy::decision_waits(root, id) && svc.get(DECISIONS_NS, id)?.is_none())
+}
+
+/// Take one spool file (§2.4 rules 2 to 4): read, parse, ingest by id `FULL`, then unlink, but one
+/// of `held`; see [`Taken`] for what stays. `known`: what it was left as before, so an unchanged
+/// one is not read again. Also the stamp it was read at. `id` must be a valid id (checked again
+/// here: a path is built from it).
 fn take(
     svc: &StateService,
     root: &Path,
     kind: Kind,
     id: &str,
     known: Option<Left>,
+    held: &BTreeMap<FileId, Option<Stamp>>,
 ) -> (Taken, Option<Stamp>) {
     if !super::service::valid_id(id) {
         return (Taken::Absent, None);
@@ -542,17 +578,21 @@ fn take(
         Ok(state) => state,
         Err(why) => return (Taken::Unreadable(why), Some(stamp)),
     };
+    if kind == Kind::Proposal {
+        match decided_before(svc, root, id) {
+            Ok(false) => {}
+            Ok(true) => return (Taken::Unreadable(Unreadable(WAITS.into())), Some(stamp)),
+            Err(e) => return (Taken::Kept(e.to_string()), Some(stamp)),
+        }
+    }
     let taken = match svc.ingest(kind.ns(), id, state, &bytes) {
-        Ok(Some(seq)) => {
-            unlink_read(&path, stamp);
-            Taken::Ingested(seq)
-        }
-        Ok(None) => {
-            unlink_read(&path, stamp);
-            Taken::Repeated
-        }
-        Err(e) => Taken::Kept(e.to_string()),
+        Ok(Some(seq)) => Taken::Ingested(seq),
+        Ok(None) => Taken::Repeated,
+        Err(e) => return (Taken::Kept(e.to_string()), Some(stamp)),
     };
+    if !held.contains_key(&stamp.file()) {
+        unlink_read(&path, stamp);
+    }
     (taken, Some(stamp))
 }
 
@@ -564,7 +604,7 @@ fn closed_for_the_run(svc: &StateService) -> bool {
 
 /// Take (`kind`, `id`), `known` what it was left as before, and note what it came to in `seen`: a
 /// file left is remembered at its stamp, an unreadable one logged once (its name and why, never its
-/// content); any other is forgotten.
+/// content); any other is forgotten, a held one's stamp kept so it is not read again.
 fn take_noted(
     svc: &StateService,
     root: &Path,
@@ -573,10 +613,18 @@ fn take_noted(
     id: &str,
     known: Option<Left>,
 ) -> Taken {
-    let (taken, stamp) = take(svc, root, kind, id, known);
+    if seen.stays(&kind.path(root, id)) {
+        return Taken::Stays;
+    }
+    let (taken, stamp) = take(svc, root, kind, id, known, &seen.held);
     let running = taken == Taken::Running;
     if !running && !matches!(taken, Taken::Unreadable(_)) {
         seen.forget(kind, id);
+        if let (Taken::Ingested(_) | Taken::Repeated, Some(stamp)) = (&taken, stamp) {
+            if let Some(held) = seen.held.get_mut(&stamp.file()) {
+                *held = Some(stamp);
+            }
+        }
         return taken;
     }
     if !seen.note(kind, id, Left { running, stamp }) {
@@ -592,6 +640,30 @@ fn take_noted(
     taken
 }
 
+/// After a legacy import that left a proposal's or a task's file (row D8;
+/// [`legacy::Report::leaves_spool_files`]), before any sweep: the files that stand in the spool now
+/// may be an older release's, which its revert looks for (J8 "kept"), so no sweep and no event of
+/// this run unlinks one of them. One `readdir` of each directory and one `lstat` per file; a file
+/// the agent renames over one is its own, unlinked as ever.
+pub fn keep_standing(root: &Path) {
+    let spool = spool_of(root);
+    let mut seen = lock(&spool.seen);
+    for kind in Kind::ALL {
+        for entry in fs::read_dir(root.join(kind.dir()))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if spool_id(&entry.file_name()).is_none() {
+                continue;
+            }
+            if let Ok(m) = fs::symlink_metadata(entry.path()) {
+                seen.held.insert(Stamp::of(&m).file(), None);
+            }
+        }
+    }
+}
+
 /// The spool sweep at daemon start (§2.4 rule 2; T0's order in `state::start`: after the J2 fold
 /// and the legacy import, before the daemon serves), into the daemon's store
 /// ([`StateService::current`]); no store started, nothing.
@@ -601,20 +673,16 @@ pub fn sweep(layout: &DaemonLayout) {
     }
 }
 
-/// One sweep of the spool under `root` into `svc`'s store (§2.4 rule 2), of the kinds
-/// [`HANDED_OVER`] names: one `readdir` of each kind's directory (`agent/proposals/` before
-/// `agent/tasks/`), each `<valid id>.json` taken (read, parsed, ingested, unlinked). The moments
-/// that call it are the named ones only: daemon start ([`sweep`]), every (re)subscription to the
-/// agent's events (the relay's hook), and before the proposals routes answer (row D7). The store
-/// closed for the run: nothing is read; a file the store does not take ends the sweep there (§2.2
-/// rule 8). The unreadable count ([`unreadable`]) becomes what this sweep found; a sweep that
-/// stopped early only adds what it found and forgets what it took. A file left and unchanged since
-/// costs its `fstat` only, and with [`MAX_REMEMBERED`] files left no other is opened.
+/// One sweep of the spool under `root` into `svc`'s store (§2.4 rule 2): one `readdir` of each
+/// kind's directory (`agent/proposals/` before `agent/tasks/`), each `<valid id>.json` taken (read,
+/// parsed, ingested, unlinked). The moments that call it are the named ones only: daemon start
+/// ([`sweep`]), every (re)subscription to the agent's events (the relay's hook), and before the
+/// proposals routes answer. The store closed for the run: nothing is read; a file the store does
+/// not take ends the sweep there (§2.2 rule 8). The unreadable count ([`unreadable`]) becomes what
+/// this sweep found; a sweep that stopped early only adds what it found and forgets what it took. A
+/// file left and unchanged since costs its `fstat` only, and with [`MAX_REMEMBERED`] files left no
+/// other is opened.
 pub fn sweep_with(svc: &StateService, root: &Path) -> Swept {
-    sweep_kinds(svc, root, HANDED_OVER)
-}
-
-fn sweep_kinds(svc: &StateService, root: &Path, kinds: &[Kind]) -> Swept {
     let mut out = Swept::default();
     if closed_for_the_run(svc) {
         out.store_failed = true;
@@ -625,9 +693,10 @@ fn sweep_kinds(svc: &StateService, root: &Path, kinds: &[Kind]) -> Swept {
         let mut seen = lock(&spool.seen);
         let mut found = Seen {
             told: seen.told,
+            held: std::mem::take(&mut seen.held),
             ..Seen::default()
         };
-        'dirs: for &kind in kinds {
+        'dirs: for kind in Kind::ALL {
             let dir = root.join(kind.dir());
             let entries = match fs::read_dir(&dir) {
                 Ok(rd) => rd,
@@ -656,6 +725,7 @@ fn sweep_kinds(svc: &StateService, root: &Path, kinds: &[Kind]) -> Swept {
                         out.repeated += 1;
                         seen.forget(kind, id);
                     }
+                    Taken::Stays => out.stays += 1,
                     Taken::Absent => seen.forget(kind, id),
                     Taken::Kept(e) => {
                         log(&format!(
@@ -671,6 +741,7 @@ fn sweep_kinds(svc: &StateService, root: &Path, kinds: &[Kind]) -> Swept {
         }
         if out.store_failed {
             seen.told |= found.told;
+            seen.held = found.held;
             for ((kind, id), left) in found.left {
                 seen.note(kind, &id, left);
             }
@@ -696,24 +767,13 @@ pub fn hands_over(kind: &str) -> bool {
 /// The relay's events hook (§2.4 rule 2): the spool file an agent event names, taken. A proposal
 /// on `proposal.written`; a task on every terminal task event (`task.done`, `task.failed`,
 /// `task.orphaned`, `task.refused`), and `task.done`'s proposal first (a task's proposal is
-/// journaled only as `task.done`), each when [`HANDED_OVER`] names its kind. Never gated on the
-/// event's time. Other kinds, and ids that are not valid, take nothing. What each named file came
-/// to, in order.
+/// journaled only as `task.done`). Never gated on the event's time. Other kinds, and ids that are
+/// not valid, take nothing. What each named file came to, in order.
 pub fn on_event(
     svc: &StateService,
     root: &Path,
     kind: &str,
     detail: Option<&Value>,
-) -> Vec<(Kind, String, Taken)> {
-    event_kinds(svc, root, kind, detail, HANDED_OVER)
-}
-
-fn event_kinds(
-    svc: &StateService,
-    root: &Path,
-    kind: &str,
-    detail: Option<&Value>,
-    kinds: &[Kind],
 ) -> Vec<(Kind, String, Taken)> {
     let named = |key: &str| {
         detail
@@ -722,7 +782,7 @@ fn event_kinds(
             .filter(|id| super::service::valid_id(id))
             .map(str::to_string)
     };
-    let mut wanted: Vec<(Kind, String)> = match kind {
+    let wanted: Vec<(Kind, String)> = match kind {
         "proposal.written" => named("proposal_id")
             .map(|id| (Kind::Proposal, id))
             .into_iter()
@@ -734,7 +794,6 @@ fn event_kinds(
         }
         _ => Vec::new(),
     };
-    wanted.retain(|(k, _)| kinds.contains(k));
     if wanted.is_empty() || closed_for_the_run(svc) {
         return Vec::new();
     }
@@ -775,8 +834,8 @@ fn blocking<R>(f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 mod tests {
-    use super::super::service::{Class, ServiceError};
-    use super::super::{db_path, NodeState};
+    use super::super::service::Class;
+    use super::super::{db_path, Durability, NodeState, StateError};
     use super::*;
     use mesh111::keys::ModeS;
     use serde_json::json;
@@ -796,21 +855,6 @@ mod tests {
         let before = (READS.get(), LINES.get());
         f();
         (READS.get() - before.0, LINES.get() - before.1)
-    }
-
-    /// The whole rule, both kinds, whatever this release hands over ([`HANDED_OVER`]; the relay's
-    /// tests hold that to the proposals routes).
-    fn sweep_with(svc: &StateService, root: &Path) -> Swept {
-        sweep_kinds(svc, root, &Kind::ALL)
-    }
-
-    fn on_event(
-        svc: &StateService,
-        root: &Path,
-        kind: &str,
-        detail: Option<&Value>,
-    ) -> Vec<(Kind, String, Taken)> {
-        event_kinds(svc, root, kind, detail, &Kind::ALL)
     }
 
     fn keys() -> ModeS {
@@ -909,6 +953,163 @@ mod tests {
         }
         assert!(on_event(&svc, t.path(), "proposal.written", None).is_empty());
         assert!(other.exists());
+    }
+
+    /// `<root>/agent/decisions/<id>.json` as release N-1 wrote one.
+    fn older_decision(root: &Path, id: &str) {
+        let dir = root.join("agent/decisions");
+        fs::create_dir_all(&dir).unwrap();
+        let v = json!({"schema": 1, "decision": "accepted", "at": "2026-12-13T11:00:00Z",
+            "applied": {"message_id": "msg-1"}});
+        fs::write(dir.join(format!("{id}.json")), format!("{v}\n")).unwrap();
+    }
+
+    /// The legacy import of `root` with every write into `ns` failing in SQLite.
+    fn import_failing_at(svc: &StateService, root: &Path, ns: &str) -> legacy::Report {
+        let sql = |sql: String| {
+            svc.store()
+                .write(Durability::Full, |w| -> Result<(), StateError> {
+                    Ok(w.tx().execute_batch(&sql)?)
+                })
+                .unwrap();
+        };
+        sql(format!(
+            "CREATE TRIGGER fail BEFORE INSERT ON records WHEN NEW.ns = '{ns}' \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        ));
+        let report = legacy::import(root, svc.store());
+        sql("DROP TRIGGER fail".into());
+        report
+    }
+
+    /// Row D8: an import that stopped at the decisions leaves a decided proposal's file beside its
+    /// decision's. No sweep and no event takes it (it would read open and be applied twice); it is
+    /// counted once, logged once, and the next start's import records both.
+    #[test]
+    fn a_proposal_whose_decision_was_not_imported_never_reads_open() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = service(t.path());
+        let bytes = proposal("prop-old", "2026-12-13T10:00:00Z");
+        let path = spool(t.path(), Kind::Proposal, "prop-old", &bytes);
+        older_decision(t.path(), "prop-old");
+        spool(
+            t.path(),
+            Kind::Proposal,
+            "prop-new",
+            &proposal("prop-new", "x"),
+        );
+        assert!(import_failing_at(&svc, t.path(), DECISIONS_NS)
+            .stopped
+            .is_some());
+
+        let first = work(|| {
+            let out = sweep_with(&svc, t.path());
+            assert_eq!((out.ingested, out.unreadable), (1, 1), "{out:?}");
+        });
+        assert_eq!(first, (2, 1), "both read, one line");
+        let detail = json!({"proposal_id": "prop-old"});
+        let again = work(|| {
+            let out = on_event(&svc, t.path(), "proposal.written", Some(&detail));
+            assert!(matches!(out[0].2, Taken::Unreadable(_)), "{out:?}");
+            assert_eq!(sweep_with(&svc, t.path()).unreadable, 1);
+        });
+        assert_eq!(again, (0, 0), "neither read nor told again");
+        assert_eq!(unreadable(t.path()), 1);
+        assert_eq!(stored(&svc, Kind::Proposal, "prop-old"), None);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(stored(&svc, Kind::Proposal, "prop-new").is_some());
+
+        let r = legacy::import(t.path(), svc.store());
+        assert_eq!((r.kept, r.stopped), (vec![], None));
+        assert_eq!(
+            stored(&svc, Kind::Proposal, "prop-old"),
+            Some(("decided".to_string(), bytes))
+        );
+    }
+
+    /// Row D8: after an import that stopped, the files that stood are taken and none is unlinked,
+    /// by a sweep or by an event, nor read again; one the agent writes since is its own.
+    #[test]
+    fn a_file_the_import_left_is_taken_and_never_unlinked() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = service(t.path());
+        for id in ["prop-1", "prop-2"] {
+            spool(
+                t.path(),
+                Kind::Proposal,
+                id,
+                &proposal(id, "2026-12-13T10:00:00Z"),
+            );
+        }
+        spool(
+            t.path(),
+            Kind::Task,
+            "task-1",
+            &task("task-1", "done", None),
+        );
+        spool(
+            t.path(),
+            Kind::Task,
+            "task-2",
+            &task("task-2", RUNNING, None),
+        );
+        let r = import_failing_at(&svc, t.path(), PROPOSALS_NS);
+        assert!(r.stopped.is_some() && r.leaves_spool_files());
+        keep_standing(t.path());
+
+        let detail = json!({"proposal_id": "prop-1", "task_id": "task-1"});
+        let out = on_event(&svc, t.path(), "task.done", Some(&detail));
+        assert!(
+            out.iter().all(|(_, _, t)| matches!(t, Taken::Ingested(_))),
+            "{out:?}"
+        );
+        let out = sweep_with(&svc, t.path());
+        assert_eq!((out.ingested, out.stays, out.running), (1, 2, 1), "{out:?}");
+        let (reads, _) = work(|| {
+            let out = sweep_with(&svc, t.path());
+            assert_eq!((out.stays, out.ingested + out.repeated), (3, 0), "{out:?}");
+            let out = on_event(&svc, t.path(), "task.done", Some(&detail));
+            assert!(out.iter().all(|(_, _, t)| *t == Taken::Stays), "{out:?}");
+        });
+        assert_eq!(reads, 0, "taken once");
+        assert_eq!(unreadable(t.path()), 0);
+        assert_eq!(
+            files(t.path(), Kind::Proposal),
+            ["prop-1.json", "prop-2.json"]
+        );
+        for (kind, id) in [
+            (Kind::Proposal, "prop-1"),
+            (Kind::Proposal, "prop-2"),
+            (Kind::Task, "task-1"),
+        ] {
+            assert!(stored(&svc, kind, id).is_some(), "{id}");
+        }
+
+        // what the agent writes in this run: a new file, and a task it finished
+        spool(t.path(), Kind::Proposal, "prop-3", &proposal("prop-3", "x"));
+        spool(
+            t.path(),
+            Kind::Task,
+            "task-2",
+            &task("task-2", "failed", None),
+        );
+        assert_eq!(sweep_with(&svc, t.path()).ingested, 2);
+        assert_eq!(
+            files(t.path(), Kind::Proposal),
+            ["prop-1.json", "prop-2.json"]
+        );
+        assert_eq!(files(t.path(), Kind::Task), ["task-1.json"]);
+
+        // the next start's import keeps them where a revert finds them
+        let r = legacy::import(t.path(), svc.store());
+        assert_eq!(
+            (
+                r.of(legacy::Kind::Proposal).moved,
+                r.of(legacy::Kind::Task).moved
+            ),
+            (2, 1)
+        );
+        assert!(!r.leaves_spool_files());
     }
 
     /// G13 (4): every terminal task event hands its task over, `task.done` its proposal first;
@@ -1301,7 +1502,7 @@ mod tests {
     }
 
     /// G13 (4): a file seeded with no agent running (`6-transport/verify/bridge.sh`) is in the
-    /// store once the sweep the proposals routes run before answering has run (row D7 calls it).
+    /// store once the sweep the proposals routes run before answering has run.
     #[test]
     fn a_seeded_file_is_in_the_store_before_the_proposals_routes_answer() {
         let t = tempfile::tempdir().unwrap();
@@ -1468,8 +1669,9 @@ mod tests {
             })
         );
         let unchanged = Taken::Unreadable(Unreadable(UNCHANGED.into()));
+        let none = BTreeMap::new();
         assert_eq!(
-            take(&svc, t.path(), Kind::Proposal, "prop-u", known).0,
+            take(&svc, t.path(), Kind::Proposal, "prop-u", known, &none).0,
             unchanged
         );
         assert_eq!(sweep_with(&svc, t.path()).unreadable, 1);
@@ -1481,7 +1683,7 @@ mod tests {
             .unwrap()
             .write_all(b" more")
             .unwrap();
-        let (taken, _) = take(&svc, t.path(), Kind::Proposal, "prop-u", known);
+        let (taken, _) = take(&svc, t.path(), Kind::Proposal, "prop-u", known, &none);
         assert!(
             matches!(&taken, Taken::Unreadable(why) if why.0 != UNCHANGED),
             "{taken:?}"

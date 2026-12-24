@@ -35,6 +35,8 @@
 //!   source with the SSE `nearby` frame, and disable removing the network, the source and
 //!   the child.
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use node111::daemon::bridge::{
     AccountFacts, AdapterFacts, Auth, Bridge, BridgeConfig, ChannelFacts, ConvKind, ConvRef,
@@ -52,6 +54,7 @@ use node111::daemon::fabric::{self, json as fjson, FabricConfig, FabricHandle};
 use node111::daemon::housekeeping::{self, Housekeeping};
 use node111::daemon::ports::PortTable;
 use node111::daemon::services::{ServiceId, Supervised};
+use node111::daemon::state::service::StateService;
 use node111::daemon::supervise::{spawn_child, BackoffPolicy, ChildControl, ChildSpec};
 use node111::daemon::DaemonLayout;
 use node111::util::hash::sha256_bytes;
@@ -599,6 +602,7 @@ async fn node_with(declared: Vec<Component>) -> Node {
     acfg.persist_auth = false;
     acfg.trust_loopback = true;
     let api = ApiState::new(dash, acfg);
+    api.insert_ext(common::state_service(&api.layout.root));
     let mut c = FabricConfig::production(&layout, None);
     c.listen = "127.0.0.1:0".parse().unwrap();
     c.housekeeping = Duration::from_secs(3600);
@@ -733,11 +737,9 @@ impl Node {
         self.post(&format!("/api/v1/proposals/{id}/decision"), b)
     }
 
-    fn decision_file(&self, id: &str) -> Option<Value> {
-        let p = self.layout.root.join(format!("agent/decisions/{id}.json"));
-        std::fs::read_to_string(p)
-            .ok()
-            .map(|t| serde_json::from_str(&t).unwrap())
+    /// The decision record as the node-state store holds it.
+    fn decision(&self, id: &str) -> Option<Value> {
+        common::decision(&self.api.ext::<StateService>().unwrap(), id)
     }
 }
 
@@ -1448,7 +1450,7 @@ async fn bridge_message_proposals_queue_on_accept_and_a_gate_keeps_them_open() {
     let r = n.decide("prop-bm1", None);
     check_op("decideProposal", &r);
     assert_eq!(r.json()["decision"]["decision"], "accepted");
-    let rec = n.decision_file("prop-bm1").unwrap();
+    let rec = n.decision("prop-bm1").unwrap();
     assert!(
         rec["applied"]["group_id"]
             .as_str()
@@ -1477,7 +1479,7 @@ async fn bridge_message_proposals_queue_on_accept_and_a_gate_keeps_them_open() {
     let pb = r.problem(409, "consent_required");
     assert_schema("ConsentRequired", &pb["consent"]);
     assert_eq!(pb["consent"]["action"], "uplink_send");
-    assert!(n.decision_file("prop-bm2").is_none(), "still open");
+    assert!(n.decision("prop-bm2").is_none(), "still open");
     assert!(n.get("/api/v1/proposals/prop-bm2").json()["decision"].is_null());
     let before = n.rows(p.dst).await.len();
     // a stale hash: asked again
@@ -1502,7 +1504,7 @@ async fn bridge_message_proposals_queue_on_accept_and_a_gate_keeps_them_open() {
         Some(&n.id),
     );
     n.decide("prop-bm3", None).problem(502, "upstream_error");
-    assert!(n.decision_file("prop-bm3").is_none());
+    assert!(n.decision("prop-bm3").is_none());
     let other = "ab".repeat(32);
     n.propose(
         "prop-bm4",
@@ -1519,7 +1521,7 @@ async fn bridge_message_proposals_queue_on_accept_and_a_gate_keeps_them_open() {
         Some(&n.id),
     );
     n.decide("prop-bm5", None).problem(404, "not_found");
-    assert!(n.decision_file("prop-bm5").is_none());
+    assert!(n.decision("prop-bm5").is_none());
     // dismissing applies nothing
     n.propose(
         "prop-bm6",
@@ -1548,11 +1550,11 @@ async fn bridge_edge_proposals_run_the_edge_consent_round_trip() {
     n.propose("prop-be1", "bridge_edge", &body, Some(&n.id));
     let pb = n.decide("prop-be1", None).problem(409, "consent_required");
     assert_eq!(pb["consent"]["action"], "edge_enable");
-    assert!(n.decision_file("prop-be1").is_none());
+    assert!(n.decision("prop-be1").is_none());
     assert_eq!(n.get("/api/v1/bridge/edges").json()["edges"], json!([]));
     let r = n.decide("prop-be1", pb["consent"]["hash"].as_str());
     check_op("decideProposal", &r);
-    let rec = n.decision_file("prop-be1").unwrap();
+    let rec = n.decision("prop-be1").unwrap();
     assert!(rec["applied"]["edge_id"]
         .as_str()
         .unwrap()
@@ -1573,7 +1575,7 @@ async fn bridge_edge_proposals_run_the_edge_consent_round_trip() {
         Some(&n.id),
     );
     n.decide("prop-be2", None).problem(400, "bad_request");
-    assert!(n.decision_file("prop-be2").is_none());
+    assert!(n.decision("prop-be2").is_none());
 }
 
 fn sleeper(name: &str) -> node111::daemon::supervise::ChildHandle {
@@ -1649,7 +1651,7 @@ async fn device_proposals_go_to_the_device_core_and_refuse_what_is_not_applied()
     );
     n.decide("prop-dv0", None)
         .problem(409, "unsupported_action");
-    assert!(n.decision_file("prop-dv0").is_none());
+    assert!(n.decision("prop-dv0").is_none());
     let spine = device_core(&n);
     // an applied action through the applier: the region is written (acceptance is the
     // user's confirmation, §12), the decision recorded by the applier
@@ -1657,7 +1659,7 @@ async fn device_proposals_go_to_the_device_core_and_refuse_what_is_not_applied()
     check_op("decideProposal", &r);
     assert_eq!(r.json()["decision"]["decision"], "accepted");
     assert_eq!(spine.file().radio.region.as_deref(), Some("EU_868"));
-    let rec = n.decision_file("prop-dv0").unwrap();
+    let rec = n.decision("prop-dv0").unwrap();
     assert_eq!(rec["applied"]["applied"], true, "{rec}");
     n.decide("prop-dv0", None).problem(409, "already_decided");
     // service.restart of a supervised child: accepted, it restarts
@@ -1676,7 +1678,7 @@ async fn device_proposals_go_to_the_device_core_and_refuse_what_is_not_applied()
     n.propose("prop-dv1", "device", body, Some(&n.id));
     let r = n.decide("prop-dv1", None);
     check_op("decideProposal", &r);
-    let rec = n.decision_file("prop-dv1").unwrap();
+    let rec = n.decision("prop-dv1").unwrap();
     assert_eq!(
         rec["applied"]["actions"][0]["action"], "service.restart",
         "{rec}"
@@ -1697,7 +1699,7 @@ async fn device_proposals_go_to_the_device_core_and_refuse_what_is_not_applied()
         Some(&n.id),
     );
     n.decide("prop-dv2", None).problem(409, "not_supervised");
-    assert!(n.decision_file("prop-dv2").is_none());
+    assert!(n.decision("prop-dv2").is_none());
     // the vocabulary 111d never applies: 409 unsupported_action, nothing runs
     for (id, action) in [
         ("prop-dv3", r#"{"action":"firmware.flash"}"#),
@@ -1711,7 +1713,7 @@ async fn device_proposals_go_to_the_device_core_and_refuse_what_is_not_applied()
             Some(&n.id),
         );
         n.decide(id, None).problem(409, "unsupported_action");
-        assert!(n.decision_file(id).is_none(), "{id}");
+        assert!(n.decision(id).is_none(), "{id}");
     }
     // a body that is not the one JSON object: 502; a stamp for another node: 502
     n.propose(
@@ -1739,7 +1741,7 @@ async fn device_proposals_go_to_the_device_core_and_refuse_what_is_not_applied()
     assert_eq!(r.status, route.status, "{} vs {}", r.body, route.body);
     assert_eq!(r.json()["code"], route.json()["code"]);
     assert!(
-        n.decision_file("prop-dv8").is_none(),
+        n.decision("prop-dv8").is_none(),
         "refused before it ran: open"
     );
     // the identify route itself refuses the agent's bearer now (it carries its own flag)
@@ -2215,7 +2217,7 @@ async fn f6_a_foreign_or_missing_stamp_is_refused_on_every_layer6_kind() {
     for (id, kind, body, stamp) in cases {
         n.propose(id, kind, body, stamp);
         let pb = n.decide(id, None).problem(502, "upstream_error");
-        assert!(n.decision_file(id).is_none(), "{id}: {pb}");
+        assert!(n.decision(id).is_none(), "{id}: {pb}");
         assert!(
             n.get(&format!("/api/v1/proposals/{id}")).json()["decision"].is_null(),
             "{id} stays open"

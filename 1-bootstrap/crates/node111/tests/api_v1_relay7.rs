@@ -29,6 +29,8 @@
 //! The `gateway` row's facts and the frame's binding are process statics (one daemon per
 //! process), so the tests here run one at a time (`SERIAL`).
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use id111::keyset::NodeId;
 use mesh111::fabric::{FabricEvent, PairedHub};
@@ -503,6 +505,7 @@ async fn node_with(hub: bool, lan: bool, seed: impl FnOnce(&Path)) -> Node {
     let dash: SharedState = Arc::new(RwLock::new(DashboardState::new("2026.11.15")));
     dash.write().unwrap().node_id = Some(hex);
     let api = ApiState::new(dash, ApiConfig::new(layout.clone(), lan));
+    api.insert_ext(common::state_service(&layout.root));
     let token = auth::DaemonToken::mint().unwrap();
     api.insert_ext(token.clone());
     let fabric = fabric::start(test_config(&layout, hub), Some(identity), &api).await;
@@ -1582,10 +1585,7 @@ async fn relay_proposals_run_the_routes_paths() {
     assert_eq!(v["carrier"]["consent_hash"], c["hash"]);
     let f = frames.next(3000).await.expect("a relay frame");
     assert_eq!(f["gateway"]["enabled"], true);
-    let rec: Value = serde_json::from_str(
-        &std::fs::read_to_string(n.layout.root.join("agent/decisions/p-enable.json")).unwrap(),
-    )
-    .unwrap();
+    let rec = n.decision_of("p-enable").await;
     assert_eq!(rec["applied"], json!({"actions": ["gateway.enable"]}));
     // decided once
     n.decide("p-enable", None)
@@ -1599,10 +1599,7 @@ async fn relay_proposals_run_the_routes_paths() {
     let r = n.decide("p-flush", None).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(noop.flushes(), 1);
-    let rec: Value = serde_json::from_str(
-        &std::fs::read_to_string(n.layout.root.join("agent/decisions/p-flush.json")).unwrap(),
-    )
-    .unwrap();
+    let rec = n.decision_of("p-flush").await;
     assert_eq!(
         rec["applied"],
         json!({"actions": ["carrier.flush", "hub.pair"], "flush_started": false})

@@ -481,6 +481,11 @@ impl NodeState {
         &self.path
     }
 
+    /// The node root the store is under ([`db_path`]).
+    pub fn root(&self) -> &Path {
+        self.path.ancestors().nth(2).unwrap_or(&self.path)
+    }
+
     /// `node_state` of `GET /api/v1/storage` (§16.2): open, closed or unavailable with the reason,
     /// and the file's size from one `stat`. Opens nothing, waits on no I/O.
     pub fn status(&self) -> Status {
@@ -1059,7 +1064,8 @@ impl Drop for Started {
 /// (§2.2 rule 2: `key_for("111/node-state/v1")` of its Mode S custody,
 /// [`sealer::node_state_keys`], outside `fabric::boot`; no identity, no key), made [`current`];
 /// then the J2 files folded into `heal/`, the legacy agent files imported, the spool swept, in
-/// that order. Nothing is opened until a use.
+/// that order; after an import that left a proposal's or a task's file, no sweep of this run
+/// unlinks one that stands now ([`spool::keep_standing`]). Nothing is opened until a use.
 pub fn start(layout: &DaemonLayout, identity: Option<&Identity>) -> Started {
     let store = Arc::new(match identity.map(sealer::node_state_keys) {
         Some(Ok(keys)) => NodeState::new(&layout.root, &keys),
@@ -1070,7 +1076,9 @@ pub fn start(layout: &DaemonLayout, identity: Option<&Identity>) -> Started {
     });
     *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&store));
     heal::fold_at_start(layout);
-    legacy::import_at_start(layout);
+    if legacy::import_at_start(layout).leaves_spool_files() {
+        spool::keep_standing(&layout.root);
+    }
     spool::sweep(layout);
     Started { store }
 }
@@ -1650,8 +1658,28 @@ mod tests {
         // the same identity, loaded again, derives the same key
         drop(id);
         let id = crate::identity::load(&t.path().join("identity")).unwrap();
+        // a proposal's file this start's import cannot move (its legacy place is taken), and one it
+        // can: the start's own sweep takes the first and leaves its file
+        let prop = |dir: &str, id: &str| {
+            let v = serde_json::json!({"id": id, "kind": "chat", "title": "t", "body": "b",
+                "created_at": "2026-10-01T10:00:00Z"});
+            fs::create_dir_all(t.path().join(dir)).unwrap();
+            fs::write(t.path().join(dir).join(format!("{id}.json")), v.to_string()).unwrap();
+        };
+        prop("agent/legacy-v0/proposals", "prop-held");
+        prop("agent/proposals", "prop-held");
+        prop("agent/proposals", "prop-moved");
         let again = start(&layout, Some(&id));
         assert_eq!(count(again.store(), "SELECT count(*) FROM entries"), 2);
+        assert_eq!(
+            count(
+                again.store(),
+                "SELECT count(*) FROM records WHERE state = 'undecided'"
+            ),
+            2
+        );
+        assert!(t.path().join("agent/proposals/prop-held.json").exists());
+        assert!(!t.path().join("agent/proposals/prop-moved.json").exists());
         let none = start(&layout, None);
         assert_eq!(none.store().status().state, StoreState::Unavailable);
     }

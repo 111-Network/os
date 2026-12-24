@@ -19,11 +19,14 @@
 //! stub's port) and reads its timeouts/backoff from an `Arc<RelayConfig>` in
 //! `ApiState::ext`.
 
+mod common;
+
 use node111::daemon::dashboard::api_v1::relay::{self, RelayConfig};
 use node111::daemon::dashboard::{
     routes, serve_listener, ApiConfig, ApiState, DashboardState, SharedState,
 };
 use node111::daemon::intelligence::{ChildDisplay, IntelligenceState};
+use node111::daemon::state::service::StateService;
 use node111::daemon::DaemonLayout;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -393,6 +396,14 @@ async fn node(agent: ChildDisplay, agent_port: Option<u16>) -> Node {
 
 async fn running(stub: &Stub) -> Node {
     node(ChildDisplay::Running, Some(stub.port)).await
+}
+
+impl Node {
+    /// With the node-state store the proposals are read from (a node without one answers `503`).
+    fn with_store(self) -> Self {
+        self.api.insert_ext(common::state_service(self.dir.path()));
+        self
+    }
 }
 
 // ---------------------------------------------------------------- client
@@ -793,7 +804,7 @@ async fn history_status_task_pass_through() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_republished_deduped_across_reconnect() {
     let stub = spawn_stub();
-    let n = running(&stub).await;
+    let n = running(&stub).await.with_store();
     let now = now_rfc3339();
     write_proposal(n.dir.path(), "prop-old", "old", OLD_TS);
     write_proposal(n.dir.path(), "prop-new", "Fresh idea", &now);
@@ -903,7 +914,7 @@ async fn events_subscriber_idles_while_agent_absent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proposals_list_get_and_decide() {
-    let n = node(ChildDisplay::Absent, None).await;
+    let n = node(ChildDisplay::Absent, None).await.with_store();
     let root = n.dir.path();
     // no proposals dir yet → empty list
     assert_eq!(
@@ -937,7 +948,7 @@ async fn proposals_list_get_and_decide() {
     get(n.port, "/api/v1/proposals/..%2F..%2Fstate%2Fdashboard-pair").problem(404, "not_found");
     get(n.port, "/api/v1/proposals?status=bogus").problem(400, "bad_request");
 
-    // decide: 200 → file on disk + bus frame; again → 409; unknown → 404
+    // decide: 200 → the store's record + bus frame; again → 409; unknown → 404
     let head = n.api.events.head();
     let r = post(
         n.port,
@@ -949,11 +960,9 @@ async fn proposals_list_get_and_decide() {
     assert_eq!(p["id"], "prop-a");
     assert_eq!(p["decision"]["decision"], "accepted");
     let at = p["decision"]["at"].as_str().unwrap().to_string();
-    let on_disk: Value =
-        serde_json::from_slice(&std::fs::read(root.join("agent/decisions/prop-a.json")).unwrap())
-            .unwrap();
+    let svc = n.api.ext::<StateService>().unwrap();
     assert_eq!(
-        on_disk,
+        common::decision(&svc, "prop-a").unwrap(),
         json!({"schema": 1, "decision": "accepted", "at": at})
     );
     let sub = n.api.events.subscribe(Some(head));

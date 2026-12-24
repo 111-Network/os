@@ -9,6 +9,8 @@
 //! layer, which makes every request look like it came from `addr` (how a LAN
 //! peer is simulated over a loopback socket — no production test hook).
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use node111::daemon::dashboard::api_v1::auth;
 use node111::daemon::dashboard::{
@@ -1435,6 +1437,7 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
     let n = node();
     let token = auth::DaemonToken::mint().unwrap();
     n.api.insert_ext(token.clone());
+    n.api.insert_ext(common::state_service(&n.api.layout.root));
     let lo = serve(&n.api, None).await;
     let lan = serve(&n.api, Some("192.168.1.50:40000")).await;
     let good = bearer(&token);

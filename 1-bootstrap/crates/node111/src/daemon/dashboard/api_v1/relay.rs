@@ -102,16 +102,16 @@
 //! connect, so frames are deduped on `seq` across reconnects ([`Dedupe`]; a
 //! journal reset upstream is detected and resynced). For `proposal.written` —
 //! and `task.done` carrying `detail.proposal_id`, since task-made proposals are
-//! journaled only as `task.done` — the proposal file is read and published as
+//! journaled only as `task.done` — the proposal is read and published as
 //! `event: proposal` (`{id,title,kind,created_at,decision}`), unless the frame
 //! predates this subscriber (replayed history after a daemon restart).
 //!
 //! The spool's hand-off (Layer 8 §2.4 rule 2, row D6; `state::spool`): the file
 //! a `proposal.written` or a terminal task event (`task.done`, `task.failed`,
 //! `task.orphaned`, `task.refused`) names is ingested into the node-state store
-//! and unlinked, before the `proposal` frame is built and never gated on the
-//! freshness test above; every (re)subscription sweeps the spool first. Only
-//! the kinds whose readers read the store are taken (`spool::HANDED_OVER`).
+//! and unlinked, before the `proposal` frame is built (from the store, row D7)
+//! and never gated on the freshness test above; every (re)subscription sweeps
+//! the spool first.
 
 use super::proposals;
 use super::{ApiRouter, ApiState, Problem};
@@ -273,7 +273,7 @@ fn upstream_error(status: StatusCode, detail: impl Into<String>) -> Problem {
 
 /// `503 store_unavailable` (§2.2 rule 8; §16.2 `Problem.code`): the node-state
 /// store does not open; `detail` is its reason.
-fn store_unavailable(detail: impl Into<String>) -> Problem {
+pub(crate) fn store_unavailable(detail: impl Into<String>) -> Problem {
     Problem::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "store_unavailable",
@@ -883,7 +883,7 @@ fn conversation_count(svc: &StateService) -> Result<u64, StateError> {
 /// The node-state store's service: an `StateService` in `ApiState`'s ext (tests
 /// insert one), else the daemon's ([`StateService::current`]); `None` when no
 /// store was started.
-fn state_service(api: &ApiState) -> Option<StateService> {
+pub(crate) fn state_service(api: &ApiState) -> Option<StateService> {
     api.ext::<StateService>().or_else(StateService::current)
 }
 
@@ -1575,10 +1575,9 @@ fn on_agent_frame(
     // event names goes into the node-state store, never gated on `is_fresh`,
     // and before the frame below: a browser that reads the proposal on its
     // frame finds it where the hand-off left it.
-    if spool::hands_over(kind) {
-        if let Some(svc) = state_service(api) {
-            spool::on_event(&svc, &api.layout.root, kind, v.get("detail"));
-        }
+    let svc = state_service(api).filter(|_| spool::hands_over(kind));
+    if let Some(svc) = &svc {
+        spool::on_event(svc, &api.layout.root, kind, v.get("detail"));
     }
     let pid = v
         .get("detail")
@@ -1586,7 +1585,7 @@ fn on_agent_frame(
         .and_then(Value::as_str);
     let names_proposal = matches!(kind, "proposal.written" | "task.done");
     if let Some(pid) = pid.filter(|_| names_proposal && is_fresh(ts, started)) {
-        match proposals::summary(&api.layout, pid) {
+        match svc.and_then(|svc| proposals::summary(&svc, pid)) {
             Some(frame) => {
                 api.events.publish("proposal", &frame);
             }
@@ -2992,14 +2991,11 @@ mod tests {
         );
     }
 
-    /// A proposal the hand-off met: undecided in the store and its file gone once proposals are
-    /// handed over (`spool::HANDED_OVER`); until then its file, untouched.
+    /// A proposal the hand-off met: undecided in the store and its file gone.
     fn assert_met(svc: &StateService, root: &std::path::Path, id: &str) {
-        let taken = spool::HANDED_OVER.contains(&spool::Kind::Proposal);
         let state = svc.get("agent/proposals", id).unwrap().map(|r| r.state);
-        assert_eq!(state, taken.then(|| spool::UNDECIDED.to_string()), "{id}");
-        let file = spool::Kind::Proposal.path(root, id);
-        assert_eq!(file.exists(), !taken, "{id}");
+        assert_eq!(state.as_deref(), Some(spool::UNDECIDED), "{id}");
+        assert!(!spool::Kind::Proposal.path(root, id).exists(), "{id}");
     }
 
     fn published(api: &ApiState) -> Vec<(String, Value)> {
@@ -3030,8 +3026,7 @@ mod tests {
 
     /// The human's decision always finds its proposal: after its event and after a sweep (a
     /// subscription's; the daemon start's is the same call), the routes still list it, answer it and
-    /// record the decision. A kind taken before its readers read the store fails here
-    /// (`spool::HANDED_OVER`).
+    /// record the decision.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_proposal_the_spool_met_is_still_the_humans_to_decide() {
         let t = tempfile::tempdir().unwrap();
