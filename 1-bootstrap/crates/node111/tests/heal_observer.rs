@@ -1,18 +1,26 @@
 //! Layer 9 row D10 (`9-evolution/README.md` §3.1, §3.4 rules 2 and 3; §20 G19 (1) and (9)): the
 //! observer over real supervised children (shells that exec `sleep`, killed by signal), the real
 //! `Supervised` and `Components` control lists and a real `ApiState`; the incidents are read from
-//! the table it holds. Only the recovery window is shortened. Hermetic: temp roots, no port; every
-//! child is stopped on the way out (and dies with the test process otherwise). The orders of events
-//! a real child cannot fix are `src/daemon/heal/observer.rs`'s own tests.
+//! the table it holds. Only the recovery window is shortened. Row D11 (§3.4 rule 1 and its table,
+//! §18.2; G19 (2), (13)'s `store_full` half and (14)): the services registry ticked with injected
+//! facts, the health struct, and the `incident` frames on the bus. Hermetic: temp roots, no port;
+//! every child is stopped on the way out (and dies with the test process otherwise). The orders of
+//! events a real child cannot fix are `src/daemon/heal/observer.rs`'s own tests.
 
 use node111::daemon::components::manifest::{self, Component};
 use node111::daemon::components::runner::RunnerConfig;
 use node111::daemon::components::{Components, ComponentsConfig, Dependencies, Wiring};
+use node111::daemon::dashboard::api_v1::events::Frame;
 use node111::daemon::dashboard::{ApiConfig, ApiState, DashboardState};
 use node111::daemon::heal::incident::{EvidenceKind, IncidentState, Outcome, Severity};
 use node111::daemon::heal::observer::{self, Observer, Table};
+use node111::daemon::intelligence::ChildDisplay;
 use node111::daemon::ports::PortTable;
-use node111::daemon::services::{ServiceId, Supervised};
+use node111::daemon::relay::gateway::GatewayFacts;
+use node111::daemon::services::{
+    tick_and_publish, ChildFacts, FabricFacts, Facts, MeshmudFacts, RadioFacts, Registry,
+    RnodeBound, ServiceId, ServiceState, Supervised,
+};
 use node111::daemon::supervise::{
     spawn_child, BackoffPolicy, ChildControl, ChildHandle, ChildSpec, ChildState,
 };
@@ -66,7 +74,9 @@ impl Node {
         };
         let mut cfg = ApiConfig::new(layout, false);
         cfg.persist_auth = false;
-        let dash = Arc::new(RwLock::new(DashboardState::new("t")));
+        let mut dash = DashboardState::new("t");
+        dash.components.identity = true;
+        let dash = Arc::new(RwLock::new(dash));
         Node {
             dir,
             api: ApiState::new(dash, cfg),
@@ -459,5 +469,330 @@ async fn a_component_enabled_at_run_time_is_observed_and_its_disable_opens_nothi
     comps.disable("demo").await.unwrap();
     obs.stop().await;
     assert_eq!(n.incidents()[0].count, 1, "its disable counted nothing");
+    agent.stop_and_wait(GRACE).await;
+}
+
+// ---------------------------------------------------------------- the rows, the health, the frame
+
+/// A node with a services registry, ticked with injected facts.
+struct Rows {
+    n: Node,
+    registry: Arc<Registry>,
+    bus: tokio::sync::broadcast::Receiver<Arc<Frame>>,
+    obs: Option<Observer>,
+}
+
+impl Rows {
+    /// Observed from before its first tick, which publishes `facts`.
+    fn new(facts: &Facts) -> Rows {
+        let n = Node::new();
+        let registry = Arc::new(Registry::new());
+        n.api.insert_ext(Arc::clone(&registry));
+        let bus = n.api.events.subscribe(None).rx;
+        let obs = Some(n.observe(LONG));
+        assert!(tick_and_publish(&n.api, &registry, facts, "t0"));
+        Rows {
+            n,
+            registry,
+            bus,
+            obs,
+        }
+    }
+
+    /// The registry's own rule: a change is published at its second tick.
+    fn publish(&self, facts: &Facts) {
+        assert!(!tick_and_publish(&self.n.api, &self.registry, facts, "t"));
+        assert!(tick_and_publish(&self.n.api, &self.registry, facts, "t"));
+    }
+
+    fn identity(&self, loaded: bool) {
+        self.n.api.dash.write().unwrap().components.identity = loaded;
+        let frame = serde_json::json!({"only": "a wake-up"});
+        self.n.api.events.publish("status", &frame);
+    }
+
+    /// `layer subject reason count state outcome [kind ref: excerpt]…` of every incident.
+    fn held(&self) -> Vec<String> {
+        Table::of(&self.n.api)
+            .lock()
+            .iter()
+            .map(|i| line(&serde_json::to_value(i).unwrap()))
+            .collect()
+    }
+
+    /// The next `incident` frame's record.
+    async fn frame(&mut self) -> String {
+        loop {
+            let f = tokio::time::timeout(LIMIT, self.bus.recv())
+                .await
+                .expect("an incident frame")
+                .unwrap();
+            if f.event == "incident" {
+                return line(&serde_json::from_str(&f.data).unwrap());
+            }
+        }
+    }
+
+    /// No `incident` frame is left once the observer has read everything published so far.
+    async fn quiet(&mut self) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(f) = self.bus.try_recv() {
+            assert_ne!(f.event, "incident", "{}", f.data);
+        }
+    }
+
+    async fn stop(&mut self) {
+        self.obs.take().unwrap().stop().await;
+    }
+}
+
+fn line(i: &serde_json::Value) -> String {
+    let word = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    let fp = &i["fingerprint"];
+    let mut out = format!(
+        "{} {} {} {} {} {}",
+        fp["layer"],
+        word(&fp["subject"]),
+        word(&fp["reason_code"]),
+        i["count"],
+        word(&i["state"]),
+        word(&i["outcome"])
+    );
+    for e in i["evidence"].as_array().unwrap() {
+        let (kind, of, excerpt) = (word(&e["kind"]), word(&e["ref"]), word(&e["excerpt"]));
+        out += &format!(" [{kind} {of}: {excerpt}]");
+    }
+    out
+}
+
+fn fabric(f: FabricFacts) -> Facts {
+    Facts {
+        fabric: Some(f),
+        ..Facts::default()
+    }
+}
+
+fn store_open() -> FabricFacts {
+    FabricFacts {
+        store_open: true,
+        ..FabricFacts::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_in_error_opens_once_and_closes_when_it_leaves() {
+    let radio = |down: Option<u64>| Facts {
+        radio: RadioFacts {
+            rnode: vec![RnodeBound {
+                interface: "a-secret-name".into(),
+                port: "/dev/ttyUSB0".into(),
+                tty: "ttyUSB0".into(),
+            }],
+            rnsd_running: down.is_none(),
+            down_for: down.map(Duration::from_secs),
+            ..RadioFacts::default()
+        },
+        ..Facts::default()
+    };
+    let mut r = Rows::new(&radio(Some(1)));
+    r.quiet().await;
+    assert_eq!(r.held(), Vec::<String>::new(), "`starting` opens nothing");
+    r.publish(&radio(Some(61)));
+    // its codes and counters: no stanza name, no port, no message
+    let evidence =
+        "[service_record radio: state: error, reason_code: stack_down] [counters radio: down_for_sec: 61]";
+    assert_eq!(
+        r.frame().await,
+        format!("6 radio stack_down 1 open open {evidence}")
+    );
+    // the row still down, its detail another every tick: the same incident, no frame
+    for s in 62..70 {
+        assert!(!tick_and_publish(
+            &r.n.api,
+            &r.registry,
+            &radio(Some(s)),
+            "t"
+        ));
+        r.n.api.events.publish("status", &serde_json::json!({}));
+    }
+    r.quiet().await;
+    r.publish(&radio(None));
+    let closed = format!("6 radio stack_down 1 closed self_recovered {evidence}");
+    assert_eq!(r.frame().await, closed);
+    r.quiet().await;
+    // the same failure again is the same record
+    r.publish(&radio(Some(90)));
+    let f = r.frame().await;
+    assert!(f.starts_with("6 radio stack_down 2 open open"), "{f}");
+    assert_eq!(r.held(), [f]);
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unset_starting_and_child_codes_open_nothing() {
+    // a gateway waiting for its carrier, no knowledge base, no code agent, a spawning agent
+    let quiet = Facts {
+        gateway: GatewayFacts {
+            configured: true,
+            enabled: true,
+            answered: Some(false),
+            pending: 4,
+            ..GatewayFacts::default()
+        },
+        agent_binary: true,
+        fabric: Some(store_open()),
+        ..Facts::default()
+    };
+    let mut r = Rows::new(&quiet);
+    let rows = r.registry.snapshot();
+    let row = |id: ServiceId| {
+        let row = rows.iter().find(|r| r.id == id).unwrap();
+        (row.state, row.reason_code)
+    };
+    assert_eq!(
+        row(ServiceId::Gateway),
+        (ServiceState::Unset, "carrier_pending")
+    );
+    assert_eq!(row(ServiceId::Kb), (ServiceState::Unset, "kb_absent"));
+    assert_eq!(row(ServiceId::Codeagent).0, ServiceState::Unset);
+    // a crash-looping meshmud: its row is in `error`, its exits are the source
+    let mud = |child_state| Facts {
+        meshmud: Some(MeshmudFacts {
+            child_state,
+            bound: true,
+            installed: true,
+            board: Some("a board".into()),
+            ..MeshmudFacts::default()
+        }),
+        agent: ChildFacts {
+            display: child_state,
+            ..ChildFacts::default()
+        },
+        ..quiet.clone()
+    };
+    for state in [ChildDisplay::Backoff, ChildDisplay::Degraded] {
+        r.publish(&mud(state));
+        let row = r.registry.get(ServiceId::Meshtastic).unwrap();
+        assert_eq!(row.state, ServiceState::Error);
+    }
+    r.quiet().await;
+    assert_eq!(r.held(), Vec::<String>::new());
+    // the observer read them: a code of the table opens at once
+    r.publish(&Facts {
+        kb_payload_present: true,
+        ..mud(ChildDisplay::Degraded)
+    });
+    let f = r.frame().await;
+    assert!(f.starts_with("0 kb verify_failed 1 open"), "{f}");
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_identity_is_one_layer_2_incident_whichever_source_is_first() {
+    let no_identity = fabric(FabricFacts {
+        no_identity: true,
+        ..FabricFacts::default()
+    });
+    let restore_pending = fabric(FabricFacts {
+        restore_pending: true,
+        ..store_open()
+    });
+    let well = fabric(store_open());
+    for (row, code) in [
+        (&no_identity, "no_identity"),
+        (&restore_pending, "restore_pending"),
+    ] {
+        // the row first
+        let mut r = Rows::new(&well);
+        r.publish(row);
+        let f = r.frame().await;
+        assert_eq!(
+            f,
+            format!(
+                "2 identity {code} 1 open open [service_record fabric: state: error, reason_code: {code}]"
+            )
+        );
+        r.identity(false);
+        r.quiet().await;
+        assert_eq!(r.held(), [f], "no second one, and none of Layer 5");
+        r.identity(true);
+        r.publish(&well);
+        let f = r.frame().await;
+        let closed = format!("2 identity {code} 1 closed self_recovered");
+        assert!(f.starts_with(&closed), "{f}");
+        r.quiet().await;
+        r.stop().await;
+        // the health struct first
+        let mut r = Rows::new(&well);
+        r.identity(false);
+        let f = r.frame().await;
+        assert_eq!(
+            f,
+            "2 identity no_identity 1 open open [health health: identity: false, kb: false, \
+             transport: down, updater_idle: true]"
+        );
+        r.publish(row);
+        r.quiet().await;
+        assert_eq!(r.held(), [f], "no second one, and none of Layer 5");
+        r.publish(&well);
+        r.quiet().await;
+        r.identity(true);
+        let f = r.frame().await;
+        let closed = "2 identity no_identity 1 closed self_recovered";
+        assert!(f.starts_with(closed), "{f}");
+        r.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_store_opens_the_fabric_rows_incident_alone() {
+    let full = |members| {
+        fabric(FabricFacts {
+            store_full: true,
+            members: Some(members),
+            ..store_open()
+        })
+    };
+    let mut r = Rows::new(&full(3));
+    let f = r.frame().await;
+    assert_eq!(
+        f,
+        "5 fabric store_full 1 open open [service_record fabric: state: error, reason_code: \
+         store_full] [counters fabric: members: 3, attributed_links: 0]"
+    );
+    assert!(!tick_and_publish(&r.n.api, &r.registry, &full(4), "t"));
+    r.quiet().await;
+    assert_eq!(r.held(), [f]);
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_childs_open_bump_and_close_are_a_frame_each() {
+    let n = Node::new();
+    let agent = stub("111-agent");
+    Supervised::default()
+        .with(ServiceId::Agent, Some(agent.control()))
+        .publish(&n.api);
+    let bus = n.api.events.subscribe(None).rx;
+    let obs = Some(n.observe(Duration::from_secs(1)));
+    let mut r = Rows {
+        n,
+        registry: Arc::new(Registry::new()),
+        bus,
+        obs,
+    };
+    for k in 0..2 {
+        crash(&agent, k).await;
+        let want = format!(
+            "3 agent child_exit {n} open open [exit agent: signal 9; restarts in window: {n}]",
+            n = k + 1
+        );
+        assert_eq!(r.frame().await, want);
+    }
+    let f = r.frame().await;
+    let closed = "3 agent child_exit 2 closed self_recovered";
+    assert!(f.starts_with(closed), "{f}");
+    r.quiet().await;
+    r.stop().await;
     agent.stop_and_wait(GRACE).await;
 }

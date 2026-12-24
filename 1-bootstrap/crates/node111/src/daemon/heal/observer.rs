@@ -1,9 +1,9 @@
-//! Layer 9 (§3.1 the first, second and fourth sources, rules 1 to 4; §3.4 rules 2 and 3 and the
-//! `child_exit` row; §3.6; §4.1 rule 2; §5.1 "never on a timer"): the observer. Row D10 fills the
-//! children and their exits. To come in this file: D11 (rows, health and the `incident` frame), D13
-//! (the two T0 calls), D16 (the open incidents at start), D18 (Layer 8's sources and the degraded
-//! modes), D25 (a `repair` withdrawn when its incident closes) and D38 (the stored fixes listed
-//! once at an incident's open).
+//! Layer 9 (§3.1 the first four sources, rules 1 to 4; §3.4 rules 1 to 3, the `child_exit` row and
+//! the rows of Layers 0, 2, 3, 5, 6 and 7; §3.6; §4.1 rule 2; §5.1 "never on a timer"; §18.2 the
+//! `incident` frame): the observer. Row D10 fills the children and their exits, row D11 the service
+//! rows, the health struct and the frame. To come in this file: D13 (the two T0 calls), D16 (the
+//! open incidents at start), D18 (Layer 8's sources and the degraded modes), D25 (a `repair`
+//! withdrawn when its incident closes) and D38 (the stored fixes listed once at an incident's open).
 //!
 //! **Where it runs.** One task in `111d` ([`spawn`]), started once the supervisor's children exist
 //! and ended before anything of the daemon is stopped ([`Observer::stop`], before
@@ -16,14 +16,18 @@
 //!   presence reader) and `Components` (each enabled component's runner child). On a change the two
 //!   control lists are read again: a new child's watches are awaited, a child that left is read one
 //!   last time first;
+//! - the services registry's change signal (`Registry::state_changed`): the published rows are then
+//!   read once (`Registry::snapshot`), never at another wake but the first and a lag;
 //! - the `EventBus`, a wake-up only: no frame is looked at. What queued behind the one that woke
 //!   it, or a lag past the ring, is skipped ([`tokio::sync::broadcast::Receiver::resubscribe`]) and
-//!   the typed state read once; the ring is never replayed (rule 2);
+//!   the typed state read once, after a lag the rows too; the ring is never replayed (rule 2);
 //! - its own one-shot recovery windows, below.
 //!
-//! Every wake runs the one [`Watch::read`], which compares levels (the last `seq` counted, the
-//! state now) and so needs no transition: a coalesced watch loses nothing. Netlink and the battery
-//! are no sources (§3.1 rule 4, §3.6; §24 D27, D37), and there is no heartbeat of its own.
+//! Every wake reads the health struct (one lock, a copy of four fields: the `status` publisher's
+//! wake is what it is for) and the children ([`Watch::read`]). All of it compares levels (the last
+//! `seq` counted, the state now, the row's key) and so needs no transition: a coalesced watch loses
+//! nothing. Netlink and the battery are no sources (§3.1 rule 4, §3.6; §24 D27, D37), and there is
+//! no heartbeat of its own.
 //!
 //! **What opens** (§3.4 rules 2 and 3). An exit whose facts read `requested: false` opens or bumps
 //! `(the child's service layer, its service id or component id, child_exit)`, with `exit` evidence
@@ -34,13 +38,30 @@
 //! `seq` alone cannot tell them. A child's `Degraded` is a state of its open incident (severity
 //! `error`), never a second fingerprint.
 //!
-//! **What closes** (§3.4 rule 3). The child whose exit holds an incident open closes it
-//! `self_recovered` once it has held `Running` for the supervisor's own `crash_loop_window_secs`:
-//! one `tokio::time::sleep` armed at `Running` and dropped at the next state or exit. Where two
-//! children share a subject (meshmud and the presence reader) each one that failed must hold its
-//! own window. An open incident always has such a child while one is on the list: when the failed
-//! child was replaced (a swap, a component enabled again) the first child of that subject takes its
-//! place; with none on the list it stays open.
+//! **The service rows** (§3.4 rule 1 and its table). A row's change into state `error` opens or
+//! bumps the fingerprint the compiled vocabulary gives its code (`vocab::of_service_row`); `unset`,
+//! `starting` and a code outside the table (the child codes, which the child's own watches cover)
+//! open nothing, so Layer 7's `gateway` row opens nothing in v1. The evidence is the row's id, state
+//! and code and the named numbers of its `detail` ([`counters`]), never its message or another text
+//! of it (Q13). A row's incidents close `self_recovered` when it leaves `error`; one whose row went
+//! from one error code to another stays open beside the new code's, as nothing recovered.
+//!
+//! **The identity** (§3.4 the Layer 2 row) has two sources, `health.identity` and the `fabric` row's
+//! `no_identity` or `restore_pending`: one condition, one open incident `(2, identity, …)` under the
+//! code that arrived first (a `false` alone reads `no_identity`), closed when neither source holds
+//! it; that row then opens no Layer 5 incident.
+//!
+//! **The frame** (§18.2). A read that opened, bumped, degraded or closed an incident publishes it
+//! once on the `EventBus` ([`publish`]), as it then stands; an occurrence past the 64 open publishes
+//! nothing. The observer wakes to its own frame, finds nothing new and publishes nothing.
+//!
+//! **What closes a child's incident** (§3.4 rule 3). The child whose exit holds an incident open
+//! closes it `self_recovered` once it has held `Running` for the supervisor's own
+//! `crash_loop_window_secs`: one `tokio::time::sleep` armed at `Running` and dropped at the next
+//! state or exit. Where two children share a subject (meshmud and the presence reader) each one
+//! that failed must hold its own window. An open incident always has such a child while one is on
+//! the list: when the failed child was replaced (a swap, a component enabled again) the first child
+//! of that subject takes its place; with none on the list it stays open.
 //!
 //! **The daemon's own stop opens nothing** (§3.4 rule 2). A service manager can signal the whole
 //! control group (systemd's default, a unit without `KillMode=mixed`) and Ctrl-C signals the whole
@@ -57,19 +78,21 @@
 //! included.
 
 use super::incident::{
-    Closing, Fingerprint, IncidentId, Incidents, Mark, NewEvidence, Observed, Occurrence,
+    Closing, Fingerprint, Incident, IncidentId, Incidents, Mark, NewEvidence, Observed, Occurrence,
 };
-use super::vocab::CHILD_EXIT;
+use super::vocab::{self, CHILD_EXIT};
 use crate::daemon::components::Components;
-use crate::daemon::dashboard::api_v1::events::Frame;
+use crate::daemon::dashboard::api_v1::events::{EventBus, Frame};
 use crate::daemon::dashboard::ApiState;
-use crate::daemon::services::Supervised;
+use crate::daemon::health::Components as Health;
+use crate::daemon::services::{Registry, ServiceId, ServiceRecord, ServiceState, Supervised};
 use crate::daemon::supervise::{BackoffPolicy, ChildControl, ChildState, ExitFacts};
 use std::future::{pending, ready, Future};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::futures::Notified;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
@@ -88,6 +111,14 @@ impl Table {
     /// The incidents.
     pub fn lock(&self) -> MutexGuard<'_, Incidents> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One `incident` frame: the record as it stands (§18.2, `SseIncident`), for every module that
+/// changes the table. Called with the table locked, so an incident's last frame is its newest state.
+pub fn publish(bus: &EventBus, incident: &Incident) {
+    if let Ok(record) = serde_json::to_value(incident) {
+        bus.publish("incident", &record);
     }
 }
 
@@ -156,7 +187,9 @@ async fn run(
     stopping: impl Future<Output = ()>,
 ) {
     tokio::pin!(stopping);
-    let mut first = true;
+    let registry = api.upgrade().and_then(|api| api.ext::<Arc<Registry>>());
+    let mut row_change = registry.as_deref().map(next_change);
+    let (mut first, mut rows_stale) = (true, true);
     loop {
         tokio::select! {
             // the stop signal before every source, so an exit seen with it is never read
@@ -166,9 +199,16 @@ async fn run(
             () = ready(()), if first => first = false,
             () = lists.changed() => {}
             () = any_woken(&mut watch.children) => {}
+            () = fired(row_change.as_mut()) => {
+                // waited for again before the rows are read, so a change in between wakes it
+                row_change = registry.as_deref().map(next_change);
+                rows_stale = true;
+            }
             frame = bus.recv() => {
-                if matches!(frame, Err(RecvError::Closed)) {
-                    return;
+                match frame {
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(_)) => rows_stale = true,
+                    Err(RecvError::Closed) => return,
                 }
                 if !bus.is_empty() {
                     bus = bus.resubscribe();
@@ -179,7 +219,32 @@ async fn run(
         if lists.take_change() {
             watch.relist(controls(&api));
         }
+        if let Some(registry) = registry.as_deref().filter(|_| rows_stale) {
+            rows_stale = !watch.read_rows(&registry.snapshot());
+        }
+        let health = api
+            .dash
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .components;
+        watch.read_identity(&health);
         watch.read();
+        watch.publish(&api.events);
+    }
+}
+
+/// The registry's next published change, waited for from now on.
+fn next_change(registry: &Registry) -> Pin<Box<Notified<'_>>> {
+    let mut change = Box::pin(registry.state_changed());
+    change.as_mut().enable();
+    change
+}
+
+/// Resolves with `change`; never without one (a daemon with no registry).
+async fn fired(change: Option<&mut Pin<Box<Notified<'_>>>>) {
+    match change {
+        Some(change) => change.await,
+        None => pending().await,
     }
 }
 
@@ -321,18 +386,26 @@ impl Child {
     }
 
     /// Count the exits not counted yet (§3.4 rule 2); an unrequested newest one opens or bumps the
-    /// child's incident. With no id to mint (`incident.rs`) nothing is counted and the next wake
-    /// tries again. `state` is the child's now, `listed` whether it is still on its control list.
-    fn count_exits(&mut self, state: ChildState, listed: bool, table: &mut Incidents, tick: &Tick) {
+    /// child's incident, the one returned. With no id to mint (`incident.rs`) nothing is counted and
+    /// the next wake tries again. `state` is the child's now, `listed` whether it is still on its
+    /// control list.
+    fn count_exits(
+        &mut self,
+        state: ChildState,
+        listed: bool,
+        table: &mut Incidents,
+        tick: &Tick,
+    ) -> Option<IncidentId> {
         let facts = *self.exits.borrow_and_update();
         if facts.seq <= self.seq {
-            return;
+            return None;
         }
         self.moved = true;
         let verdict = self.verdict(&facts, state, listed);
         if matches!(verdict, Verdict::Wait) {
-            return;
+            return None;
         }
+        let mut changed = None;
         if matches!(verdict, Verdict::Count) {
             let occurrence = Occurrence {
                 at: Mark::now(tick()),
@@ -340,21 +413,24 @@ impl Child {
                 evidence: vec![NewEvidence::exit(&self.fp, &facts)],
             };
             match table.observe(self.fp.clone(), occurrence) {
-                Ok(Observed::Opened(_) | Observed::Bumped(_) | Observed::Reopened(_)) => {
+                Ok(Observed::Opened(id) | Observed::Bumped(id) | Observed::Reopened(id)) => {
                     self.failing = true;
+                    changed = Some(id);
                 }
                 // still closed: there is nothing to recover
-                Ok(Observed::Dismissed(_) | Observed::Overflow) => {}
+                Ok(Observed::Dismissed(id)) => changed = Some(id),
+                Ok(Observed::Overflow) => {}
                 Err(e) => {
                     eprintln!(
                         "111 heal: an exit of {} not recorded: {e}",
                         self.fp.subject()
                     );
-                    return;
+                    return None;
                 }
             }
         }
         self.seq = facts.seq;
+        changed
     }
 
     /// Whether the newest exit, not counted yet, is a failure (module doc). One a stop signal
@@ -399,25 +475,216 @@ async fn any_woken(children: &mut [Child]) {
     futures_util::future::select_all(wakes).await;
 }
 
-/// The children observed and the table their exits go to.
+// ---------------------------------------------------------------- the service rows and the health
+
+/// What the registry publishes a row by (`services/mod.rs`; §3.4 rule 3).
+type RowKey = (ServiceState, &'static str, bool);
+
+/// The fixed subject of the node's identity, and its reason when only `health.identity` says so.
+const IDENTITY: &str = "identity";
+const NO_IDENTITY: &str = "no_identity";
+
+/// The numbers of a row's `detail` that are evidence (§3.5 `counters`), by name: no other field of
+/// it is read, as the rest is text (a board's name, a port's holder, a sidecar's reason: Q13).
+fn counter_names(id: ServiceId) -> &'static [&'static str] {
+    match id {
+        ServiceId::Fabric => &["members", "attributed_links"],
+        ServiceId::Meshtastic => &["nodes_heard", "uplink_lost_sec"],
+        ServiceId::Radio => &["down_for_sec"],
+        _ => &[],
+    }
+}
+
+/// The row's counters, if it publishes one now.
+fn counters(row: &ServiceRecord) -> Option<NewEvidence> {
+    let values: Vec<(&'static str, u64)> = counter_names(row.id)
+        .iter()
+        .filter_map(|name| Some((*name, row.detail.get(name)?.as_u64()?)))
+        .collect();
+    (!values.is_empty()).then(|| NewEvidence::counters(row.id.as_str(), &values))
+}
+
+/// A service's place in [`Watch::rows`].
+fn slot(id: ServiceId) -> usize {
+    id as usize
+}
+
+/// The service whose row opens `fp` (§3.4); the identity is [`Watch::read_identity`]'s.
+fn row_of(fp: &Fingerprint) -> Option<ServiceId> {
+    vocab::lookup(fp.subject(), fp.reason_code())
+        .filter(|v| v.subject != IDENTITY)
+        .and_then(|v| v.service_row)
+}
+
+/// What is observed and the table it goes to.
 struct Watch {
     children: Vec<Child>,
+    /// Each service's row as last read.
+    rows: [Option<RowKey>; ServiceId::COUNT],
+    /// The identity's failure as recorded (module doc).
+    identity: Option<&'static str>,
+    /// The incidents changed since the last [`Watch::publish`].
+    changed: Vec<IncidentId>,
     table: Table,
     tick: Tick,
     window: Duration,
     #[cfg(test)]
     reads: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    snapshots: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Watch {
     fn new(table: Table, tick: Tick, window: Duration) -> Watch {
         Watch {
             children: Vec::new(),
+            rows: [None; ServiceId::COUNT],
+            identity: None,
+            changed: Vec::new(),
             table,
             tick,
             window,
             #[cfg(test)]
             reads: Arc::default(),
+            #[cfg(test)]
+            snapshots: Arc::default(),
+        }
+    }
+
+    /// One frame for each incident changed since the last call, as it stands now.
+    fn publish(&mut self, bus: &EventBus) {
+        let changed = std::mem::take(&mut self.changed);
+        if changed.is_empty() {
+            return;
+        }
+        let table = self.table.lock();
+        for (n, id) in changed.iter().enumerate() {
+            if !changed[..n].contains(id) {
+                if let Some(incident) = table.get(id) {
+                    publish(bus, incident);
+                }
+            }
+        }
+    }
+
+    /// One occurrence of `fp`; `false` with no id to mint (nothing recorded).
+    fn observe(
+        &mut self,
+        table: &mut Incidents,
+        fp: Fingerprint,
+        evidence: Vec<NewEvidence>,
+    ) -> bool {
+        let mut occurrence = Occurrence::once(Mark::now((self.tick)()));
+        occurrence.evidence = evidence;
+        let subject = fp.subject().to_string();
+        match table.observe(fp, occurrence) {
+            Ok(
+                Observed::Opened(id)
+                | Observed::Bumped(id)
+                | Observed::Reopened(id)
+                | Observed::Dismissed(id),
+            ) => self.changed.push(id),
+            Ok(Observed::Overflow) => {}
+            Err(e) => {
+                eprintln!("111 heal: a failure of {subject} not recorded: {e}");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Close every open incident whose condition `cleared` says is over.
+    fn recover(&mut self, table: &mut Incidents, cleared: impl Fn(&Fingerprint) -> bool) {
+        let over: Vec<IncidentId> = table
+            .iter()
+            .filter(|i| i.is_open() && cleared(i.fingerprint()))
+            .map(|i| i.id().clone())
+            .collect();
+        for id in over {
+            // open: read under this lock
+            let _ = table.close(&id, Closing::SelfRecovered, Mark::now((self.tick)()));
+            self.changed.push(id);
+        }
+    }
+
+    /// The published rows against the incidents they open (module doc, "The service rows"). `false`
+    /// when one could not be recorded: its row is then read again.
+    fn read_rows(&mut self, rows: &[ServiceRecord]) -> bool {
+        #[cfg(test)]
+        self.snapshots
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let shared = self.table.clone();
+        let mut table = shared.lock();
+        let mut recorded = true;
+        for row in rows {
+            let key = Some((row.state, row.reason_code, row.can_run_here));
+            if self.rows[slot(row.id)] == key {
+                continue;
+            }
+            if row.state != ServiceState::Error {
+                self.recover(&mut table, |fp| row_of(fp) == Some(row.id));
+            } else if let Some(fp) = vocab::of_service_row(row.id, row.reason_code)
+                .filter(|v| v.subject != IDENTITY)
+                .and_then(Fingerprint::of_row)
+            {
+                let mut evidence = vec![NewEvidence::service_record(
+                    row.id,
+                    row.state,
+                    row.reason_code,
+                )];
+                evidence.extend(counters(row));
+                if !self.observe(&mut table, fp, evidence) {
+                    recorded = false;
+                    continue;
+                }
+            }
+            self.rows[slot(row.id)] = key;
+        }
+        recorded
+    }
+
+    /// The identity's two sources, the `fabric` row as last read and the health struct, as the one
+    /// condition they are (module doc, "The identity").
+    fn read_identity(&mut self, health: &Health) {
+        let code = match self.rows[slot(ServiceId::Fabric)] {
+            Some((ServiceState::Error, code, _)) => Some(code),
+            _ => None,
+        };
+        let row = code
+            .and_then(|code| vocab::of_service_row(ServiceId::Fabric, code))
+            .filter(|v| v.subject == IDENTITY)
+            .map(|v| v.reason);
+        let now = match self.identity {
+            // `health.identity` does not say which: it holds up the one recorded
+            Some(held) if row == Some(held) || !health.identity => return,
+            // a pending restore is the row's alone, and the store's own failure hides it there
+            Some(held) if held != NO_IDENTITY && code.is_some() => return,
+            _ => row.or((!health.identity).then_some(NO_IDENTITY)),
+        };
+        if now == self.identity {
+            return;
+        }
+        let shared = self.table.clone();
+        let mut table = shared.lock();
+        self.recover(&mut table, |fp| fp.subject() == IDENTITY);
+        self.identity = None;
+        let Some(reason) = now else { return };
+        let Some(fp) = Fingerprint::of(IDENTITY, reason) else {
+            return;
+        };
+        let mut evidence = Vec::new();
+        if row == Some(reason) {
+            evidence.push(NewEvidence::service_record(
+                ServiceId::Fabric,
+                ServiceState::Error,
+                reason,
+            ));
+        }
+        if !health.identity {
+            evidence.push(NewEvidence::health(health));
+        }
+        if self.observe(&mut table, fp, evidence) {
+            self.identity = now;
         }
     }
 
@@ -437,11 +704,12 @@ impl Watch {
         let mut table = self.table.lock();
         for mut left in before {
             let state = left.state_now();
-            left.count_exits(state, false, &mut table, &self.tick);
+            self.changed
+                .extend(left.count_exits(state, false, &mut table, &self.tick));
         }
     }
 
-    /// The one read of the typed state (module doc). Every child's exits are counted before any
+    /// The one read of the children (module doc). Every child's exits are counted before any
     /// window is weighed, so a crash of one of two children under a subject is known when the
     /// other's window ends.
     fn read(&mut self) {
@@ -456,7 +724,8 @@ impl Watch {
             .iter_mut()
             .map(|c| {
                 let state = c.state_now();
-                c.count_exits(state, true, &mut table, &self.tick);
+                self.changed
+                    .extend(c.count_exits(state, true, &mut table, &self.tick));
                 state
             })
             .collect();
@@ -466,7 +735,8 @@ impl Watch {
     }
 
     /// Child `i` in `state` against its subject's incident: `Degraded` marked, the window armed at
-    /// `Running`, the incident closed when it ended (module doc, "What closes").
+    /// `Running`, the incident closed when it ended (module doc, "What closes a child's
+    /// incident").
     fn settle(&mut self, i: usize, state: ChildState, table: &mut Incidents) {
         let c = &mut self.children[i];
         if std::mem::take(&mut c.moved) || state != ChildState::Running {
@@ -490,6 +760,9 @@ impl Watch {
             c.degraded = false;
         } else if !c.degraded {
             c.degraded = table.mark_degraded(&id).is_ok();
+            if c.degraded {
+                self.changed.push(id.clone());
+            }
         }
         if state != ChildState::Running {
             return;
@@ -505,6 +778,7 @@ impl Watch {
         if !self.held_beside(i) {
             // open: read under this lock
             let _ = table.close(&id, Closing::SelfRecovered, Mark::now((self.tick)()));
+            self.changed.push(id);
         }
     }
 
@@ -530,6 +804,8 @@ mod tests {
     use crate::daemon::dashboard::api_v1::events::RING;
     use crate::daemon::dashboard::{ApiConfig, DashboardState};
     use crate::daemon::heal::incident::{IncidentState, Outcome, Severity};
+    use crate::daemon::health::TransportHealth;
+    use crate::daemon::services::{compute, FabricFacts, Facts};
     use crate::daemon::DaemonLayout;
     use std::sync::atomic::Ordering;
     use std::sync::RwLock;
@@ -925,13 +1201,215 @@ mod tests {
         };
         let mut cfg = ApiConfig::new(layout, false);
         cfg.persist_auth = false;
-        ApiState::new(Arc::new(RwLock::new(DashboardState::new("t"))), cfg)
+        let mut dash = DashboardState::new("t");
+        dash.components.identity = true;
+        ApiState::new(Arc::new(RwLock::new(dash)), cfg)
     }
 
     async fn turns() {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// The published rows of a node whose fabric reads `f`.
+    fn fabric(f: FabricFacts) -> Vec<ServiceRecord> {
+        let registry = Registry::new();
+        let facts = Facts {
+            fabric: Some(f),
+            ..Facts::default()
+        };
+        assert!(registry.tick(compute(&facts), "t"));
+        registry.snapshot()
+    }
+
+    fn healthy() -> FabricFacts {
+        FabricFacts {
+            store_open: true,
+            ..FabricFacts::default()
+        }
+    }
+
+    fn store_full() -> FabricFacts {
+        FabricFacts {
+            store_full: true,
+            ..healthy()
+        }
+    }
+
+    fn store_failed() -> FabricFacts {
+        FabricFacts::default()
+    }
+
+    fn no_identity() -> FabricFacts {
+        FabricFacts {
+            no_identity: true,
+            ..store_failed()
+        }
+    }
+
+    fn restore_pending() -> FabricFacts {
+        FabricFacts {
+            restore_pending: true,
+            ..healthy()
+        }
+    }
+
+    fn health(identity: bool) -> Health {
+        Health {
+            identity,
+            kb: true,
+            transport: TransportHealth::Down,
+            updater_idle: true,
+        }
+    }
+
+    /// One wake with these rows and this health; the records changed by it.
+    fn wake(w: &mut Watch, f: FabricFacts, identity: bool) -> usize {
+        assert!(w.read_rows(&fabric(f)));
+        w.read_identity(&health(identity));
+        w.read();
+        std::mem::take(&mut w.changed).len()
+    }
+
+    /// `subject reason count state` of every incident, oldest first.
+    fn all(w: &Watch) -> Vec<String> {
+        let state = |s| match s {
+            IncidentState::Open => "open",
+            IncidentState::Closed => "closed",
+        };
+        w.table
+            .lock()
+            .iter()
+            .map(|i| {
+                let fp = i.fingerprint();
+                format!(
+                    "{} {} {} {}",
+                    fp.subject(),
+                    fp.reason_code(),
+                    i.count(),
+                    state(i.state())
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_rows_incident_holds_while_the_row_stays_in_error() {
+        let mut w = watching(LONG, Vec::new());
+        assert_eq!(wake(&mut w, store_full(), true), 1);
+        assert_eq!(wake(&mut w, store_full(), true), 0, "the same row again");
+        // another code hides the first: nothing recovered
+        assert_eq!(wake(&mut w, store_failed(), true), 1);
+        assert_eq!(
+            all(&w),
+            ["fabric store_full 1 open", "fabric store_failed 1 open"]
+        );
+        assert_eq!(wake(&mut w, healthy(), true), 2, "both closed");
+        assert_eq!(wake(&mut w, store_full(), true), 1);
+        assert_eq!(
+            all(&w),
+            ["fabric store_full 2 open", "fabric store_failed 1 closed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_identity_is_one_condition_whichever_source_says_it_first() {
+        // the health struct first, then either code of the row
+        for row in [no_identity(), restore_pending()] {
+            let mut w = watching(LONG, Vec::new());
+            assert_eq!(wake(&mut w, healthy(), false), 1);
+            assert_eq!(wake(&mut w, row, false), 0);
+            assert_eq!(all(&w), ["identity no_identity 1 open"]);
+            // one source clear is not both
+            assert_eq!(wake(&mut w, healthy(), false), 0);
+            assert_eq!(wake(&mut w, healthy(), true), 1);
+            assert_eq!(all(&w), ["identity no_identity 1 closed"]);
+        }
+        // the row first, then the health struct
+        for (row, code) in [
+            (no_identity(), "no_identity"),
+            (restore_pending(), "restore_pending"),
+        ] {
+            let mut w = watching(LONG, Vec::new());
+            assert_eq!(wake(&mut w, row, true), 1);
+            assert_eq!(wake(&mut w, healthy(), false), 0);
+            assert_eq!(all(&w), [format!("identity {code} 1 open")]);
+            assert_eq!(wake(&mut w, healthy(), true), 1);
+            assert_eq!(all(&w), [format!("identity {code} 1 closed")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_restore_hidden_by_the_stores_failure_stays_open() {
+        let mut w = watching(LONG, Vec::new());
+        assert_eq!(wake(&mut w, restore_pending(), true), 1);
+        assert_eq!(wake(&mut w, store_failed(), true), 1);
+        assert_eq!(
+            all(&w),
+            [
+                "identity restore_pending 1 open",
+                "fabric store_failed 1 open"
+            ]
+        );
+        // an identity that loaded is no longer missing, whatever the store does
+        let mut w = watching(LONG, Vec::new());
+        assert_eq!(wake(&mut w, no_identity(), true), 1);
+        assert_eq!(wake(&mut w, store_failed(), true), 2);
+        assert_eq!(
+            all(&w),
+            [
+                "identity no_identity 1 closed",
+                "fabric store_failed 1 open"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_condition_a_person_dismissed_is_not_opened_again_while_it_stands() {
+        let mut w = watching(LONG, Vec::new());
+        wake(&mut w, store_full(), false);
+        let ids: Vec<IncidentId> = w.table.lock().iter().map(|i| i.id().clone()).collect();
+        for id in &ids {
+            let mut table = w.table.lock();
+            table
+                .close(id, Closing::Dismissed, Mark::now(7))
+                .expect("open");
+        }
+        assert_eq!(ids.len(), 2);
+        assert_eq!(wake(&mut w, store_full(), false), 0);
+        assert_eq!(wake(&mut w, healthy(), true), 0, "nothing open to recover");
+        assert_eq!(
+            all(&w),
+            [
+                "fabric store_full 1 closed",
+                "identity no_identity 1 closed"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_occurrence_past_the_open_cap_publishes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = api(dir.path());
+        let mut bus = api.events.subscribe(None).rx;
+        let mut w = watching(LONG, Vec::new());
+        {
+            let mut table = w.table.lock();
+            for k in 0..64 {
+                let fp =
+                    Fingerprint::component(&format!("c{k}"), CHILD_EXIT).expect("a component id");
+                let at = Occurrence::once(Mark::now(7));
+                table.observe(fp, at).expect("an id");
+            }
+            assert_eq!(table.open_count(), 64);
+        }
+        assert_eq!(wake(&mut w, store_full(), true), 0);
+        w.publish(&api.events);
+        assert!(bus.try_recv().is_err(), "no record, no frame");
+        assert_eq!(w.table.lock().overflow(), 1);
+        assert_eq!(wake(&mut w, store_full(), true), 0);
+        assert_eq!(w.table.lock().overflow(), 1, "not counted at every wake");
     }
 
     /// One runtime thread, so nothing runs between two lines here but at an await.
@@ -960,25 +1438,42 @@ mod tests {
     }
 
     /// Rule 2: a burst or a lag is one read, never a replay; a frame is a wake-up, whatever it is.
+    /// The rows are read at the start, at the registry's own signal and after a lag.
     #[tokio::test]
     async fn a_lagged_bus_is_read_once_and_never_replayed() {
         let dir = tempfile::tempdir().unwrap();
         let api = api(dir.path());
+        let registry = Arc::new(Registry::new());
+        api.insert_ext(Arc::clone(&registry));
         let w = watching(LONG, Vec::new());
-        let reads = Arc::clone(&w.reads);
+        let (reads, rows) = (Arc::clone(&w.reads), Arc::clone(&w.snapshots));
         let (lists, bus) = (Lists::of(&api), api.events.subscribe(None).rx);
         let task = tokio::spawn(run(Arc::downgrade(&api), w, lists, bus, pending()));
         turns().await;
         let n = reads.load(Ordering::SeqCst);
         assert_eq!(n, 2, "the fixture's read and the task's first");
+        assert_eq!(rows.load(Ordering::SeqCst), 1, "the task's first");
         let frame = serde_json::json!({"not": ["a", "status"]});
-        for (burst, what) in [(1, "a frame"), (40, "a burst"), (3 * RING, "a lag")] {
+        for (burst, again, what) in [
+            (1, 0, "a frame"),
+            (40, 0, "a burst"),
+            (3 * RING, 1, "a lag"),
+        ] {
             let before = reads.load(Ordering::SeqCst);
+            let snapshots = rows.load(Ordering::SeqCst);
             for _ in 0..burst {
                 api.events.publish("status", &frame);
             }
             turns().await;
             assert_eq!(reads.load(Ordering::SeqCst), before + 1, "{what}");
+            assert_eq!(rows.load(Ordering::SeqCst), snapshots + again, "{what}");
+        }
+        // each published change is one read of the rows; a tick that changed nothing is none
+        for (change, again) in [(true, 1), (false, 0)] {
+            let snapshots = rows.load(Ordering::SeqCst);
+            assert_eq!(registry.tick(compute(&Facts::default()), "t"), change);
+            turns().await;
+            assert_eq!(rows.load(Ordering::SeqCst), snapshots + again);
         }
         // idle: no wake of its own
         let before = reads.load(Ordering::SeqCst);
