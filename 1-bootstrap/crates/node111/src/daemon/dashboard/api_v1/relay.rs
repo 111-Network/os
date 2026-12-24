@@ -105,11 +105,19 @@
 //! journaled only as `task.done` — the proposal file is read and published as
 //! `event: proposal` (`{id,title,kind,created_at,decision}`), unless the frame
 //! predates this subscriber (replayed history after a daemon restart).
+//!
+//! The spool's hand-off (Layer 8 §2.4 rule 2, row D6; `state::spool`): the file
+//! a `proposal.written` or a terminal task event (`task.done`, `task.failed`,
+//! `task.orphaned`, `task.refused`) names is ingested into the node-state store
+//! and unlinked, before the `proposal` frame is built and never gated on the
+//! freshness test above; every (re)subscription sweeps the spool first. Only
+//! the kinds whose readers read the store are taken (`spool::HANDED_OVER`).
 
 use super::proposals;
 use super::{ApiRouter, ApiState, Problem};
 use crate::daemon::intelligence::{ChildDisplay, AGENT_URL};
 use crate::daemon::state::service::{stream_of, Class, InUse, Ops, ServiceError, StateService};
+use crate::daemon::state::spool;
 use crate::daemon::state::{Durability, Hold, StateError};
 use crate::util::http_async::{self, Target};
 use axum::body::{Body, Bytes};
@@ -1563,6 +1571,15 @@ fn on_agent_frame(
     }
     api.events.publish("agent", &v);
     let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
+    // Layer 8 §2.4 rule 2 (row D6): the spool's one hand-off rule. The file the
+    // event names goes into the node-state store, never gated on `is_fresh`,
+    // and before the frame below: a browser that reads the proposal on its
+    // frame finds it where the hand-off left it.
+    if spool::hands_over(kind) {
+        if let Some(svc) = state_service(api) {
+            spool::on_event(&svc, &api.layout.root, kind, v.get("detail"));
+        }
+    }
     let pid = v
         .get("detail")
         .and_then(|d| d.get("proposal_id"))
@@ -1603,6 +1620,12 @@ async fn events_session(
         return Err(format!("unexpected answer {}", resp.status.as_u16()));
     }
     *connected = true;
+    // Layer 8 §2.4 rule 2 (row D6): every (re)subscription sweeps the spool, so
+    // a file whose event was missed (the replay holds only the last
+    // [`UPSTREAM_REPLAY`]) is taken whatever its time.
+    if let Some(svc) = state_service(api) {
+        spool::sweep_with(&svc, &api.layout.root);
+    }
     let mut sse = SseReader::default();
     let mut first = true;
     loop {
@@ -2921,5 +2944,297 @@ mod tests {
             );
             close();
         }
+    }
+
+    // ------------------------------------------------ Layer 8 §2.4 rule 2: the spool (row D6)
+
+    /// A `111d` API over `svc` with no agent dialed: the events hook's tests drive it directly.
+    fn spool_node(svc: &StateService) -> (Arc<ApiState>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = DaemonLayout {
+            root: dir.path().to_path_buf(),
+            etc: dir.path().join("etc"),
+        };
+        let mut dash = DashboardState::new("2026.12.13");
+        dash.intelligence.agent = ChildDisplay::Running;
+        let api = ApiState::new(Arc::new(RwLock::new(dash)), ApiConfig::new(layout, false));
+        api.insert_ext(svc.clone());
+        (api, dir)
+    }
+
+    /// The agent's spool write (§2.4 rule 1): a `.tmp-` file renamed into place.
+    fn spool_file(root: &std::path::Path, dir: &str, id: &str, body: &Value) {
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(format!(".tmp-{id}"));
+        std::fs::write(&tmp, serde_json::to_vec(body).unwrap()).unwrap();
+        std::fs::rename(&tmp, dir.join(format!("{id}.json"))).unwrap();
+    }
+
+    fn spool_proposal(root: &std::path::Path, id: &str, created_at: &str) {
+        spool_file(
+            root,
+            spool::PROPOSALS_DIR,
+            id,
+            &json!({"schema": 1, "id": id, "node_id": null, "task_id": null, "kind": "chat",
+                "title": format!("t {id}"), "body": "b", "created_at": created_at}),
+        );
+    }
+
+    fn spool_task(root: &std::path::Path, id: &str, state: &str, proposal_id: Option<&str>) {
+        spool_file(
+            root,
+            spool::TASKS_DIR,
+            id,
+            &json!({"schema": 1, "id": id, "kind": "diagnose", "refs": [], "note": null,
+                "state": state, "proposal_id": proposal_id,
+                "created_at": "2001-01-01T00:00:00Z", "finished_at": "2001-01-01T00:01:00Z"}),
+        );
+    }
+
+    /// A proposal the hand-off met: undecided in the store and its file gone once proposals are
+    /// handed over (`spool::HANDED_OVER`); until then its file, untouched.
+    fn assert_met(svc: &StateService, root: &std::path::Path, id: &str) {
+        let taken = spool::HANDED_OVER.contains(&spool::Kind::Proposal);
+        let state = svc.get("agent/proposals", id).unwrap().map(|r| r.state);
+        assert_eq!(state, taken.then(|| spool::UNDECIDED.to_string()), "{id}");
+        let file = spool::Kind::Proposal.path(root, id);
+        assert_eq!(file.exists(), !taken, "{id}");
+    }
+
+    fn published(api: &ApiState) -> Vec<(String, Value)> {
+        api.events
+            .subscribe(Some(api.events.base()))
+            .replay
+            .iter()
+            .map(|f| (f.event.clone(), serde_json::from_str(&f.data).unwrap()))
+            .collect()
+    }
+
+    /// One request to the proposals routes over `api`: its status and JSON body.
+    async fn proposals_route(target: &Target, body: Option<Value>, path: &str) -> (u16, Value) {
+        let until = Instant::now() + Duration::from_secs(5);
+        let method = if body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        let body = body.map(|b| b.to_string().into_bytes());
+        let resp = http_async::send(target, method, path, body, Duration::from_secs(5), until)
+            .await
+            .unwrap();
+        let status = resp.status.as_u16();
+        let bytes = resp.read_to_end(1 << 20, until).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// The human's decision always finds its proposal: after its event and after a sweep (a
+    /// subscription's; the daemon start's is the same call), the routes still list it, answer it and
+    /// record the decision. A kind taken before its readers read the store fails here
+    /// (`spool::HANDED_OVER`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_the_spool_met_is_still_the_humans_to_decide() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = service(t.path(), true);
+        let (api, dir) = spool_node(&svc);
+        let now = OffsetDateTime::now_utc();
+        let ts = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        spool_proposal(dir.path(), "prop-event", &ts);
+        let frame = json!({"schema": 1, "seq": 1, "ts": ts, "kind": "proposal.written",
+            "detail": {"proposal_id": "prop-event", "kind": "chat", "title": "t prop-event"}});
+        on_agent_frame(
+            &api,
+            &frame.to_string(),
+            &mut Dedupe::default(),
+            &mut true,
+            now,
+        );
+        spool_proposal(dir.path(), "prop-swept", &ts);
+        spool::sweep_with(&svc, dir.path());
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = proposals::router().with_state(Arc::clone(&api));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let target = Target::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let (status, list) = proposals_route(&target, None, "/api/v1/proposals").await;
+        assert_eq!(status, 200, "{list}");
+        for id in ["prop-event", "prop-swept"] {
+            let listed = list["proposals"].as_array().unwrap();
+            assert!(listed.iter().any(|p| p["id"] == id), "{id}: {list}");
+            let path = format!("/api/v1/proposals/{id}");
+            let (status, one) = proposals_route(&target, None, &path).await;
+            assert_eq!((status, &one["decision"]), (200, &Value::Null), "{id}");
+            let path = format!("{path}/decision");
+            let accept = json!({"decision": "accepted"});
+            let (status, done) = proposals_route(&target, Some(accept.clone()), &path).await;
+            assert_eq!(status, 200, "{id}: {done}");
+            assert_eq!(done["decision"]["decision"], "accepted", "{id}");
+            let (status, again) = proposals_route(&target, Some(accept), &path).await;
+            assert_eq!(status, 409, "{id}: {again}");
+        }
+        server.abort();
+    }
+
+    /// G13 (4): the events hook hands the file an event names to the store, never gated on
+    /// `is_fresh`: a frame from long before the subscriber started (a replay after a restart)
+    /// raises no `proposal` frame and still hands its task and proposal over; a fresh
+    /// `proposal.written` raises its frame.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_event_hands_its_file_over_whatever_its_age() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = service(t.path(), true);
+        let (api, dir) = spool_node(&svc);
+        let root = dir.path();
+        spool_proposal(root, "prop-old", "2001-01-01T00:00:00Z");
+        spool_task(root, "task-old", "done", Some("prop-old"));
+        spool_task(root, "task-orphan", "failed", None);
+        let now = OffsetDateTime::now_utc();
+        let started = now;
+        let mut dedupe = Dedupe::default();
+        let mut first = true;
+        let frame = |seq: u64, ts: &str, kind: &str, detail: Value| {
+            json!({"schema": 1, "seq": seq, "ts": ts, "kind": kind, "detail": detail}).to_string()
+        };
+        on_agent_frame(
+            &api,
+            &frame(
+                1,
+                "2001-01-01T00:02:00Z",
+                "task.done",
+                json!({"task_id": "task-old", "kind": "diagnose", "proposal_id": "prop-old"}),
+            ),
+            &mut dedupe,
+            &mut first,
+            started,
+        );
+        on_agent_frame(
+            &api,
+            &frame(
+                2,
+                "2001-01-01T00:03:00Z",
+                "task.orphaned",
+                json!({"task_id": "task-orphan", "kind": "diagnose"}),
+            ),
+            &mut dedupe,
+            &mut first,
+            started,
+        );
+        assert!(
+            published(&api).iter().all(|(e, _)| e == "agent"),
+            "a replayed frame raises no proposal frame"
+        );
+        assert_eq!(
+            svc.get(spool::TASKS_NS, "task-old").unwrap().unwrap().state,
+            "done"
+        );
+        assert_eq!(
+            svc.get(spool::TASKS_NS, "task-orphan")
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert_met(&svc, root, "prop-old");
+
+        let ts = now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        spool_proposal(root, "prop-new", &ts);
+        on_agent_frame(
+            &api,
+            &frame(
+                3,
+                &ts,
+                "proposal.written",
+                json!({"proposal_id": "prop-new", "kind": "chat", "title": "t prop-new"}),
+            ),
+            &mut dedupe,
+            &mut first,
+            started,
+        );
+        let frames = published(&api);
+        let proposal_frames: Vec<&Value> = frames
+            .iter()
+            .filter(|(e, _)| e == "proposal")
+            .map(|(_, d)| d)
+            .collect();
+        assert_eq!(proposal_frames.len(), 1, "{frames:?}");
+        assert_eq!(proposal_frames[0]["id"], "prop-new");
+        assert_met(&svc, root, "prop-new");
+        assert_eq!(
+            std::fs::read_dir(root.join(spool::TASKS_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    /// G13 (4): every (re)subscription sweeps the spool once the stream head arrived: a file whose
+    /// event was missed is ingested whatever its time, before the replay is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_subscription_sweeps_the_spool() {
+        let t = tempfile::tempdir().unwrap();
+        let svc = service(t.path(), true);
+        let (api, dir) = spool_node(&svc);
+        let root = dir.path();
+        spool_proposal(root, "prop-missed", "2001-01-01T00:00:00Z");
+        spool_task(root, "task-missed", "refused", None);
+        spool_task(root, "task-running", "running", None);
+        // one agent events connection: the stream head, nothing more, then the close
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if conn.read(&mut byte).unwrap_or(0) == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                  content-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        let target = Target::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+        let cfg = config(&api);
+        let mut dedupe = Dedupe::default();
+        let mut connected = false;
+        let outcome = events_session(
+            &api,
+            &target,
+            &cfg,
+            &mut dedupe,
+            OffsetDateTime::now_utc(),
+            &mut connected,
+        )
+        .await;
+        let head = server.join().unwrap();
+        assert!(head.starts_with("GET /v1/agent/events "), "{head}");
+        assert_eq!(outcome, Ok(()));
+        assert!(connected);
+        assert_met(&svc, root, "prop-missed");
+        assert_eq!(
+            svc.get(spool::TASKS_NS, "task-missed")
+                .unwrap()
+                .unwrap()
+                .state,
+            "refused"
+        );
+        assert_eq!(svc.get(spool::TASKS_NS, "task-running").unwrap(), None);
+        let left: Vec<String> = std::fs::read_dir(root.join(spool::TASKS_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["task-running.json"]);
     }
 }
