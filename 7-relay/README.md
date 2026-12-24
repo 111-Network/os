@@ -523,6 +523,9 @@ never redeliver (L5 §4). (d) Retransmits reuse the stored sealed bytes (`M/fabr
   row protected until it answers; the per-origin share bounds what a dead pair can pin per origin (across origins, up to the Transit quota). The member
   keeps `relayed` (§5.6). The count is this session's (`Counters`, `M/fabric.rs:645`): it restarts at zero with the daemon, and a refused row is thereafter
   an ordinary committed row.
+- **As built (V10): a mark the store failed to write is owed.** A commit or refused mark that fails (a full disk) is kept in memory, bounded, and written at
+  the next forwarder run or put; the row is not offered again meanwhile, and `forward_refused` counts it once written. A restart before that finds the row
+  protected and offers it again (`DUPLICATE`, §5.7 (a)).
 - **The high watermark (C1 (c)).** Protected Transit rows count toward the store's high watermark (`live_bytes` in `admit_inner`, `M/store/prune.rs:818-833`).
   At the 512 MiB default up to 128 MiB of it may be other people's items, so member custody is refused once the store is full even when no member quota is
   reached; the owner's `quota.transit` bounds that exposure.
@@ -537,6 +540,11 @@ never redeliver (L5 §4). (d) Retransmits reuse the stored sealed bytes (`M/fabr
   §5.8); `REJECT_FULL` keeps the row for that pair and is retried on the pair's next attribution and on every forwarder run for that pair (a row insert, a
   `CUSTODY_ACK` from it), never on a timer, since a held `tcp-lan` connection may never cycle (C16); `REJECT_UNENROLLED` marks the pair broken ("the other
   hub no longer lists this hub") and returns the row to the other targets.
+- **As built (V10): a put over `tcp-lan` always leaves the window**, a full disk on either side included, since no timer would free its place. A pair's put
+  the store cannot write is answered `REJECT_FULL`. A `CUSTODY_ACK` the counter store cannot judge commits nothing (it may be a replay) and the row waits like
+  a `REJECT_FULL` one (C16). A hub whose counter store takes no write can neither judge nor seal an answer: it ends the pair's connection, the rows return
+  with the disconnect, and the redial's attribution is the next trigger. The redial back-off starts over only after a connection that outlived it (10 s at
+  most), so a hub that stays full is asked at most once a minute, not twice a second.
 - **Through a carrier** the same frames go through the hand-off API, in-process in v1 (the JSON-lines pipe for an external program is v1.1; §19 D12).
 
 ```rust
@@ -818,6 +826,13 @@ matches `k`; the new address is kept only after a handshake names the hub's Node
 hub's QR. **No `/24` sweep** (D30 Q10). **Termux:** no MulticastLock, so no mDNS browse or answer (R01 §3 finding 8): a phone finds its hub by address or
 QR and is found through its hub; held sockets die in Doze, so a phone hub is 5A.
 
+**As built (V10): the handshake is not the proof.** It carries only the hub's announce, which any host can replay, so the new address is kept only once that
+connection is also attributed to the hub: a `pair_mac`-verified packet from it the L2 window judged fresh, normally its answer to the link-up
+`MAILBOX_FETCH`. Until then nothing is persisted and the old address stays dialled. **The limit:** the packet is tied to neither the connection nor the
+trial. A host on the LAN that relays live to the running hub passes, and so does one that replays a packet the hub sealed to this member and the member
+never received. It learns what an on-path observer does (§14) and can withhold the member's traffic until the hub is found again; it opens nothing.
+Closing it takes a challenge in the fetch or a channel binding, a wire decision this version does not make.
+
 ## 8. The mesh epoch (D30 F8)
 
 **8.1 The beacon (normative bytes; built with its first consumer).**
@@ -1027,12 +1042,15 @@ the verifier's use, the label's rendering and a Nostr readable-text Adapter are 
 | `/api/v1/relay/settings` | PATCH | a partial `RelaySettings`; a consent gate answers 409 `consent_required` with `consent` (`ConsentRequired`, §12) until the repeat carries `accept_warning`; a heartbeat write answers 409 `no_such_transport` or, for `rns`, 409 `settings_locked` (§2.4) | a human; bearer 401 |
 | `/api/v1/relay/pair/offer` | POST | `{role, via}` (the role this hub proposes for the other, §4.6 step 1) → `{bundle, code, link_spki}`; dismissed with the L5 offer route | loopback only |
 | `/api/v1/relay/pair` | POST | `{bundle, role, via, accept_warning?}` → 202 `PairedHub`; 409 `consent_required` (`pair_plain`), 409 `pair_role_mismatch` (§4.6), 409 `needs_hub` | loopback only, like its Layer 5 siblings (I15); the CLI `111 fabric pair` covers the phone case |
-| `/api/v1/relay/paired/{node_id}` | DELETE | unpair; forward rows return to the other targets | loopback only (I15) |
+| `/api/v1/relay/paired/{node_id}` | DELETE | unpair; forward rows return to the other targets. As built (V10): 204 only once the removal is on disk; 500 `internal` when it could not be written, and the same request writes again | loopback only (I15) |
 | `/api/v1/relay/carrier/check` · `/flush` | POST | 202; 409 `consent_required`, `metered_cap`, `licensed_board` | a human |
 | `/api/v1/registry` · `/registry/browse` | GET · POST | `{schema, rows: [RegistryRow]}` · 202, ≤ 5 s; 409 `lan_off` | session · a human |
 | `/api/v1/nearby/hops` | POST | 202; the hop counts arrive on the `nearby` frame (§10.1 rule 1); 409 `component_unavailable` while the Reticulum component is off; 429 `rate_limited` within 30 s of the last run | a human; bearer 401 (I6) |
 | `/api/v1/update/origins` | GET | `{schema, origins: [{kind, url, last_answer, newest_seen}]}` | session |
 | `/origin/v1/{file}` | GET | the §9.1 files; 404 when not serving; outside `openapi.yaml` (§9.1) | none (the `/health` posture) |
+
+**As built (V10):** Layer 5's `DELETE /contacts/{id}` ends a pairing, or the membership at the home hub, with the contact, so it answers the same way: 204 once
+that is on disk, 500 `internal` when it could not be written, and the same request writes again.
 
 New SSE events: `relay` (a full `RelayStatus` on change) and `registry` (the rows); after `reset` the Layer 7 views refetch `/relay` and `/registry`.
 **Problem codes (I3):** "needs hub" is the existing `409 needs_hub` (conventions "Errors", `4-interface/api/README.md:16`); five codes are appended to the

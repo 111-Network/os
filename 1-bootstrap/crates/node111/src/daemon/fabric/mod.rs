@@ -1752,7 +1752,14 @@ impl FabricHandle {
     /// proof is the next step: the connection at `address` is attributed to
     /// the hub within the same `wait` (monotonic), by a `pair_mac`-verified
     /// packet the L2 window judged fresh, which the hub sends as its answer
-    /// to the link-up `MAILBOX_FETCH` ([`hub_answered_at`]). Only then the
+    /// to the link-up `MAILBOX_FETCH` ([`hub_answered_at`]). **The limit:**
+    /// nothing ties that packet to this connection or this trial, so a host
+    /// that relays live to the running hub passes, and so does one that
+    /// replays a packet the hub sealed to this node and this node never
+    /// received (the window has not seen it). What the member then sends
+    /// there stays sealed to the hub; the address is wrong until the hub is
+    /// found again. Closing it takes a challenge or a channel binding in the
+    /// wire, a spec decision. Only once the hub answered the
     /// address is kept: dialled through `Fabric::dial_peer`, written to
     /// `fabric/settings`, shown by `GET /fabric`, and the previous address
     /// released (unless a peer or a pair uses it). `Ok(false)`: the hub did
@@ -2462,7 +2469,8 @@ impl ForeignBatch {
 /// connection at `address` (Layer 7 §7.7): the connection passed the
 /// adapter's handshake and is attributed to the hub
 /// (`Fabric::attributed_at`; a replayed announce passes the first and never
-/// the second). Looks again on every fabric event: a connection that comes
+/// the second; the limit is in [`FabricHandle::replace_home_hub_address`]).
+/// Looks again on every fabric event: a connection that comes
 /// up and an attribution are both `Fabric` events. No poll.
 async fn hub_answered_at(
     fabric: &Fabric,
