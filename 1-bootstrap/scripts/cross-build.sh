@@ -18,21 +18,31 @@
 #
 # CARGO_TARGET_DIR is honoured (parallel builders keep private target dirs).
 #
-# usage: scripts/cross-build.sh [--allow-no-ui] CALVER [OUTDIR]
+# usage: scripts/cross-build.sh [--allow-no-ui] [--dev-key] CALVER [OUTDIR]
 # The release embeds 4-interface/ui/dist. With pnpm the UI is always rebuilt;
 # without pnpm the build FAILS unless dist/ exists and is newer than every UI
 # build input (src/, public/, index.html, package.json, pnpm-lock.yaml,
 # vite.config.ts). --allow-no-ui skips that gate
 # (test builds only: such a binary serves the "dashboard UI not built" notice).
+# --dev-key (test builds only) lets the build compile while keys/manifest-pub.key is still the tree's
+# DEV key: its secret half is public, so a stamped build refuses it otherwise (keys/README.md).
 set -eu
 
 cd "$(dirname "$0")/.."
 ALLOW_NO_UI=0
-if [ "${1:-}" = "--allow-no-ui" ]; then
-  ALLOW_NO_UI=1
+unset NODE111_ALLOW_DEV_KEY
+while :; do
+  case "${1:-}" in
+    --allow-no-ui) ALLOW_NO_UI=1 ;;
+    --dev-key)
+      export NODE111_ALLOW_DEV_KEY=1
+      echo "!! --dev-key given: the binary may trust the public DEV key. NOT a release build."
+      ;;
+    *) break ;;
+  esac
   shift
-fi
-VER=${1:?usage: scripts/cross-build.sh [--allow-no-ui] CALVER [OUTDIR]}
+done
+VER=${1:?usage: scripts/cross-build.sh [--allow-no-ui] [--dev-key] CALVER [OUTDIR]}
 case "$VER" in
   *[!0-9.]*) echo "calver expected (YYYY.MM.DD[.N]), got $VER" >&2; exit 2 ;;
 esac

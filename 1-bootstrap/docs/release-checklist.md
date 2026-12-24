@@ -10,6 +10,10 @@ every pin flows from the signed channel manifest.
 - musl cross toolchains present (`~/.local/toolchains`), `minisign` on PATH.
 - Release signing key available (cold-custody root key stays offline; day-to-day
   releases sign with the current keychain generation — see keys/README.md).
+- `keys/manifest-pub.key` is the real verify key, not the tree's DEV key: the DEV key's secret half
+  is public (`crates/node111/tests/fixtures/minisign/test.key`), so a node that trusts it takes an
+  update from anyone. A version-stamped build refuses to compile with it; `cross-build.sh --dev-key`
+  is for test builds and never for a release.
 - Termux APK pins refreshed (Layer 9 task; v1: termux-app v0.118.3,
   Termux:Boot v0.8.1, Termux:API v0.53.0) and the .deb closure re-validated
   (monthly CI; the closure list settled by spike V3).

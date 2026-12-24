@@ -46,6 +46,37 @@ use tokio::sync::Notify;
 /// DEV key in this tree; release machinery substitutes the real one, T15).
 pub const MANIFEST_PUBKEY: &str = include_str!("../../../../../keys/manifest-pub.key");
 
+/// The throwaway key this tree carries. Its secret half is public (`tests/fixtures/minisign/test.key`),
+/// so a node that trusts it takes an update from anyone.
+const DEV_PUBKEY: &str = "RWSwDusSn11Y2NID4fE2wwV6IZU8QwR7A5gtKtx1u6/ezzQ5WNzpjW4A";
+
+/// Whether `key` (a key file's text) holds the dev key, readable at compile time.
+const fn holds_dev_key(key: &str) -> bool {
+    let (k, d) = (key.as_bytes(), DEV_PUBKEY.as_bytes());
+    let mut at = 0;
+    while at + d.len() <= k.len() {
+        let mut n = 0;
+        while n < d.len() && k[at + n] == d[n] {
+            n += 1;
+        }
+        if n == d.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+// A version-stamped build is a release: it does not compile while the dev key is the pinned one. A test
+// build of the release shape says so by name (`scripts/cross-build.sh --dev-key`).
+const _: () = assert!(
+    option_env!("NODE111_BUILD_VERSION").is_none()
+        || option_env!("NODE111_ALLOW_DEV_KEY").is_some()
+        || !holds_dev_key(MANIFEST_PUBKEY),
+    "keys/manifest-pub.key is the DEV key, whose secret half is public: replace it before a release \
+     (keys/README.md), or set NODE111_ALLOW_DEV_KEY=1 for a test build"
+);
+
 /// Poll interval and failure backoff (exp + jitter, capped).
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60 * 60); // 1h
 pub const MAX_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60); // 24h cap
@@ -546,6 +577,21 @@ pub const EXIT_HELD: i32 = 75;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The guard knows the tree's throwaway key in every form a key file takes, and no other key.
+    #[test]
+    fn the_dev_key_is_recognised_and_no_other() {
+        let fixture = include_str!("../../../tests/fixtures/minisign/test.pub");
+        assert_eq!(fixture.lines().last(), Some(DEV_PUBKEY));
+        for text in [fixture, DEV_PUBKEY, &format!("{DEV_PUBKEY}\n")] {
+            assert!(holds_dev_key(text), "{text:?}");
+        }
+        let mut other = DEV_PUBKEY.to_owned();
+        other.replace_range(20..21, "x");
+        for text in ["", "\n", &DEV_PUBKEY[1..], &other] {
+            assert!(!holds_dev_key(text), "{text:?}");
+        }
+    }
 
     #[test]
     fn from_origin_reads_a_url_or_a_directory() {
