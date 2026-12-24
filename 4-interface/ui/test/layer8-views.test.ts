@@ -11,8 +11,9 @@ import { createStorageMock, type StorageRoutes } from "../src/lib/api/mock/stora
 import type { StorageAdapter } from "../src/lib/api/storage";
 import { apiStore } from "../src/lib/api/store";
 import type { ConsentRequired, StorageStatus } from "../src/lib/api/types";
-import { historyNotice, StateNotice } from "../src/views/agent/banners";
-import { agentState } from "../src/views/agent/state";
+import AgentView from "../src/views/agent";
+import { historyNotice } from "../src/views/agent/banners";
+import { chatSession as session } from "../src/views/agent/instance";
 import { runConsent } from "../src/views/messages/net/consent";
 import { StorageSettings } from "../src/views/settings/l8";
 import { DiskSection } from "../src/views/settings/l8/disk";
@@ -234,7 +235,7 @@ describe("the chat view's notice (§2.2 rule 8, G13 (16))", () => {
     expect(historyNotice(status((m) => m.control.setExportOfferNeeded("heal", true, true)))).toBeNull();
   });
 
-  it("is in the view's notice strip, also while the agent is ready", async () => {
+  it("is in the view while the agent is ready, and still there while a message is queued", async () => {
     const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(Date.parse("2026-11-11T09:00:00Z")), tokenDelayMs: 0 });
     made.push(a);
     apiStore.attach(a);
@@ -242,8 +243,12 @@ describe("the chat view's notice (§2.2 rule 8, G13 (16))", () => {
     await flush(30);
     a.mock.storageControl.setNodeState("unavailable", "damaged");
     await apiStore.refreshStorage();
-    const state = agentState(apiStore.getState().services, apiStore.getState().status);
-    expect(html(h(StateNotice, { state }))).toContain("History is not being saved: damaged.");
+    expect(html(h(AgentView, null))).toContain("History is not being saved: damaged.");
+    session.setServing(false, "The agent is not ready.");
+    expect(session.send("kept waiting")).toBe("queued");
+    const queued = html(h(AgentView, null));
+    expect(queued).toContain("kept waiting");
+    expect(queued).toContain("History is not being saved: damaged.");
   });
 });
 

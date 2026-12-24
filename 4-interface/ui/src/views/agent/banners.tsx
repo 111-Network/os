@@ -126,7 +126,7 @@ export function historyNotice(storage: StorageStatus | null): string | null {
 }
 
 /** Read through the store's lazy storage adapter: one `GET /storage` while nothing is loaded, then the store's frames and `reset`. */
-function HistoryNotice() {
+export function HistoryNotice() {
   const get = () => apiStore.getState().storage;
   const storage = useSyncExternalStore(apiStore.subscribe, get, get);
   useEffect(() => watchStorage(apiStore, false), []);
@@ -138,19 +138,14 @@ function HistoryNotice() {
   ) : null;
 }
 
-/** One plain line for starting / unavailable, so the reason is visible without opening Services; then the history notice. */
+/** One plain line for starting / unavailable, so the reason is visible without opening Services. */
 export function StateNotice({ state }: { state: AgentStateInfo }) {
   const waiting = state.kind === "unavailable" || state.kind === "starting";
   const why = waiting ? reasonClause(state.reason) : "";
-  return (
-    <>
-      {waiting ? (
-        <p className="border-b border-border px-4 py-2 text-xs text-muted-foreground">
-          {state.kind === "unavailable" ? "The agent is unavailable" : "The agent is starting"}
-          {why ? `: ${why}` : ""}. Messages you send wait until it is ready.
-        </p>
-      ) : null}
-      <HistoryNotice />
-    </>
-  );
+  return waiting ? (
+    <p className="border-b border-border px-4 py-2 text-xs text-muted-foreground">
+      {state.kind === "unavailable" ? "The agent is unavailable" : "The agent is starting"}
+      {why ? `: ${why}` : ""}. Messages you send wait until it is ready.
+    </p>
+  ) : null;
 }

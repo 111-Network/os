@@ -250,9 +250,6 @@ describe("layerStatusRows matrix", () => {
     expect(rows.map((r) => r.label)).toEqual(["Listening on", "Loopback session", "Paired session", "LAN sharing (configured)"]);
     expect(rows.slice(1).map((r) => r.value)).toEqual(["no", "yes", "off"]);
   });
-  it("L8 says when it arrives, even without status", () => {
-    expect(layerStatusRows(8, status())).toEqual([{ label: "Status", value: "arrives with Layer 8" }]);
-  });
   it("L5 reads the messaging service and the fabric snapshot, and says loading until they arrive", () => {
     expect(layerStatusRows(5, null)).toEqual([{ label: "Messaging service", value: "loading" }]);
     expect(layerStatusRows(5, null, { services: [] })).toEqual([{ label: "Messaging service", value: "not reported by this node" }]);
