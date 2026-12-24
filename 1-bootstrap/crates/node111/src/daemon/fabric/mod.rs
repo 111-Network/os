@@ -1497,6 +1497,31 @@ impl FabricHandle {
         }
     }
 
+    /// The enrolled home hub as the fabric holds it now, with this run's
+    /// replaced address (Layer 7 §7.7) over it. A consumer of the fabric's
+    /// own events reads it here: [`Self::persisted`] follows only once the
+    /// event pump has applied the same batch, so an event can reach the
+    /// consumer first. One actor call; the persisted copy when the fabric
+    /// does not answer.
+    pub async fn home_hub_now(&self) -> Option<mesh111::fabric::HomeHub> {
+        let now = match self.fabric() {
+            Some(f) => f.settings().await.ok(),
+            None => None,
+        };
+        let Some(s) = now else {
+            return self.persisted().fabric.home_hub;
+        };
+        let mut hub = s.home_hub?;
+        if let Ok(r) = self.rehomed.lock() {
+            if let Some(x) = r.filter(|x| !x.void) {
+                if hub.node_id == x.hub && hub.address == x.from {
+                    hub.address = Some(x.to);
+                }
+            }
+        }
+        Some(hub)
+    }
+
     /// Void this run's §7.7 override when `batch` may show the end of the
     /// membership it was taken for ([`Rehomed`]: a `Settings` event that
     /// shows the hub neither at `from` nor at `to`, a `Contact` `Added` or
@@ -3349,6 +3374,41 @@ mod tests {
         .await;
         assert!(hs[lo].pair_dials.lock().await.is_empty());
         for h in hs {
+            h.shutdown().await;
+        }
+    }
+
+    /// Layer 7 §9.3 (V9, G12): the update watch takes the fabric's events
+    /// from its own subscription, so it may look before the event pump has
+    /// applied an enrolment's settings. It names the new home hub then too:
+    /// no later event would make it look again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_update_watch_names_the_hub_before_its_settings_are_saved() {
+        use crate::daemon::updater::hub::HubReads;
+        let (hd, md) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ha, ma) = (test_api(hd.path()), test_api(md.path()));
+        let hid = crate::identity::generate(&hd.path().join("identity")).unwrap();
+        let hub = start(lo_cfg(hd.path(), true), Some(hid), &ha).await;
+        let mid = crate::identity::generate(&md.path().join("identity")).unwrap();
+        let m = start(lo_cfg(md.path(), false), Some(mid), &ma).await;
+        assert!(hub.running() && m.running());
+        let at = hub.listen_addr().await.unwrap();
+        let offer = hub.fabric().unwrap().offer(Some(at)).await.unwrap();
+        // the pump cannot persist anything until this is released
+        let held = m.persist.lock().await;
+        m.fabric()
+            .unwrap()
+            .enroll(at, &offer.code, Some(&offer.card))
+            .await
+            .unwrap();
+        assert_eq!(m.persisted().fabric.home_hub, None, "not applied yet");
+        let seen = HubReads::home_hub(&*m).await;
+        assert_eq!(
+            seen.map(|h| (h.node_id, h.address)),
+            Some((hub.sealer().unwrap().node_id(), Some(at)))
+        );
+        drop(held);
+        for h in [hub, m] {
             h.shutdown().await;
         }
     }

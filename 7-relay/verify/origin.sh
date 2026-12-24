@@ -349,7 +349,7 @@ inner() {
   fresh_root t2f; r=$R
   printf '{"schema":1,"highest_release":"","highest_manifest_date":"","highest_keychain_generation":1}\n' >"$r/state/floor.json"
   verb "$r" OUT --from "$work/o-ok"
-  chk "T2: with the floor at generation 1 a generation-0 release is refused (keychain gen 0 vs floor 1)" 'test "$VRC" = 1 && grep -q '\''keychain gen 0 vs floor'\'' <<<"$VOUT" && nothing_staged "$r"'
+  chk "T2: with the floor at generation 1 a generation-0 release is refused" 'test "$VRC" = 1 && grep -q '\''refusing downgrade: .*signing key 1), and this is .*signing key 0)'\'' <<<"$VOUT" && nothing_staged "$r"'
   fresh_root t2g; r=$R
   printf '{"schema":1,"highest_release":"","highest_manifest_date":"","highest_keychain_generation":1}\n' >"$r/state/floor.json"
   verb "$r" OUT --from "$work/o-gen1"
@@ -612,6 +612,10 @@ time.sleep(60)' "$r/state/staging.lock" &
   else
     fail "U staged nothing from its hub in ${ATTRIB}s"
     tail -8 "$work/U.daemon.log" | sed 's/^/  U daemon| /'
+    HC U GET "$DASH/api/v1/contacts/$NID_O"
+    printf "  what U knows of its hub: HTTP %s %s\n" "$ST" "$(head -c 700 "$W/b")"
+    HC U GET "$DASH/api/v1/fabric"
+    printf "  U's link: %s\n" "$(jq -c '.home_hub // .' "$W/b" 2>/dev/null | head -c 500)"
   fi
   chk "S4: the staged payload is the pinned blob (sha256 $PIN), the request file names $REL" 'test "$(sha "$UR/state/staging/$REL/payload.tar.gz" 2>/dev/null)" = "$PIN" && jq -e --arg v "$REL" '\''.version == $v'\'' "$UR/state/update-request.json" >/dev/null'
   chk "S4: the daemon log says it staged it from the home hub" 'grep -q "staged $REL from the home hub" "$work/U.daemon.log"'

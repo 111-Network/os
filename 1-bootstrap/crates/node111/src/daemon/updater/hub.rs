@@ -17,8 +17,8 @@
 //!   address, no check.
 //!
 //! Weight (§1 rule 2): one task blocked on the fabric's event channel (no timer, no poll, no
-//! socket); per `Fabric` batch while enrolled one `attributed_on` round trip to the actor that
-//! runs anyway, and one `contact` read per rising edge (per batch while that read fails). The
+//! socket); per `Fabric` batch one settings read, and while enrolled one `attributed_on` round
+//! trip, to the actor that runs anyway, and one `contact` read per rising edge (per batch while that read fails). The
 //! check runs on the blocking pool and is awaited, so at most one runs, and events that arrive
 //! meanwhile coalesce.
 
@@ -37,8 +37,9 @@ pub type Check = Arc<dyn Fn(Origin) + Send + Sync>;
 
 /// The fabric reads the watch makes; a trait so the tests drive the edge without a store.
 pub trait HubReads: Sync {
-    /// The enrolled home hub, if any (the handle's persisted settings; no actor call).
-    fn home_hub(&self) -> Option<HomeHub>;
+    /// The enrolled home hub, if any, as the fabric holds it now: the watch hears the fabric's
+    /// events directly, before the daemon's own pump has saved the settings an enrolment changed.
+    fn home_hub(&self) -> impl Future<Output = Option<HomeHub>> + Send;
     /// Whether a connection is attributed to `hub` now ([`Fabric::attributed_on`]); `None` when
     /// the read failed (the edge then stays as it was).
     fn attributed(&self, hub: NodeId) -> impl Future<Output = Option<bool>> + Send;
@@ -47,8 +48,8 @@ pub trait HubReads: Sync {
 }
 
 impl HubReads for FabricHandle {
-    fn home_hub(&self) -> Option<HomeHub> {
-        self.persisted().fabric.home_hub
+    async fn home_hub(&self) -> Option<HomeHub> {
+        self.home_hub_now().await
     }
 
     async fn attributed(&self, hub: NodeId) -> Option<bool> {
@@ -72,7 +73,7 @@ impl HubWatch {
     /// Look once (on a `Fabric` batch): the origin to check when the home hub's link has just
     /// begun to attribute and its announce carries `ROLE_ORIGIN`; otherwise `None` (no request).
     pub async fn on_fabric<R: HubReads>(&mut self, r: &R) -> Option<Origin> {
-        let Some(hub) = r.home_hub() else {
+        let Some(hub) = r.home_hub().await else {
             self.seen = None;
             return None;
         };
@@ -101,7 +102,7 @@ impl HubWatch {
 /// an address whose announce carries `ROLE_ORIGIN` now; attribution is not needed to list it.
 /// One `contact` read; no request to the hub.
 pub async fn listed<R: HubReads>(r: &R) -> Option<Origin> {
-    let hub = r.home_hub()?;
+    let hub = r.home_hub().await?;
     let address = hub.address?;
     let roles = r.roles(hub.node_id).await?;
     if roles & ROLE_ORIGIN == 0 {
@@ -191,8 +192,9 @@ mod tests {
     }
 
     impl HubReads for Fake {
-        fn home_hub(&self) -> Option<HomeHub> {
-            *self.hub.lock().unwrap()
+        fn home_hub(&self) -> impl Future<Output = Option<HomeHub>> + Send {
+            let v = *self.hub.lock().unwrap();
+            async move { v }
         }
         fn attributed(&self, _hub: NodeId) -> impl Future<Output = Option<bool>> + Send {
             self.reads.lock().unwrap().push("attributed");

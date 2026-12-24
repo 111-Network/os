@@ -264,8 +264,9 @@ impl Reads {
 }
 
 impl HubReads for Reads {
-    fn home_hub(&self) -> Option<HomeHub> {
-        self.hub
+    fn home_hub(&self) -> impl Future<Output = Option<HomeHub>> + Send {
+        let v = self.hub;
+        async move { v }
     }
     fn attributed(&self, _hub: NodeId) -> impl Future<Output = Option<bool>> + Send {
         let v = *self.attributed.lock().unwrap();
