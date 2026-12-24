@@ -516,7 +516,7 @@ inner() {
     "POST /api/v1/devices/0000000000000000/identify {}"
     "POST /api/v1/services/transport/restart {}"
   )
-  local w m p b bad=0 badlist=""
+  local w m p b bad=0 badlist="" UNBUILT="POST /api/v1/bridge/components/lxmf/stop"
   for w in "${WRITES[@]}"; do
     m=${w%% *}
     p=${w#* }
@@ -524,6 +524,11 @@ inner() {
     p=${p%% *}
     if [ "$b" = - ]; then bearer A "$m" "$p"; else bearer A "$m" "$p" "$b"; fi
     if ! problem_is 401 unauthenticated; then
+      # the one route the contract declares ahead of its code; its component exists, so a person's 404 means no route
+      if [ "$m $p" = "$UNBUILT" ] && [ "$ST" = 404 ] && { jsend A "$m" "$p" "$b"; [ "$ST" = 404 ]; }; then
+        note "not built yet, 404 to a person as well: $m $p (Layer 8 row D40)"
+        continue
+      fi
       bad=$((bad + 1))
       badlist="$badlist $m $p→$ST"
     fi
