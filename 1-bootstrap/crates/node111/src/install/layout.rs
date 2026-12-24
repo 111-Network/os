@@ -113,6 +113,9 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>, re_owned: bool) -> anyh
             }
         }
     }
+    for rel in ROOT_DIRS {
+        open_to_daemon(&layout.root.join(rel))?;
+    }
     shared(&layout.state_dir(), node)?;
     // the flip replaces a link, or nothing
     let current = layout.current_release();
@@ -128,6 +131,30 @@ pub fn claim(layout: &DaemonLayout, node: Option<Owner>, re_owned: bool) -> anyh
                 eprintln!("111 install: {name} may not be what root wrote: dropped");
                 discard(&path)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// `go+rX` on what root has in `dir`: an install under a tight umask left it closed to the daemon.
+/// Touches and enters only what root alone can write, so no entry is swapped for a link under the walk.
+fn open_to_daemon(dir: &Path) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry?;
+        let meta = entry.metadata()?; // of the entry itself
+        let ours = meta.is_dir() || (meta.is_file() && meta.nlink() == 1);
+        if !ours || !only_root_writes(&meta) {
+            continue;
+        }
+        let path = entry.path();
+        let mode = meta.mode() & 0o7777;
+        let open = mode | if mode & 0o100 == 0 { 0o044 } else { 0o055 };
+        if open != mode {
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(open))
+                .with_context(|| format!("chmod {}", path.display()))?;
+        }
+        if meta.is_dir() {
+            open_to_daemon(&path)?;
         }
     }
     Ok(())

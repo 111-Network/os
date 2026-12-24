@@ -1420,6 +1420,29 @@ fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
     assert_eq!(who(&etc).2, 0o750);
     install(true, false);
     assert_eq!(who(&etc).2, 0o750);
+
+    // what such a run left in root's own directories: opened, not downloaded again
+    let release = root.join("releases").join(RELEASE);
+    let python = root.join("cache/packages/python");
+    let (listing, binary) = (
+        release.join("share/payload.manifest"),
+        release.join("bin/111"),
+    );
+    chmod(&listing, 0o600);
+    chmod(&binary, 0o700);
+    for dir in [
+        &release.join("bin"),
+        &release.join("share"),
+        &release,
+        &python,
+    ] {
+        chmod(dir, 0o700);
+    }
+    install(true, false);
+    found.clear();
+    closed(root, &mut found);
+    assert_eq!(found, own);
+    assert_eq!((who(&listing).2, who(&binary).2), (0o644, 0o755));
 }
 
 /// The host around a release: a daemon that runs what `current` named when it was last started, and
