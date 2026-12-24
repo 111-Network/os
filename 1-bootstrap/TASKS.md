@@ -163,3 +163,10 @@ _built: all 17 tasks (T0–T16). One musl-static `111` binary (x86_64 + aarch64/
 _deferred (honest, per spec): phone + real-VM gates are external blockers with exact runbooks (`verify/README.md` matrix): V1/V2/V3/V8/V11 must run on hardware before the first signed release. E2 live-typing validated as unit/bounds only (V5 runbook). Phone multicast "joined" stays honestly scoped (D12; MulticastLock APK → v1.1/Layer 6). Deferred-by-design per spec: no deltas, no KB browsing, no LAN-join on phones, APK refresh = Layer 9. Dep additions signed off during build: unicode-normalization (NIP-49/BIP-39), tar + flate2-rust_backend (payload extraction). Deviations recorded: LoRa probe via sysfs not nusb (same data, Env-testable); netlink via raw libc socket not rtnetlink (no API drift); DEV verify key at keys/manifest-pub.key — release machinery substitutes before signing._
 
 _Layer 4 (2026-10-13) added `/api/v1`, pairing auth, `:80`/mDNS, `111 dashboard`, device registry, relay — tests in `tests/{dashboard_auth,api_v1_status_services,api_v1_relay,api_v1_devices}.rs`; the GET-only clause now scopes to `/health` + `/api/status`._
+
+_after the lab's first run (2026-12-24): eleven findings on real installed nodes, all fixed. No unit carries `StateDirectory=` (row T6's text is
+superseded): it re-owned the tree at every start, so `node111` could write what root then acted on. The installer owns `/var/lib/111` (root:node111,
+sticky), root acts only on what root alone can write, `KillMode=mixed` with `TimeoutStopSec=90`, an upgrade restarts the daemon, the floor is raised
+at every upgrade, a tight umask no longer locks the daemon out, the journal cap stands where systemd reads it, uninstall leaves nothing. `111
+install` puts a node with the old units right whatever the owners say. The boot guard's damaged-release check also runs after a node's first update.
+As-built notes: `README.md`; tests: `tests/{install_flow,helper_guard}.rs`; the lab's S1 is the proof on systemd._

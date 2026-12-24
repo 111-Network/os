@@ -676,6 +676,12 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   does: accepted? Enrolment and the fabric settings patch still only log a failed write: 500 there too (the lead recommends it)? (5) the proof that
   a hub answers at a new address (§7.7) is not bound to the trial, so a live relay on the LAN, or a stored packet this node never saw, passes it: a
   challenge echoed in the answer closes that and changes the wire (the lead recommends it for v1.1; nothing is readable to the relay either way).
+- **Layer 1 owner questions (2026-12-24, built as described until answered):** (1) `StateDirectory=` is gone from both units and the installer owns
+  the tree, `KillMode=mixed` with a 90 s stop: locked Layer 1 text, changed because `node111` could become root; accepted? (2) a self-update
+  replaces no systemd unit, only `111 install` does: should the update helper write a release's units (its sandbox cannot today), or does such a
+  release raise `min-upgrade-from`, which today also refuses `111 install` in place? (3) should `111 daemon` started by hand as root refuse to run
+  (it would run venvs `node111` can write)? the lead recommends yes. (4) `keys/manifest-pub.key` is the development key: the first release needs
+  the owner's own, made offline; a version-stamped build refuses the present one.
 - **Layer 8 owner questions (built as described until answered):** (1) with the node-state store unavailable, `GET /api/v1/proposals` answers an
   empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
   `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
