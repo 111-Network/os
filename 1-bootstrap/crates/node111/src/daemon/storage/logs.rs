@@ -1,10 +1,11 @@
 //! Layer 8 (`os/8-storage/README.md` §13.8; §4.1 `logs`; §4.2 item 3; §4.3 step 5; §22 D15; row
 //! D12): the child log rings, an additive amendment of locked Layer 1 (§21 L1).
 //!
-//! **What is capped**: every file `supervise::open_log` opened since the daemon started
-//! (`agent/111-agent.log`, `agent/llama-server.log`, `rns/rnsd.log`, the Meshtastic children's,
-//! each component's), recorded there with [`opened`] and listed by [`capped`]. `agent/events.jsonl`
-//! keeps its own FIFO and is only counted; the journald namespace keeps its own cap.
+//! **What is capped**: every file `supervise::open_log` opened since the daemon started, and the
+//! children's logs an earlier run left, which the budget's start names (`agent/111-agent.log`,
+//! `agent/llama-server.log`, `rns/rnsd.log`, the Meshtastic children's, each component's), recorded
+//! with [`opened`] and listed by [`capped`]. `agent/events.jsonl` keeps its own FIFO and is only
+//! counted; the journald namespace keeps its own cap.
 //!
 //! **The ring** ([`on_pass`], §4.3 step 5). One `stat` per log; one over `logs.max_file_bytes` is
 //! rotated ([`rotate`]): its last half is copied to `<name>.1`, replacing it, and the log is
@@ -99,7 +100,7 @@ pub fn opened(path: &Path) {
     RINGS.record(path);
 }
 
-/// Every log `open_log` opened since the daemon started, whether or not it still exists.
+/// Every log recorded with [`opened`] since the daemon started, whether or not it still exists.
 pub fn capped() -> Vec<PathBuf> {
     RINGS.capped()
 }

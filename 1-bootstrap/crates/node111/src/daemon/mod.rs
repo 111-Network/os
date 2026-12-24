@@ -1044,7 +1044,7 @@ async fn daemon_main() -> anyhow::Result<()> {
     // identity handle here, outside the fabric's boot, so it derives with the fabric down (no
     // identity, no key); then the J2 fold, the legacy import and the spool sweep. Nothing is
     // opened until a use; held to the end, where its drop closes the store cleanly
-    let _node_state = state::start(&layout, identity.as_ref());
+    let node_state = state::start(&layout, identity.as_ref());
     // Layer 5 F2: the messaging fabric (store, identity handle, tcp-lan,
     // routes' state, SSE `message`/`contact`/`fabric`, `fabric` service facts).
     let fabric = {
@@ -1057,6 +1057,10 @@ async fn daemon_main() -> anyhow::Result<()> {
         .await
     };
     dashboard.api.insert_ext(Arc::clone(&fabric));
+    // Layer 8 (`os/8-storage/README.md` §4.2, row D10): the node's one budget, which the pass
+    // below runs; the node's first start with it writes `keep_default`
+    let category = state.read().unwrap().category.clone();
+    storage::budget::start(&layout, node_state.store(), category.as_deref(), &fabric);
     // Layer 8 (`os/8-storage/README.md` §4.3, row D1): the one housekeeping interval (5 s; a
     // capacity pass every 12th tick, the first at once), the daemon's with or without a live
     // fabric; the fabric spawns none
