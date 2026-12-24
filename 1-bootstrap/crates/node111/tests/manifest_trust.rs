@@ -86,7 +86,10 @@ fn a_keychain_without_the_compiled_key_verifies_at_generation_zero() {
     let m = verify("l7-L1/unlisted-root", &compiled(), &Floor::initial()).unwrap();
     assert_eq!(m.trusted_generation(), Some(0));
     assert!(m.keychain().is_empty());
-    assert!(err(verify("l7-L1/unlisted-root", &compiled(), &floor_gen(1))).contains("refusing downgrade"));
+    assert!(
+        err(verify("l7-L1/unlisted-root", &compiled(), &floor_gen(1)))
+            .contains("refusing downgrade")
+    );
 }
 
 // ---------- T1: the channel ----------
@@ -174,7 +177,9 @@ fn t2_the_floor_generation_holds() {
     assert!(err(verify("manifest", &compiled(), &floor_gen(1))).contains("refusing downgrade"));
     // A manifest that lists generation 2 behind a broken link reaches only 1.
     assert!(verify("l7-L1/gen2-broken", &compiled(), &floor_gen(1)).is_ok());
-    assert!(err(verify("l7-L1/gen2-broken", &compiled(), &floor_gen(2))).contains("refusing downgrade"));
+    assert!(
+        err(verify("l7-L1/gen2-broken", &compiled(), &floor_gen(2))).contains("refusing downgrade")
+    );
 }
 
 #[test]
