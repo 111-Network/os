@@ -356,12 +356,29 @@ impl Node {
 
     /// `POST /relay/carrier/{what}` on the loopback dashboard: (status, body).
     fn carrier(&self, what: &str) -> (u16, Value) {
+        self.http("POST", &format!("relay/carrier/{what}"), "{}")
+    }
+
+    /// `PATCH /fabric/settings` with this hub role: the settings answered.
+    fn hub_role(&self, on: bool) -> Value {
+        let (status, v) = self.http(
+            "PATCH",
+            "fabric/settings",
+            &format!(r#"{{"hub_role":{on}}}"#),
+        );
+        assert_eq!((status, v["hub_role"].as_bool()), (200, Some(on)), "{v}");
+        v
+    }
+
+    /// One request to `/api/v1/{path}` on the loopback dashboard: (status, body).
+    fn http(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
         let mut conn = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let req = format!(
-            "POST /api/v1/relay/carrier/{what} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
-             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            "{method} /api/v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
         );
         conn.write_all(req.as_bytes()).unwrap();
         let mut raw = Vec::new();
@@ -749,6 +766,82 @@ async fn nothing_is_built_while_off_and_no_request_before_an_event() {
     assert_eq!((s, v["started"].as_bool()), (202, Some(false)), "{v}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(stub.requests().len(), n);
+}
+
+/// Integrated review (V10), carrier 6: §5.11 and §16 hold when the hub role changes, not only at
+/// the next relay settings write. Off: the carrier is torn down and an address change asks the
+/// server nothing. On: it is built, a start with the role off included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_role_change_builds_and_tears_down_the_carrier() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let (watch, net) = fired_watch();
+    let off = Arc::new(AtomicBool::new(false));
+    let on = carrier_on(&stub.url(), CarrierMode::FiveA, vec![]);
+    let h = node(
+        true,
+        Some(on.clone()),
+        Some(options(Some(watch), off.clone())),
+    )
+    .await;
+    assert!(h.rt().stats().built);
+    // a fabric settings write that leaves the role as it is changes nothing here
+    h.hub_role(true);
+    assert_eq!((h.rt().stats().builds, h.rt().stats().teardowns), (1, 0));
+    h.hub_role(false);
+    let st = h.rt().stats();
+    assert!(!st.built && st.teardowns == 1, "{st:?}");
+    until(5, "the subscription dropped", || async {
+        (watch.subscribers() == 0).then_some(())
+    })
+    .await;
+    let _ = net.send(());
+    let (s, v) = h.carrier("check");
+    assert_eq!((s, v["started"].as_bool()), (202, Some(false)), "{v}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+    // the other direction, on a node that started without the role
+    let n = node(false, Some(on), Some(options(None, off))).await;
+    assert!(!n.rt().stats().built);
+    n.hub_role(true);
+    assert!(n.rt().stats().built, "{:?}", n.rt().stats());
+    let (s, v) = n.carrier("check");
+    assert_eq!((s, v["started"].as_bool()), (202, Some(true)), "{v}");
+    n.idle().await;
+}
+
+/// The same when the client leaves before the answer: the role change waits here behind a relay
+/// settings write, and the carrier follows it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_role_change_whose_client_leaves_still_reaches_the_carrier() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let off = Arc::new(AtomicBool::new(false));
+    let on = carrier_on(&stub.url(), CarrierMode::FiveA, vec![]);
+    let h = node(true, Some(on), Some(options(None, off))).await;
+    assert!(h.rt().stats().built);
+    let write = relay7::cell(&h.api).write_lock().await;
+    let body = r#"{"hub_role":false}"#;
+    let mut conn = TcpStream::connect(("127.0.0.1", h.port)).unwrap();
+    let req = format!(
+        "PATCH /api/v1/fabric/settings HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    conn.write_all(req.as_bytes()).unwrap();
+    until(10, "the role is off", || async {
+        (!h.fabric.persisted().fabric.hub_role).then_some(())
+    })
+    .await;
+    drop(conn);
+    // the server sees the client go and drops the request
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(h.rt().stats().built, "the follow-up waits for the write");
+    drop(write);
+    until(5, "the carrier is torn down", || async {
+        (!h.rt().stats().built).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

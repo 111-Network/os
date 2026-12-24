@@ -96,9 +96,9 @@ pub fn changed() {
 /// not the one owed now, the metered cap is reached ([`CarrierHook::metered_cap_reached`]) or a licensed board would carry it
 /// ([`CarrierHook::licensed_board`]).
 pub trait CarrierHook: Send + Sync {
-    /// The relay settings at [`start`] and after every write of them: build, rebuild or tear down
-    /// what the switches say (§6.3: nothing while `carrier.kind` is `none` or `gateway.enabled`
-    /// is off).
+    /// The relay settings at [`start`], after every write of them and after a fabric settings
+    /// write (the hub role): build, rebuild or tear down what the switches say (§6.3: nothing
+    /// while `carrier.kind` is `none` or `gateway.enabled` is off; §5.11: nor without the role).
     fn reconfigure(&self, settings: &settings::RelaySettings);
     /// Run the carrier's check now (§3.1). Returns whether a request was started.
     fn check(&self) -> bool;

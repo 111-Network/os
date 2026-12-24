@@ -447,13 +447,34 @@ async fn settings(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>, body: Byt
         Ok(h) => h,
         Err(p) => return p.into_response(),
     };
-    match h.patch_settings(patch).await {
-        Ok(s) => {
+    // the write and the carrier's follow-up run to their end in a task of their own (as
+    // `PATCH /relay/settings`): a request dropped part-way never leaves the role changed and the
+    // carrier on the old one
+    let task = {
+        let (api, h) = (Arc::clone(&api), Arc::clone(&h));
+        tokio::spawn(async move {
+            let s = h.patch_settings(patch).await?;
+            // Layer 7 §5.11: the carrier follows the hub role (a no-op when nothing it reads moved)
+            let relay = super::relay7::cell(&api);
+            let _write = relay.write_lock().await;
+            crate::daemon::relay::carrier_hook(&api).reconfigure(&relay.settings());
+            Ok::<_, FabricError>(s)
+        })
+    };
+    match task.await {
+        Ok(Ok(s)) => {
             let q = h.quotas().await;
             h.refresh_facts().await;
             Json(json::settings(&s, &q)).into_response()
         }
-        Err(e) => fabric::problem(&e).into_response(),
+        Ok(Err(e)) => fabric::problem(&e).into_response(),
+        Err(e) => Problem::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The settings could not be saved.",
+        )
+        .detail(format!("the settings task failed: {e}"))
+        .into_response(),
     }
 }
 

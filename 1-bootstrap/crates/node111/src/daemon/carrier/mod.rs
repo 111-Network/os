@@ -16,7 +16,7 @@
 //! a server, the `carrier_enable` consent owed now (`consent::holds`; a metered cap set or raised
 //! owes a new one) and the hub role (§5.11); otherwise nothing is constructed: no socket, task,
 //! thread, file write or netlink subscription. `reconfigure` runs after every settings write, also
-//! a no-op one: it compares what the switches ask for with what is built ([`BuildKey`]) and
+//! a no-op one, and after a fabric settings write (the hub role): it compares what the switches ask for with what is built ([`BuildKey`]) and
 //! builds, rebuilds or tears down only when they differ (cheap and idempotent). While built:
 //!
 //! - **The carrier bound** (§5.2, §6.1 item 3): `Fabric::set_carrier_max_frame(Some(3,068))`
