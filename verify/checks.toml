@@ -1242,6 +1242,28 @@ rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test hea
 rerun_cost = "slow, ~5 s warm"
 covered_by = "l1.gate"
 strength = "C"
+# Layer 9 row D7, the fix/v1 body, the two tags and the vectors (9-evolution/README.md §10.2, §11.1, §11.2; G22 (1) and
+# G22 (10)'s parse half): 9-evolution/verify/vectors/fix-v1.json equals what the build writes from RFC 8032's two test keys
+# (UPDATE_FIX_VECTORS=1 rewrites it); each signed input and payload rebuilt from the spec and each signature verified with
+# id111's verify_strict_tagged (side a) and through src/daemon/heal/fix/body.rs (side b), a flipped body or attachment-hash
+# byte failing; the strict body parse (an unknown field, a duplicate key, an incident without cause_id or with a fourth
+# field refused; an unknown schema, another class or an attachment parked; 4,097 B refused); the PATCH payload's lengths,
+# the 105 B vouch and the two-hash attachment rule. Both ends real, no fake: strength I. Rows D36 to D39 add the send, the
+# consumer, the peer subset and the vouches to the same file.
+[[check]]
+id = "l1.node111.heal_fix"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_fix"]
+tier = "slow"
+layers = [1, 2, 9]
+seams = ["L2-L9:fix-signing"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_fix -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
 needs = ["cargo"]
 
 # Layer 8 row D2, the node-state store (8-storage/README.md §2.2; G13 (1) and (13)): node/state.db on a scratch root through

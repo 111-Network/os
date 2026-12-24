@@ -730,13 +730,13 @@ gap = "None: a T0 stub; rows M1, D23, D24, D28 and L2 build it, and G13 and G15 
 
 [[seam]]
 id = "L2-L9:fix-signing"
-status = "stub"
+status = "built"
 spec = ["9-evolution/README.md §10.1", "9-evolution/README.md §10.2", "9-evolution/README.md §11.1", "2-identity/README.md §6.1"]
 a = { layer = 2, files = ["2-identity/crates/id111/src/keyset.rs"] }
 b = { layer = 9, files = ["1-bootstrap/crates/node111/src/daemon/heal/fix/body.rs"] }
 read_first = "b"
 symptom = "a fix or a vouch verifies where it must not, or not where it must: the receiver drops and counts a well-signed fix, a flipped body byte still verifies, or 9-evolution/verify/vectors/fix-v1.json disagrees with the build"
-gap = "None: a T0 stub; rows D7, D36, D37 and D39 build it, and G22 prints SKIPPED."
+gap = "The body, both tags and the vectors are built and checked (heal_fix); sending, receiving and vouching are rows D36, D37 and D39, and G22 prints SKIPPED until them."
 
 [[seam]]
 id = "L3-L4:agent-events"
