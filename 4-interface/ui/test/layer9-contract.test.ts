@@ -44,6 +44,7 @@ import {
 } from "../src/lib/api/types";
 import { ProposalBody } from "../src/views/agent/proposal-body";
 import { acceptRunsConsent, ProposalCards } from "../src/views/agent/proposals";
+import { actionWord } from "../src/views/messages/net/consent";
 import { operations, schemas, sse } from "./contract.gen";
 import { FakeClock, flush, jsonResponse, problemResponse } from "./helpers/fakes";
 import { validate, validateAgainst } from "./helpers/validate";
@@ -112,6 +113,12 @@ describe("Layer 9 enums (part 1: the tuples gen-sse.mjs lists in ENUMS)", () => 
     expect(PROBLEM_CODES[31]).toBe("range_not_satisfiable");
     expect([...PROPOSAL_KINDS].slice(8, 10)).toEqual(["relay", "storage"]);
     expect([...CONSENT_ACTIONS].slice(9, 15)).toEqual(["dataset_fetch", "dataset_override", "datasets_serve", "components_serve", "update_without_copy", "store_start_empty"]);
+  });
+});
+
+describe("every confirmation names what it does", () => {
+  it("no consent action of the contract falls back to a bare Confirm", () => {
+    expect([...CONSENT_ACTIONS].filter((a) => actionWord(a) === "Confirm")).toEqual([]);
   });
 });
 

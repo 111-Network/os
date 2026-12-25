@@ -2682,6 +2682,33 @@ strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
+# Layer 9 U2: the Repairs page from the mock: its sections, the store line, the repair card, the consent text byte for byte, the
+# display phases, the acts, when it reads and its own lazy chunk.
+[[check]]
+id = "l4.ui.repairs-view"
+kind = "unit"
+cmd = [
+  "pnpm",
+  "exec",
+  "vitest",
+  "run",
+  "test/repairs-view.test.ts",
+  "--reporter=default",
+  "--reporter=json",
+  "--outputFile={scratch}/vitest.json",
+]
+cwd = "4-interface/ui"
+tier = "slow"
+layers = [4, 9]
+seams = ["L4-L9:repairs-api"]
+adapter = "vitest"
+timeout_s = 1800
+rerun = "pnpm --dir 4-interface/ui exec vitest run test/repairs-view.test.ts"
+rerun_cost = "slow, ~10 s"
+covered_by = "l4.ui"
+strength = "C"
+needs = ["pnpm"]
+
 [[check]]
 id = "l4.ui.layer7-views"
 kind = "unit"
