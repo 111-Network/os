@@ -93,6 +93,10 @@ pub enum LastResult {
     Refused,
     /// Fetch/clock problems and check errors.
     Degraded,
+    /// No rollback copy of a store the release migrates can be kept (Layer 8 §13.6 (5)). `/status`
+    /// shows it for as long as [`fetch::refused_space`] holds the refusal, of whatever origin's
+    /// release, and no longer.
+    RefusedSpace,
 }
 
 /// Live updater facts the dashboard reads (Layer 4 R2): whether a check is
@@ -215,6 +219,7 @@ pub async fn run_with_relay(
         // Read each round (row L4: the relay settings, `state/relay.json`).
         let internet = relay.internet(&cfg);
         if !internet {
+            fetch::only_asked(&layout.state_dir(), |o| !o.is_internet());
             hooks.status.settle();
             tokio::select! {
                 _ = tokio::time::sleep(DEFAULT_INTERVAL) => {}
@@ -236,15 +241,20 @@ pub async fn run_with_relay(
                 ..cfg.clone()
             };
             let after = relay.after_stage.clone();
-            move || fetch::check_once_with(&cfg, &layout, after_ref(&after))
+            move || fetch::check_round(&cfg, &layout, after_ref(&after))
         })
         .await;
+        let (outcome, no_copy) = match outcome {
+            Ok((outcome, no_copy)) => (Ok(outcome), no_copy),
+            Err(join_err) => (Err(join_err), false),
+        };
         let _ = watchdog::restore(30 * 1_000_000);
         hooks.status.finish(match &outcome {
             Ok(Ok(fetch::FetchOutcome::UpToDate)) => LastResult::UpToDate,
             Ok(Ok(
                 fetch::FetchOutcome::Staged { .. } | fetch::FetchOutcome::AlreadyStaged { .. },
             )) => LastResult::Staged,
+            Ok(Ok(fetch::FetchOutcome::Refused { .. })) if no_copy => LastResult::RefusedSpace,
             Ok(Ok(fetch::FetchOutcome::Refused { .. })) => LastResult::Refused,
             _ => LastResult::Degraded,
         });
@@ -266,8 +276,9 @@ pub async fn run_with_relay(
             }
             Ok(Ok(fetch::FetchOutcome::Refused { reason })) => {
                 eprintln!("111 updater: update refused: {reason}");
-                backoff = jittered(backoff.saturating_mul(2).min(MAX_BACKOFF));
-                backoff
+                let (sleep_for, next) = after_refusal(no_copy, backoff);
+                backoff = next;
+                sleep_for
             }
             Ok(Ok(fetch::FetchOutcome::Degraded {
                 reason,
@@ -299,6 +310,16 @@ pub async fn run_with_relay(
             }
         }
     }
+}
+
+/// The sleep after a refused release, and the backoff from there. One refused for want of a rollback
+/// copy is a good one, and the room may be made at any time.
+fn after_refusal(no_copy: bool, backoff: Duration) -> (Duration, Duration) {
+    if no_copy {
+        return (DEFAULT_INTERVAL, Duration::from_secs(60));
+    }
+    let longer = jittered(backoff.saturating_mul(2).min(MAX_BACKOFF));
+    (longer, longer)
 }
 
 fn jittered(d: Duration) -> Duration {
@@ -459,6 +480,9 @@ pub fn hub_check(
 ) -> Arc<dyn Fn(fetch::Origin) + Send + Sync> {
     Arc::new(move |origin: fetch::Origin| {
         let label = origin.label();
+        // another home hub, or this one at another address: what the last one offered is gone
+        let asked = |o: &fetch::Origin| *o == origin || !matches!(o, fetch::Origin::HomeHub { .. });
+        fetch::only_asked(&layout.state_dir(), asked);
         let pending = || {
             state
                 .write()
@@ -664,6 +688,21 @@ mod tests {
         for text in ["", "\n", &DEV_PUBKEY[1..], &other] {
             assert!(!holds_dev_key(text), "{text:?}");
         }
+    }
+
+    /// Layer 8 §13.6 (5): the room for a copy is looked for every hour; any other refusal backs off.
+    #[test]
+    fn only_a_refusal_for_want_of_a_copy_keeps_the_hour() {
+        let mut backoff = Duration::from_secs(60);
+        for _ in 0..40 {
+            let (sleep_for, next) = after_refusal(false, backoff);
+            assert!(sleep_for >= backoff.saturating_mul(2).min(MAX_BACKOFF));
+            assert_eq!(sleep_for, next);
+            backoff = next;
+        }
+        assert!(backoff >= MAX_BACKOFF);
+        let start = (DEFAULT_INTERVAL, Duration::from_secs(60));
+        assert_eq!(after_refusal(true, backoff), start);
     }
 
     #[test]

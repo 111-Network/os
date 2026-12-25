@@ -20,6 +20,13 @@
 //! `http://` to a LAN host passes only under a typed exception) and
 //! `check_internet = false` (no internet base contacted, by the check or the
 //! loop).
+//!
+//! Then Layer 8 §13.6 (5) (row L5; G13 (14)'s refusal half): a release whose
+//! `[stores]` migrates a store is refused before its payload is asked for when
+//! the store's rollback copy does not fit or would outlast the probation, from
+//! every origin and through the loop; `/status` and the notice's data say so
+//! until a check learns better, and the accepted `update_without_copy` lets the
+//! next check stage it.
 
 mod common;
 mod fake_python;
@@ -1326,4 +1333,448 @@ fn check_internet_off_contacts_no_internet_base() {
     assert_eq!(status.last_result(), None);
     assert!(!layout.state_dir().join("last-update-check.json").exists());
     assert!(!StagingLock::path(&layout.state_dir()).exists());
+}
+
+// --- Layer 8 §13.6 (5): the bound before anything is staged ---------------
+
+use node111::daemon::dashboard::api_v1::status::{update_view, UpdateState};
+use node111::daemon::dashboard::DashboardState;
+use node111::daemon::fabric::disk_space;
+use node111::daemon::relay::consent;
+use node111::daemon::storage::settings::{self, StorageStore, UpdateWithoutCopy};
+use node111::daemon::updater::fetch::{check_origins_at, refused_space};
+use node111::daemon::updater::stage::{without_copy_text, RefusedSpace};
+use node111::daemon::updater::{
+    hub_check, run_with_hooks, run_with_relay, Hooks, LastResult, RelayHooks, UpdaterStatus,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The release every node here is offered, and the one it runs.
+const NEXT: &str = "2026.10.12";
+const RUNS: &str = "2026.10.01";
+
+/// `[stores]` of a release that writes the next version of the fabric store.
+fn migrates_fabric(manifest: String) -> String {
+    let next = mesh111::store::schema::SCHEMA_VERSION + 1;
+    format!("{manifest}\n[stores]\nfabric = {next}\nnode_state = 1\n")
+}
+
+/// A server with [`NEXT`] both as an internet base (`/`) and as a hub's origin
+/// (`/origin/v1/`), its payload under both names.
+fn offers(patch: &dyn Fn(String) -> String) -> (LogServer, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let server = LogServer::serve(Some(root.path().to_path_buf()));
+    let payload = common::build_payload();
+    let url = format!("{}/payload.tar.gz", server.base());
+    let dir = origin_dir(NEXT, &payload, &url, true, patch);
+    let origin = root.path().join("origin/v1");
+    std::fs::create_dir_all(origin.join("blob")).unwrap();
+    for f in ["channel-111-stable.toml", "channel-111-stable.toml.minisig"] {
+        std::fs::copy(dir.path().join(f), root.path().join(f)).unwrap();
+        std::fs::copy(dir.path().join(f), origin.join(f)).unwrap();
+    }
+    std::fs::write(root.path().join("payload.tar.gz"), &payload).unwrap();
+    std::fs::write(origin.join("blob").join(sha(&payload)), &payload).unwrap();
+    (server, root)
+}
+
+/// A node whose fabric store is `len` bytes long (sparse: it takes no room).
+fn node_with_store(len: u64) -> (tempfile::TempDir, DaemonLayout) {
+    let node = tempfile::tempdir().unwrap();
+    let layout = layout_at(node.path());
+    std::fs::create_dir(node.path().join("fabric")).unwrap();
+    let db = std::fs::File::create(node.path().join("fabric/store.db")).unwrap();
+    db.set_len(len).unwrap();
+    (node, layout)
+}
+
+fn view(layout: &DaemonLayout, updater: &UpdaterStatus) -> (UpdateState, Option<LastResult>) {
+    let v = update_view(
+        &layout.state_dir(),
+        &DashboardState::new(RUNS),
+        Some(updater),
+    );
+    (v.state, v.last_result)
+}
+
+/// What a human's accepted consent leaves in `state/storage.json`.
+fn accept(layout: &DaemonLayout) -> UpdateWithoutCopy {
+    let store = StorageStore::Fabric;
+    let accepted = UpdateWithoutCopy {
+        release: NEXT.into(),
+        store,
+        hash: consent::hash(&without_copy_text(NEXT, store)),
+    };
+    settings::update(&layout.state_dir(), |s| {
+        s.record_update_without_copy(&accepted)
+    })
+    .unwrap();
+    accepted
+}
+
+fn nothing_staged(layout: &DaemonLayout) {
+    for name in ["staging", "update-request.json"] {
+        assert!(!layout.state_dir().join(name).exists(), "{name}");
+    }
+}
+
+/// No room for the copy (the rate asks for no time): refused from every origin
+/// before a byte of the payload is asked for, with the notice's data; what the
+/// loop's own result says does not hide it, and only a check that reads a
+/// verified manifest takes it back.
+#[test]
+fn an_update_whose_rollback_copy_does_not_fit_is_refused_before_anything_is_staged() {
+    let (server, served) = offers(&migrates_fabric);
+    let url = format!("{}/never-fetched", server.base());
+    let older = origin_dir(RUNS, b"payload", &url, false, &no_patch);
+    for origin in [
+        Origin::Internet {
+            base: server.base(),
+        },
+        hub(&server),
+        Origin::Dir {
+            path: served.path().join("origin/v1"),
+        },
+    ] {
+        let probe = disk_space(served.path()).unwrap();
+        let len = probe.free * 2;
+        let (_node, layout) = node_with_store(len);
+        let state_dir = layout.state_dir();
+        let cfg = net_cfg(&server.base(), RUNS);
+        let one = std::slice::from_ref(&origin);
+        match check_origins_at(&cfg, &layout, one, LockWait::Wait, None, 0).unwrap() {
+            FetchOutcome::Refused { reason } => {
+                assert!(reason.contains(NEXT), "{reason}");
+                assert!(reason.contains("fabric/store.db"), "{reason}");
+            }
+            other => panic!("expected Refused for {origin:?}, got {other:?}"),
+        }
+        nothing_staged(&layout);
+        let want = RefusedSpace {
+            release: Calver::from_str(NEXT).unwrap(),
+            store: StorageStore::Fabric,
+            needed_bytes: len + probe.floor(),
+            too_slow: false,
+        };
+        assert_eq!(refused_space(&state_dir), [want]);
+        // the loop has had no answer of its own, or a worse one
+        let updater = UpdaterStatus::default();
+        let shown = (UpdateState::Failed, Some(LastResult::RefusedSpace));
+        assert_eq!(view(&layout, &updater), shown);
+        let name = serde_json::to_value(shown.1).unwrap();
+        assert_eq!(name, "refused_space", "the contract's value");
+        updater.finish(LastResult::Degraded);
+        assert_eq!(view(&layout, &updater), shown);
+        // S5: only an internet base's check is one that succeeded
+        let checked = state_dir.join("last-update-check.json").exists();
+        assert_eq!(checked, origin.is_internet());
+        if !origin.is_internet() {
+            let records = origin_records(&state_dir);
+            assert_eq!(records[0].answer, Answer::Refused);
+            assert_eq!(records[0].newest_seen.as_deref(), Some(NEXT));
+        }
+
+        // nobody answers: nothing learned
+        let nobody = [Origin::Internet {
+            base: format!("{}/nobody", server.base()),
+        }];
+        let outcome = check_origins(&cfg, &layout, &nobody, LockWait::Wait).unwrap();
+        assert!(
+            matches!(outcome, FetchOutcome::Degraded { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(view(&layout, &updater), shown);
+        // an origin that is behind knows nothing of the release
+        let behind = [Origin::Dir {
+            path: older.path().to_path_buf(),
+        }];
+        let outcome = check_origins(&cfg, &layout, &behind, LockWait::Wait).unwrap();
+        assert!(matches!(outcome, FetchOutcome::UpToDate), "{outcome:?}");
+        assert_eq!(view(&layout, &updater), shown);
+        // a node that runs the release already is up to date
+        let cfg = net_cfg(&server.base(), NEXT);
+        let outcome = check_origins(&cfg, &layout, one, LockWait::Wait).unwrap();
+        assert!(matches!(outcome, FetchOutcome::UpToDate), "{outcome:?}");
+        assert!(refused_space(&state_dir).is_empty());
+        assert_eq!(view(&layout, &updater).1, Some(LastResult::Degraded));
+    }
+    assert_eq!(server.count("payload.tar.gz"), 0, "no payload fetched");
+    assert_eq!(server.count("/blob/"), 0, "no blob fetched");
+}
+
+/// A copy that fits but, at a test's rate, would outlast the probation is
+/// refused the same way; the same store at a rate that does stages.
+#[test]
+fn an_update_whose_rollback_copy_outlasts_the_probation_is_refused() {
+    let (server, _served) = offers(&migrates_fabric);
+    let (_node, layout) = node_with_store(4096);
+    let cfg = net_cfg(&server.base(), RUNS);
+    let check = |secs_per_gib: u64| {
+        let origins = cfg.internet_origins();
+        check_origins_at(&cfg, &layout, &origins, LockWait::Wait, None, secs_per_gib).unwrap()
+    };
+    // 4 KiB in 600 s
+    match check(600 << 18) {
+        FetchOutcome::Refused { reason } => {
+            assert!(reason.contains("600 s of the 600"), "{reason}")
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    nothing_staged(&layout);
+    assert_eq!(server.count("payload.tar.gz"), 0, "no payload fetched");
+    let refused = refused_space(&layout.state_dir());
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].store, StorageStore::Fabric);
+    assert!(refused[0].too_slow, "no free space would do");
+    let updater = UpdaterStatus::default();
+    assert_eq!(view(&layout, &updater).1, Some(LastResult::RefusedSpace));
+
+    let outcome = check((600 << 18) - (1 << 18));
+    assert!(
+        matches!(outcome, FetchOutcome::Staged { .. }),
+        "{outcome:?}"
+    );
+    assert_bundle(&layout, NEXT);
+    assert_eq!(view(&layout, &updater), (UpdateState::Staged, None));
+}
+
+/// A release without the table, or one that writes the versions this node does,
+/// goes in as before, whatever the store takes.
+#[test]
+fn a_release_that_migrates_no_store_is_not_asked_for_room() {
+    let ours = mesh111::store::schema::SCHEMA_VERSION;
+    let same = |m: String| format!("{m}\n[stores]\nfabric = {ours}\nlater = 9\n");
+    for patch in [&no_patch as &dyn Fn(String) -> String, &same] {
+        let (server, _served) = offers(patch);
+        let (_node, layout) = node_with_store(1 << 43);
+        let outcome = check_once(&net_cfg(&server.base(), RUNS), &layout).unwrap();
+        assert!(
+            matches!(outcome, FetchOutcome::Staged { .. }),
+            "{outcome:?}"
+        );
+        assert_bundle(&layout, NEXT);
+    }
+}
+
+fn shared() -> node111::daemon::dashboard::SharedState {
+    Arc::new(std::sync::RwLock::new(DashboardState::new(RUNS)))
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Wait for what a loop does on its own.
+async fn until(done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "it never came");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The daemon's loop at its own rate, over a store no disk holds: refused, then
+/// the human accepts, and the next check (the dashboard's `POST
+/// /api/v1/update/check`) installs the release. The consent stands for the
+/// migration to read (`storage::migrate`), which then makes no `.pre-v<N>`.
+#[test]
+fn the_loop_refuses_the_update_until_a_human_lets_the_copy_go() {
+    let (server, _served) = offers(&migrates_fabric);
+    let (_node, layout) = node_with_store(1 << 43);
+    let hooks = Hooks::default();
+    let (status, wake) = (Arc::clone(&hooks.status), Arc::clone(&hooks.wake));
+    let state = shared();
+    runtime().block_on(async {
+        let task = tokio::spawn(node111::daemon::updater::run_with_hooks(
+            layout.clone(),
+            Arc::clone(&state),
+            net_cfg(&server.base(), RUNS),
+            hooks,
+        ));
+        until(|| status.checks() == 1).await;
+        assert_eq!(status.last_result(), Some(LastResult::RefusedSpace));
+        let shown = (UpdateState::Failed, Some(LastResult::RefusedSpace));
+        assert_eq!(view(&layout, &status), shown);
+        assert!(!state.read().unwrap().update_pending);
+        nothing_staged(&layout);
+        assert_eq!(server.count("payload.tar.gz"), 0, "no payload fetched");
+
+        let accepted = accept(&layout);
+        assert!(!status.begin_check());
+        wake.notify_one();
+        until(|| status.checks() == 2).await;
+        let shown = (UpdateState::Staged, Some(LastResult::Staged));
+        assert_eq!(view(&layout, &status), shown);
+        assert!(refused_space(&layout.state_dir()).is_empty());
+        assert!(state.read().unwrap().update_pending);
+        assert_bundle(&layout, NEXT);
+        let stands = settings::load(&layout.state_dir()).unwrap().settings;
+        assert_eq!(stands.update_without_copy(), [accepted]);
+        task.abort();
+    });
+    assert_eq!(
+        server.exact("GET /channel-111-stable.toml"),
+        2,
+        "one a check"
+    );
+}
+
+/// The loop's result, and so its next check, is its own round's: a manifest that does not verify is
+/// no refusal for want of a copy, whatever the home hub's release was refused for.
+#[test]
+fn the_loop_tells_its_own_refusal_from_the_home_hubs() {
+    let (server, served) = offers(&migrates_fabric);
+    let (_node, layout) = node_with_store(1 << 43);
+    let cfg = net_cfg(&server.base(), RUNS);
+    hub_check(cfg.clone(), layout.clone(), shared(), None)(hub(&server));
+    assert_eq!(refused_space(&layout.state_dir()).len(), 1);
+
+    let manifest = served.path().join("channel-111-stable.toml");
+    let signed = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, signed + "# not what was signed\n").unwrap();
+    let hooks = Hooks::default();
+    let status = Arc::clone(&hooks.status);
+    runtime().block_on(async {
+        let task = tokio::spawn(run_with_hooks(layout.clone(), shared(), cfg, hooks));
+        until(|| status.checks() == 1).await;
+        task.abort();
+    });
+    assert_eq!(status.last_result(), Some(LastResult::Refused));
+    // the hub's still stands
+    let shown = (UpdateState::Failed, Some(LastResult::RefusedSpace));
+    assert_eq!(view(&layout, &status), shown);
+}
+
+/// A refusal goes with the last origin it came from: the internet bases when their checks are
+/// switched off, a home hub when another one is asked. One that does not answer keeps its own.
+#[test]
+fn a_refusal_goes_with_the_origin_nobody_asks_any_more() {
+    let (server, served) = offers(&migrates_fabric);
+    let cfg = net_cfg(&server.base(), RUNS);
+    let origin = served.path().join("origin");
+    let away = served.path().join("away");
+    let other = Origin::HomeHub {
+        base: format!("{}/other/v1/", server.base()),
+    };
+    for hub_has_it in [true, false] {
+        let (_node, layout) = node_with_store(1 << 43);
+        let state_dir = layout.state_dir();
+        let stands = || refused_space(&state_dir).len() == 1;
+        let ask_hub = hub_check(cfg.clone(), layout.clone(), shared(), None);
+        if hub_has_it {
+            ask_hub(hub(&server));
+            assert!(stands());
+        }
+        let on = Arc::new(AtomicBool::new(true));
+        let relay = RelayHooks {
+            check_internet: Some({
+                let on = Arc::clone(&on);
+                Arc::new(move || on.load(Ordering::SeqCst))
+            }),
+            ..RelayHooks::default()
+        };
+        let hooks = Hooks::default();
+        let (status, wake) = (Arc::clone(&hooks.status), Arc::clone(&hooks.wake));
+        runtime().block_on(async {
+            let run = run_with_relay(layout.clone(), shared(), cfg.clone(), hooks, relay);
+            let task = tokio::spawn(run);
+            until(|| status.checks() == 1).await;
+            assert!(stands());
+            on.store(false, Ordering::SeqCst);
+            assert!(!status.begin_check());
+            wake.notify_one();
+            until(|| !status.checking()).await;
+            task.abort();
+        });
+        assert_eq!(stands(), hub_has_it);
+        let shown = match hub_has_it {
+            true => LastResult::RefusedSpace,
+            false => LastResult::Refused,
+        };
+        assert_eq!(view(&layout, &status), (UpdateState::Failed, Some(shown)));
+        if hub_has_it {
+            std::fs::rename(&origin, &away).unwrap();
+            ask_hub(hub(&server));
+            assert!(stands(), "it did not answer");
+            ask_hub(other.clone());
+            assert!(!stands(), "another hub, which does not answer either");
+            std::fs::rename(&away, &origin).unwrap();
+        }
+    }
+}
+
+/// A store that cannot be read refuses the update with its reason: nothing is
+/// staged, and no consent is offered for it.
+#[test]
+fn a_store_that_cannot_be_read_refuses_the_update() {
+    let (server, _served) = offers(&migrates_fabric);
+    let node = tempfile::tempdir().unwrap();
+    let layout = layout_at(node.path());
+    std::fs::create_dir_all(node.path().join("fabric/store.db")).unwrap();
+    match check_once(&net_cfg(&server.base(), RUNS), &layout).unwrap() {
+        FetchOutcome::Refused { reason } => {
+            assert!(reason.contains("not a regular file"), "{reason}")
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    nothing_staged(&layout);
+    assert!(refused_space(&layout.state_dir()).is_empty());
+    assert_eq!(server.count("payload.tar.gz"), 0, "no payload fetched");
+}
+
+/// What the accepted consent is for: the release installs and its first start migrates the store
+/// with no `.pre-v<N>` beside it, where a copy that fits is taken (`storage::migrate`, row D17).
+#[test]
+fn an_accepted_release_installs_and_migrates_with_no_copy() {
+    use mesh111::keys::StoreKey;
+    use mesh111::store::schema::{migrate_with, SCHEMA_VERSION};
+    use mesh111::store::{copy_before_migration, open_encrypted, OpenParams, Store};
+    use node111::daemon::storage::migrate;
+
+    for accepted in [true, false] {
+        let (server, _served) = offers(&migrates_fabric);
+        let node = tempfile::tempdir().unwrap();
+        let layout = layout_at(node.path());
+        let dir = node.path().join("fabric");
+        std::fs::create_dir(&dir).unwrap();
+        let (db, key) = (dir.join("store.db"), || StoreKey::from_bytes([7; 32]));
+        let params = OpenParams {
+            announce_last: 0,
+            restore_floor_set: false,
+        };
+        drop(Store::open(&dir, &key(), &params).unwrap());
+        let cfg = net_cfg(&server.base(), RUNS);
+        let origins = cfg.internet_origins();
+        let rate = if accepted { u64::MAX } else { 0 };
+        let check =
+            || check_origins_at(&cfg, &layout, &origins, LockWait::Wait, None, rate).unwrap();
+        if accepted {
+            assert!(matches!(check(), FetchOutcome::Refused { .. }));
+            accept(&layout);
+        }
+        assert!(matches!(check(), FetchOutcome::Staged { .. }));
+
+        // the root helper's flip, then the release's own start, one migration ahead of this build
+        std::fs::create_dir_all(node.path().join("releases").join(NEXT)).unwrap();
+        node111::update_helper::flip_current(&layout, NEXT).unwrap();
+        migrate::at_start(&layout);
+        let copy = migrate::copy_for(&layout.root, StorageStore::Fabric);
+        let mut next = vec![""; SCHEMA_VERSION as usize];
+        next.push("CREATE TABLE later (x INTEGER) STRICT;");
+        let c = open_encrypted(&db, &key()).unwrap();
+        let c = copy_before_migration(c, &db, &key(), &next, copy).unwrap();
+        migrate_with(&c, &next).unwrap();
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+        let copies = std::fs::read_dir(&dir).unwrap().filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains(".pre-v")
+        });
+        assert_eq!(copies.count(), usize::from(!accepted));
+    }
 }

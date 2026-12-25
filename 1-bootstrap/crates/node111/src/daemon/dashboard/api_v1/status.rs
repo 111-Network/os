@@ -14,7 +14,9 @@
 //!   `failed` (last check this lifetime was refused/degraded) › `idle`;
 //!   `pending_version` from the request file (else the probation journal);
 //!   `last_check` from `state/last-update-check.json`; `last_result` from the
-//!   updater's last outcome (null before the first check); `clock_fault` =
+//!   updater's last outcome (null before the first check), or `refused_space`
+//!   while an update stands refused for want of a store's rollback copy (Layer 8
+//!   §13.6 (5), `updater::fetch::refused_space`); `clock_fault` =
 //!   `state/clock-fault.json` present.
 //! - `intelligence.agent_state` / `model_id` — the services registry's cached
 //!   `GET :11182/v1/agent/status` (10 s), null while the agent is down.
@@ -47,7 +49,7 @@ use crate::daemon::fabric::FabricHandle;
 use crate::daemon::health::{evaluate, HealthStatus, TransportHealth};
 use crate::daemon::intelligence::ChildDisplay;
 use crate::daemon::services::Registry;
-use crate::daemon::updater::{LastResult, UpdaterStatus};
+use crate::daemon::updater::{fetch, LastResult, UpdaterStatus};
 use axum::extract::State;
 use axum::http::{Extensions, HeaderMap};
 use axum::routing::get;
@@ -187,7 +189,17 @@ pub fn update_view(
         .as_ref()
         .and_then(|r| r["version"].as_str().map(str::to_owned));
     let reverting = state_dir.join("revert-request.json").exists();
-    let last_result = updater.and_then(UpdaterStatus::last_result);
+    // Also a refusal at the home hub's origin, which the loop's own result knows nothing of; and only
+    // while it stands, as the notice that names the release does.
+    let last_result = match fetch::refused_space(state_dir).is_empty() {
+        true => updater
+            .and_then(UpdaterStatus::last_result)
+            .map(|r| match r {
+                LastResult::RefusedSpace => LastResult::Refused,
+                r => r,
+            }),
+        false => Some(LastResult::RefusedSpace),
+    };
     let state = if reverting {
         UpdateState::Reverting
     } else if journal.is_some() {
@@ -198,7 +210,7 @@ pub fn update_view(
         UpdateState::Checking
     } else if matches!(
         last_result,
-        Some(LastResult::Refused | LastResult::Degraded)
+        Some(LastResult::Refused | LastResult::RefusedSpace | LastResult::Degraded)
     ) {
         UpdateState::Failed
     } else {

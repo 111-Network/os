@@ -24,16 +24,23 @@
 //!   refused before its payload is fetched.
 //! - **T6.** `http://` reaches the fetcher only as the typed exception of a hub or
 //!   typed-URL origin (`crate::util::http::HttpException`).
+//!
+//! Layer 8 §13.6 (5) (row L5): a release that migrates a store whose rollback copy
+//! this node cannot keep ([`stage::CopyBound`]) is refused before its payload
+//! is fetched, whatever origin offered it; what a human may accept instead stands
+//! in memory ([`refused_space`]).
 
-use super::stage::{self, LockTake, LockWait, StagingLock};
+use super::stage::{self, CopyBound, LockTake, LockWait, NoCopy, RefusedSpace, StagingLock};
 use crate::calver::Calver;
 use crate::daemon::DaemonLayout;
 use crate::floor::Floor;
 use crate::manifest::{ChannelManifest, MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
 use crate::util::http::{Fetcher, HttpException};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Default channel endpoints (first-party only): own domain primary, GitHub
@@ -445,6 +452,44 @@ pub fn check_origins_with(
     wait: LockWait,
     after: Option<AfterStage<'_>>,
 ) -> anyhow::Result<FetchOutcome> {
+    check_origins_at(cfg, layout, origins, wait, after, stage::COPY_SECS_PER_GIB)
+}
+
+/// A round of the hourly loop: [`check_once_with`], and whether it was refused for want of a
+/// rollback copy ([`CopyBound::refused`]). [`refused_space`] may hold another origin's refusal.
+pub(super) fn check_round(
+    cfg: &UpdaterConfig,
+    layout: &DaemonLayout,
+    after: Option<AfterStage<'_>>,
+) -> (anyhow::Result<FetchOutcome>, bool) {
+    let bound = CopyBound::new(stage::COPY_SECS_PER_GIB);
+    let origins = cfg.internet_origins();
+    let outcome = check_origins_under(cfg, layout, &origins, LockWait::Wait, after, &bound);
+    (outcome, bound.refused())
+}
+
+/// [`check_origins_with`] with a store's rollback copy taken at `secs_per_gib` (Layer 8 §13.6 (5)):
+/// every caller's is [`stage::COPY_SECS_PER_GIB`], a test sets its own.
+pub fn check_origins_at(
+    cfg: &UpdaterConfig,
+    layout: &DaemonLayout,
+    origins: &[Origin],
+    wait: LockWait,
+    after: Option<AfterStage<'_>>,
+    secs_per_gib: u64,
+) -> anyhow::Result<FetchOutcome> {
+    let bound = CopyBound::new(secs_per_gib);
+    check_origins_under(cfg, layout, origins, wait, after, &bound)
+}
+
+fn check_origins_under(
+    cfg: &UpdaterConfig,
+    layout: &DaemonLayout,
+    origins: &[Origin],
+    wait: LockWait,
+    after: Option<AfterStage<'_>>,
+    bound: &CopyBound,
+) -> anyhow::Result<FetchOutcome> {
     if origins.is_empty() {
         return Ok(FetchOutcome::NoOrigin);
     }
@@ -454,7 +499,7 @@ pub fn check_origins_with(
     };
     let mut failures = Vec::new();
     for origin in origins {
-        match check_origin(cfg, layout, origin, &lock, after)? {
+        match check_origin(cfg, layout, origin, &lock, after, bound)? {
             Step::Done(outcome) => return Ok(outcome),
             Step::Next(why) => failures.push(format!("{}: {why}", origin.label())),
         }
@@ -477,6 +522,7 @@ fn check_origin(
     origin: &Origin,
     lock: &StagingLock,
     after: Option<AfterStage<'_>>,
+    bound: &CopyBound,
 ) -> anyhow::Result<Step> {
     let state_dir = layout.state_dir();
     let source = Source::open(origin, cfg.timeout)?;
@@ -559,12 +605,14 @@ fn check_origin(
             manifest.min_upgrade_from(),
             cfg.current_version
         );
+        set_refused_space(&state_dir, origin, release, Vec::new());
         note_origin(layout, origin, Answer::Refused, Some(release), None)?;
         return Ok(Step::Done(FetchOutcome::Refused { reason }));
     }
 
     // 5. The payload for our triple.
     let Some(payload) = manifest.payload_for(TARGET_TRIPLE) else {
+        set_refused_space(&state_dir, origin, release, Vec::new());
         note_origin(layout, origin, Answer::Refused, Some(release), None)?;
         return Ok(Step::Done(FetchOutcome::Refused {
             reason: format!("manifest ships no payload for {TARGET_TRIPLE}"),
@@ -581,6 +629,19 @@ fn check_origin(
     if once && stage::already_requested(&state_dir, &release, &manifest_sha) {
         succeeded(layout, origin, Answer::Staged, release)?;
         return Ok(Step::Done(FetchOutcome::AlreadyStaged { version: release }));
+    }
+    // Layer 8 §13.6 (5): never stage a release whose migration this node could not take back.
+    let refused = bound.judge(&layout.root, release, manifest.stores()).err();
+    let stores = refused.as_ref().map(|r| r.stores.clone());
+    set_refused_space(&state_dir, origin, release, stores.unwrap_or_default());
+    if let Some(NoCopy { reason, .. }) = refused {
+        let detail = Some(reason.clone());
+        note_origin(layout, origin, Answer::Refused, Some(release), detail)?;
+        if origin.is_internet() {
+            // the check itself went well: `last_check` is the age of the refusal shown
+            record_success(layout)?;
+        }
+        return Ok(Step::Done(FetchOutcome::Refused { reason }));
     }
     // The blob rule (S5): an internet base at the signed URL; any other origin
     // at blob/<sha256 of the pin>, never at payload.url.
@@ -647,6 +708,74 @@ fn check_origin(
     Ok(Step::Done(FetchOutcome::Staged { version: release }))
 }
 
+/// A refusal that stands ([`refused_space`]).
+struct Standing {
+    release: Calver,
+    /// The origins that offered the release.
+    from: Vec<Origin>,
+    stores: Vec<RefusedSpace>,
+}
+
+/// The refusal that stands, by `state/` directory (the daemon has one).
+static REFUSED_SPACE: Mutex<BTreeMap<PathBuf, Standing>> = Mutex::new(BTreeMap::new());
+
+fn refusals() -> MutexGuard<'static, BTreeMap<PathBuf, Standing>> {
+    REFUSED_SPACE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The update refused for want of a rollback copy (Layer 8 §13.6 (5), §16.2
+/// `update_refused_space`): each store a human may let go without one. Held in memory from the check
+/// that refused until a verified manifest says otherwise. No origin reached, or no manifest that
+/// verifies, says nothing of the release and leaves it standing, and so does a hub or a directory
+/// that is behind it; it goes with the last origin it came from ([`only_asked`]). A daemon that just
+/// started has none until its first check.
+pub fn refused_space(state_dir: &Path) -> Vec<RefusedSpace> {
+    refusals()
+        .get(state_dir)
+        .map_or_else(Vec::new, |s| s.stores.clone())
+}
+
+/// Only the origins `asked` names are asked from now on. A refusal that came from none of them is
+/// dropped: no check would take it back, and nobody offers what a human would accept.
+pub(super) fn only_asked(state_dir: &Path, asked: impl Fn(&Origin) -> bool) {
+    let mut all = refusals();
+    if let Some(standing) = all.get_mut(state_dir) {
+        standing.from.retain(asked);
+        if standing.from.is_empty() {
+            all.remove(state_dir);
+        }
+    }
+}
+
+/// What the check of `origin`, which offered `release`, says of the refusal.
+fn set_refused_space(
+    state_dir: &Path,
+    origin: &Origin,
+    release: Calver,
+    stores: Vec<RefusedSpace>,
+) {
+    let mut all = refusals();
+    let standing = all.get(state_dir);
+    if stores.is_empty() {
+        if origin.is_internet() || standing.is_none_or(|s| s.release <= release) {
+            all.remove(state_dir);
+        }
+        return;
+    }
+    let mut from = standing
+        .filter(|s| s.release == release)
+        .map_or_else(Vec::new, |s| s.from.clone());
+    if !from.contains(origin) {
+        from.push(origin.clone());
+    }
+    let standing = Standing {
+        release,
+        from,
+        stores,
+    };
+    all.insert(state_dir.to_path_buf(), standing);
+}
+
 /// A check that answered: `record_success` for an internet base, the per-origin
 /// record for any other (S5).
 fn succeeded(
@@ -655,6 +784,7 @@ fn succeeded(
     answer: Answer,
     release: Calver,
 ) -> anyhow::Result<()> {
+    set_refused_space(&layout.state_dir(), origin, release, Vec::new());
     if origin.is_internet() {
         remember_internet(origin, answer, Some(release), None);
         record_success(layout)

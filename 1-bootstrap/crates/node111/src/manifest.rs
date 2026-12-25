@@ -143,6 +143,21 @@
 //! one carries these sections; how a reader learns of a newer layout (a
 //! reader-version field or side-by-side manifests) is an open owner question to
 //! settle before the first signed release.
+//!
+//! ## Layer 8 entry (D38; `os/8-storage/README.md` §13.6 (5), §21 L1)
+//!
+//! ```toml
+//! [stores]                  # the schema version of each store this release writes
+//! fabric = 5                # `fabric/store.db`
+//! node_state = 1            # `node/state.db`
+//! ```
+//!
+//! Optional and additive, `manifest-version` stays 1. The updater of the release before compares
+//! them with the versions it writes ([`ChannelManifest::stores`], `daemon/updater/stage.rs`
+//! `CopyBound`). Without the table, or for a store it does not name, no store is taken to
+//! migrate, as before; a name this binary does not know is ignored, so a later release can add a
+//! store. A version of a known store that is no version is refused with the whole manifest, never
+//! read as none: a release would then go in without its check.
 
 use crate::calver::Calver;
 use crate::floor::Floor;
@@ -237,6 +252,16 @@ pub struct Bundle {
     pub tree_sha256: String,
 }
 
+/// `[stores]` (Layer 8 §13.6 (5)): the schema version of each store the release writes, `None` for
+/// one the manifest does not name (module doc).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct StoreVersions {
+    /// `fabric/store.db`.
+    pub fabric: Option<u32>,
+    /// `node/state.db`.
+    pub node_state: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChannelManifest {
     pub manifest_version: u32,
@@ -254,6 +279,7 @@ pub struct ChannelManifest {
     keychain: Vec<KeyEntry>,
     bundles: Vec<Bundle>,
     presence_lock: Option<PinnedArtifact>,
+    stores: StoreVersions,
     /// The keychain generation `parse_verified` reached from the compiled key and
     /// verified the manifest under (§9.5 T2); `None` on a bare `parse`.
     trusted_generation: Option<u32>,
@@ -305,6 +331,8 @@ struct RawManifest {
     bundle: BTreeMap<String, RawBundle>,
     #[serde(default, rename = "presence-lock")]
     presence_lock: Option<RawArtifact>,
+    #[serde(default)]
+    stores: StoreVersions,
 }
 
 #[derive(Debug, Deserialize)]
@@ -563,6 +591,7 @@ impl ChannelManifest {
             keychain,
             bundles,
             presence_lock,
+            stores: raw.stores,
             trusted_generation: None,
         })
     }
@@ -711,6 +740,12 @@ impl ChannelManifest {
     /// The presence venv lock (Layer 5 §14), if this release ships the reader.
     pub fn presence_lock(&self) -> Option<&PinnedArtifact> {
         self.presence_lock.as_ref()
+    }
+
+    /// The store schema versions this release writes (Layer 8 §13.6 (5)); like every pin, trusted
+    /// only on what [`ChannelManifest::parse_verified`] returned.
+    pub fn stores(&self) -> StoreVersions {
+        self.stores
     }
 
     /// Cross-check an extracted payload tree (`releases/<ver>/` or a staging
@@ -1158,6 +1193,51 @@ mod tests {
         let m = ChannelManifest::parse(&text).unwrap();
         assert_eq!(m.keychain().len(), KEYCHAIN_MAX);
         assert!(m.payloads().len() >= 100);
+    }
+
+    #[test]
+    fn the_stores_table_is_optional_open_and_signed() {
+        let with = |table: &str| ChannelManifest::parse(&format!("{GEN1}\n{table}"));
+        let none = StoreVersions::default();
+        assert_eq!(ChannelManifest::parse(GEN1).unwrap().stores(), none);
+        for (table, fabric, node_state) in [
+            ("[stores]", None, None),
+            ("[stores]\nfabric = 6", Some(6), None),
+            ("[stores]\nfabric = 6\nnode_state = 2", Some(6), Some(2)),
+            (
+                "[stores]\nnode_state = 2\nmaps = \"9\"\n[stores.more]\nx = 1",
+                None,
+                Some(2),
+            ),
+        ] {
+            let read = with(table).unwrap().stores();
+            assert_eq!((read.fabric, read.node_state), (fabric, node_state));
+        }
+        for bad in [
+            "stores = 6",
+            "[stores]\nfabric = -1",
+            "[stores]\nfabric = 4294967296",
+            "[stores]\nfabric = 99999999999999999999",
+            "[stores]\nnode_state = \"2\"",
+            "[stores]\nnode_state = 1.5",
+            "[stores]\nfabric = 6\nfabric = 5",
+        ] {
+            // `stores = 6` has to stand before the first table
+            let e = match bad.starts_with('[') {
+                true => with(bad),
+                false => ChannelManifest::parse(&format!("{bad}\n{GEN1}")),
+            };
+            assert!(e.is_err(), "{bad}");
+        }
+        // A table the signature does not cover is not read.
+        let sig = include_str!("../tests/fixtures/l7-L1/gen1/channel-111-stable.toml.minisig");
+        let read = |toml: &str| {
+            let key = key_line(TEST_PUB);
+            ChannelManifest::parse_verified(toml.as_bytes(), sig, key, &Floor::initial())
+        };
+        read(GEN1).unwrap();
+        let e = read(&format!("{GEN1}\n[stores]\nfabric = 1\n")).unwrap_err();
+        assert!(e.to_string().contains("does not verify"), "{e}");
     }
 
     #[test]
