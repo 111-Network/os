@@ -28,7 +28,12 @@
 //! - through the mailbox (a [`Hub`] holds the items; L5 §9) a frame comes
 //!   unattributed, and one the consumer did not take keeps the member's
 //!   cursor below it, with every item after it, until the hub streams it
-//!   again at the next fetch.
+//!   again at the next fetch;
+//! - what a consumer may trust of its arguments (Layer 9 §11.4 step 1, §12.3):
+//!   the sender in the `msg_id` is the node that sealed the frame, whoever's
+//!   connection brought it; a frame replayed on another node's connection
+//!   comes unattributed; a redelivery after the fault point, in a frame
+//!   sealed again, carries the `msg_id` its sender was given.
 
 mod common;
 
@@ -603,6 +608,56 @@ async fn the_fabric_commits_only_after_the_consumer_returned() {
     );
 }
 
+/// `sue` replays a frame of `pat`'s that is still new here (the consumer
+/// could not write) on her own attributed connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sender_is_who_sealed_the_frame_and_a_replay_elsewhere_is_unattributed() {
+    let d = Dirs::new();
+    let rec = Arc::new(Rec::default());
+    let (node, pat, mut p) = setup(&d.node("fabric"), Some(&rec)).await;
+    let sue = Ident::new("sue", 0);
+    node.f
+        .add_contact_card(&card_text(&sue.announce_bytes()))
+        .await
+        .unwrap();
+    let op = sealed(&pat, &node.keys(), Kind::AgentOp, 1, b"pat's op");
+    let frame = encode_frame(T_SEALED, &op).unwrap();
+    rec.fail.store(true, Ordering::SeqCst);
+    p.s.write_all(&frame).await.unwrap();
+    until(10, || async { (rec.calls().len() == 1).then_some(()) }).await;
+    rec.fail.store(false, Ordering::SeqCst);
+
+    let mut s = Peer::open(node.addr, &sue, node.keys()).await;
+    s.send(Kind::AgentOp, 1, b"sue's op", None).await;
+    assert!(s.acked(1, T).await);
+    s.s.write_all(&frame).await.unwrap();
+    until(10, || async { (rec.calls().len() == 3).then_some(()) }).await;
+    // One of his that is seen here first makes her connection his: the
+    // attribution says how a frame came, the `msg_id` who sent it.
+    let fresh = sealed(&pat, &node.keys(), Kind::AgentOp, 2, b"passed on");
+    s.s.write_all(&encode_frame(T_SEALED, &fresh).unwrap())
+        .await
+        .unwrap();
+    until(10, || async { (rec.calls().len() == 4).then_some(()) }).await;
+    let call = |who: &Ident, n, attributed, body: &[u8]| Call {
+        kind: Kind::AgentOp,
+        msg_id: MsgId::new(who.id(), node.ident.id(), 0, seq(n)),
+        attributed,
+        body: body.to_vec(),
+        committed: None,
+    };
+    assert_eq!(
+        rec.calls(),
+        [
+            call(&pat, 1, true, b"pat's op"),
+            call(&sue, 1, true, b"sue's op"),
+            call(&pat, 1, false, b"pat's op"),
+            call(&pat, 2, true, b"passed on"),
+        ]
+    );
+    assert_eq!(rec.kept(), 3, "one `n`, two senders: a record each");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_consumer_leaves_the_frame_unacknowledged_until_it_comes_again() {
     let d = Dirs::new();
@@ -821,6 +876,72 @@ mod killed {
         assert_eq!(node.rows().await, 0);
     }
 
+    /// The sender is another fabric (`send_op`): it seals the message again
+    /// for the next connection, and the consumer knows it by its `msg_id`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_redelivery_after_the_fault_point_carries_the_same_msg_id() {
+        let d = Dirs::new();
+        let dir = d.node("fabric");
+        let rec = Arc::new(Rec::default());
+        let node = Node::start(&Ident::new("fabric", 0), &dir, Some(&rec)).await;
+        let ada = Node::start(&Ident::new("ada", 0), &d.node("ada"), None).await;
+        exchange_cards(&ada.f, &node.f).await;
+        let me = node.ident.id();
+        // Her dial is `me`'s once a message of hers is answered on it.
+        let meet = |addr| {
+            ada.t.maintain(addr, Some(me));
+            until(10, || async {
+                ada.f.send(me, "hello", None).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                ada.f.attributed_on(me).await.unwrap()
+            })
+        };
+        meet(node.addr).await;
+        node.f.fault_after_consume().await.unwrap();
+        let id = ada
+            .f
+            .send_op(me, Kind::Patch, b"a fix".to_vec(), true, true)
+            .await
+            .expect("sent");
+        until(10, || async { (rec.kept() == 1).then_some(()) }).await;
+        node.settle().await;
+        node.kill();
+        ada.t.release(node.addr);
+        until(10, || async {
+            ada.f
+                .attributed_on(me)
+                .await
+                .unwrap()
+                .is_none()
+                .then_some(())
+        })
+        .await;
+
+        let node = Node::start(&node.ident, &dir, Some(&rec)).await;
+        meet(node.addr).await;
+        until(10, || async { (rec.calls().len() == 2).then_some(()) }).await;
+        let call = Call {
+            kind: Kind::Patch,
+            msg_id: id,
+            attributed: true,
+            body: b"a fix".to_vec(),
+            committed: None,
+        };
+        assert_eq!(rec.calls(), [call.clone(), call]);
+        assert_eq!(rec.kept(), 1, "one record");
+        let from = PeerKeys {
+            node_id: ada.ident.id(),
+            enc_pubkey: ada.ident.enc(),
+        };
+        let mut sent = ada.ident.sealed_to(&node.ident.enc());
+        sent.retain(|pkt| {
+            open_envelope(&*node.ident, pkt, &|_| vec![from])
+                .is_ok_and(|o| o.inner.kind == Kind::Patch)
+        });
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0], sent[1], "sealed again");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_kill_after_a_tier1_delivery_leaves_no_row_at_the_restart() {
         let d = Dirs::new();
@@ -896,7 +1017,9 @@ mod killed {
             (hub.items(me).await == [(s1, true)]).then_some(())
         })
         .await;
-        assert_eq!(rec.calls().len(), 2, "the next start's fetch brought it");
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2, "the next start's fetch brought it");
+        assert_eq!(calls[0], calls[1], "the same `msg_id`, unattributed");
         assert_eq!(rec.kept(), 1, "idempotent by msg_id: one record");
         assert_eq!(m.cursor(hub.ident.id()).await, s1);
         assert_eq!(m.rx(pat.id()).await.prefix, 1);
