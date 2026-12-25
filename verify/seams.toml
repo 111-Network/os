@@ -564,7 +564,10 @@ gap = "None: a T0 stub; rows D1, D2, D9 to D12, D18, D20 and D25 build it, and G
 id = "L1-L8:updates-backup"
 status = "stub"
 spec = ["8-storage/README.md §13.2", "8-storage/README.md §13.6", "8-storage/README.md §11.3"]
-a = { layer = 1, files = ["1-bootstrap/crates/node111/src/store_export/mod.rs"] }
+a = { layer = 1, files = [
+  "1-bootstrap/crates/node111/src/store_export/mod.rs",
+  "1-bootstrap/crates/node111/src/update_guard.rs",
+] }
 b = { layer = 8, files = [
   "5-messaging/crates/mesh111/src/store/copy.rs",
   "1-bootstrap/crates/node111/src/daemon/storage/lock.rs",

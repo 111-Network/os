@@ -1475,6 +1475,29 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 8 row L4, the update guard's store restore (8-storage/README.md §13.6 (3), (4), §2.5; G13 (5), (8)): the real guard
+# and the real root helper on scratch roots, on both ways back. A real fabric store migrated with its copy taken goes back
+# under the release before, mints a new epoch at its first open, and its next message is received by a second real fabric;
+# the newer store is kept as <file>.rolled-back-v<N> with its WAL, and its attachment's files stay; the node-state store and
+# the legacy files the same; a .pre-v<N>.tmp deleted; nothing moved while node/lock is held; and links, second names, FIFOs
+# and directories planted at every name root touches there, and swapped under it. The guard cut at every step is tested in
+# src/update_guard.rs (l1.node111.lib). Only systemctl is a stub: strength I.
+[[check]]
+id = "l1.node111.update_guard_store"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "update_guard_store"]
+tier = "slow"
+layers = [1, 8]
+seams = ["L1-L8:updates-backup"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test update_guard_store -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
 # THE node111 --lib TESTS, SPLIT BY MODULE PATH. One `cargo test -p node111 --lib` runs them all (in a gate run too: l1.gate's
 # one cargo test prints them under the single binary `unittests src/lib.rs`), and the libtest adapter gives each test to
 # the unit whose filter (a substring of the test's path, the longest wins) it contains, and to the unit with no filter when
