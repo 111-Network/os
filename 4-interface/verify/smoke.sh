@@ -792,13 +792,15 @@ peers_of() {
   [ "$ST" = 200 ] || return 0
   jget 'if (.links | type) == "array" then ([.links[] | select(.id == "tcp-lan") | .peers] | add // 0) else empty end'
 }
-# hello_at IP PORT → 0 when a tcp-lan listener answers with "111F" 0x01
+# hello_at IP PORT → 0 when a tcp-lan listener answers our "111F" 0x01 with its own. The dialler speaks first: the listener peeks the
+# first byte (Layer 7 §4.1 rule 2), so a silent connection gets nothing.
 hello_at() {
   python3 -I -c 'import socket, sys
 try:
     s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)
     s.settimeout(3)
-    b = s.recv(5)
+    s.sendall(b"111F\x01")
+    b = s.recv(5, socket.MSG_WAITALL)
 except OSError:
     b = b""
 sys.exit(0 if b == b"111F\x01" else 1)' "$1" "$2"
@@ -1406,9 +1408,9 @@ print(sum(1 for m in body.get("messages", []) if m.get("text") == sent))' "$W/bo
   t "H: the service record carries its panel, enabled and listening (port $pport in 11190–11229, state $(jget -c .panel.state))" \
     '[[ "$pport" =~ ^[0-9]+$ ]] && [ "$pport" -ge 11190 ] && [ "$pport" -le 11229 ] && jb ".panel.state.enabled == true and .panel.state.listening == true"'
   api H GET /api/v1/nearby
-  t "H: GET /nearby → one meshtastic source, the stub's 3 nodes ($(jget -c '[.sources[0].nodes[]?.long_name]'))" \
-    '[ "$ST" = 200 ] && jb ".sources | length == 1 and .[0].kind == \"meshtastic\" and (.[0].nodes | length) == 3 and (.[0].nodes | any(.long_name == \"Hilltop relay\"))"'
-  t "Nearby is grouped by source (\"$(jget '.sources[0].label')\")" 'jb ".sources[0].label | startswith(\"heard via Meshtastic on \")"'
+  t "H: GET /nearby → one meshtastic source with the stub's 3 nodes, beside this node's own source of 111 nodes ($(jget -c '[.sources[] | {(.kind): [.nodes[]?.long_name]}]'))" \
+    '[ "$ST" = 200 ] && jb "([.sources[].kind] | sort) == [\"111\", \"meshtastic\"] and (.sources[] | select(.kind == \"meshtastic\") | (.nodes | length) == 3 and (.nodes | any(.long_name == \"Hilltop relay\")))"'
+  t "Nearby is grouped by source (\"$(jget '.sources[] | select(.kind == "meshtastic") | .label')\")" 'jb ".sources[] | select(.kind == \"meshtastic\") | .label | startswith(\"heard via Meshtastic on \")"'
   chat H conv-l5-nearby "@tool nearby.read {}"
   tr=$(toolres H nearby.read)
   t "names reach the agent only inside the labelled untrusted block (nearby.read on H: label + \"Hilltop relay\")" \
