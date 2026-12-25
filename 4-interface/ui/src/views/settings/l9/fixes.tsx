@@ -1,7 +1,7 @@
 // Fixes (os/9-evolution/README.md §14.1, §11.4, §11.5): the fixes received and sent. A received one has no accept here: it has a link to its
 // review screen. Everything a sender wrote is untrusted and drawn as text. No frame carries a fix, so the list is read when the page opens
 // and when the proposals or the incidents change; no timer.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { hrefTo } from "../../../app/location";
 import { Badge } from "../../../components/badge";
 import { Panel } from "../../../components/panel";
@@ -78,6 +78,12 @@ export function useFixes(): FixesState {
   const [state, setState] = useState<{ fixes: Fix[] | null; failed: boolean }>({ fixes: null, failed: false });
   const [reload] = useState(() => fixesReader(getRepairs, (list) => setState((s) => ({ fixes: list ?? s.fixes, failed: list === null }))));
   useEffect(() => reload(), [reload]);
+  useReRead(reload);
+  return { ...state, reload };
+}
+
+/** No frame carries a fix, a draft or an audit entry: read again when the proposals, the incidents or the store's `reset` move. */
+export function useReRead(reload: () => void): void {
   useEffect(() => {
     let { proposals, incidents, meta } = apiStore.getState();
     return apiStore.subscribe(() => {
@@ -87,7 +93,6 @@ export function useFixes(): FixesState {
       if (moved) reload();
     });
   }, [reload]);
-  return { ...state, reload };
 }
 
 export function FixRow({ fix: f, contacts }: { fix: Fix; contacts: readonly Contact[] | null }) {
@@ -125,7 +130,7 @@ export function FixRow({ fix: f, contacts }: { fix: Fix; contacts: readonly Cont
 
 const PAGE = 50;
 
-export function FixesSection({ fixes, failed }: { fixes: readonly Fix[] | null; failed: boolean }) {
+export function FixesSection({ fixes, failed, children }: { fixes: readonly Fix[] | null; failed: boolean; children?: ReactNode }) {
   const contacts = useContacts();
   const [shown, setShown] = useState(PAGE);
   // The node lists the oldest first.
@@ -156,6 +161,7 @@ export function FixesSection({ fixes, failed }: { fixes: readonly Fix[] | null; 
       <div className="flex flex-col gap-4">
         {part("received", "received", "No fix from another node is held.")}
         {part("sent", "sent", "No fix was sent from this node.")}
+        {children}
       </div>
     </Panel>
   );

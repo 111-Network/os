@@ -1,6 +1,7 @@
 // The Repairs page (os/9-evolution/README.md §14.1, §14.2, §14.5; task U2): the verdict, Needs you, the Timeline and the Changes from the
 // mock, the store line, "needs a hub", the repair card, the consent text byte for byte, the thirteen display phases, the acts and when the page
-// reads; and (task U3) the Fixes, the review screen, the send screen and a draft's download screen. The mock's `GET /repairs` holds no waiting item, so the items are written here over the mock's incidents and attempts.
+// reads; and (task U3) the Fixes, the review screen, the send screen and a draft's download screen; and (task U4) the consent block, the
+// drafts in Fixes, Playbooks and Audit. The mock's `GET /repairs` holds no waiting item, so the items are written here over the mock's incidents and attempts.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createElement as h, type ReactElement } from "react";
@@ -14,13 +15,16 @@ import type { Attempt, ConsentRequired, Contact, Fix, Incident, NeedsYouItem, Pr
 import { decideProposal, ProposalCards } from "../src/views/agent/proposals";
 import { ConsentPanel, runConsent } from "../src/views/messages/net/consent";
 import { RepairsView, type RepairsViewProps } from "../src/views/settings/l9";
-import { DraftScreen, INCLUDE_ID_TEXT, mboxName, visible } from "../src/views/settings/l9/drafts";
+import { AuditView, listAllAudit, PlaybooksView } from "../src/views/settings/l9/advanced";
+import { changeSetting, consentsController, ConsentsView, ROWS, settingsProblem, type ConsentsState, type ConsentsViewProps } from "../src/views/settings/l9/consents";
+import { DraftPanel, draftRow, DraftScreen, draftFetcher, draftsReader, DraftsView, EXPORT_WARNING, INCLUDE_ID_TEXT, listAllDrafts, mboxName, visible } from "../src/views/settings/l9/drafts";
 import { FixesSection, FixRow, fixesReader, fixShownText, listAllFixes, TOO_LARGE, vouchText } from "../src/views/settings/l9/fixes";
 import { acceptLabel, blockedText, NOT_HELD, NOT_READ, ReviewView, reviewTarget, THEIR_TEST, vouchSentence } from "../src/views/settings/l9/review";
-import { recipients, SEND_OFF, sendFix, SendView } from "../src/views/settings/l9/send";
+import { recipients, SEND_OFF, SEND_SETTING_HREF, sendFix, SendView } from "../src/views/settings/l9/send";
 import {
   actionWords,
   actorText,
+  ASK_HUB_HREF,
   askAbout,
   askMark,
   confirmWords,
@@ -818,5 +822,294 @@ describe("a draft's two downloads are shown before they are saved (§9 item 1)",
     expect(visible("a\tb\r\n")).toBe("a\tb<U+000D>\n");
     for (const n of [0xad, 0x61c, 0x200b, 0x200d, 0x2028, 0x2029, 0x2060, 0xfeff, 0x3164, 0xe0041])
       expect(visible(`a${String.fromCodePoint(n)}b`)).toBe(`a<U+${n.toString(16).toUpperCase().padStart(4, "0")}>b`);
+  });
+});
+
+// ---------------------------------------------------------------- task U4: the consent block, the drafts in Fixes, Playbooks and Audit
+
+const consents = (over: Partial<ConsentsViewProps> = {}, m = mock()): string =>
+  html(h(ConsentsView, { settings: m.settings(), loopback: true, contacts: [contact(SENDER, "Ada")], busy: false, onChange: () => undefined, ...over }));
+/** The markup of one setting's block. */
+const block = (page: string, key: string): string => page.slice(page.indexOf(`id="${key}"`)).split(/<div id="heal\./)[0]!;
+const chosen = (b: string): string[] => [...b.matchAll(/<input[^>]*>/g)].filter((m) => m[0].includes(' checked=""')).map((m) => /value="([^"]*)"/.exec(m[0])?.[1] ?? "");
+const enabled = (page: string): string[] => [...page.matchAll(/<(input|button)[^>]*>/g)].map((m) => m[0]).filter((t) => !t.includes(' disabled=""'));
+
+describe("the consent block (§14.1, §17.1, §17.2)", () => {
+  it("shows each switch with the node's value, anchored by its dotted name, the links of other sections among them", async () => {
+    const m = mock();
+    m.control.setHub(true, true);
+    m.patchSettings({ "heal.autonomy": "observe", "heal.fixes.receive": "named_contacts", "heal.fixes.senders": [SENDER], "heal.fixes.send": "contacts", "heal.serve_members": true, accept_warning: CONSENT_HASHES.heal_serve });
+    const page = consents({}, m);
+    const keys = Object.keys(m.settings()).filter((k) => k !== "schema");
+    expect(keys).toHaveLength(8);
+    for (const key of keys) expect(page).toContain(`id="${key}"`);
+    for (const href of [ASK_HUB_HREF, SEND_SETTING_HREF]) expect(page).toContain(`id="${href.split("#")[1]}"`);
+    expect(chosen(block(page, "heal.autonomy"))).toEqual(["observe"]);
+    expect(chosen(block(page, "heal.fixes.receive"))).toEqual(["named_contacts"]);
+    expect(chosen(block(page, "heal.fixes.send"))).toEqual(["contacts"]);
+    expect(chosen(block(page, "heal.notify"))).toEqual(["off"]);
+    expect(block(page, "heal.fixes.senders")).toContain("Holds: Ada");
+    expect(block(page, "heal.ask_hub")).toMatch(/aria-pressed="false"[^>]*>[^<]*(<[^>]*>)*Off/);
+    expect(block(page, "heal.serve_members")).toContain('aria-pressed="true"');
+    expect(block(page, "heal.code_drafts")).toContain('aria-pressed="false"');
+    expect(block(page, "heal.notify")).toContain("does nothing on Linux");
+    // Before the settings are read the anchors are there and nothing claims a value.
+    const unread = consents({ settings: null });
+    for (const key of keys) expect(unread).toContain(`id="${key}"`);
+    expect(unread).not.toContain("<input");
+    expect(ROWS).toHaveLength(7);
+  });
+
+  it("is read-only in a paired session and says why; loopback writes", () => {
+    const paired = consents({ loopback: false });
+    expect(enabled(paired)).toEqual([]);
+    expect(paired).toContain("Read-only here");
+    expect(paired).toContain("not from a paired device");
+    expect(enabled(consents({ loopback: undefined }))).toEqual([]);
+    expect(enabled(consents()).length).toBeGreaterThan(10);
+    expect(consents()).not.toContain("Read-only here");
+    expect(settingsProblem(new ApiError({ type: "about:blank", title: "x", status: 403, code: "loopback_only" }))).toContain("on the node itself");
+  });
+
+  it("a widening shows the node's consent text first; a no writes nothing, a yes echoes its hash", async () => {
+    const m = mock();
+    const sent: (string | undefined)[] = [];
+    let seen = "";
+    const adapter = {
+      patchSettings: async (p: Parameters<typeof m.patchSettings>[0]) => {
+        sent.push(p.accept_warning);
+        return m.patchSettings(p);
+      },
+    };
+    const answering =
+      (yes: boolean): Attempter =>
+      (call) =>
+        runConsent(call, async (c) => {
+          seen = html(h(ConsentPanel, { consent: c, onConfirm: () => undefined, onCancel: () => undefined }));
+          return yes;
+        });
+    expect(await changeSetting(answering(false), adapter, { "heal.ask_hub": true })).toBeNull();
+    expect(seen).toContain("Stand-in heal_delegate consent for ffffffff.");
+    expect(sent).toEqual([undefined]);
+    expect(m.settings()["heal.ask_hub"]).toBe(false);
+    expect((await changeSetting(answering(true), adapter, { "heal.ask_hub": true }))?.["heal.ask_hub"]).toBe(true);
+    expect(sent).toEqual([undefined, undefined, CONSENT_HASHES.heal_delegate]);
+    await expect(changeSetting(answering(true), adapter, { "heal.serve_members": true })).rejects.toMatchObject({ code: "needs_hub" });
+  });
+});
+
+describe("the drafts in Fixes (§14.1, §9 item 1)", () => {
+  const source = (m: ReturnType<typeof mock>, calls: string[], failPr = false) => async () => ({
+    draftMbox: async (id: string, n?: boolean) => {
+      calls.push(`mbox ${n}`);
+      return m.draftMbox(id, n);
+    },
+    draftPr: async (id: string, n?: boolean) => {
+      calls.push(`pr ${n}`);
+      if (failPr) throw new Error("no");
+      return m.draftPr(id, n);
+    },
+  });
+
+  it("fetches both files before either is given, the mbox once a rendering, and never gives the other state's", async () => {
+    const m = mock();
+    const d = m.control.addDraft();
+    const calls: string[] = [];
+    const f = draftFetcher(source(m, calls), d.id);
+    expect(f.files(false)).toBeNull();
+    const both = Promise.all([f.fetch(false), f.fetch(false)]);
+    expect(f.files(false)).toBeNull();
+    await both;
+    await f.fetch(false);
+    expect(calls).toEqual(["pr false", "mbox false"]);
+    expect(f.files(false)).toMatchObject({ mbox: expect.stringContaining("Subject: [PATCH]"), pr: expect.stringContaining(d.id) });
+    expect(f.files(true)).toBeNull();
+    await f.fetch(true);
+    expect(f.files(true)!.mbox).toContain("9".repeat(64));
+    expect(f.files(false)!.mbox).not.toContain("9".repeat(64));
+  });
+
+  it("a failed PR.md fetch exports nothing and leaves nothing to save", async () => {
+    const m = mock();
+    const d = m.control.addDraft();
+    const calls: string[] = [];
+    const f = draftFetcher(source(m, calls, true), d.id);
+    await expect(f.fetch(false)).rejects.toThrow("no");
+    expect(f.files(false)).toBeNull();
+    expect(calls).toEqual(["pr false"]);
+    expect(m.drafts().drafts[0]!.state).toBe("open");
+  });
+
+  it("warns before the fetch, lists newest first once each, and never calls a closed store empty", async () => {
+    const panel = (state: "open" | "exported") => html(h(DraftPanel, { draft: { id: "dft-0123456789ab", state }, includeNodeId: false, files: null, busy: false, problem: null, onShow: () => undefined, onIncludeNodeId: () => undefined }));
+    expect(panel("open").indexOf(EXPORT_WARNING)).toBeGreaterThan(-1);
+    expect(panel("open").indexOf(EXPORT_WARNING)).toBeLessThan(panel("open").indexOf("Show the two files"));
+    expect(panel("exported")).not.toContain(EXPORT_WARNING);
+    const m = mock();
+    const a = m.control.addDraft({ title: "first <b>" });
+    const b = m.control.addDraft({ title: "second" });
+    const paged = async (q: Parameters<typeof m.drafts>[0]) => {
+      const page = m.drafts({ ...q, limit: 1 });
+      // The first row is exported between the two pages, so it comes again with a later seq.
+      if (q?.after_seq === undefined) m.draftMbox(a.id);
+      return page;
+    };
+    const list = await listAllDrafts({ drafts: paged });
+    expect(list.map((d) => [d.id, d.state])).toEqual([[a.id, "exported"], [b.id, "open"]]);
+    const page = html(h(DraftsView, { drafts: list, problem: null, onExported: () => undefined }));
+    expect(page).toContain("first <b>");
+    expect(page.match(/data-testid="draft-row"/g)).toHaveLength(2);
+    const closed = html(h(DraftsView, { drafts: null, problem: "The repairs store is unavailable.", onExported: () => undefined }));
+    expect(closed).toContain("could not be read");
+    expect(closed).not.toContain("No draft is held");
+    expect(view()).toContain('data-testid="drafts"');
+  });
+});
+
+describe("what the drafts' and the switches' wiring keeps (§9 item 1, §17.1)", () => {
+  const files = (m: ReturnType<typeof mock>, lose = false) => async () => ({
+    draftMbox: async (id: string, n?: boolean) => {
+      const text = m.draftMbox(id, n);
+      if (lose) throw new Error("the answer was lost");
+      return text;
+    },
+    draftPr: async (id: string, n?: boolean) => m.draftPr(id, n),
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  it("the node id tick is read before the button that exports", () => {
+    const page = html(h(DraftPanel, { draft: { id: "dft-0123456789ab", state: "open" }, includeNodeId: false, files: null, busy: false, problem: null, onShow: () => undefined, onIncludeNodeId: () => undefined }));
+    expect(page.indexOf('type="checkbox"')).toBeGreaterThan(-1);
+    expect(page.indexOf('type="checkbox"')).toBeLessThan(page.indexOf(EXPORT_WARNING));
+    expect(page.indexOf('type="checkbox"')).toBeLessThan(page.indexOf("Show the two files"));
+  });
+
+  it("a tick change leaves nothing of the other state to save", async () => {
+    const m = mock();
+    const row = draftRow(draftFetcher(files(m), m.control.addDraft().id), { exported: () => undefined, changed: () => undefined });
+    await row.show();
+    expect(row.view().files).not.toBeNull();
+    row.tick(true);
+    expect(row.view()).toMatchObject({ includeNodeId: true, files: null });
+    await row.show();
+    expect(row.view().files!.mbox).toContain("9".repeat(64));
+  });
+
+  it("the list is read again when the mbox answer is lost after the node marked the draft", async () => {
+    const m = mock();
+    let reads = 0;
+    const row = draftRow(draftFetcher(files(m, true), m.control.addDraft().id), { exported: () => void reads++, changed: () => undefined });
+    await row.show();
+    expect(m.drafts().drafts[0]!.state).toBe("exported");
+    expect(reads).toBe(1);
+    expect(row.view()).toMatchObject({ files: null, busy: false });
+    expect(row.view().problem).not.toBeNull();
+  });
+
+  it("an export does not move the row, and a new draft goes on top", async () => {
+    const m = mock();
+    const a = m.control.addDraft();
+    const b = m.control.addDraft();
+    let seen: string[] = [];
+    const reload = draftsReader(async () => ({ drafts: async (q) => m.drafts(q) }), (l) => void (seen = (l ?? []).map((d) => d.id)));
+    reload();
+    await settle();
+    expect(seen).toEqual([b.id, a.id]);
+    m.draftMbox(a.id);
+    reload();
+    await settle();
+    expect(seen).toEqual([b.id, a.id]);
+    const c = m.control.addDraft();
+    reload();
+    await settle();
+    expect(seen).toEqual([c.id, b.id, a.id]);
+  });
+
+  it("a file's shown text is worked out once, not on every render", () => {
+    const held = { mbox: "first", pr: "# PR" };
+    const page = () => html(h(DraftScreen, { id: "dft-0123456789ab", includeNodeId: false, files: held, onIncludeNodeId: () => undefined }));
+    expect(page()).toContain("first</pre>");
+    held.mbox = "second";
+    expect(page()).toContain("first</pre>");
+  });
+
+  it("a switch never moves ahead of the node, a second change waits, and a refused one leaves the node's value", async () => {
+    const m = mock();
+    let release: () => void = () => undefined;
+    let patches = 0;
+    let state: ConsentsState | undefined;
+    const c = consentsController(
+      async () => ({
+        settings: async () => m.settings(),
+        patchSettings: async (p) => {
+          patches++;
+          await new Promise<void>((r) => (release = r));
+          return m.patchSettings(p);
+        },
+      }),
+      (call) => runConsent(call, async () => true),
+      (s) => void (state = s),
+    );
+    await c.read();
+    const refused = c.change({ "heal.serve_members": true }, () => undefined);
+    await settle();
+    expect(state).toMatchObject({ busy: true, settings: { "heal.serve_members": false } });
+    await c.change({ "heal.notify": "transitions" }, () => undefined);
+    expect(patches).toBe(1);
+    release();
+    await refused;
+    expect(state).toMatchObject({ busy: false, settings: { "heal.serve_members": false }, last: { key: "heal.serve_members" } });
+    expect(state!.last!.problem).not.toBeNull();
+  });
+
+  it("a read that started before a write does not put the older value back", async () => {
+    const m = mock();
+    const old = m.settings();
+    let release: () => void = () => undefined;
+    let state: ConsentsState | undefined;
+    let reads = 0;
+    const c = consentsController(
+      async () => ({
+        settings: async () => {
+          if (reads++ > 0) return m.settings();
+          await new Promise<void>((r) => (release = r));
+          return old;
+        },
+        patchSettings: async (p) => m.patchSettings(p),
+      }),
+      (call) => runConsent(call, async () => true),
+      (s) => void (state = s),
+    );
+    const slow = c.read();
+    await settle();
+    await c.change({ "heal.notify": "transitions" }, () => undefined);
+    release();
+    await slow;
+    expect(state!.settings!["heal.notify"]).toBe("transitions");
+  });
+});
+
+describe("Playbooks and Audit (§14.1)", () => {
+  it("say what was refused and why, and list the audit newest first after walking every page", async () => {
+    const m = mock();
+    const books = html(h(PlaybooksView, { list: m.playbooks().playbooks, failed: false }));
+    expect(books).toContain("loaded");
+    expect(books).toContain("refused: unsupported grammar 2, needs release newer than 2026.12.0");
+    m.control.audit({ kind: "proposed", proposal_id: "p1" });
+    m.control.audit({ kind: "kept", probe_result: "pass", confirmer: "human" as never });
+    const entries = await listAllAudit({ audit: async (q) => m.audit({ ...q, limit: 1 }) });
+    const page = html(h(AuditView, { entries, failed: false }));
+    expect(page.match(/data-testid="audit-row"/g)).toHaveLength(2);
+    expect(page.indexOf("kept")).toBeLessThan(page.indexOf("proposed"));
+    expect(page).toContain("probe pass · confirmed by human");
+    expect(html(h(AuditView, { entries: null, failed: true }))).toContain("could not be read");
+    expect(view()).toContain("Playbooks");
+    expect(view()).toContain("Audit");
+  });
+
+  it("are mounted, and so read, only once opened", () => {
+    const page = view();
+    expect(page).not.toContain('data-testid="playbooks"');
+    expect(page).not.toContain('data-testid="audit"');
   });
 });
