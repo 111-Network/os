@@ -44,7 +44,8 @@ say() {
 }
 put verify/lib/result.sh 4-interface/verify/smoke.sh 4-interface/verify/panel-lint.sh 6-transport/verify/lib.sh \
   6-transport/verify/root.sh 6-transport/verify/bridge.sh 7-relay/verify/lib.sh 7-relay/verify/carrier.sh \
-  7-relay/verify/stub-ntfy.py 1-bootstrap/verify/local-smoke.sh
+  7-relay/verify/stub-ntfy.py 1-bootstrap/verify/local-smoke.sh 1-bootstrap/docs/release-checklist.md \
+  1-bootstrap/manifest/gen-manifest.py
 mkdir -p "$T/tmp" "$T/home" "$T/tgt/debug" "$R/3-intelligence" "$R/5-messaging"
 
 # ---- the stubs
