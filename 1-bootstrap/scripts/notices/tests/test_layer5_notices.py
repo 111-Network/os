@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the Layer 5 paths of gen-notices.py (Go closure, Python venv lock, pins).
+"""Tests for the hand-list paths of gen-notices.py (Go closure, Python venv lock, pins, JS packages without a license file).
 
 Hermetic: every test works on a COPY of the real inputs in a temp tree laid out like os/, so
 nothing here touches the real notices. No network, no cargo, no pnpm, no go.
@@ -9,6 +9,7 @@ nothing here touches the real notices. No network, no cargo, no pnpm, no go.
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
 import shutil
@@ -242,6 +243,89 @@ class ComponentPinTests(Base):
         with open(self.path(f"{COMPONENTS}/extra.toml"), "w", encoding="utf-8") as f:
             f.write('id = "extra"\n')
         self.dies(lambda: self.check(out), f"{COMPONENTS}/extra.toml: not recorded")
+
+
+class JsListTests(Base):
+    """A dashboard package without a license file takes its copyright line from notices/js-licenses.txt."""
+
+    ROWS = "1-bootstrap/scripts/notices/js-licenses.txt"
+
+    def install(self, licensed=()):
+        """Stand in for `pnpm licenses list`: each listed package as an empty installed directory."""
+        rows = self.gn.read_rows(self.path(self.ROWS), 6)
+        data = {}
+        for name, ver, lic in [r[:3] for r in rows] + [("unl", "1.0.0", "Unlicense")]:
+            d = self.path("installed/" + name)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "package.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            if name in licensed:
+                with open(os.path.join(d, "LICENSE"), "w", encoding="utf-8") as f:
+                    f.write("Copyright (c) 2000 Someone\n")
+            data.setdefault(lic, []).append({"name": name, "versions": [ver], "paths": [d]})
+        self.gn.run = lambda cmd, cwd: json.dumps(data)
+        return rows
+
+    def test_the_listed_line_and_its_source_are_printed(self):
+        rows = self.install()
+        out = {r[1]: r[4] for r in self.gn.collect_js()}
+        for name, _ver, _lic, cp, source, _also in rows:
+            self.assertTrue(out[name].startswith(cp), out[name])
+            self.assertIn(source, out[name])
+            self.assertRegex(source, r"/blob/[0-9a-f]{40}/")
+        self.assertEqual(out["unl"], "none in package; license from package.json")
+        self.assertIn("pmtiles", out)
+        self.assertIn("@protomaps/basemaps", out)
+
+    def test_a_missing_row_and_a_stale_row_die(self):
+        self.install()
+        self.edit(self.ROWS, lambda t: re.sub(r"(?m)^pmtiles \| 3\.2\.1", "pmtiles | 0.0.0", t))
+        self.dies(self.gn.collect_js, "pmtiles 3.2.1 (BSD-3-Clause) publishes no license file", "pmtiles 0.0.0 is listed but not installed")
+
+    def test_a_package_that_now_ships_its_license_needs_no_row(self):
+        self.install(licensed=("pmtiles",))
+        self.dies(self.gn.collect_js, "pmtiles 3.2.1 now ships a copyright line")
+
+    def test_the_tile_schema_notice_is_printed_with_basemaps(self):
+        self.install()
+        out = {r[1]: r[4] for r in self.gn.collect_js()}
+        for line in ("Copyright (c) 2015-2018 Mapzen", "Copyright (c) 2019 Linux Foundation"):
+            self.assertIn(line, out["@protomaps/basemaps"])
+        self.assertNotIn("Also", out["pmtiles"])
+
+    def test_a_row_of_another_license_dies(self):
+        self.install()
+        self.edit(self.ROWS, lambda t: t.replace("pmtiles | 3.2.1 | BSD-3-Clause", "pmtiles | 3.2.1 | MIT"))
+        self.dies(self.gn.collect_js, "pmtiles 3.2.1 declares BSD-3-Clause, its row says MIT")
+
+    def test_a_row_without_a_copyright_line_or_a_pinned_source_dies(self):
+        self.install()
+        self.edit(self.ROWS, lambda t: t.replace("| Copyright 2021 Protomaps LLC |", "| Protomaps |")
+                  .replace("/blob/3ea8293a28131c3dc63f1bb20827bdb8a76df06f/", "/blob/main/"))
+        self.dies(self.gn.collect_js, "pmtiles 3.2.1: the copyright column must start with 'Copyright'",
+                  "@protomaps/basemaps 5.7.2: the source must be a file at a full commit hash")
+
+    def one(self, lic, files=(), dirs=()):
+        d = self.path("installed/x")
+        os.makedirs(d)
+        for name in dirs:
+            os.makedirs(os.path.join(d, name))
+        for name, text in [("package.json", "{}"), *files]:
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        self.edit(self.ROWS, lambda t: re.sub(r"(?m)^[^#\n].*\n?", "", t))
+        self.gn.run = lambda cmd, cwd: json.dumps({lic: [{"name": "x", "versions": ["1.0.0"], "paths": [d]}]})
+        return self.gn.collect_js
+
+    def test_a_directory_named_like_a_license_is_not_a_license_file(self):
+        self.dies(self.one("Apache-2.0", dirs=("licenses",)), "x 1.0.0 (Apache-2.0) publishes no license file")
+
+    def test_a_license_file_without_a_copyright_line_still_needs_a_row(self):
+        self.dies(self.one("MIT", files=[("notice.d.ts", "export {};\n")]),
+                  "x 1.0.0 (MIT) publishes no copyright line in its license file")
+
+    def test_the_list_is_an_input_of_check(self):
+        self.assertIn(self.ROWS, [rel for _h, rel in self.gn.input_records()])
 
 
 if __name__ == "__main__":

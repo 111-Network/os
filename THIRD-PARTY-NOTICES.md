@@ -25,7 +25,7 @@ this list is in `LICENSING.md`.
   so a changed per-target payload pin or lock line makes `--check` stale. Their programs are separate and downloaded by the user (`LICENSING.md`);
   they are not covered by this file.
 - **Fonts, vendored code, embedded data:** see their sections.
-- **Copyright lines** are taken from each component's license files (Rust: the unpacked crate in the cargo registry; JS: the installed package). Where
+- **Copyright lines** are taken from each component's license files (Rust: the unpacked crate in the cargo registry; JS: the installed package, or for a package without one the upstream file named beside it). Where
   a component's license files have no copyright line, its `authors` metadata is shown instead.
 - **Choice of license.** Where a component offers a choice (`OR`), the text of any one offered license suffices. This file reproduces the MIT or Apache-2.0
   option wherever one is offered.
@@ -44,6 +44,7 @@ b077e56d26a629af7093ffeb32862f9d31381c672030a7d66e1dcdea1fcdc4a1  1-bootstrap/sc
 04da60cb82ff98f912b9efc2db6d65639f0f3be1086f4f201a93d050df68f083  1-bootstrap/scripts/notices/meshmud-v1.0.0.go.sum
 75faf944fe67ae2df2b3d8fe3e5fc31ee730b1e580680dc2745e926e4b973133  1-bootstrap/scripts/notices/go-licenses.txt
 66486fd5c7055d2abdf0f6f896c101d4f723fa50a88d059b0373392810dca8ad  1-bootstrap/scripts/notices/python-licenses.txt
+0a513cf7ec63a48fd2a4ae54a1a6eb184eddc21a76fa524803c15f7666907e21  1-bootstrap/scripts/notices/js-licenses.txt
 6606833e36e9b3e9fd13b1a98ee210fd482008cfa3ed85c12f8f589a070d2ca3  5-messaging/sidecars/meshtastic-presence/meshtastic-presence-lock.txt
 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  5-messaging/sidecars/meshtastic-presence/LICENSE
 d94c702b8fe1510baa927f092408367d50b043c423a413238c50a1733c9eb73a  1-bootstrap/crates/node111/assets/components/deltachat.toml
@@ -397,9 +398,9 @@ Notes:
 - `jsqr` 1.4.0 — Apache-2.0 — https://github.com/cozmo/jsQR — no copyright line found
 - `leaflet` 1.9.4 — BSD-2-Clause — git://github.com/Leaflet/Leaflet.git — Copyright (c) 2010-2023, Volodymyr Agafonkin; Copyright (c) 2010-2011, CloudMade
 - `@mapbox/vector-tile` 2.0.5 — BSD-3-Clause — https://github.com/mapbox/vector-tile-js.git — Copyright (c) 2024, Mapbox
-- `@protomaps/basemaps` 5.7.2 — BSD-3-Clause — https://github.com/protomaps/basemaps.git — none in package; license from package.json
+- `@protomaps/basemaps` 5.7.2 — BSD-3-Clause — https://github.com/protomaps/basemaps.git — Copyright 2019-2023 Protomaps LLC, Kelso Cartography (no license file in the package; line from https://github.com/protomaps/basemaps/blob/3ea8293a28131c3dc63f1bb20827bdb8a76df06f/LICENSE.md). Also for its tile schema, adapted from Tilezen (MIT, text below): Copyright (c) 2015-2018 Mapzen; Copyright (c) 2019 Linux Foundation
 - `pbf` 4.0.2 — BSD-3-Clause — ssh://git@github.com/mapbox/pbf.git — Copyright (c) 2024, Mapbox
-- `pmtiles` 3.2.1 — BSD-3-Clause — https://github.com/protomaps/pmtiles — none in package; license from package.json
+- `pmtiles` 3.2.1 — BSD-3-Clause — https://github.com/protomaps/pmtiles — Copyright 2021 Protomaps LLC (no license file in the package; line from https://github.com/protomaps/PMTiles/blob/d7357088c5b971b6d756a43b798182bb6777043d/LICENSE)
 - `protomaps-leaflet` 5.1.0 — BSD-3-Clause — git://github.com/protomaps/protomaps-leaflet.git — Copyright 2021-2024 Protomaps LLC
 - `@mapbox/point-geometry` 1.1.0 — ISC — git@github.com:mapbox/point-geometry.git — Copyright (c) 2024, Mapbox
 - `potpack` 1.0.2 — ISC — https://github.com/mapbox/potpack.git — Copyright (c) 2018, Mapbox
@@ -420,7 +421,8 @@ Notes:
 - `use-sync-external-store` 1.7.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `wouter` 3.13.0 — Unlicense — https://github.com/molefrog/wouter.git — none in package; license from package.json
 
-`wouter` publishes no license file in its package; its license is the `Unlicense` declared in `package.json`. Dev-only tooling is not shipped and is not listed.
+A package that publishes no license file has its license from `package.json`; where that license asks for a copyright line, the line is taken from the
+upstream license file named beside it (`1-bootstrap/scripts/notices/js-licenses.txt`). Dev-only tooling is not shipped and is not listed.
 
 ## Go modules (meshmud, CI-built)
 

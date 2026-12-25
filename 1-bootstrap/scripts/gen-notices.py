@@ -19,7 +19,8 @@ Inputs
          os/1-bootstrap (binary `111`, includes id111) and os/3-intelligence
          (binary `111-agent`). os/2-identity is not an input: id111 is built
          inside the bootstrap workspace and resolved by 1-bootstrap/Cargo.lock.
-  JS     `pnpm licenses list --prod --json` in os/4-interface/ui.
+  JS     `pnpm licenses list --prod --json` in os/4-interface/ui, plus a hand-maintained copyright line
+         (1-bootstrap/scripts/notices/js-licenses.txt) for each package that publishes no license file.
   Go     (Layer 5) the meshmud closure: a go.mod / go.sum snapshot of the pinned upstream tag plus a
          hand-maintained license list, both under 1-bootstrap/scripts/notices/. Go is a CI-only
          toolchain, so nothing here runs `go`; meshmud-build.sh checks the real binary against the
@@ -61,6 +62,7 @@ MESHMUD_SCRIPT = os.path.join(SCRIPTS_DIR, "meshmud-build.sh")
 WEB_SCRIPT = os.path.join(SCRIPTS_DIR, "meshtastic-web-build.sh")
 GO_LICENSES = os.path.join(NOTICES_DIR, "go-licenses.txt")
 PY_LICENSES = os.path.join(NOTICES_DIR, "python-licenses.txt")
+JS_LICENSES = os.path.join(NOTICES_DIR, "js-licenses.txt")
 PRESENCE_DIR = os.path.join(OS_DIR, "5-messaging", "sidecars", "meshtastic-presence")
 PRESENCE_LOCK = os.path.join(PRESENCE_DIR, "meshtastic-presence-lock.txt")
 PRESENCE_LICENSE = os.path.join(PRESENCE_DIR, "LICENSE")
@@ -147,7 +149,7 @@ def input_records():
     recs.append((pins_digest(mp), "1-bootstrap/scripts/meshmud-build.sh#pins"))
     recs.append((pins_digest(wp), "1-bootstrap/scripts/meshtastic-web-build.sh#pins"))
     gomod, gosum = go_snapshot_paths(mp["MESHMUD_TAG"])
-    extra = (gomod, gosum, GO_LICENSES, PY_LICENSES, PRESENCE_LOCK, PRESENCE_LICENSE) + tuple(component_pins())
+    extra = (gomod, gosum, GO_LICENSES, PY_LICENSES, JS_LICENSES, PRESENCE_LOCK, PRESENCE_LICENSE) + tuple(component_pins())
     for path in extra:
         recs.append((sha256(path) if os.path.isfile(path) else None, os.path.relpath(path, OS_DIR)))
     return recs
@@ -440,14 +442,21 @@ def collect_rust():
 
 
 # ------------------------------------------------------------------ collect: JS
+# licenses that ask for no copyright line to travel with the program
+NO_ATTRIBUTION = {"0BSD", "CC0-1.0", "Unlicense"}
+
+
 def collect_js():
     data = json.loads(run(["pnpm", "licenses", "list", "--prod", "--json"], UI_DIR))
-    rows = []
+    hand = {(r[0], r[1]): r for r in read_rows(JS_LICENSES, 6)}
+    rows, used, problems = [], set(), []
     for lic, pk in data.items():
         for p in pk:
             for ver, path in zip(p["versions"], p["paths"]):
-                lic_files = [f for f in sorted(os.listdir(path)) if LICFILE.match(f)] if os.path.isdir(path) else []
-                cr = copyright_lines(path) if os.path.isdir(path) else []
+                there = os.path.isdir(path)
+                lic_files = [f for f in sorted(os.listdir(path))
+                             if LICFILE.match(f) and os.path.isfile(os.path.join(path, f))] if there else []
+                cr = copyright_lines(path) if there else []
                 pj = json.loads(read(os.path.join(path, "package.json")))
                 repo = pj.get("repository")
                 repo = repo.get("url") if isinstance(repo, dict) else repo
@@ -457,7 +466,31 @@ def collect_js():
                     repo = "https://github.com/" + repo
                 cp = ("; ".join(cr[:3]) if cr else
                       ("none in package; license from package.json" if not lic_files else "no copyright line found"))
+                row = hand.get((p["name"], ver))
+                if row:
+                    used.add((p["name"], ver))
+                    _, _, spdx, line, source, also = row
+                    if cr:
+                        problems.append(f"{p['name']} {ver} now ships a copyright line: drop its row")
+                    elif spdx != lic:
+                        problems.append(f"{p['name']} {ver} declares {lic}, its row says {spdx}")
+                    elif not line.startswith("Copyright"):
+                        problems.append(f"{p['name']} {ver}: the copyright column must start with 'Copyright'")
+                    elif not re.fullmatch(r"https://\S+/blob/[0-9a-f]{40}/\S+", source):
+                        problems.append(f"{p['name']} {ver}: the source must be a file at a full commit hash")
+                    else:
+                        what = "no copyright line in its license file" if lic_files else "no license file in the package"
+                        cp = f"{line} ({what}; line from {source})"
+                        if also != "-":
+                            cp += f". Also {also}"
+                # Apache-2.0 asks for no line of its own: with its text in the package, what upstream wrote is all there is
+                elif not cr and lic not in NO_ATTRIBUTION and not (lic == "Apache-2.0" and lic_files):
+                    what = "no copyright line in its license file" if lic_files else "no license file"
+                    problems.append(f"{p['name']} {ver} ({lic}) publishes {what} and has no row")
                 rows.append((lic, p["name"], ver, repo, cp))
+    problems += [f"{n} {v} is listed but not installed" for n, v in sorted(set(hand) - used)]
+    if problems:
+        die("notices/js-licenses.txt and the installed packages disagree:\n  " + "\n  ".join(problems))
     rows.sort(key=lambda r: (r[0].lower(), r[1], r[2]))
     return rows
 
@@ -648,7 +681,7 @@ def render():
     w("  so a changed per-target payload pin or lock line makes `--check` stale. Their programs are separate and downloaded by the user (`LICENSING.md`);")
     w("  they are not covered by this file.")
     w("- **Fonts, vendored code, embedded data:** see their sections.")
-    w("- **Copyright lines** are taken from each component's license files (Rust: the unpacked crate in the cargo registry; JS: the installed package). Where")
+    w("- **Copyright lines** are taken from each component's license files (Rust: the unpacked crate in the cargo registry; JS: the installed package, or for a package without one the upstream file named beside it). Where")
     w("  a component's license files have no copyright line, its `authors` metadata is shown instead.")
     w("- **Choice of license.** Where a component offers a choice (`OR`), the text of any one offered license suffices. This file reproduces the MIT or Apache-2.0")
     w("  option wherever one is offered.")
@@ -737,7 +770,8 @@ def render():
     for lic, name, ver, repo, cp in js_rows:
         w(f"- `{name}` {ver} — {lic} — {repo} — {cp}")
     w("")
-    w("`wouter` publishes no license file in its package; its license is the `Unlicense` declared in `package.json`. Dev-only tooling is not shipped and is not listed.")
+    w("A package that publishes no license file has its license from `package.json`; where that license asks for a copyright line, the line is taken from the")
+    w("upstream license file named beside it (`1-bootstrap/scripts/notices/js-licenses.txt`). Dev-only tooling is not shipped and is not listed.")
     w("")
 
     w("## Go modules (meshmud, CI-built)")
