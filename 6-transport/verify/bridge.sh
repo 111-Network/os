@@ -13,8 +13,9 @@
 #              and "a V3 store is refused by a V2 schema" as a mesh111 unit test with
 #              user_version = 3 run on the Layer 5 tag's own V2 mesh111 (`git archive
 #              checkpoint-layer-5`, read-only, built in the scratch root).
-#   2. roots   two scratch roots A and B (identity, releases/<ver>, a stand-in 111-agent that
-#              records the daemon's bearer, fabric/settings A→B direct), a scenario file each
+#   2. roots   two scratch roots A and B (identity, releases/<ver>, fabric/settings A→B direct;
+#              A's 111-agent is the real one behind a shim that records the daemon's bearer, with
+#              stub-llama.py as its model; B's is a stand-in that only records it), a scenario file each
 #              (NODE111_BRIDGE_STUBS): A carries stub-mesh (channel + DM, 232/220 B, licensed caps,
 #              LongFast airtime, two accounts, live licensed/uplink/region facts), stub-lxmf (DM +
 #              recipient lists, 32-hex syntax, globally unique ids) and stub-app (DM + groups,
@@ -24,11 +25,13 @@
 #              B 10.111.6.12 on veth pairs; every daemon, curl and stand-in dies with the
 #              namespace. Every assertion goes through a node's own loopback /api/v1 (curl via
 #              nsenter) or the stub's send log (what reached the "radio").
-#   4. tapes   network_message and bridge SSE frames of A's run into 6-transport/verify/tapes/
+#   4. agent   A's real agent reads the bridged networks and proposes a relay edge through its
+#              tools; a person accepts it and the edge row exists (test system N9).
+#   5. tapes   network_message and bridge SSE frames of A's run into 6-transport/verify/tapes/
 #              (only when missing, or G1_TAPES=1; G1_TAPES_DIR=DIR writes elsewhere).
 #
 # Env: SMOKE_KEEP=1 keep the scratch root · G1_SKIP_BUILD=1 (or SMOKE_SKIP_BUILD=1) reuse the built
-#      `111` · G1_SKIP_CARGO_TESTS=1 skip the mesh111 test stages (noted, never counted) ·
+#      `111` and `111-agent` · G1_SKIP_CARGO_TESTS=1 skip the mesh111 test stages (noted, never counted) ·
 #      TMPDIR where the scratch root goes. Nothing of ours stays running; the scratch root is
 #      removed on success.
 #
@@ -68,6 +71,8 @@ DAPI=http://127.0.0.1:11180
 NETM=stub-mesh
 NETL=stub-lxmf
 NETA=stub-app
+# 13b's stub carries a product network id: 111-agent's tools know no other
+NETX=app:simplex
 # accounts of this node on each stub network (the scenario files carry the same)
 ACC_MA='!a0000001'
 ACC_MA2='!a0000002'
@@ -307,6 +312,61 @@ out = [b for b in text.split("\n\n") if any(l.startswith("event:") and l[6:].str
 sys.stdout.write("".join(b + "\n\n" for b in out))' "$1" "$2" 2>/dev/null || true
 }
 nready() { { wc -l <"${CTLD[$1]}/ready.jsonl"; } 2>/dev/null || echo 0; } # the hook's ready lines so far
+SX_SPEC='"id":"app:simplex","label":"SimpleX stub","tag":"SX","kinds":["dm","group"],"max_text_bytes":{"channel":null,"dm":4000,"group":4000}'
+# add_simplex_stub SCENARIO — one more stub under a product network id ($SX_SPEC)
+add_simplex_stub() {
+  local tmp=$1.tmp
+  jq -c --argjson s "{$SX_SPEC}" '.stubs += [$s]' "$1" >"$tmp" && mv "$tmp" "$1"
+}
+# no_agent — 13b without a built 111-agent: SKIPPED on its own (the rest of G1 runs), a FAIL under REQUIRE_G1
+no_agent() {
+  if [ "${REQUIRE_G1:-0}" = 1 ]; then
+    fail "13b: no debug 111-agent binary (REQUIRE_G1=1)"
+  else
+    note "13b SKIPPED: no debug 111-agent binary"
+    t111_result SKIPPED "13b: the real agent's tool calls" "no debug 111-agent binary"
+  fi
+}
+# agent_tools — 13b's body
+agent_tools() {
+  local AS AD res pid=""
+  # the product-id stub joins only now, so no earlier phase (and no tape) sees a SimpleX that is not installed
+  stop_node A TERM
+  add_simplex_stub "${NROOT[A]}/g1-scenario.json"
+  start_node A || return 0
+  feed A $NETX "$(cv $NETX agent-a group grp:agent-from 'agent source')" "$(cv $NETX agent-a group grp:agent-to 'agent destination')"
+  AS=$(fc A $NETX grp:agent-from)
+  AD=$(fc A $NETX grp:agent-to)
+  wait_for 40 'api A GET /api/v1/agent/status; [ "$ST" = 200 ] && api A GET /api/v1/status && [ "$(jget .intelligence.model_server)" = running ]' || true
+  t "A: the daemon runs its agent and the stub model (model_server=$(jget .intelligence.model_server)); two new conversations $AS, $AD" \
+    '[ "$(jget .intelligence.model_server)" = running ] && [[ "$AS" =~ ^fc- && "$AD" =~ ^fc- ]]'
+  # agent_tool CONV TOOL ARGS — one chat turn that makes the stub model call TOOL; $res = what 111-agent answered it
+  agent_tool() {
+    REQ_TIMEOUT=60 api A POST /api/v1/chat -N -H 'Content-Type: application/json' \
+      -d "$(jq -nc --arg c "$1" --arg m "@tool $2 $3" '{conversation_id: $c, message: $m}')"
+    res=$(jq -rs --arg n "$2" '[.[] | select(.name == $n)] | last | .content // empty' "${NROOT[A]}/stub-tools.log" 2>/dev/null)
+  }
+  agent_tool g1-read bridge.read "{\"network\": \"$NETX\", \"limit\": 50}"
+  t "bridge.read through the real agent lists $NETX's group $AS inside its untrusted block" \
+    '[ -n "$AS" ] && printf "%s" "$res" | grep -q "UNTRUSTED" && printf "%s" "$res" | grep -qF "\"$AS\""'
+  agent_tool g1-edge bridge.propose_edge "$(jq -nc --arg f "$AS" --arg o "$AD" '{from: $f, to: $o, why: "g1 real agent"}')"
+  pid=$(printf '%s' "$res" | jq -r '.proposal_id // empty' 2>/dev/null)
+  t "bridge.propose_edge through the real agent writes a proposal and enables nothing (${pid:-no id}: $(printf '%s' "$res" | head -c 120))" \
+    '[ -n "$pid" ] && printf "%s" "$res" | jqs ".enabled == false"'
+  api A GET "/api/v1/proposals/$pid"
+  t "the daemon lists it: kind bridge_edge, A's node id, from/to in the body, undecided" \
+    '[ "$ST" = 200 ] && jb ".kind == \"bridge_edge\" and .node_id == \"${NID[A]}\" and .decision == null and (.body | startswith(\"from: $AS\\nto: $AD\\n\"))"'
+  t "… and no edge exists from $AS before a person accepts" \
+    'api A GET /api/v1/bridge/edges && [ "$ST" = 200 ] && jb "[.edges[] | select(.src == \"$AS\")] | length == 0"'
+  jsend A POST "/api/v1/proposals/$pid/decision" '{"decision": "accepted"}'
+  local ah
+  ah=$(jget .consent.hash)
+  t "accepting it without the warning hash → 409 consent_required" 'problem_is 409 consent_required && [ -n "$ah" ]'
+  jsend A POST "/api/v1/proposals/$pid/decision" "$(jq -nc --arg h "$ah" '{decision: "accepted", accept_warning: $h}')"
+  t "accepting with the hash → 200 and the edge row $AS → $AD exists with that consent_hash" \
+    '[ "$ST" = 200 ] && api A GET /api/v1/bridge/edges && jb "[.edges[] | select(.src == \"$AS\" and .dst == \"$AD\" and .consent_hash == \"$ah\")] | length == 1"'
+}
+
 # start_node NODE — `111 daemon` in NODE's netns with its scenario; waits for /health, the
 # fabric and the hook's ready line
 start_node() {
@@ -1047,6 +1107,10 @@ PY
   t "tapes present in $(basename "$TAPES")/ (events-l6-network_message.sse, events-l6-bridge.sse)" \
     '[ -s "$TAPES/events-l6-network_message.sse" ] && [ -s "$TAPES/events-l6-bridge.sse" ]'
 
+  # ---------------------------------------------------------------- a real agent
+  phase "13b. A's real 111-agent (stub model) calls bridge.read and bridge.propose_edge"
+  if [ -n "${G1_AGENT:-}" ]; then agent_tools; else no_agent; fi
+
   # ---------------------------------------------------------------- stop
   phase "14. stop"
   for n in B A; do
@@ -1106,6 +1170,22 @@ else
   fi
 fi
 [ -x "$BIN111" ] || skip_or_fail G1 "no debug 111 binary at $BIN111"
+# A's agent is the real one (13b)
+BINAGENT=${CARGO_TARGET_DIR:-$OS/3-intelligence/target}/debug/111-agent
+if [ "${G1_SKIP_BUILD:-${SMOKE_SKIP_BUILD:-0}}" != 1 ]; then
+  if (cd "$OS/3-intelligence" && cargo build --bin 111-agent) >"$LOGS/cargo-111-agent.log" 2>&1; then
+    ok "cargo build --bin 111-agent"
+  else
+    fail "cargo build --bin 111-agent (log: $LOGS/cargo-111-agent.log)"
+    tail -20 "$LOGS/cargo-111-agent.log" | sed 's/^/  cargo| /'
+    finish G1
+  fi
+fi
+# without it only 13b is SKIPPED (A runs the stand-in), so every other assertion still runs
+if [ ! -x "$BINAGENT" ]; then
+  note "no debug 111-agent binary at $BINAGENT"
+  BINAGENT=""
+fi
 
 # mesh111 store tests (§16 G1: V2 opens at V3, prune order, the foreign quota, bounded foreign_seen)
 run_tests() { # run_tests DIR TARGET LOG NAME… — each NAME passing is one ok line
@@ -1165,7 +1245,9 @@ fi
 # ------------------------------------------------------------------ 2. roots
 phase "roots A and B: identities, fabric/settings, the G1 scenario files"
 for n in A B; do
-  g6_make_root "$WORK/$n" "# G1 bridge smoke: dashboard on loopback; the fabric listener follows fabric/settings"
+  real=()
+  if [ "$n" = A ] && [ -n "$BINAGENT" ]; then real=("$BINAGENT" "$OS/4-interface/verify/stub-llama.py"); fi
+  g6_make_root "$WORK/$n" "# G1 bridge smoke: dashboard on loopback; the fabric listener follows fabric/settings" "${real[@]}"
   nid=$(g6_identity "$WORK/$n" "$BIN111")
   if [ -n "$nid" ]; then
     printf '%s\n' "$nid" >"$WORK/$n.nid"
@@ -1215,7 +1297,7 @@ for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])')
 fi
 INNER_LOG=$WORK/inner.log
-G1_WORK=$WORK BIN111=$BIN111 G1_T0=$T0 G1_TAPES=${G1_TAPES:-0} G1_TAPES_DIR=$TAPES \
+G1_WORK=$WORK BIN111=$BIN111 G1_AGENT=$BINAGENT G1_T0=$T0 G1_TAPES=${G1_TAPES:-0} G1_TAPES_DIR=$TAPES \
   unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc \
   "${RESET_SIG[@]}" bash "$HERE/bridge.sh" --inner 2>&1 | tee "$INNER_LOG" || true
 inner_fails=$(grep -c '^FAIL:' "$INNER_LOG" || true)

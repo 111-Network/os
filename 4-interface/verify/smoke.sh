@@ -109,6 +109,28 @@ aborted() {
 }
 trap 'aborted $LINENO' ERR
 
+# g7_records LOG — zero-weight.sh's run as records whose ids are stable between runs, so a change shows as a diff
+# (test system options.md §5): each FAIL; the processes and the listeners by name (p<port>: a bare number is volatile
+# to the runner); idle RSS, cache and UDP sizes, recorded and never asserted, as the reason of one record.
+g7_records() {
+  local log=$1 line procs ports facts
+  sed 's/^/  g7| /' "$log"
+  while IFS= read -r line; do
+    case $line in "FAIL: "*) fail "G7: ${line#FAIL: }" ;; esac
+  done <"$log"
+  procs=$(sed -n 's/^ok: baseline process \([^ ]*\) .*/\1/p' "$log" | LC_ALL=C sort | tr '\n' ' ')
+  ports=$(sed -n 's/^ok: listener \([0-9]*\) .*/\1/p' "$log" | sort -n | sed 's/^/p/' | tr '\n' ' ')
+  if [ -n "$procs" ]; then ok "G7: baseline processes ${procs% }"; fi
+  if [ -n "$ports" ]; then ok "G7: listeners ${ports% }"; fi
+  facts=$(sed -n -e 's/^note: \(RSS .*\)/\1/p' -e 's/^note: \(cache\/packages.*\)/\1/p' -e 's/^note: \(UDP .*\)/\1/p' "$log" |
+    sed 's/ (pid [0-9]*)//; s/ *$//' | tr '\n' ';' | sed 's/;/; /g')
+  if [ -n "$facts" ]; then
+    printf 'ok: G7: idle footprint recorded (%s)\n' "${facts%; }"
+    t111_result ok "G7: idle footprint recorded" "${facts%; }"
+    OKS=$((OKS + 1))
+  fi
+}
+
 # ------------------------------------------------------------------ helpers (inner)
 
 # req METHOD URL [curl args…] → $ST (status, 000 = no answer), $W/hdr, $W/body
@@ -624,6 +646,21 @@ inner() {
   t "POST /api/v1/services/nope/restart → 404 not_found" 'problem_is 404 not_found'
   req POST "$L/api/v1/services/model/restart" --interface "$LANIP" -H 'Content-Type: application/json' -d '{}'
   t "LAN POST /services/model/restart without a session → 401" 'problem_is 401 unauthenticated'
+
+  # ---------------------------------------------------------------- zero weight
+  # Layer 6 §16 G7, against this daemon while it still runs (test system N4). REQUIRE_G7: here the daemon is up, so a
+  # missing prerequisite is a FAIL, not a SKIPPED.
+  phase "G7. zero weight: 6-transport/verify/zero-weight.sh against this daemon"
+  # its own lines name the scratch root and pids, so they are not this run's records (no T111_RESULTS; indented): g7_records
+  local g7rc=0
+  REQUIRE_G7=1 NODE111_ROOT=$ROOT NODE111_PID=$DPID T111_RESULTS='' \
+    bash "$OS/6-transport/verify/zero-weight.sh" >"$W/g7.log" 2>&1 || g7rc=$?
+  g7_records "$W/g7.log"
+  if [ "$g7rc" = 0 ] && grep -qx 'G7 GREEN' "$W/g7.log"; then
+    ok "G7 GREEN against the smoke's own daemon"
+  else
+    fail "G7 against the smoke's own daemon (exit $g7rc)"
+  fi
 
   # ---------------------------------------------------------------- actions
   phase "5h. update check + node restart"
@@ -1560,30 +1597,64 @@ fi
 
 # ------------------------------------------------------------------ 3. scratch root(s)
 VER=2026.10.13
-# make_root ROOT ENVFILE_TEXT [STUB_ARGS] — releases/<ver> with the KB + payload manifest,
-# bin/111-agent → target, bin/llama-server → stub-llama.py (+ STUB_ARGS), a dummy .gguf
+# pack_payload STAGE REL — STAGE/{bin,share} as a release ships them (1-bootstrap/docs/release-checklist.md "Payload
+# layout"): listed by the checklist's own command (read from that file), packed, passed by manifest/gen-manifest.py
+# (which refuses a tarball whose listing misses a file, names a missing one or holds a wrong hash; a warning from it
+# counts as a refusal), then unpacked into REL. STAGE is removed. Its results are phase 3p (seam L0-L1:kb-payload).
+pack_payload() {
+  local stage=$1 rel=$2 name art list back=$T111_PHASE
+  name=$(basename "${stage%.pack}")
+  art=$stage/artifacts
+  phase "3p. payload tarball of $name"
+  mkdir -p "$art" "$stage/bin" "$stage/panels"
+  list=$(awk '/^Write the listing from the payload tree:/ { s = 1; next } s && /^```sh/ { f = 1; next }
+    f { print } f && /mv .*payload\.manifest$/ { exit }' "$BOOT/docs/release-checklist.md")
+  if [ -z "$list" ] || ! (cd "$stage" && bash -euo pipefail -c "$list") >"$LOGS/gen-manifest-$name.log" 2>&1 ||
+    [ ! -s "$stage/share/payload.manifest" ]; then
+    fail "$name: the release checklist's listing command wrote no share/payload.manifest"
+    exit 1
+  fi
+  tar -C "$stage" -I 'gzip -1' -cf "$art/payload-x86_64-unknown-linux-musl.tar.gz" bin share
+  if ! python3 -I "$BOOT/manifest/gen-manifest.py" --version "$VER" --min-upgrade-from "$VER" --artifacts-dir "$art" \
+    --url-base https://smoke.invalid --pubkey RWsmoke --out "$art/channel.toml" >"$LOGS/gen-manifest-$name.log" 2>&1 ||
+    grep -q '^gen-manifest: warning:' "$LOGS/gen-manifest-$name.log"; then
+    fail "$name: gen-manifest.py refuses the payload: $(tail -1 "$LOGS/gen-manifest-$name.log")"
+    exit 1
+  fi
+  tar -C "$rel" -xzf "$art/payload-x86_64-unknown-linux-musl.tar.gz"
+  rm -rf "${stage:?}"
+  ok "$name: gen-manifest.py accepts the payload tarball; releases/$VER is unpacked from it"
+  phase "$back"
+}
+
+# make_root ROOT ENVFILE_TEXT [STUB_ARGS] — releases/<ver> with bin/111-agent (a copy of the built one) + the KB +
+# payload manifest, bin/llama-server → stub-llama.py (+ STUB_ARGS), a dummy .gguf
 make_root() {
   local root=$1 envtext=$2 stub_args=${3:-}
   local rel=$root/releases/$VER
-  local kb=$rel/share/kb
-  mkdir -p "$rel/bin" "$kb" "$root/models/current" "$root/etc" "$root/state"
+  mkdir -p "$rel/bin" "$root/models/current" "$root/etc" "$root/state"
   ln -s "releases/$VER" "$root/current"
-  ln -s "$BINAGENT" "$rel/bin/111-agent"
+  # run the stub under a name holding "llama-server": zero-weight.sh knows the baseline processes by their cmdline
+  ln -s "$HERE/stub-llama.py" "$rel/bin/llama-server-stub.py"
   cat >"$rel/bin/llama-server" <<EOF
 #!/bin/sh
 # smoke stand-in for llama-server: same flags (--model --host --port), stub replies
-exec python3 -I "$HERE/stub-llama.py"$stub_args "\$@"
+exec python3 -I "$rel/bin/llama-server-stub.py"$stub_args "\$@"
 EOF
   chmod 755 "$rel/bin/llama-server"
   printf 'GGUF smoke placeholder — never loaded (the stub ignores --model)\n' >"$root/models/current/stub.gguf"
-  # KB = the knowledge tree's entries (what a release packs into share/kb), no _meta/docs
+  # KB = the knowledge tree's entries (what a release packs into share/kb), no _meta/docs. The node's share/ is
+  # unpacked from a payload tarball that the release generator accepted (test system N8).
+  local pack=$root.pack
+  mkdir -p "$pack/share/kb" "$pack/bin"
+  cp "$BINAGENT" "$pack/bin/111-agent"
   (cd "$OS/0-knowledge" && find . -path ./_meta -prune -o -type f \( -name '*.md' -o -name 'llms.txt' \) -print) |
     while read -r f; do
       case $f in ./AGENTS.md | ./README.md | ./TASKS.md) continue ;; esac
-      mkdir -p "$kb/$(dirname "$f")"
-      cp "$OS/0-knowledge/$f" "$kb/$f"
+      mkdir -p "$pack/share/kb/$(dirname "$f")"
+      cp "$OS/0-knowledge/$f" "$pack/share/kb/$f"
     done
-  (cd "$rel" && find share/kb -type f -print0 | sort -z | xargs -0 sha256sum) >"$rel/share/payload.manifest"
+  pack_payload "$pack" "$rel"
   printf '%s\n' "$envtext" >"$root/etc/env"
 }
 
@@ -1674,7 +1745,7 @@ DASHBOARD_LAN=true"
   else
     fail "111 identity generate → '$NODE_ID' ($(head -c 200 "$LOGS/identity.log"))"
   fi
-  ok "root: releases/$VER (bin/111-agent → target, bin/llama-server → stub-llama.py), $(grep -c '\.md$' "$REL/share/payload.manifest") KB entries pinned, models/current/stub.gguf, etc/env DASHBOARD_LAN=true"
+  ok "root: releases/$VER (bin/111-agent from the payload, bin/llama-server → stub-llama.py), $(grep -c '\.md$' "$REL/share/payload.manifest") KB entries pinned, models/current/stub.gguf, etc/env DASHBOARD_LAN=true"
 
   # ---------------------------------------------------------------- 4–5. namespaces
   SMOKE_WORK=$WORK BIN111=$BIN111 SMOKE_NODE_ID=$NODE_ID SMOKE_T0=$T0 \

@@ -28,7 +28,7 @@ a = { layer = 0, files = ["0-knowledge/README.md", "1-bootstrap/manifest/gen-man
 b = { layer = 1, files = ["1-bootstrap/crates/node111/src/daemon/kb.rs", "1-bootstrap/crates/node111/src/daemon/health.rs"] }
 read_first = "b"
 symptom = "/health answers 503 with kb false; the log says 'payload manifest unreadable at ...'; no grounding"
-gap = "S1 builds payload.manifest by hand (make_root); the real generator gen-manifest.py never feeds a running node."
+gap = "S1 lists bin/111-agent and share/ with the release checklist's own command and gen-manifest.py gates the tarball; panels/, bin/meshmud and a real release's packer are not exercised."
 
 [[seam]]
 id = "L0-L3:kb-grounding"
@@ -613,7 +613,7 @@ a = { layer = 1, files = ["6-transport/verify/zero-weight.sh", "6-transport/veri
 b = { layer = "X", files = ["7-relay/verify/idle.sh", "AGENTS.md"] }
 read_first = "a"
 symptom = "the node is heavier on a Pi: an extra listener or pid in ss/ps against baseline-listeners.txt"
-gap = "G7 zero-weight.sh needs a live daemon and no harness runs it (N4 adds it to S1); here only 'no child left' after restart (S1) and G3's hygiene stand in."
+gap = "S1 runs G7 against its own daemon on x86_64; no check runs on a real Pi, and its RSS and cache figures are recorded, never compared."
 
 [[seam]]
 id = "L2-L3:signer-none"
@@ -836,7 +836,7 @@ b = { layer = 6, files = [
 ] }
 read_first = "b"
 symptom = "an accepted proposal is rejected unsupported_action: 409 on POST /proposals/{id}/decision"
-gap = "No real agent ever calls an L6 tool: a second stub-daemon copy stands in, and G5 decides only harness-written device proposals (N9)."
+gap = "G1 13b: the real agent calls bridge.read and bridge.propose_edge; device.propose is still called by the stub-daemon tests only, and G5 decides harness-written device proposals."
 
 [[seam]]
 id = "L3-L7:l7-tools"
