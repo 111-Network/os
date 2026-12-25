@@ -36,7 +36,7 @@ Inputs at generation time (SHA-256):
 
 ```
 ecc041b2f735a1b5c824b1b6df1ecccda8b8b0da707ed9ad81b36d05803a8127  1-bootstrap/Cargo.lock
-9f779bdf23242c905a0106412a0cc6aa7b1b90ad985547d18674f6639e0b1d47  3-intelligence/Cargo.lock
+03e97226a2d7160f662fd72777b999c4d328134d11a89e300e44aa540c540ca6  3-intelligence/Cargo.lock
 f95c9ce03d5f37906809b66ec6e9c3508b53e36d17593cd8816c68f2f82d64d1  4-interface/ui/pnpm-lock.yaml
 cf48326b784772c17f4528dc6739cf2678503e094f1b3aff09e4cbf91530eaaa  1-bootstrap/scripts/meshmud-build.sh#pins
 400cb0b51eeea71a1a14af6103fe79a87fc4aa0783a917aa28a694bb614e5c82  1-bootstrap/scripts/meshtastic-web-build.sh#pins
@@ -60,7 +60,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 | Group | Components |
 |---|---|
-| Rust crates | 233 |
+| Rust crates | 234 |
 | JavaScript packages | 25 |
 | Go modules (meshmud closure, CI-built binary) | 14 + meshmud + the Go standard library |
 | Python packages (presence venv) | 16 |
@@ -71,7 +71,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 ## Rust crates
 
-233 crates, grouped by the license expression in their `Cargo.toml`. The last field says which binary links the crate:
+234 crates, grouped by the license expression in their `Cargo.toml`. The last field says which binary links the crate:
 `111`, `111-agent` or `both`.
 
 
@@ -128,7 +128,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 - `rustls` 0.23.45 — https://github.com/rustls/rustls — Copyright (c) 2016, Joseph Birr-Pixton; Copyright (c) 2016 Joseph Birr-Pixton — 111
 
-### Apache-2.0 OR MIT (146)
+### Apache-2.0 OR MIT (147)
 
 - `aead` 0.6.1 — https://github.com/RustCrypto/traits — Copyright (c) 2019-2026 The RustCrypto Project Developers; Copyright (c) 2019 MobileCoin, LLC — 111
 - `anyhow` 1.0.104 — https://github.com/dtolnay/anyhow — authors: David Tolnay — both
@@ -158,6 +158,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 - `ctutils` 0.4.3 — https://github.com/RustCrypto/utils — Copyright (c) 2025-2026 The RustCrypto Project Developers — 111
 - `curve25519-dalek-derive` 0.1.1 — https://github.com/dalek-cryptography/curve25519-dalek — no copyright line in package; see repository — 111
 - `deranged` 0.5.8 — https://github.com/jhpratt/deranged — Copyright 2024 Jacob Pratt et al; Copyright (c) 2024 Jacob Pratt et al — both
+- `diffy` 0.5.2 — https://github.com/bmwill/diffy — authors: Brandon Williams — 111-agent
 - `digest` 0.10.7 — https://github.com/RustCrypto/traits — Copyright (c) 2017 Artyom Pavlov — 111
 - `digest` 0.11.3 — https://github.com/RustCrypto/traits — Copyright (c) 2017-2025 RustCrypto Developers; Copyright (c) 2017 Artyom Pavlov — 111
 - `ed25519` 2.2.3 — https://github.com/RustCrypto/signatures/tree/master/ed25519 — Copyright 2018-2022 RustCrypto Developers; Copyright (c) 2018-2023 RustCrypto Developers — 111
@@ -187,7 +188,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 - `getrandom` 0.3.4 — https://github.com/rust-random/getrandom — Copyright (c) 2018-2025 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers — 111
 - `getrandom` 0.4.3 — https://github.com/rust-random/getrandom — Copyright (c) 2018-2026 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers — 111
 - `half` 2.7.1 — https://github.com/VoidStarKat/half-rs — authors: Kathryn Long — 111
-- `hashbrown` 0.17.1 — https://github.com/rust-lang/hashbrown — Copyright (c) 2016 Amanieu d'Antras — 111
+- `hashbrown` 0.17.1 — https://github.com/rust-lang/hashbrown — Copyright (c) 2016 Amanieu d'Antras — both
 - `hashlink` 0.12.2 — https://github.com/djc/hashlink — no copyright line in package; see repository — 111
 - `hmac` 0.13.0 — https://github.com/RustCrypto/MACs — Copyright (c) 2017 Artyom Pavlov — 111
 - `http` 1.5.0 — https://github.com/hyperium/http — Copyright 2017 http-rs authors; Copyright (c) 2017 http-rs authors — both
@@ -375,7 +376,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 ### Zlib (1)
 
-- `foldhash` 0.2.0 — https://github.com/orlp/foldhash — Copyright (c) 2024 Orson Peters — 111
+- `foldhash` 0.2.0 — https://github.com/orlp/foldhash — Copyright (c) 2024 Orson Peters — both
 
 Notes:
 

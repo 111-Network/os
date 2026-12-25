@@ -102,19 +102,20 @@ The count includes compile-time proc-macro crates. The full `Cargo.lock` graph, 
 
 | License family | `111` (bootstrap, includes `id111`) | `111-agent` |
 |---|---|---|
-| `MIT OR Apache-2.0` (all spellings) | 146 | 39 |
+| `MIT OR Apache-2.0` (all spellings) | 146 | 41 |
 | MIT only | 45 | 19 |
 | Apache-2.0 only (`ciborium` and its two helper crates, `prost`, `prost-derive`, `sync_wrapper`) | 6 | 1 |
 | Multi-license with another permissive option (Unlicense, Zlib, 0BSD, BSD-2-Clause, BSD-3-Clause, ISC, BSL-1.0, CC0-1.0, MIT-0, LLVM-exception) | 18 | 2 |
 | Multi-license with a copyleft option (`self_cell`: `Apache-2.0 OR GPL-2.0-only`; we take Apache-2.0) | 1 | 0 |
-| Single BSD-3-Clause / ISC / CC0-1.0 / Zlib | 10 | 0 |
+| Single BSD-3-Clause / ISC / CC0-1.0 / Zlib | 10 | 1 |
 | Conjunctive, all terms apply: `ring` (Apache-2.0 AND ISC), `matchit` (MIT AND BSD-3-Clause), `unicode-ident` ((MIT OR Apache-2.0) AND Unicode-3.0) | 3 | 2 |
 | CDLA-Permissive-2.0 data: `webpki-roots` | 1 | 0 |
 | GPL-3.0, copyleft: `meshtastic` (Layer 6, table below) | 1 | 0 |
-| **Total** | **231** | **63** |
+| **Total** | **231** | **66** |
 
-233 distinct crate versions across both binaries. Full lock graphs (all platforms, dev and build; third-party entries of each `Cargo.lock`): bootstrap 317, identity 64, intelligence 108.
+234 distinct crate versions across both binaries. Full lock graphs (all platforms, dev and build; third-party entries of each `Cargo.lock`): bootstrap 317, identity 64, intelligence 110.
 *Re-counted 2026-11-12 (Layer 7 K4) from `1-bootstrap/Cargo.lock` as it stands with D5 (`cargo tree -e normal` for both musl targets, the method above; the table dated 2026-10-14 had not been re-counted when Layers 5 and 6 landed).* The `111-agent` column and the intelligence graph are unchanged: `3-intelligence/Cargo.lock` is byte-identical to the one the previous notices recorded, and its closure is read from `THIRD-PARTY-NOTICES.md`, because this box's cargo registry lacks 31 `agent111`-only crates and cannot resolve that workspace offline.
+*Re-counted 2026-12-25 for `111-agent` only (Layer 9 row A4, `diffy`), same method, both musl targets alike: 63 → 66 crates, its lock graph 108 → 110.*
 
 - **Copyleft:** one crate is linked: `meshtastic` (GPL-3.0, linked into `111` since Layer 6 task B3; section 7 records what that means for the
   binary). Two crates offer a copyleft licence only as an alternative, and we take the permissive option: `self_cell 1.3.0` (`Apache-2.0 OR
@@ -192,6 +193,16 @@ None is copyleft and none is new, so the section 7 rule still holds for Layer 8'
 | `ciborium` (now also a direct dependency of `node111`) | 0.2.2 | Apache-2.0 | Default features (`std`), `mesh111`'s selection; `ciborium-io` and `ciborium-ll` 0.2.2 stay transitive. The `AGENT_OP` delegation map, deterministic CBOR (RFC 8949 §4.2.1; Layer 9 §12.1) |
 
 It is not copyleft and not new, so the section 7 rule still holds for Layer 9's direct edge.
+
+**Layer 9 additions in `111-agent` (linked; `9-evolution/README.md` §8.4, §1 rule 5; D35, D39).** One crate new to the tree, which brings `hashbrown` and `foldhash` into `111-agent` at the pins `111` already links. Both licence files of the pinned crate read on 2026-12-25 from the crates.io package (sha256 `3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49`, the checksum in the lock).
+
+| Component | Version in `3-intelligence/Cargo.lock` | License | Notes |
+|---|---|---|---|
+| `diffy` | 0.5.2 | `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`) | Parses a code draft's unified diff and applies it to an in-memory copy of the pinned source tree: the "applies cleanly" verdict. `default-features = false`; its `binary` (`zlib-rs`), `color` (`anstyle`) and `std` features stay off; no build script. Its `LICENSE-MIT` names no copyright holder, so the notices show the crate's author. Build-time weight only |
+| `hashbrown` (new to `111-agent`) | 0.17.1 | `MIT OR Apache-2.0` | `diffy`'s only dependency, feature `default-hasher` |
+| `foldhash` (new to `111-agent`) | 0.2.0 | Zlib | Through `hashbrown` |
+
+None is copyleft, so the section 7 rule still holds for `111-agent`.
 
 **Fonts** (`4-interface/FONTS.md`, self-hosted woff2, byte-for-byte copies; four files): Geist Mono and Geist Pixel Line (SIL OFL 1.1, Copyright 2023 Vercel with
 basement.studio) and Silkscreen 400 and 700 (SIL OFL 1.1, Copyright 2001 The Silkscreen Project Authors). OFL texts ship next to the files and in `dist/fonts/`.

@@ -18,6 +18,7 @@ pub mod health;
 pub mod http;
 pub mod kb;
 pub mod model;
+pub mod patch;
 pub mod status;
 mod stderr;
 pub mod store;
