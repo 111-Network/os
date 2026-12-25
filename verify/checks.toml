@@ -1039,6 +1039,26 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 8 row D31, the pull of a dataset from node origins (8-storage/README.md §7.3 (3) to (5); G15 (5), (11), (12)): the
+# sidecar proven before any data byte, one block a request, a failed block again and then from the next source, the resume
+# after a stop or a SIGKILL at every step, the boot id, the name proven before the rename, a held file never replaced. The
+# hubs are hand-written origins on loopback sockets (side a), so the record reads the pull: strength F, like updater_origin.
+[[check]]
+id = "l1.node111.datasets_pull"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "datasets_pull"]
+tier = "slow"
+layers = [1, 7, 8]
+seams = ["L7-L8:move-datasets"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test datasets_pull -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
 # Row D6 (landed ffc1419; its review, row D6b, is open): pairing through the real dashboard app and the CLI, two hubs with
 # the real identity handle and fabric on loopback: the bundle round trip, the complement matrix (409 pair_role_mismatch),
 # needs_hub, loopback only, the pair_plain warning, a lan pair running plain, two hubs paired end to end inside TLS 1.3,
@@ -3552,6 +3572,14 @@ parity = "none"
 path = "1-bootstrap/crates/node111/tests/updater_stage.rs"
 mirrors = "b"
 seam = "L1-L7:origin"
+parity = "none"
+
+# hand-written origins on loopback sockets, honest or told how to misbehave request by request, that log what they are asked;
+# they stand in for the hub's origin routes (side a) under the pull (l1.node111.datasets_pull).
+[[fake]]
+path = "1-bootstrap/crates/node111/tests/datasets_pull.rs"
+mirrors = "a"
+seam = "L7-L8:move-datasets"
 parity = "none"
 
 # raw rustls peers (a wrong key, an X.509 certificate, TLS 1.2, an ECDSA key) and raw TCP peers that stand in for the far end
