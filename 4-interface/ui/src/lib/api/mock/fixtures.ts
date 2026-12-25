@@ -1,7 +1,7 @@
 // Base fixtures for the dev-only mock: one believable laptop node ("Node2B") with all endpoints'
 // data, shaped exactly like api/openapi.yaml. Scenarios (scenarios.ts) clone and bend these.
 // Nothing here is imported by production code: the mock is reached only via a DEV-guarded dynamic import.
-import type { AgentStatus, Change, DeviceRecord, Incident, Proposal, RepairsStatus, ServiceId, ServiceRecord, Settings, Status, StorageStatus } from "../types";
+import type { AgentStatus, Change, DeviceRecord, Fix, Incident, Proposal, RepairsSettings, RepairsStatus, ServiceId, ServiceRecord, Settings, Status, StorageStatus } from "../types";
 import { buildBridgeQuiet, type BridgeData } from "./bridge";
 import { buildMessaging, type MessagingData } from "./messaging";
 
@@ -673,5 +673,42 @@ export function buildChange(n = 1): Change {
     undo_available: true,
     undo_reason: null,
     issue_url: null,
+  };
+}
+
+/** Every §17.1 setting at its default. */
+export function buildRepairsSettings(): RepairsSettings {
+  return {
+    schema: 1,
+    "heal.autonomy": "propose",
+    "heal.fixes.receive": "home_hub",
+    "heal.fixes.senders": [],
+    "heal.fixes.send": "off",
+    "heal.ask_hub": false,
+    "heal.serve_members": false,
+    "heal.code_drafts": false,
+    "heal.notify": "off",
+  };
+}
+
+/** A fix received from a peer that waits for its incident: one step this node would run, one that is the sender's words only. */
+export function buildFix(n = 1): Fix {
+  return {
+    id: n.toString(16).padStart(64, "0"),
+    direction: "received",
+    author: "a".repeat(64),
+    state: "undecided",
+    shown: "does_not_apply_yet",
+    fingerprint: { layer: 6, subject: "transport", reason_code: "stack_down" },
+    cause_id: "stack_down",
+    actions: [
+      { action: { action: "service.restart", service_id: "transport" }, shown_as: "action" },
+      { action: { action: "advise", text: "Unplug the board and plug it back in." }, shown_as: "their_words" },
+    ],
+    applies_to: { category: "Node2A", layers_run: [1, 6], release: "2026.12.0", components: [] },
+    proposal_id: null,
+    sealed_size: 812,
+    fits_carrier: true,
+    vouches: { accepted: 0, reverted: 0 },
   };
 }

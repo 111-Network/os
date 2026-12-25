@@ -444,7 +444,7 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
   };
 
   // --- Layer 9: the Repairs status, the incidents and their dismissal, the audit trail (mock/repairs.ts) --------------------------
-  const RP = createRepairsMock({ publish: (f) => bus.publish(f) });
+  const RP = createRepairsMock({ publish: (f) => bus.publish(f), loopback: () => state.auth.loopback });
   const repairs: RepairsAdapter = {
     kind: "mock",
     status: () => rest(() => RP.status()),
@@ -459,6 +459,11 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
     confirmAttempt: (id) => rest(() => RP.confirmAttempt(id)).then(() => undefined),
     restoreAttempt: (id, hash) => rest(() => RP.restoreAttempt(id, hash)).then(() => undefined),
     dismissAttempt: (id) => rest(() => RP.dismissAttempt(id)).then(() => undefined),
+    settings: () => rest(() => RP.settings()),
+    patchSettings: (patch) => rest(() => RP.patchSettings(patch)),
+    fixes: (query) => rest(() => RP.fixes(query)),
+    fix: (id) => rest(() => RP.fix(id)),
+    sendFix: (id, send) => rest(() => RP.sendFix(id, send)).then(() => undefined),
   };
 
   const ctx: ScriptContext = {

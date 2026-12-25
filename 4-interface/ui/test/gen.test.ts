@@ -7,6 +7,14 @@ import {
   CHAT_EVENT_NAMES,
   COMPONENT_STARTS,
   CONSENT_ACTIONS,
+  FIXES_RECEIVE,
+  FIXES_SEND,
+  FIX_DIRECTIONS,
+  FIX_SHOWN,
+  FIX_SHOWN_AS,
+  FIX_STATES,
+  REPAIRS_AUTONOMY,
+  REPAIRS_NOTIFY,
   DATASET_KINDS,
   DATASET_LOCATIONS,
   DATASET_STATES,
@@ -155,6 +163,18 @@ describe("runtime tuples mirror the contract", () => {
     expect([...ATTEMPT_STATES]).toEqual(schemas.AttemptState!.enum);
     expect([...ATTEMPT_CONFIRM_BY]).toEqual(schemas.AttemptConfirmBy!.enum);
     expect([...AUDIT_KINDS]).toEqual(schemas.AuditKind!.enum);
+  });
+
+  it("Layer 9 enums, part 4: the settings' and the fixes' tuples, and the three consents appended after `heal_remove`", () => {
+    expect([...REPAIRS_AUTONOMY]).toEqual(["observe", "diagnose", "propose"]);
+    expect([...FIXES_RECEIVE]).toEqual(["off", "home_hub", "paired_hubs", "named_contacts"]);
+    expect([...FIXES_SEND]).toEqual(["off", "home_hub", "contacts"]);
+    expect([...REPAIRS_NOTIFY]).toEqual(["transitions", "off"]);
+    expect([...FIX_DIRECTIONS]).toEqual(["received", "sent"]);
+    expect([...FIX_STATES]).toEqual(["undecided", "parked", "refused", "decided", "sent"]);
+    expect([...FIX_SHOWN]).toEqual(["proposal", "does_not_apply_yet", "does_not_apply", "needs_later_release", "sent"]);
+    expect([...FIX_SHOWN_AS]).toEqual(["action", "their_words"]);
+    expect([...CONSENT_ACTIONS].slice(15)).toEqual(["heal_remove", "fix_send", "heal_delegate", "heal_serve"]);
   });
 
   it("the Layer 9 `incident` event is in the map and the tuple", () => {

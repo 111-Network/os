@@ -56,7 +56,7 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     untrusted: text-only rendering.
   - *Writes that are loopback-only* (403 `loopback_only` otherwise): `PATCH /fabric/settings`, `POST /fabric/hub/offer`; Layer 7 adds
     `POST /relay/pair/offer`, `POST /relay/pair`, `DELETE /relay/paired/{node_id}` (below); Layer 8 adds `PATCH /storage/settings`,
-    `DELETE /storage/set-aside/{file}`, `POST /storage/start-empty` and `POST /datasets/adopt` (below). The rest follow the usual rule (loopback or a paired session).
+    `DELETE /storage/set-aside/{file}`, `POST /storage/start-empty` and `POST /datasets/adopt` (below); Layer 9 adds `PATCH /repairs/settings`. The rest follow the usual rule (loopback or a paired session).
   - *Problem codes:* `port_busy` (409 on `identify` when the port has another owner), `panel_ticket_expired` (403, sent
     by a **panel listener** on its own port, not by `/api/v1`: a spent or expired ticket without a cookie),
     `upstream_error` (502: a panel shim whose upstream is down, a hub that is unreachable or refuses, meshmud that did not
@@ -358,6 +358,19 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
   - *Pin list for these items:* (1) `Proposal.kind` 10 → 14: the UI's card (`views/agent/proposal-body.tsx`); `KINDS` is node111's (D25), the agent's writer (`kb_draft` only) Layer 3's. (3) `pnpm gen:types`, then
     `node scripts/gen-sse.mjs --check`; the tuple `CHANGE_UNDO_REASONS`. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors
     sit beside their routes (D25, D26 and later); until then the four writes are in `UNROUTED` of `tests/dashboard_auth.rs`.
+- **Layer 9 additions, part 4 (the settings and the fixes; `os/9-evolution/README.md` §11, §17, §18, D35, D39) — additive under `/api/v1`:**
+  - *Routes:* `GET`/`PATCH /repairs/settings` (`RepairsSettings` · `RepairsSettingsPatch` → `RepairsSettings`; read by a session or loopback, **not** the agent's bearer; written on loopback only, 403 `loopback_only`);
+    `GET /repairs/fixes` (`FixList {schema, fixes, next_after_seq}`, `?after_seq&limit`) and `/{id}` (`Fix`; the bearer reads); `POST /repairs/fixes/{id}/send` (`FixSend {to, accept_warning?}`; 202, no body; a human's,
+    the agent's bearer 401).
+  - *Codes:* the PATCH: 400 `bad_request`, 409 `consent_required`, `needs_hub`, `component_unavailable`. The send: 400, 404 `not_found`, 409 `consent_required` (every send asks), `refused` (sending is off, or `to`
+    is outside the set it names), 409 `heal_full` and 503 `store_unavailable` (§4.1: no fix is sent). `needs_hub` also answers `heal.ask_hub: true` with no enrolled home hub. No `Problem.code` is added. `ConsentRequired.action` + `fix_send`, `heal_delegate`, `heal_serve`.
+  - *Fixed here from prose:* the send's `{id}` is the kept change's `attempt_id` (no fix exists before the first send), while `GET /repairs/fixes/{id}` takes the 64-hex `fix_id`; `actions[].action` is the action
+    object `{action, …args}`, so a sender's words have a field; `fingerprint`, `cause_id` and `applies_to` are null for a body of a later schema; `heal.fixes.senders` holds at most 8.
+  - *Untrusted text:* everything a peer wrote in a `Fix` is rendered preformatted, never as Markdown; a `their_words` action gets no button. The agent has no tool over the fixes routes and none is added (§11.4);
+    `applies_to`, `fingerprint` and an action's name are the sender's claim, bounded by the 4,096 B body and not by this release's vocabulary.
+  - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `REPAIRS_AUTONOMY`, `FIXES_RECEIVE`, `FIXES_SEND`, `REPAIRS_NOTIFY`, `FIX_DIRECTIONS`, `FIX_STATES`,
+    `FIX_SHOWN`, `FIX_SHOWN_AS`, and `CONSENT_ACTIONS` grown by three. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors
+    sit beside their routes (D35, D36, D40); until then the PATCH and the send are in `UNROUTED` of `tests/dashboard_auth.rs`.
 - **Not gated:** `/`, static assets, `/health` (body is booleans), `/origin/v1/*` (Layer 7, §9.1: the hub's verified update files, GET only,
   404 unless the hub serves them; outside `openapi.yaml`; Layer 8 adds `/origin/v1/catalogue/*` and `/origin/v1/notice/*`, §16.7: GET and HEAD only, 405
   otherwise, served only while `hub_role`, LAN sharing and `origin.datasets` (or `origin.components`, or `origin.serve` for the release's source, for a notice) are on, outside `API`) and `/api/v1/auth/*`. Everything

@@ -2004,9 +2004,12 @@ export const schemas: Record<string, JsonSchema> = {
           "components_serve",
           "update_without_copy",
           "store_start_empty",
-          "heal_remove"
+          "heal_remove",
+          "fix_send",
+          "heal_delegate",
+          "heal_serve"
         ],
-        "description": "which confirmation this is. Layer 9 appends `heal_remove` (subject the proposal id: a repair that turns a capability off or evicts stored items, §7.3 rule 3). Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)"
+        "description": "which confirmation this is. Layer 9 appends `heal_remove` (subject the proposal id: a repair that turns a capability off or evicts stored items, §7.3 rule 3), `fix_send` (subject the recipient's NodeId, short: one send of one fix, §11.3), `heal_delegate` (subject the home hub's short id) and `heal_serve` (subject this hub's short id). Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)"
       },
       "subject": {
         "type": "string",
@@ -4069,6 +4072,188 @@ export const schemas: Record<string, JsonSchema> = {
         "description": "the `ConsentRequired.hash` the user was shown; absent on the first call"
       }
     }
+  },
+  "RepairsAutonomy": {
+    "type": "string",
+    "enum": ["observe","diagnose","propose"],
+    "description": "§2.1's three rungs; v1 has no `auto`"
+  },
+  "FixesReceive": {
+    "type": "string",
+    "enum": ["off","home_hub","paired_hubs","named_contacts"],
+    "description": "whose fixes this node takes (§11.4 step 3); `paired_hubs` on a hub only"
+  },
+  "FixesSend": {
+    "type": "string",
+    "enum": ["off","home_hub","contacts"],
+    "description": "to whom a person may send a fix, each send under its own `fix_send` (§11.3)"
+  },
+  "RepairsNotify": {
+    "type": "string",
+    "enum": ["transitions","off"],
+    "description": "one phone notification when something starts to need the person; it does nothing on Linux or without the `termux-api` helper (§14.4)"
+  },
+  "RepairsSettings": {
+    "type": "object",
+    "required": [
+      "schema",
+      "heal.autonomy",
+      "heal.fixes.receive",
+      "heal.fixes.senders",
+      "heal.fixes.send",
+      "heal.ask_hub",
+      "heal.serve_members",
+      "heal.code_drafts",
+      "heal.notify"
+    ],
+    "description": "Every key of §17.1 under its dotted name, as the node reads it. No consent hash is here.",
+    "properties": {
+      "schema": {"type":"integer","enum":[1]},
+      "heal.autonomy": {"$ref":"#/components/schemas/RepairsAutonomy"},
+      "heal.fixes.receive": {"$ref":"#/components/schemas/FixesReceive"},
+      "heal.fixes.senders": {
+        "type": "array",
+        "maxItems": 8,
+        "items": {"$ref":"#/components/schemas/NodeId"},
+        "description": "read only under `named_contacts`"
+      },
+      "heal.fixes.send": {"$ref":"#/components/schemas/FixesSend"},
+      "heal.ask_hub": {"type":"boolean"},
+      "heal.serve_members": {"type":"boolean"},
+      "heal.code_drafts": {"type":"boolean"},
+      "heal.notify": {"$ref":"#/components/schemas/RepairsNotify"}
+    }
+  },
+  "RepairsSettingsPatch": {
+    "type": "object",
+    "description": "Any subset of `RepairsSettings`' keys. `accept_warning` is the hash of the `heal_delegate` or `heal_serve` text the person was shown; absent on the first call.",
+    "properties": {
+      "heal.autonomy": {"$ref":"#/components/schemas/RepairsAutonomy"},
+      "heal.fixes.receive": {"$ref":"#/components/schemas/FixesReceive"},
+      "heal.fixes.senders": {
+        "type": "array",
+        "maxItems": 8,
+        "items": {"$ref":"#/components/schemas/NodeId"},
+        "description": "replaces the list"
+      },
+      "heal.fixes.send": {"$ref":"#/components/schemas/FixesSend"},
+      "heal.ask_hub": {"type":"boolean"},
+      "heal.serve_members": {"type":"boolean"},
+      "heal.code_drafts": {"type":"boolean"},
+      "heal.notify": {"$ref":"#/components/schemas/RepairsNotify"},
+      "accept_warning": {"$ref":"#/components/schemas/Sha256Hex"}
+    }
+  },
+  "FixDirection": {"type":"string","enum":["received","sent"]},
+  "FixState": {"type":"string","enum":["undecided","parked","refused","decided","sent"],"description":"§4.2's fix states"},
+  "FixShown": {
+    "type": "string",
+    "enum": ["proposal","does_not_apply_yet","does_not_apply","needs_later_release","sent"],
+    "description": "what the page says of it (§11.4)"
+  },
+  "FixShownAs": {
+    "type": "string",
+    "enum": ["action","their_words"],
+    "description": "`action`: a step this node will run if accepted; `their_words`: the sender's, not checked, shown preformatted with no button (§11.4 step 6)"
+  },
+  "FixAction": {
+    "type": "object",
+    "required": ["action","shown_as"],
+    "properties": {
+      "action": {
+        "type": "object",
+        "required": ["action"],
+        "description": "the action as the node shows it, `{action: name, …args}`; under `their_words` it is the sender's and untrusted: text only",
+        "properties": {"action":{"type":"string","minLength":1,"maxLength":4096}},
+        "additionalProperties": true
+      },
+      "shown_as": {"$ref":"#/components/schemas/FixShownAs"}
+    }
+  },
+  "FixAppliesTo": {
+    "type": "object",
+    "required": ["category","layers_run","release","components"],
+    "description": "§11.1's `applies_to`; the sender's claim, so untrusted text. A record that does not apply here is still served (§11.4 step 5), so these are bounded by the 4,096 B body alone, not by this release's vocabulary.",
+    "properties": {
+      "category": {"type":"string","maxLength":4096},
+      "layers_run": {"type":"array","maxItems":2048,"items":{"type":"integer","minimum":0}},
+      "release": {"type":"string","maxLength":4096},
+      "components": {"type":"array","maxItems":1365,"items":{"type":"string","maxLength":4096}}
+    }
+  },
+  "FixFingerprint": {
+    "type": "object",
+    "required": ["layer","subject","reason_code"],
+    "description": "A fix's `incident.fingerprint` (§11.1): the sender's claim, matched against this node's incidents (§11.4 step 7), bounded by the body alone.",
+    "properties": {
+      "layer": {"type":"integer","minimum":0},
+      "subject": {"type":"string","maxLength":4096},
+      "reason_code": {"type":"string","maxLength":4096}
+    }
+  },
+  "FixVouches": {
+    "type": "object",
+    "required": ["accepted","reverted"],
+    "description": "Other parties' signed vouches for a fix this node sent (§11.5); 0 and 0 on a received one",
+    "properties": {"accepted":{"type":"integer","minimum":0},"reverted":{"type":"integer","minimum":0}}
+  },
+  "Fix": {
+    "type": "object",
+    "required": [
+      "id",
+      "direction",
+      "author",
+      "state",
+      "shown",
+      "fingerprint",
+      "cause_id",
+      "actions",
+      "applies_to",
+      "proposal_id",
+      "sealed_size",
+      "fits_carrier",
+      "vouches"
+    ],
+    "description": "One fix (§11, §18.4). `fingerprint`, `cause_id` and `applies_to` are null, and `actions` empty, for a body of a later schema, which this release does not read.",
+    "properties": {
+      "id": {"$ref":"#/components/schemas/FixId"},
+      "direction": {"$ref":"#/components/schemas/FixDirection"},
+      "author": {"$ref":"#/components/schemas/NodeId"},
+      "state": {"$ref":"#/components/schemas/FixState"},
+      "shown": {"$ref":"#/components/schemas/FixShown"},
+      "fingerprint": {"oneOf":[{"$ref":"#/components/schemas/FixFingerprint"},{"type":"null"}]},
+      "cause_id": {"type":["string","null"],"maxLength":24},
+      "actions": {"type":"array","maxItems":8,"items":{"$ref":"#/components/schemas/FixAction"}},
+      "applies_to": {"oneOf":[{"$ref":"#/components/schemas/FixAppliesTo"},{"type":"null"}]},
+      "proposal_id": {
+        "type": ["string","null"],
+        "maxLength": 128,
+        "description": "the `fix` proposal filed for it, when there is one"
+      },
+      "sealed_size": {"type":"integer","minimum":0,"description":"bytes, sealed"},
+      "fits_carrier": {"type":"boolean","description":"`sealed_size` is at most 2,937 B (§11.2)"},
+      "vouches": {"$ref":"#/components/schemas/FixVouches"}
+    }
+  },
+  "FixList": {
+    "type": "object",
+    "required": ["schema","fixes","next_after_seq"],
+    "properties": {
+      "schema": {"type":"integer","enum":[1]},
+      "fixes": {"type":"array","maxItems":1000,"items":{"$ref":"#/components/schemas/Fix"}},
+      "next_after_seq": {"type":["integer","null"],"minimum":0}
+    }
+  },
+  "FixSend": {
+    "type": "object",
+    "required": ["to"],
+    "properties": {
+      "to": {"$ref":"#/components/schemas/NodeId"},
+      "accept_warning": {
+        "$ref": "#/components/schemas/Sha256Hex",
+        "description": "the `ConsentRequired.hash` of the `fix_send` text the person was shown; absent on the first call"
+      }
+    }
   }
 };
 
@@ -5722,6 +5907,66 @@ export const operations: Record<string, ContractOperation> = {
     "query": [],
     "pathParams": ["id"],
     "errors": [401,404]
+  },
+  "getRepairsSettings": {
+    "method": "GET",
+    "path": "/api/v1/repairs/settings",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/RepairsSettings"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/RepairsSettings"}},
+    "requestSchema": null,
+    "query": [],
+    "pathParams": [],
+    "errors": [401]
+  },
+  "patchRepairsSettings": {
+    "method": "PATCH",
+    "path": "/api/v1/repairs/settings",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/RepairsSettings"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/RepairsSettings"}},
+    "requestSchema": {"$ref":"#/components/schemas/RepairsSettingsPatch"},
+    "query": [],
+    "pathParams": [],
+    "errors": [400,401,403,409]
+  },
+  "listRepairFixes": {
+    "method": "GET",
+    "path": "/api/v1/repairs/fixes",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/FixList"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/FixList"}},
+    "requestSchema": null,
+    "query": [{"name":"after_seq","required":false},{"name":"limit","required":false}],
+    "pathParams": [],
+    "errors": [400]
+  },
+  "getRepairFix": {
+    "method": "GET",
+    "path": "/api/v1/repairs/fixes/{id}",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/Fix"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/Fix"}},
+    "requestSchema": null,
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [404]
+  },
+  "sendRepairFix": {
+    "method": "POST",
+    "path": "/api/v1/repairs/fixes/{id}/send",
+    "success": 202,
+    "contentType": null,
+    "schema": null,
+    "schemasByType": {},
+    "requestSchema": {"$ref":"#/components/schemas/FixSend"},
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [400,401,404,409,503]
   }
 };
 

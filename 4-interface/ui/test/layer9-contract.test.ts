@@ -2,8 +2,8 @@
 // SSE map's `incident`, the operations, fixtures for `RepairsStatus`, `Incident`, `Attempt`, the lists and the audit entry validated against
 // api/openapi.yaml, the repairs adapter's calls and the paging rule, its mock, the store's handling of the `incident` event and the lazy
 // `getRepairs()` seam. Part 2 (§5, §6.3, task C2) is in the last block: the incident task, the playbooks, the task request's four members held
-// to what `111-agent` parses, and `heal_full`. Part 3 (§7, task C3) is the last block: the changes and attempts, their codes, `applied`'s
-// shapes and the four proposal cards. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
+// to what `111-agent` parses, and `heal_full`. Part 3 (§7, task C3): the changes and attempts, their codes, `applied`'s
+// shapes and the four proposal cards. Part 4 (§11, §17, task C4) is the last block: the settings, the fixes and the send. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
 import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -11,8 +11,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Adapter, EventsFrameWithId } from "../src/lib/api/adapter";
 import { getRepairs, resetAdapterForTests } from "../src/lib/api/index";
 import { createMockAdapter, type MockAdapter } from "../src/lib/api/mock";
-import { buildChange, buildFixtures, buildIncident, buildRepairsStatus } from "../src/lib/api/mock/fixtures";
-import { createRepairsMock, RESTORE_HASH } from "../src/lib/api/mock/repairs";
+import { buildChange, buildFix, buildFixtures, buildIncident, buildRepairsSettings, buildRepairsStatus } from "../src/lib/api/mock/fixtures";
+import { CONSENT_HASHES, createRepairsMock, HUB_ID, RESTORE_HASH } from "../src/lib/api/mock/repairs";
 import { ApiError } from "../src/lib/api/problem";
 import { createHttpRepairs, pageQuery, type RepairsAdapter } from "../src/lib/api/repairs";
 import { ApiStore, listAllIncidents, mergeIncidentFrame } from "../src/lib/api/store";
@@ -185,7 +185,7 @@ describe("Layer 9 fixtures validate against the contract", () => {
     expect(validateAgainst("RepairAudit", { schema: 1, entries: [{ ...entry, confirmer: null, action_hash: null, proposal_id: null, probe_result: null }], next_after_seq: null })).toEqual([]);
   });
   it("no Layer 9 part-1 schema carries a secret, a token or a message body", () => {
-    const names = Object.keys(schemas).filter((n) => /^(Repairs|Incident|Attempt|NeedsYou|Audit|RepairAudit|SseIncident)/.test(n));
+    const names = Object.keys(schemas).filter((n) => /^(Repairs|Incident|Attempt|NeedsYou|Audit|RepairAudit|SseIncident)/.test(n) && n !== "RepairsSettingsPatch"); // a patch carries `accept_warning` (part 4)
     expect(names.length).toBeGreaterThan(20);
     for (const n of names) expect(JSON.stringify(schemas[n]), n).not.toMatch(/accept_warning|"hash"|token|secret|password|"body"/i);
   });
@@ -897,5 +897,167 @@ describe("part 3: the engine's changes, attempts, `applied` and cards (task C3)"
   it("no text of the decision route counts the `device` vocabulary as it was before the bridge actions", () => {
     const api = readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8") + readFileSync(new URL("../../api/README.md", import.meta.url), "utf8");
     expect(api).not.toContain("four applied");
+  });
+});
+
+describe("part 4: the settings and the fixes (task C4)", () => {
+  const PEER = "a".repeat(64);
+  it("the operations: who may call, success codes and refusals", () => {
+    const want: Record<string, [string, string, number, number[]]> = {
+      getRepairsSettings: ["GET", "/api/v1/repairs/settings", 200, [401]],
+      patchRepairsSettings: ["PATCH", "/api/v1/repairs/settings", 200, [400, 401, 403, 409]],
+      listRepairFixes: ["GET", "/api/v1/repairs/fixes", 200, [400]],
+      getRepairFix: ["GET", "/api/v1/repairs/fixes/{id}", 200, [404]],
+      sendRepairFix: ["POST", "/api/v1/repairs/fixes/{id}/send", 202, [400, 401, 404, 409, 503]],
+    };
+    for (const [id, [method, path, success, errors]] of Object.entries(want)) {
+      const op = operations[id]!;
+      expect([op.method, op.path, op.success, [...op.errors].sort()], id).toEqual([method, path, success, errors]);
+    }
+    expect(operations.patchRepairsSettings!.requestSchema).not.toBeNull();
+    expect(operations.sendRepairFix!.requestSchema).not.toBeNull();
+    const yaml = readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8");
+    const block = (id: string) => yaml.slice(yaml.indexOf(`operationId: ${id}\n`)).split("\n  /api/")[0]!;
+    expect(block("patchRepairsSettings")).toContain("consent_required (`consent` carries text and hash), needs_hub or component_unavailable");
+    expect(block("patchRepairsSettings")).toContain("Loopback-only (403 `loopback_only`");
+    expect(block("getRepairsSettings")).toContain("the agent's bearer does not read it (401)");
+    expect(block("sendRepairFix")).toContain("`id` is the change's `attempt_id`");
+  });
+  it("`RepairsSettings` needs every §17.1 key; a patch takes any subset and only §17.1's values", () => {
+    const s = buildRepairsSettings();
+    expect(validateAgainst("RepairsSettings", s)).toEqual([]);
+    expect(Object.keys(s)).toHaveLength(9);
+    for (const k of Object.keys(s)) {
+      const { [k]: _gone, ...rest } = s as unknown as Record<string, unknown>;
+      expect(validateAgainst("RepairsSettings", rest), k).not.toEqual([]);
+      expect(validateAgainst("RepairsSettingsPatch", { [k]: (s as unknown as Record<string, unknown>)[k] }), k).toEqual([]);
+    }
+    expect(validateAgainst("RepairsSettingsPatch", {})).toEqual([]);
+    for (const bad of [{ "heal.autonomy": "auto" }, { "heal.fixes.send": "all" }, { "heal.fixes.receive": "anyone" }, { "heal.ask_hub": "true" }, { "heal.fixes.senders": ["x"] }, { accept_warning: "x" }])
+      expect(validateAgainst("RepairsSettingsPatch", bad), JSON.stringify(bad)).not.toEqual([]);
+    expect((schemas.RepairsSettingsPatch as { properties: Record<string, { maxItems?: number }> }).properties["heal.fixes.senders"]!.maxItems).toBe(8); // the helper does not check `maxItems`
+  });
+  it("a fix: every member there; the closed values; nulls only where a later schema leaves them", () => {
+    const f = buildFix(3);
+    expect(validateAgainst("Fix", f)).toEqual([]);
+    expect(validateAgainst("Fix", { ...f, shown: "needs_later_release", state: "parked", fingerprint: null, cause_id: null, applies_to: null, actions: [] })).toEqual([]);
+    for (const bad of [{ direction: "out" }, { state: "high_water" }, { shown: "hidden" }, { id: "att-0123456789ab" }, { author: "x" }, { actions: [{ action: {}, shown_as: "action" }] }, { actions: [{ action: { action: "x" }, shown_as: "button" }] }, { vouches: { accepted: -1, reverted: 0 } }])
+      expect(validateAgainst("Fix", { ...f, ...bad }), JSON.stringify(bad)).not.toEqual([]);
+    for (const k of Object.keys(f)) {
+      const { [k]: _gone, ...rest } = f as unknown as Record<string, unknown>;
+      expect(validateAgainst("Fix", rest), k).not.toEqual([]);
+    }
+    expect(validateAgainst("FixList", { schema: 1, fixes: [f], next_after_seq: null })).toEqual([]);
+    expect(validateAgainst("FixList", { schema: 1, fixes: [f] })).not.toEqual([]);
+    expect(validateAgainst("FixSend", { to: PEER })).toEqual([]);
+    for (const bad of [{}, { to: "hub" }, { to: PEER.toUpperCase() }]) expect(validateAgainst("FixSend", bad), JSON.stringify(bad)).not.toEqual([]);
+  });
+  const caught = (f: () => unknown): ApiError => {
+    try {
+      f();
+    } catch (e) {
+      return e as ApiError;
+    }
+    throw new Error("did not throw");
+  };
+  const mock = (loopback = true) => createRepairsMock({ publish: () => 1, loopback: () => loopback });
+  it("no view carries a consent hash; only the two requests take `accept_warning` (§17.3)", () => {
+    const shape = (n: string) => JSON.stringify(schemas[n], (k, v: unknown) => (k === "description" ? undefined : v));
+    for (const n of ["RepairsSettings", "Fix", "FixList", "FixAction", "FixAppliesTo", "FixFingerprint"]) expect(shape(n), n).not.toMatch(/accept_warning|hash|token|secret/i);
+    for (const n of ["RepairsSettingsPatch", "FixSend"]) expect(shape(n), n).toContain("accept_warning");
+  });
+  it("a kept record outside this release's vocabulary still fits `Fix` (§11.4 step 5)", () => {
+    const f = buildFix(3);
+    const theirs = {
+      ...f,
+      state: "refused",
+      shown: "does_not_apply",
+      fingerprint: { layer: 12, subject: "s".repeat(200), reason_code: "" },
+      applies_to: { category: "Hub5C", layers_run: Array.from({ length: 14 }, (_, i) => i), release: "r".repeat(100), components: Array.from({ length: 40 }, () => "c".repeat(100)) },
+      actions: [{ action: { action: "x".repeat(100) }, shown_as: "their_words" }],
+    };
+    expect(validateAgainst("Fix", theirs)).toEqual([]);
+  });
+  it("the send has a code for a closed store and a full class, and the agent is given no way to the fixes", () => {
+    const m = mock();
+    const c = m.control.keep();
+    m.patchSettings({ "heal.fixes.send": "home_hub" });
+    for (const [state, status, code] of [["unavailable", 503, "store_unavailable"], ["full", 409, "heal_full"]] as const) {
+      m.control.setStore(state);
+      const e = caught(() => m.sendFix(c.attempt_id, { to: HUB_ID, accept_warning: CONSENT_HASHES.fix_send }));
+      expect([e.status, e.code], state).toEqual([status, code]);
+      expect(m.fixes().fixes).toEqual([]);
+    }
+    const yaml = readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8");
+    const block = (id: string) => yaml.slice(yaml.indexOf(`operationId: ${id}\n`)).split("\n  /api/")[0]!;
+    for (const word of ["503 `store_unavailable`", "409 `heal_full`"]) expect(block("sendRepairFix")).toContain(word);
+    expect(block("listRepairFixes")).toContain("the agent has no tool over the fixes routes");
+    expect(block("patchRepairsSettings")).toContain("with no enrolled home hub");
+  });
+  it("the mock's `heal.ask_hub` without a home hub: 409 `needs_hub`, nothing written", () => {
+    const m = mock();
+    m.control.setHomeHub(null);
+    for (const accept_warning of [undefined, CONSENT_HASHES.heal_delegate])
+      expect(caught(() => m.patchSettings({ "heal.ask_hub": true, "heal.notify": "transitions", accept_warning })).code).toBe("needs_hub");
+    expect(m.settings()).toEqual(buildRepairsSettings());
+    expect(m.patchSettings({ "heal.ask_hub": false })["heal.ask_hub"]).toBe(false);
+  });
+  it("the mock's settings: off loopback 403; a refused patch writes nothing; a widening asks its consent once", () => {
+    expect(caught(() => mock(false).patchSettings({ "heal.notify": "off" })).code).toBe("loopback_only");
+    const m = mock();
+    expect(caught(() => m.patchSettings({ "heal.autonomy": "auto" as never })).code).toBe("bad_request");
+    for (const patch of [{ "heal.serve_members": true }, { "heal.code_drafts": true }, { "heal.fixes.receive": "paired_hubs" as const }])
+      expect(caught(() => m.patchSettings(patch)).code, JSON.stringify(patch)).toBe("needs_hub");
+    m.control.setHub(true);
+    expect(caught(() => m.patchSettings({ "heal.code_drafts": true })).code).toBe("component_unavailable");
+    const ask = caught(() => m.patchSettings({ "heal.ask_hub": true, "heal.notify": "transitions" }));
+    expect([ask.status, ask.code, ask.problem.consent?.action, ask.problem.consent?.hash]).toEqual([409, "consent_required", "heal_delegate", CONSENT_HASHES.heal_delegate]);
+    expect(validateAgainst("ConsentRequired", ask.problem.consent)).toEqual([]);
+    expect(m.settings()).toEqual(buildRepairsSettings());
+    expect(caught(() => m.patchSettings({ "heal.ask_hub": true, accept_warning: CONSENT_HASHES.heal_serve })).code).toBe("consent_required");
+    expect(m.patchSettings({ "heal.ask_hub": true, accept_warning: CONSENT_HASHES.heal_delegate })["heal.ask_hub"]).toBe(true);
+    expect(m.patchSettings({ "heal.ask_hub": true })["heal.ask_hub"]).toBe(true);
+    expect(caught(() => m.patchSettings({ "heal.serve_members": true })).problem.consent?.action).toBe("heal_serve");
+    expect(validateAgainst("RepairsSettings", m.settings())).toEqual([]);
+  });
+  it("the mock's send: off refuses, the hub only under `home_hub`, every send asks `fix_send`, then a sent fix lists", () => {
+    const m = mock();
+    const c = m.control.keep();
+    const send = (to: string, accept_warning?: string) => m.sendFix(c.attempt_id, { to, accept_warning });
+    expect(caught(() => send(HUB_ID, CONSENT_HASHES.fix_send)).code).toBe("refused");
+    m.patchSettings({ "heal.fixes.send": "home_hub" });
+    expect(caught(() => send(PEER)).code).toBe("refused");
+    expect(caught(() => m.sendFix("att-ffffffffffff", { to: HUB_ID })).code).toBe("not_found");
+    expect(caught(() => send(HUB_ID)).problem.consent?.action).toBe("fix_send");
+    expect(m.fixes().fixes).toEqual([]);
+    send(HUB_ID, CONSENT_HASHES.fix_send);
+    const list = m.fixes();
+    expect(validateAgainst("FixList", list)).toEqual([]);
+    expect(list.fixes.map((f) => [f.direction, f.shown])).toEqual([["sent", "sent"]]);
+    expect(caught(() => send(HUB_ID)).code).toBe("consent_required"); // the next send asks again
+    m.patchSettings({ "heal.fixes.send": "contacts" });
+    send(PEER, CONSENT_HASHES.fix_send);
+    expect(m.fixes().fixes).toHaveLength(2);
+  });
+  it("the mock's fixes page by their `seq` and are read by id", () => {
+    const m = mock();
+    const [a, b] = [m.control.addFix(), m.control.addFix()];
+    const p1 = m.fixes({ limit: 1 });
+    expect(p1.fixes.map((f) => f.id)).toEqual([a.id]);
+    expect(m.fixes({ after_seq: p1.next_after_seq! })).toMatchObject({ fixes: [{ id: b.id }], next_after_seq: null });
+    expect(m.fix(b.id)).toEqual(b);
+    expect(caught(() => m.fix("0".repeat(64))).code).toBe("not_found");
+    expect(caught(() => m.fixes({ limit: 0 })).code).toBe("bad_request");
+  });
+  it("through the mock adapter, the settings write follows the session's loopback", async () => {
+    const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(T0), tokenDelayMs: 0, latencyMs: 0 });
+    made.push(a);
+    await expect(a.mock.repairs.patchSettings({ "heal.notify": "transitions" })).resolves.toMatchObject({ "heal.notify": "transitions" });
+    await expect(a.mock.repairs.settings()).resolves.toMatchObject({ "heal.notify": "transitions" });
+    const lan = createMockAdapter({ scenario: "lan-unpaired", clock: new FakeClock(T0), tokenDelayMs: 0, latencyMs: 0 });
+    made.push(lan);
+    await lan.auth.pair("aaaa bbbb");
+    await expect(lan.mock.repairs.patchSettings({ "heal.notify": "off" })).rejects.toMatchObject({ status: 403, code: "loopback_only" });
+    await expect(lan.mock.repairs.settings()).resolves.toEqual(buildRepairsSettings());
   });
 });

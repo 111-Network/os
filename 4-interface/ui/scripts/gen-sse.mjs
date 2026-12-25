@@ -518,6 +518,23 @@ const ALIASES = [
   ["DecisionApplied", "DecisionApplied"],
   ["ChangeUndoReason", "ChangeUndoReason"],
   ["Change", "Change"],
+  // part 4: the settings and the fixes
+  ["RepairsAutonomy", "RepairsAutonomy"],
+  ["FixesReceive", "FixesReceive"],
+  ["FixesSend", "FixesSend"],
+  ["RepairsNotify", "RepairsNotify"],
+  ["RepairsSettings", "RepairsSettings"],
+  ["RepairsSettingsPatch", "RepairsSettingsPatch"],
+  ["FixDirection", "FixDirection"],
+  ["FixState", "FixState"],
+  ["FixShown", "FixShown"],
+  ["FixShownAs", "FixShownAs"],
+  ["FixAction", "FixAction"],
+  ["FixAppliesTo", "FixAppliesTo"],
+  ["FixVouches", "FixVouches"],
+  ["Fix", "Fix"],
+  ["FixList", "FixList"],
+  ["FixSend", "FixSend"],
   ["ChangeList", "ChangeList"],
   ["RestoreRequest", "RestoreRequest"],
 ];
@@ -592,6 +609,14 @@ const ENUMS = [
   // Layer 9 (part 2: the incident task and the playbooks)
   ["INCIDENT_TASK_MODES", "IncidentTaskMode", []],
   ["PLAYBOOK_STATES", "PlaybookState", []],
+  ["REPAIRS_AUTONOMY", "RepairsAutonomy", []],
+  ["FIXES_RECEIVE", "FixesReceive", []],
+  ["FIXES_SEND", "FixesSend", []],
+  ["REPAIRS_NOTIFY", "RepairsNotify", []],
+  ["FIX_DIRECTIONS", "FixDirection", []],
+  ["FIX_STATES", "FixState", []],
+  ["FIX_SHOWN", "FixShown", []],
+  ["FIX_SHOWN_AS", "FixShownAs", []],
 ];
 
 function schemaRefName(ref, schemas) {

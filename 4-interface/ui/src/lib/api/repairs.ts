@@ -1,10 +1,10 @@
 // Layer 9 adapter (os/9-evolution/README.md §18; contract: api/openapi.yaml "Layer 9", parts 1 to 3: the incidents, their task,
-// the playbooks and the engine's changes and attempts). What the Repairs view
+// the playbooks, the engine's changes and attempts, and in part 4 the settings and the fixes). What the Repairs view
 // reads: the verdict and what needs the person (`GET /repairs`), the incidents with their attempts (`GET /repairs/incidents`, `/{id}`),
 // the dismissal of one (`POST /repairs/incidents/{id}/dismiss`), the question about one (`POST /repairs/incidents/{id}/task`), the
 // playbooks (`GET /repairs/playbooks`), the audit trail (`GET /repairs/audit`), the kept changes and their Undo (`/repairs/changes`) and
-// an attempt's confirm, restore and dismissal (`/repairs/attempts/{id}/…`). The routes of the contract's later parts (the settings, the
-// fixes, the drafts) join this adapter with the rows that land them.
+// an attempt's confirm, restore and dismissal (`/repairs/attempts/{id}/…`), the settings (`/repairs/settings`) and the fixes
+// (`/repairs/fixes`, `/{id}`, `/{id}/send`). The drafts join this adapter with the row that lands them.
 //
 // A separate module on purpose (the Pi floor, the lazy budget of §14): the Repairs view is lazy, so this adapter is reached only through
 // `getRepairs()` in ./index.ts, which imports it dynamically, and the store holds the loader, never the module. Nothing here runs at
@@ -15,9 +15,11 @@
 //    `seq`, or null when no row follows (an incident row's `seq` is its `last.seq`). `listAllIncidents` in ./store walks it, so the store
 //    does not import this module.
 //  - An incident's excerpts, subjects, titles and an explanation are untrusted: text only, preformatted, never Markdown or HTML.
-//  - The dismissals, the incident task, the Undo, the confirm and the restore are a human's (a loopback or paired session); the agent's bearer is refused (401) on every write.
+//  - A peer's words in a fix are untrusted text: preformatted, never Markdown; a `their_words` action gets no button.
+//  - The settings are written on loopback only, and a switch shows the node's answer, never an optimistic one.
+//  - The dismissals, the incident task, the Undo, the confirm, the restore, the settings and the send of a fix are a human's (a loopback or paired session); the agent's bearer is refused (401) on every write.
 import { ApiError, errorFromResponse, synthProblem } from "./problem";
-import type { ChangeList, Incident, IncidentList, IncidentState, IncidentTaskAccepted, IncidentTaskMode, PlaybookList, RepairAudit, RepairsStatus } from "./types";
+import type { ChangeList, Fix, FixList, FixSend, Incident, IncidentList, IncidentState, IncidentTaskAccepted, IncidentTaskMode, PlaybookList, RepairAudit, RepairsSettings, RepairsSettingsPatch, RepairsStatus } from "./types";
 
 export interface PageQuery {
   /** The `seq` of the last row already read. */
@@ -60,6 +62,16 @@ export interface RepairsAdapter {
   restoreAttempt(id: string, accept_warning?: string): Promise<void>;
   /** `POST /repairs/attempts/{id}/dismiss` (a human), "leave as is": 204. */
   dismissAttempt(id: string): Promise<void>;
+  /** `GET /repairs/settings` (a session or loopback). */
+  settings(): Promise<RepairsSettings>;
+  /** `PATCH /repairs/settings` (loopback): 409 `consent_required` (repeat with `accept_warning`), `needs_hub`, `component_unavailable`; 403 `loopback_only`. */
+  patchSettings(patch: RepairsSettingsPatch): Promise<RepairsSettings>;
+  /** `GET /repairs/fixes`: one page, oldest `seq` first. */
+  fixes(query?: PageQuery): Promise<FixList>;
+  /** `GET /repairs/fixes/{id}`, `id` the 64-hex `fix_id`. */
+  fix(id: string): Promise<Fix>;
+  /** `POST /repairs/fixes/{id}/send` (a human), `id` the kept change's `attempt_id`: 202. 409 `consent_required` (every send asks), `refused`. */
+  sendFix(id: string, send: FixSend): Promise<void>;
 }
 
 export interface RepairsDeps {
@@ -125,5 +137,10 @@ export function createHttpRepairs(deps: RepairsDeps = {}): RepairsAdapter {
     confirmAttempt: (id) => attempt(id, "confirm"),
     restoreAttempt: (id, accept_warning) => attempt(id, "restore", { accept_warning }),
     dismissAttempt: (id) => attempt(id, "dismiss"),
+    settings: () => call<RepairsSettings>("GET", "/repairs/settings"),
+    patchSettings: (patch) => call<RepairsSettings>("PATCH", "/repairs/settings", "json", patch),
+    fixes: (q) => call<FixList>("GET", `/repairs/fixes${pageQuery(q)}`),
+    fix: (id) => call<Fix>("GET", `/repairs/fixes/${encodeURIComponent(id)}`),
+    sendFix: (id, send) => call<void>("POST", `/repairs/fixes/${encodeURIComponent(id)}/send`, "none", send),
   };
 }

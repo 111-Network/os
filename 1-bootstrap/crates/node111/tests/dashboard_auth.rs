@@ -1433,6 +1433,9 @@ const UNROUTED: &[&str] = &[
     "confirmRepairAttempt",
     "restoreRepairAttempt",
     "dismissRepairAttempt",
+    // Layer 9, part 4 (C4 before D35 and D36): the settings write and the send of a fix; the settings and fixes reads need no entry
+    "patchRepairsSettings",
+    "sendRepairFix",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

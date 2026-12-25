@@ -1644,7 +1644,7 @@ export interface paths {
         };
         /**
          * The audit trail of what Layer 9 proposed, applied, kept and reverted (§4, §18.1)
-         * @description `{schema, entries, next_after_seq}`, oldest `seq` first, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent). An entry is one record of the `heal/audit` stream and carries no free text, no log line and no secret. Read by a paired session or loopback only (`111 heal audit`): this is the one Layer 9 GET the agent's bearer does not read (401 unauthenticated for it).
+         * @description `{schema, entries, next_after_seq}`, oldest `seq` first, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent). An entry is one record of the `heal/audit` stream and carries no free text, no log line and no secret. Read by a paired session or loopback only (`111 heal audit`): this is a Layer 9 GET the agent's bearer does not read (401 unauthenticated for it), as it does not read `GET /repairs/settings`.
          */
         get: operations["listRepairAudit"];
         put?: never;
@@ -1789,6 +1789,90 @@ export interface paths {
          * @description 204: the attempt is recorded `dismissed`; a blocked attempt's undo file is removed, so changes can be accepted again. 404 `not_found` for an id the node holds no `revert_blocked` or `revert_failed` attempt for. A session or loopback; never the agent's bearer (401). The body is empty.
          */
         post: operations["dismissRepairAttempt"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repairs/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every Layer 9 setting as the node reads it (§17.1, §18.4)
+         * @description `RepairsSettings`: each §17.1 key under its dotted name. A consent-gated switch (`heal.ask_hub`, `heal.serve_members`, `heal.code_drafts`) reads `true` only while its consent holds for the text owed now, so the answer is the node's, never an optimistic one; no consent hash is in it. Read by a paired session or loopback only (`111 heal settings`): the agent's bearer does not read it (401), as it does not read the audit.
+         */
+        get: operations["getRepairsSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change Layer 9 settings, on loopback only (a human; §17.1, §17.2)
+         * @description Partial merge of `RepairsSettings`' keys; returns the settings as they then read. Loopback-only (403 `loopback_only` otherwise, which `111 heal settings` satisfies); the agent's bearer is refused (401). A value outside §17.1's values is 400 `bad_request`. A switch that widens what leaves the node asks its consent: 409 `consent_required` with `consent` {text, hash} (`heal_delegate` for `heal.ask_hub`, `heal_serve` for `heal.serve_members`), repeated with `accept_warning` = the hash; a text that changed since asks again. 409 `needs_hub` off a hub (`heal.serve_members`, `heal.code_drafts`, `heal.fixes.receive: paired_hubs`), and for `heal.ask_hub: true` with no enrolled home hub (no hub to name in the consent); 409 `component_unavailable` for `heal.code_drafts` without the `opencode` component enabled. A refused patch writes nothing.
+         */
+        patch: operations["patchRepairsSettings"];
+        trace?: never;
+    };
+    "/api/v1/repairs/fixes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The fixes received and sent, oldest `seq` first (§11, §18.1, Paging)
+         * @description `{schema, fixes, next_after_seq}`, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent; a row's `seq` is the store's `seq` of its newest write). Every string that came from a peer is untrusted: text only, preformatted, never Markdown. The agent's bearer reads it (a session or loopback too), yet the agent has no tool over the fixes routes and none is added (§11.4: the receiving agent never reads or summarises foreign fix text).
+         */
+        get: operations["listRepairFixes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repairs/fixes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * One fix (§18.4)
+         * @description `id` is the 64-hex `fix_id`. 404 `not_found` for an id the node does not hold. The agent's bearer reads it (a session or loopback too).
+         */
+        get: operations["getRepairFix"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repairs/fixes/{id}/send": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send the fix of a kept change to one recipient; `id` is the change's `attempt_id` (a human; §11.3)
+         * @description 202: `111d` builds the body from the incident, the attempt and the verify log, signs it and sends it sealed to `to`; it then lists as a `sent` fix. Every send asks its own consent: the call without `accept_warning` answers 409 `consent_required` with `consent` (`action` `fix_send`, the recipient's short id its subject, a text that lists the fields that leave, shows the exact bytes and the sealed size, and says when it is too large for a carrier), and the repeat carries `accept_warning` = its hash. `to` is the home hub under `heal.fixes.send` `home_hub`, or under `contacts` the home hub or a contact the person picks. With `heal.fixes.send` `off`, or a `to` outside the set it names, 409 `refused` and nothing leaves. With the store closed 503 `store_unavailable`, and while the `heal` storage class is full 409 `heal_full` (§4.1: no fix is sent). 404 `not_found` for an id the node holds no kept change for. A session or loopback; the agent's bearer is refused (401).
+         */
+        post: operations["sendRepairFix"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3014,10 +3098,10 @@ export interface components {
         /** @description The 409 consent round-trip (§2.1, §8): the daemon states the exact text, the client shows it and echoes `hash` back (`accept_warning` or `accept_notice_hash`). A text that changed since (a live fact moved) has a new hash, so a stale echo is refused again. Never a bare PATCH. */
         ConsentRequired: {
             /**
-             * @description which confirmation this is. Layer 9 appends `heal_remove` (subject the proposal id: a repair that turns a capability off or evicts stored items, §7.3 rule 3). Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)
+             * @description which confirmation this is. Layer 9 appends `heal_remove` (subject the proposal id: a repair that turns a capability off or evicts stored items, §7.3 rule 3), `fix_send` (subject the recipient's NodeId, short: one send of one fix, §11.3), `heal_delegate` (subject the home hub's short id) and `heal_serve` (subject this hub's short id). Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)
              * @enum {string}
              */
-            action: "edge_enable" | "edge_resume" | "component_enable" | "ham_confirm" | "uplink_send" | "carrier_enable" | "pair_plain" | "gateway_bit" | "origin_serve" | "dataset_fetch" | "dataset_override" | "datasets_serve" | "components_serve" | "update_without_copy" | "store_start_empty" | "heal_remove";
+            action: "edge_enable" | "edge_resume" | "component_enable" | "ham_confirm" | "uplink_send" | "carrier_enable" | "pair_plain" | "gateway_bit" | "origin_serve" | "dataset_fetch" | "dataset_override" | "datasets_serve" | "components_serve" | "update_without_copy" | "store_start_empty" | "heal_remove" | "fix_send" | "heal_delegate" | "heal_serve";
             /** @description what it is about: the edge id or `src>dst` pair, the component id, the account, or the channel's `fc-…` id */
             subject: string;
             /** @description the exact text the user is confirming; may quote untrusted channel names: text only */
@@ -4289,6 +4373,127 @@ export interface components {
             /** @description the `ConsentRequired.hash` the user was shown; absent on the first call */
             accept_warning?: components["schemas"]["Sha256Hex"];
         };
+        /**
+         * @description §2.1's three rungs; v1 has no `auto`
+         * @enum {string}
+         */
+        RepairsAutonomy: "observe" | "diagnose" | "propose";
+        /**
+         * @description whose fixes this node takes (§11.4 step 3); `paired_hubs` on a hub only
+         * @enum {string}
+         */
+        FixesReceive: "off" | "home_hub" | "paired_hubs" | "named_contacts";
+        /**
+         * @description to whom a person may send a fix, each send under its own `fix_send` (§11.3)
+         * @enum {string}
+         */
+        FixesSend: "off" | "home_hub" | "contacts";
+        /**
+         * @description one phone notification when something starts to need the person; it does nothing on Linux or without the `termux-api` helper (§14.4)
+         * @enum {string}
+         */
+        RepairsNotify: "transitions" | "off";
+        /** @description Every key of §17.1 under its dotted name, as the node reads it. No consent hash is here. */
+        RepairsSettings: {
+            /** @enum {integer} */
+            schema: 1;
+            "heal.autonomy": components["schemas"]["RepairsAutonomy"];
+            "heal.fixes.receive": components["schemas"]["FixesReceive"];
+            /** @description read only under `named_contacts` */
+            "heal.fixes.senders": components["schemas"]["NodeId"][];
+            "heal.fixes.send": components["schemas"]["FixesSend"];
+            "heal.ask_hub": boolean;
+            "heal.serve_members": boolean;
+            "heal.code_drafts": boolean;
+            "heal.notify": components["schemas"]["RepairsNotify"];
+        };
+        /** @description Any subset of `RepairsSettings`' keys. `accept_warning` is the hash of the `heal_delegate` or `heal_serve` text the person was shown; absent on the first call. */
+        RepairsSettingsPatch: {
+            "heal.autonomy"?: components["schemas"]["RepairsAutonomy"];
+            "heal.fixes.receive"?: components["schemas"]["FixesReceive"];
+            /** @description replaces the list */
+            "heal.fixes.senders"?: components["schemas"]["NodeId"][];
+            "heal.fixes.send"?: components["schemas"]["FixesSend"];
+            "heal.ask_hub"?: boolean;
+            "heal.serve_members"?: boolean;
+            "heal.code_drafts"?: boolean;
+            "heal.notify"?: components["schemas"]["RepairsNotify"];
+            accept_warning?: components["schemas"]["Sha256Hex"];
+        };
+        /** @enum {string} */
+        FixDirection: "received" | "sent";
+        /**
+         * @description §4.2's fix states
+         * @enum {string}
+         */
+        FixState: "undecided" | "parked" | "refused" | "decided" | "sent";
+        /**
+         * @description what the page says of it (§11.4)
+         * @enum {string}
+         */
+        FixShown: "proposal" | "does_not_apply_yet" | "does_not_apply" | "needs_later_release" | "sent";
+        /**
+         * @description `action`: a step this node will run if accepted; `their_words`: the sender's, not checked, shown preformatted with no button (§11.4 step 6)
+         * @enum {string}
+         */
+        FixShownAs: "action" | "their_words";
+        FixAction: {
+            /** @description the action as the node shows it, `{action: name, …args}`; under `their_words` it is the sender's and untrusted: text only */
+            action: {
+                action: string;
+            } & {
+                [key: string]: unknown;
+            };
+            shown_as: components["schemas"]["FixShownAs"];
+        };
+        /** @description §11.1's `applies_to`; the sender's claim, so untrusted text. A record that does not apply here is still served (§11.4 step 5), so these are bounded by the 4,096 B body alone, not by this release's vocabulary. */
+        FixAppliesTo: {
+            category: string;
+            layers_run: number[];
+            release: string;
+            components: string[];
+        };
+        /** @description A fix's `incident.fingerprint` (§11.1): the sender's claim, matched against this node's incidents (§11.4 step 7), bounded by the body alone. */
+        FixFingerprint: {
+            layer: number;
+            subject: string;
+            reason_code: string;
+        };
+        /** @description Other parties' signed vouches for a fix this node sent (§11.5); 0 and 0 on a received one */
+        FixVouches: {
+            accepted: number;
+            reverted: number;
+        };
+        /** @description One fix (§11, §18.4). `fingerprint`, `cause_id` and `applies_to` are null, and `actions` empty, for a body of a later schema, which this release does not read. */
+        Fix: {
+            id: components["schemas"]["FixId"];
+            direction: components["schemas"]["FixDirection"];
+            author: components["schemas"]["NodeId"];
+            state: components["schemas"]["FixState"];
+            shown: components["schemas"]["FixShown"];
+            fingerprint: components["schemas"]["FixFingerprint"] | null;
+            cause_id: string | null;
+            actions: components["schemas"]["FixAction"][];
+            applies_to: components["schemas"]["FixAppliesTo"] | null;
+            /** @description the `fix` proposal filed for it, when there is one */
+            proposal_id: string | null;
+            /** @description bytes, sealed */
+            sealed_size: number;
+            /** @description `sealed_size` is at most 2,937 B (§11.2) */
+            fits_carrier: boolean;
+            vouches: components["schemas"]["FixVouches"];
+        };
+        FixList: {
+            /** @enum {integer} */
+            schema: 1;
+            fixes: components["schemas"]["Fix"][];
+            next_after_seq: number | null;
+        };
+        FixSend: {
+            to: components["schemas"]["NodeId"];
+            /** @description the `ConsentRequired.hash` of the `fix_send` text the person was shown; absent on the first call */
+            accept_warning?: components["schemas"]["Sha256Hex"];
+        };
     };
     responses: {
         /** @description problem+json */
@@ -4322,6 +4527,7 @@ export interface components {
         componentId: components["schemas"]["ComponentId"];
         attemptId: components["schemas"]["AttemptId"];
         incidentId: components["schemas"]["IncidentId"];
+        fixId: components["schemas"]["FixId"];
         /** @description the store's `seq` of the last row the caller read; rows after it are returned (Layer 9 paging, §18.1) */
         afterSeq: number;
         /** @description at most 1,000 rows (Layer 8's J9 bound); an absent `limit` reads 1,000 */
@@ -7205,6 +7411,136 @@ export interface operations {
             };
             401: components["responses"]["Problem"];
             404: components["responses"]["Problem"];
+        };
+    };
+    getRepairsSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairsSettings"];
+                };
+            };
+            401: components["responses"]["Problem"];
+        };
+    };
+    patchRepairsSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepairsSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairsSettings"];
+                };
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            403: components["responses"]["Problem"];
+            /** @description consent_required (`consent` carries text and hash), needs_hub or component_unavailable; nothing is written */
+            409: components["responses"]["Problem"];
+        };
+    };
+    listRepairFixes: {
+        parameters: {
+            query?: {
+                /** @description the store's `seq` of the last row the caller read; rows after it are returned (Layer 9 paging, §18.1) */
+                after_seq?: components["parameters"]["afterSeq"];
+                /** @description at most 1,000 rows (Layer 8's J9 bound); an absent `limit` reads 1,000 */
+                limit?: components["parameters"]["pageLimit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FixList"];
+                };
+            };
+            400: components["responses"]["Problem"];
+        };
+    };
+    getRepairFix: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["fixId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Fix"];
+                };
+            };
+            404: components["responses"]["Problem"];
+        };
+    };
+    sendRepairFix: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["attemptId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FixSend"];
+            };
+        };
+        responses: {
+            /** @description The send is accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            404: components["responses"]["Problem"];
+            /** @description consent_required (`consent` carries text and hash), refused or heal_full; nothing leaves */
+            409: components["responses"]["Problem"];
+            /** @description store_unavailable; nothing leaves */
+            503: components["responses"]["Problem"];
         };
     };
 }

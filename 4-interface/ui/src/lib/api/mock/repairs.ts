@@ -1,11 +1,11 @@
 // Layer 9 mock (os/9-evolution/README.md §3.4, §3.5, §18): the Repairs status, the incidents and their dismissal, the audit trail and the
-// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2) and the changes and attempts of part 3 (task C3). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
+// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2) and the changes and attempts of part 3 (task C3) and the settings and fixes of part 4 (task C4; the consent texts here are stand-ins, the node holds §17.2's). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
 // them in its latency, auth gate and structuredClone, and republishes the frames this file hands to `publish`. The verdict and the open
 // count are computed from the incidents held; the verdict is always `clear` here (the mock holds no proposal, confirm or refusal yet). Nothing here is imported by production code.
 import { ApiError } from "../problem";
 import type { IncidentQuery, PageQuery } from "../repairs";
-import { INCIDENT_TASK_MODES, type AttemptState, type AuditEntry, type Change, type ChangeList, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsStatus } from "../types";
-import { buildChange, buildIncident, buildRepairsStatus } from "./fixtures";
+import { FIXES_RECEIVE, FIXES_SEND, INCIDENT_TASK_MODES, REPAIRS_AUTONOMY, REPAIRS_NOTIFY, type AttemptState, type AuditEntry, type Change, type ChangeList, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Fix, type FixList, type FixSend, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsSettings, type RepairsSettingsPatch, type RepairsStatus } from "../types";
+import { buildChange, buildFix, buildIncident, buildRepairsSettings, buildRepairsStatus } from "./fixtures";
 
 const problem = (status: number, code: ProblemCode, title: string, detail?: string): ApiError => {
   const p: Problem = { type: "about:blank", title, status, code, ...(detail === undefined ? {} : { detail }) };
@@ -13,13 +13,25 @@ const problem = (status: number, code: ProblemCode, title: string, detail?: stri
 };
 
 const MAX_OPEN = 64;
+const NODE_ID = /^[0-9a-f]{64}$/;
 const PAGE_MAX = 1000;
 /** The hash the mock's blocked restore asks the person to echo. */
 export const RESTORE_HASH = "b".repeat(64);
+/** The hashes the mock's three Layer 9 consents ask the person to echo. */
+export const CONSENT_HASHES = { heal_delegate: "c".repeat(64), heal_serve: "d".repeat(64), fix_send: "e".repeat(64) } as const;
+/** The mock's home hub. */
+export const HUB_ID = "f".repeat(64);
+
+const consentNeeded = (action: keyof typeof CONSENT_HASHES, subject: string): ApiError => {
+  const consent = { action, subject, warning_text: `Stand-in ${action} consent for ${subject}.`, hash: CONSENT_HASHES[action], addons: [] };
+  return new ApiError({ type: "about:blank", title: "Consent required", status: 409, code: "consent_required", consent });
+};
 
 export interface RepairsMockDeps {
   /** Publish a frame on the mock's bus; returns its id. */
   publish(frame: EventsFrame): number;
+  /** Whether the caller is on the node itself; absent reads true. */
+  loopback?(): boolean;
 }
 
 /** The synchronous routes; index.ts wraps each in its latency, auth gate and clone. */
@@ -36,6 +48,11 @@ export interface RepairsRoutes {
   confirmAttempt(id: string): void;
   restoreAttempt(id: string, accept_warning?: string): void;
   dismissAttempt(id: string): void;
+  settings(): RepairsSettings;
+  patchSettings(patch: RepairsSettingsPatch): RepairsSettings;
+  fixes(query?: PageQuery): FixList;
+  fix(id: string): Fix;
+  sendFix(id: string, send: FixSend): void;
   /** Mock controls for tests and scenario scripts. */
   readonly control: {
     /** Open an incident (the next number picks its id and `seq`), one `incident` frame; past 64 open it opens nothing and `overflow` counts. Returns the incident, or null on overflow. */
@@ -57,6 +74,12 @@ export interface RepairsRoutes {
     attemptState(id: string): AttemptState | undefined;
     /** Another change holds the node: the Undo and the restore answer 409 `busy` with its attempt's id. */
     setBusy(attemptId: string | null): void;
+    /** Whether this node is a hub and whether its `opencode` component is enabled (default neither). */
+    setHub(isHub: boolean, opencode?: boolean): void;
+    /** Hold a fix (the next `seq`); a fix with an id already held replaces it. */
+    addFix(patch?: Partial<Fix>): Fix;
+    /** The enrolled home hub (default `HUB_ID`), or none. */
+    setHomeHub(id: string | null): void;
   };
 }
 
@@ -86,8 +109,25 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
   const changes: Change[] = [];
   const attempts = new Map<string, AttemptState>();
   let holder: string | null = null;
+  let settings = buildRepairsSettings();
+  let hub = false;
+  let opencode = false;
+  let homeHub: string | null = HUB_ID;
+  const fixes: { seq: number; fix: Fix }[] = [];
+  const addFix = (patch?: Partial<Fix>): Fix => {
+    seq += 1;
+    const f: Fix = { ...buildFix(seq), ...patch };
+    const old = fixes.findIndex((r) => r.fix.id === f.id);
+    if (old >= 0) fixes.splice(old, 1);
+    fixes.push({ seq, fix: f });
+    return structuredClone(f);
+  };
   const free = (): void => {
     if (holder) throw problem(409, "busy", "Busy", holder);
+  };
+  const storeTakesWrites = (): void => {
+    if (store.state === "unavailable") throw problem(503, "store_unavailable", "Store unavailable");
+    if (store.state === "full") throw problem(409, "heal_full", "Repairs storage is full", "Free space on the Storage page.");
   };
   const attemptIn = (id: string, ...states: AttemptState[]): void => {
     const state = attempts.get(id);
@@ -129,8 +169,7 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
     incidentTask(id, mode) {
       find(id);
       if (!INCIDENT_TASK_MODES.includes(mode)) throw problem(400, "bad_request", "Bad request", "mode is diagnose, explain, kb_draft or patch");
-      if (store.state === "unavailable") throw problem(503, "store_unavailable", "Store unavailable");
-      if (store.state === "full") throw problem(409, "heal_full", "Repairs storage is full", "Free space on the Storage page.");
+      storeTakesWrites();
       if (running.has(id)) throw problem(409, "busy", "Busy", "A task is already running for this incident.");
       if (mode === "patch") throw problem(409, "needs_hub", "Needs a hub", "Code drafts run on a hub that opted in.");
       if (!agent) {
@@ -180,7 +219,61 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
       attemptIn(id, "revert_blocked", "revert_failed");
       attempts.set(id, "dismissed");
     },
+    settings: () => structuredClone(settings),
+    patchSettings(patch) {
+      if (deps.loopback && !deps.loopback()) throw problem(403, "loopback_only", "Available on the node itself", "Change this from the machine the node runs on.");
+      const { accept_warning, ...rest } = patch;
+      const values: Record<string, readonly unknown[]> = {
+        "heal.autonomy": REPAIRS_AUTONOMY,
+        "heal.fixes.receive": FIXES_RECEIVE,
+        "heal.fixes.send": FIXES_SEND,
+        "heal.notify": REPAIRS_NOTIFY,
+        "heal.ask_hub": [true, false],
+        "heal.serve_members": [true, false],
+        "heal.code_drafts": [true, false],
+      };
+      for (const [key, value] of Object.entries(rest)) {
+        const ids = key === "heal.fixes.senders" && Array.isArray(value) && value.length <= 8 && value.every((v) => typeof v === "string" && NODE_ID.test(v));
+        if (!ids && !values[key]?.includes(value)) throw problem(400, "bad_request", "Bad request", `${key} does not take that value`);
+      }
+      if (!hub && (rest["heal.serve_members"] || rest["heal.code_drafts"] || rest["heal.fixes.receive"] === "paired_hubs")) throw problem(409, "needs_hub", "Needs a hub");
+      if (rest["heal.ask_hub"] && !homeHub) throw problem(409, "needs_hub", "Needs a hub", "Join a hub first.");
+      if (rest["heal.code_drafts"] && !opencode) throw problem(409, "component_unavailable", "No coding agent", "Enable the opencode component first.");
+      if (rest["heal.ask_hub"] && !settings["heal.ask_hub"] && accept_warning !== CONSENT_HASHES.heal_delegate) throw consentNeeded("heal_delegate", homeHub!.slice(0, 8));
+      if (rest["heal.serve_members"] && !settings["heal.serve_members"] && accept_warning !== CONSENT_HASHES.heal_serve) throw consentNeeded("heal_serve", "this-hub");
+      settings = { ...settings, ...rest };
+      return structuredClone(settings);
+    },
+    fixes(query) {
+      const { after, limit } = paging(query);
+      const all = fixes.filter((r) => after === undefined || r.seq > after);
+      const page = all.slice(0, limit);
+      return { schema: 1, fixes: page.map((r) => structuredClone(r.fix)), next_after_seq: page.length === all.length ? null : page[page.length - 1]!.seq };
+    },
+    fix(id) {
+      const r = fixes.find((x) => x.fix.id === id);
+      if (!r) throw problem(404, "not_found", "Not found", "No such fix.");
+      return structuredClone(r.fix);
+    },
+    sendFix(id, send) {
+      const c = changes.find((r) => r.attempt_id === id);
+      if (!c) throw problem(404, "not_found", "Not found", "No such change.");
+      if (!NODE_ID.test(send.to)) throw problem(400, "bad_request", "Bad request", "to is a NodeId");
+      storeTakesWrites();
+      const mode = settings["heal.fixes.send"];
+      if (mode === "off" || (mode === "home_hub" && send.to !== homeHub)) throw problem(409, "refused", "Refused", "Sending fixes to that node is not turned on.");
+      if (send.accept_warning !== CONSENT_HASHES.fix_send) throw consentNeeded("fix_send", send.to.slice(0, 8));
+      addFix({ direction: "sent", state: "sent", shown: "sent", actions: [{ action: { action: c.action }, shown_as: "action" }] });
+    },
     control: {
+      setHub(isHub, enabled = false) {
+        hub = isHub;
+        opencode = enabled;
+      },
+      addFix,
+      setHomeHub(id) {
+        homeHub = id;
+      },
       keep(patch) {
         seq += 1;
         const c: Change = { ...buildChange(seq), ...patch };
