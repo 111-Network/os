@@ -1,18 +1,23 @@
 // The Repairs page (os/9-evolution/README.md §14.1, §14.2, §14.5; task U2): the verdict, Needs you, the Timeline and the Changes from the
 // mock, the store line, "needs a hub", the repair card, the consent text byte for byte, the thirteen display phases, the acts and when the page
-// reads. The mock's `GET /repairs` holds no waiting item, so the items are written here over the mock's incidents and attempts.
+// reads; and (task U3) the Fixes, the review screen, the send screen and a draft's download screen. The mock's `GET /repairs` holds no waiting item, so the items are written here over the mock's incidents and attempts.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createElement as h, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createRepairsMock, RESTORE_HASH } from "../src/lib/api/mock/repairs";
+import { buildFix } from "../src/lib/api/mock/fixtures";
+import { CONSENT_HASHES, createRepairsMock, HUB_ID, RESTORE_HASH } from "../src/lib/api/mock/repairs";
 import { ApiError } from "../src/lib/api/problem";
 import type { RepairsAdapter } from "../src/lib/api/repairs";
-import type { Attempt, ConsentRequired, Incident, NeedsYouItem, Proposal, RepairsStatus } from "../src/lib/api/types";
-import { decideProposal } from "../src/views/agent/proposals";
+import type { Attempt, ConsentRequired, Contact, Fix, Incident, NeedsYouItem, Proposal, RepairsStatus } from "../src/lib/api/types";
+import { decideProposal, ProposalCards } from "../src/views/agent/proposals";
 import { ConsentPanel, runConsent } from "../src/views/messages/net/consent";
 import { RepairsView, type RepairsViewProps } from "../src/views/settings/l9";
+import { DraftScreen, INCLUDE_ID_TEXT, mboxName, visible } from "../src/views/settings/l9/drafts";
+import { FixesSection, FixRow, fixesReader, fixShownText, listAllFixes, TOO_LARGE, vouchText } from "../src/views/settings/l9/fixes";
+import { acceptLabel, blockedText, NOT_HELD, NOT_READ, ReviewView, reviewTarget, THEIR_TEST, vouchSentence } from "../src/views/settings/l9/review";
+import { recipients, SEND_OFF, sendFix, SendView } from "../src/views/settings/l9/send";
 import {
   actionWords,
   actorText,
@@ -27,6 +32,7 @@ import {
   repairsReader,
   proposalsFor,
   restore,
+  reviewHref,
   seenText,
   stillRunning,
   storeLine,
@@ -543,5 +549,274 @@ describe("the page is its own lazy chunk `l9`", () => {
       .filter((f) => /\.tsx?$/.test(f) && !f.startsWith("views/settings/l9/"))
       .filter((f) => /^import (?!type )[^;]*?["'][^"']*(settings\/|\.\/)l9(\/[a-z]+)?["'];/m.test(readFileSync(join(root, f), "utf8")));
     expect(statics).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- task U3: fixes, the review screen, sending, drafts
+
+const contact = (node_id: string, alias: string, over: Partial<Contact> = {}): Contact => ({ node_id, bech32: "node1x", label: "aaaa-bbbb-cc", alias, trust: "oob", request: false, pinned: false, has_key: true, ...over });
+const SENDER = "a".repeat(64);
+const PID = "p-fix/1";
+const fixRecord = (over: Partial<Fix> = {}): Fix => ({ ...buildFix(1), shown: "proposal", proposal_id: PID, ...over });
+const fixBody = (actions: unknown[] = [{ action: "service.restart", service_id: "transport" }], why = "[restart it](http://evil.example)"): string =>
+  JSON.stringify({ why, incident: "inc-000000000001", playbook: "repair-transport-stack-down", cause: "stack_down", actions });
+const fixProposal = (over: Partial<Proposal> & { body?: string } = {}): Proposal => proposal({ id: PID, kind: "fix", title: "A fix for transport", body: fixBody(), ...over });
+const review = (p: Proposal | null | undefined, f: Fix | undefined, over: { fixes?: Fix[] | null; failed?: boolean } = {}): string =>
+  html(h(ReviewView, { proposal: p, fix: f, fixes: f ? [f] : null, failed: false, onRetry: () => undefined, contacts: [contact(SENDER, "Ada")], onDone: () => undefined, ...over }));
+const buttons = (page: string): string[] => [...page.matchAll(/<button[^>]*>([^]*?)<\/button>/g)].map((m) => m[1]!.replace(/<[^>]*>/g, "").replace(/[\[\]→\s]+/g, " ").trim());
+const accepts = (page: string): string[] => buttons(page).filter((b) => /accept/i.test(b));
+
+describe("Fixes (§14.1, §11.4)", () => {
+  it("names each state, counts the vouches of a sent fix, warns past a carrier's size and has no accept on any row", async () => {
+    expect(fixShownText({ shown: "does_not_apply_yet", state: "undecided" })).toBe("does not apply here yet");
+    expect(fixShownText({ shown: "needs_later_release", state: "parked" })).toBe("needs a later release");
+    expect(fixShownText({ shown: "does_not_apply", state: "undecided" })).toBe("does not apply here");
+    expect(fixShownText({ shown: "proposal", state: "refused" })).toBe("refused");
+    const m = mock();
+    m.control.addFix({ shown: "proposal", proposal_id: PID });
+    m.control.addFix({ shown: "needs_later_release", state: "parked", fingerprint: null, cause_id: null, actions: [] });
+    m.control.addFix({ direction: "sent", state: "sent", shown: "sent", sealed_size: 3100, fits_carrier: false, vouches: { accepted: 2, reverted: 0 } });
+    const fixes = await listAllFixes({ fixes: async (q) => m.fixes(q) });
+    const page = view({ fixes }, m);
+    expect(page).toContain("waiting for your review");
+    expect(page).toContain("needs a later release");
+    expect(page).toContain("accepted by 2");
+    expect(page).toContain("3100 B sealed");
+    expect(page).toContain(TOO_LARGE);
+    expect(page).toContain(`href="#${reviewHref(PID)}"`);
+    expect(page.match(/Review this fix/g)).toHaveLength(1);
+    expect(accepts(page)).toEqual([]);
+    expect(vouchText({ accepted: 3, reverted: 1 })).toBe("accepted by 3, reverted by 1");
+    expect(html(h(FixRow, { fix: fixRecord({ direction: "sent", state: "sent", shown: "sent" }), contacts: null }))).not.toContain(TOO_LARGE);
+    expect(html(h(FixesSection, { fixes: null, failed: true }))).toContain("could not be read");
+  });
+
+  it("no list row, agent card or notification accepts a fix: each links to the review screen", () => {
+    const m = mock();
+    const needs = view({ status: { ...m.status(), verdict: "waiting", needs_you: [item("proposal", PID)] }, proposals: [fixProposal()], fixes: [fixRecord()] }, m);
+    expect(accepts(needs)).toEqual([]);
+    expect(needs).toContain(`href="#${reviewHref(PID)}"`);
+    const card = html(h(ProposalCards, { proposals: [fixProposal()], onWhy: () => undefined, onDecided: () => undefined }));
+    expect(accepts(card)).toEqual([]);
+    expect(card).toContain(`href="#${reviewHref(PID)}"`);
+    const src = join(__dirname, "..", "src");
+    const notifying = readdirSync(src, { recursive: true, encoding: "utf8" })
+      .filter((f) => /\.tsx?$/.test(f))
+      .filter((f) => /new Notification\(|showNotification/.test(readFileSync(join(src, f), "utf8")));
+    expect(notifying).toEqual([]);
+  });
+});
+
+describe("the list of fixes is walked once at a time (§14.1)", () => {
+  it("a burst of changes costs the running walk and one trailing walk; a failed read says so", async () => {
+    let walks = 0;
+    let fail = false;
+    const got: (Fix[] | null)[] = [];
+    const read = fixesReader(
+      async () => ({
+        fixes: async () => {
+          walks++;
+          if (fail) throw new Error("no");
+          return { fixes: [], next_after_seq: null } as never;
+        },
+      }),
+      (l) => void got.push(l),
+    );
+    const settle = () => new Promise((r) => setImmediate(r));
+    for (let n = 0; n < 9; n++) read();
+    await settle();
+    expect([walks, got.length]).toEqual([2, 2]);
+    fail = true;
+    read();
+    await settle();
+    expect(got[got.length - 1]).toBeNull();
+  });
+});
+
+describe("the review screen (§11.4 step 7, §14.5)", () => {
+  it("the typed fields, the peer subset preformatted with no button, the vouch text with the alias, and the accept", () => {
+    const theirs = { action: "advise", text: "Run [this](http://evil.example) \u202enow" };
+    const f = fixRecord({ actions: [{ action: { action: "service.restart", service_id: "transport" }, shown_as: "action" }, { action: theirs, shown_as: "their_words" }] });
+    const page = review(fixProposal(), f);
+    expect(page).toContain("layer 6, transport, stack_down");
+    expect(page).toContain("Node2A, release 2026.12.0, layers 1, 6");
+    expect(page).toContain("812 B sealed");
+    expect(page).toContain("their words, not checked");
+    expect(page).toMatch(/<pre[^>]*>advise\ntext: Run \[this\]\(http:\/\/evil.example\) now<\/pre>/);
+    expect(page).not.toContain('href="http');
+    expect(page).not.toContain("\u202e");
+    expect(page).toContain(vouchSentence("Ada"));
+    expect(vouchSentence("Ada")).toBe("Accepting tells Ada that you accepted, and whether it was reverted.");
+    expect(page).toContain(THEIR_TEST);
+    expect(page).toContain("Their test, not this node's");
+    expect(buttons(page)).toEqual(["Accept, with automatic undo", "Dismiss"]);
+  });
+
+  it("no accept until the person can read all of it", () => {
+    expect(accepts(review(fixProposal(), undefined))).toEqual([]);
+    expect(accepts(review(fixProposal(), fixRecord({ shown: "does_not_apply" })))).toEqual([]);
+    expect(accepts(review(fixProposal(), fixRecord({ state: "refused" })))).toEqual([]);
+    expect(accepts(review(fixProposal({ body: "not json" }), fixRecord()))).toEqual([]);
+    expect(accepts(review(fixProposal({ body: fixBody(Array.from({ length: 9 }, () => ({ action: "identify" }))) }), fixRecord()))).toEqual([]);
+    const decided = review(fixProposal({ decision: { decision: "accepted", at: "2026-12-25T10:00:00Z" } }), fixRecord());
+    expect(buttons(decided)).toEqual([]);
+    expect(review(undefined, undefined)).toContain("no open fix");
+    expect(blockedText(fixProposal(), fixRecord())).toBeNull();
+    expect(acceptLabel(fixProposal({ body: fixBody([{ action: "advise", text: "x" }]) }))).toBe("Accept");
+  });
+
+  it("says whether the fix is loading, could not be read or is no longer held, and offers a retry", () => {
+    expect(review(fixProposal(), undefined)).toContain("not loaded");
+    const failed = review(fixProposal(), undefined, { failed: true });
+    expect(failed).toContain(NOT_READ);
+    expect(buttons(failed)).toEqual(["Try again", "Dismiss"]);
+    const gone = review(fixProposal(), undefined, { fixes: [] });
+    expect(gone).toContain(NOT_HELD);
+    expect(gone).not.toContain("not loaded");
+    expect(accepts(gone)).toEqual([]);
+    const noProposals = review(null, undefined, { failed: true });
+    expect(noProposals).not.toContain("Loading");
+    expect(buttons(noProposals)).toEqual(["Try again"]);
+    expect(review(null, undefined)).toContain("Loading the fix.");
+  });
+
+  it("its route names one proposal, whatever the id holds", () => {
+    expect(reviewTarget(`#${reviewHref(PID)}`)).toBe(PID);
+    expect(reviewTarget("#/settings/l9")).toBeNull();
+    expect(reviewTarget("#/settings/l9#heal.ask_hub")).toBeNull();
+    expect(reviewTarget("#/settings/l9#fix=")).toBeNull();
+    expect(reviewTarget("#/settings/l9#fix=%E0%A4")).toBeNull();
+    const src = readFileSync(join(__dirname, "..", "src", "views", "settings", "l9", "index.tsx"), "utf8");
+    expect(src).toContain("<ReviewScreen proposalId={review} />");
+  });
+
+  describe("its Accept is wired to the consent flow", () => {
+    afterEach(() => {
+      vi.doUnmock("../src/components/button");
+      vi.doUnmock("../src/lib/api");
+      vi.resetModules();
+    });
+
+    it("decides the fix proposal", async () => {
+      const sent: unknown[] = [];
+      const clicks = new Map<unknown, () => void>();
+      vi.resetModules();
+      vi.doMock("../src/components/button", () => ({
+        Button: (p: { children?: unknown; onClick?: () => void }) => {
+          clicks.set(p.children, p.onClick!);
+          return null;
+        },
+      }));
+      vi.doMock("../src/lib/api", async (original) => ({
+        ...(await original<object>()),
+        getAdapter: async () => ({ decide: async (...a: unknown[]) => void sent.push(a) }),
+        getRepairs: async () => ({}),
+      }));
+      const { ReviewView: View } = await import("../src/views/settings/l9/review");
+      renderToStaticMarkup(h(View, { proposal: fixProposal(), fix: fixRecord(), fixes: [fixRecord()], failed: false, onRetry: () => undefined, contacts: null, onDone: () => undefined }));
+      clicks.get("Accept, with automatic undo")!();
+      await vi.waitFor(() => expect(sent).toEqual([[PID, "accepted", undefined]]));
+    });
+  });
+});
+
+describe("\"Send this fix\" (§11.3, §17.1)", () => {
+  const contacts = [contact(SENDER, "Ada"), contact(HUB_ID, "Hub"), contact("c".repeat(64), "Stranger", { request: true })];
+  const sendView = (mode: "off" | "home_hub" | "contacts" | null, hub: string | null = HUB_ID, chosen: string | null = null): string =>
+    html(h(SendView, { mode, hub, contacts, chosen, busy: false, onChoose: () => undefined, onSend: () => undefined }));
+
+  it("a kept change carries the button; the picker offers what the setting allows", () => {
+    const m = mock();
+    m.control.keep();
+    expect(view({}, m)).toContain("Send this fix");
+    expect(recipients("off", HUB_ID, contacts)).toEqual([]);
+    expect(recipients("home_hub", HUB_ID, contacts)).toEqual([{ id: HUB_ID, hub: true }]);
+    expect(recipients("contacts", HUB_ID, contacts)).toEqual([{ id: HUB_ID, hub: true }, { id: SENDER, hub: false }]);
+    expect(sendView("off")).toContain(SEND_OFF);
+    expect(sendView("off")).not.toContain("radio");
+    expect(sendView("home_hub", null)).toContain("no home hub");
+    expect(sendView("home_hub")).toMatch(/type="radio"[^>]*checked/);
+    const pick = sendView("contacts");
+    expect(pick).toContain("Ada");
+    expect(pick).not.toContain("Stranger");
+    expect(pick).not.toMatch(/type="radio"[^>]*checked/);
+    expect(pick).toMatch(/<button[^>]*aria-disabled="true"/);
+    expect(sendView("contacts", HUB_ID, SENDER)).not.toContain('aria-disabled="true"');
+  });
+
+  it("says nothing is missing before it is read, and keeps two open panels' radios apart", () => {
+    const view = (hub: string | null | undefined, list: Contact[] | null, failed = false) =>
+      html(h(SendView, { mode: "contacts", hub, contacts: list, failed, chosen: null, busy: false, onChoose: () => undefined, onSend: () => undefined }));
+    for (const page of [view(undefined, contacts), view(HUB_ID, null), view(undefined, null)]) {
+      expect(page).toContain("Reading who");
+      expect(page).not.toContain("radio");
+      expect(page).not.toContain("no contact");
+    }
+    const failed = view(HUB_ID, null, true);
+    expect(failed).toContain("could not be read");
+    expect(failed).not.toContain("radio");
+    expect(buttons(failed)).toEqual(["Try again"]);
+    expect(sendView("off")).toContain("Change whom this node may send fixes to");
+    const panel = () => h(SendView, { mode: "contacts", hub: HUB_ID, contacts, chosen: null, busy: false, onChoose: () => undefined, onSend: () => undefined });
+    const names = [...renderToStaticMarkup(h("div", null, panel(), panel())).matchAll(/type="radio" name="([^"]*)"/g)].map((m) => m[1]);
+    expect(names).toHaveLength(4);
+    expect(new Set(names).size).toBe(2);
+    expect(names[0]).toBe(names[1]);
+  });
+
+  it("every send asks its own consent, the text is the node's, and a no sends nothing", async () => {
+    const m = mock();
+    m.control.keep();
+    const id = m.changes().changes[0]!.attempt_id;
+    m.patchSettings({ "heal.fixes.send": "home_hub" });
+    const sent: (string | undefined)[] = [];
+    const adapter: Pick<RepairsAdapter, "sendFix"> = {
+      sendFix: async (a, s2) => {
+        sent.push(s2.accept_warning);
+        m.sendFix(a, s2);
+      },
+    };
+    let asked = 0;
+    let shownText = "";
+    const attemptWith =
+      (yes: boolean): Attempter =>
+      (call) =>
+        runConsent(call, async (c) => {
+          asked++;
+          shownText = renderToStaticMarkup(h(ConsentPanel, { consent: c, onConfirm: () => undefined, onCancel: () => undefined }));
+          return yes;
+        });
+    expect(await sendFix(attemptWith(false), adapter, id, HUB_ID)).toBe("cancelled");
+    expect(sent).toEqual([undefined]);
+    expect(m.fixes().fixes).toEqual([]);
+    expect(await sendFix(attemptWith(true), adapter, id, HUB_ID)).toBe("sent");
+    expect(await sendFix(attemptWith(true), adapter, id, HUB_ID)).toBe("sent");
+    expect(asked).toBe(3);
+    expect(sent).toEqual([undefined, undefined, CONSENT_HASHES.fix_send, undefined, CONSENT_HASHES.fix_send]);
+    expect(text(shownText)).toContain("Stand-in fix_send consent for ffffffff.");
+    await expect(sendFix(attemptWith(true), adapter, id, SENDER)).rejects.toMatchObject({ code: "refused" });
+  });
+});
+
+describe("a draft's two downloads are shown before they are saved (§9 item 1)", () => {
+  const screen = (files: { mbox: string; pr: string } | null, includeNodeId = false): string =>
+    html(h(DraftScreen, { id: "dft-0123456789ab", includeNodeId, files, onIncludeNodeId: () => undefined }));
+
+  it("nothing to save until both are on screen, in full, with the node id tick off", () => {
+    const none = screen(null);
+    expect(buttons(none)).toEqual([]);
+    expect(none).toContain(INCLUDE_ID_TEXT);
+    expect(none).not.toMatch(/type="checkbox"[^>]*checked/);
+    const page = screen({ mbox: "From 0000\nSubject: [PATCH] x\n\u202eevil", pr: "# PR\nfix id" });
+    expect(page).toContain("Subject: [PATCH] x\n<U+202E>evil</pre>");
+    expect(page).toContain("# PR\nfix id</pre>");
+    expect(buttons(page)).toEqual(["Download mbox", "Download PR.md"]);
+    expect(page.indexOf("Subject: [PATCH]")).toBeLessThan(page.indexOf("Download mbox"));
+    expect(page.indexOf("# PR")).toBeLessThan(page.indexOf("Download PR.md"));
+    expect(screen(null, true)).toMatch(/type="checkbox"[^>]*checked/);
+    expect(mboxName("../../etc/x")).toBe("fix-....etcx.mbox");
+    expect(visible("a\tb\r\n")).toBe("a\tb<U+000D>\n");
+    for (const n of [0xad, 0x61c, 0x200b, 0x200d, 0x2028, 0x2029, 0x2060, 0xfeff, 0x3164, 0xe0041])
+      expect(visible(`a${String.fromCodePoint(n)}b`)).toBe(`a<U+${n.toString(16).toUpperCase().padStart(4, "0")}>b`);
   });
 });

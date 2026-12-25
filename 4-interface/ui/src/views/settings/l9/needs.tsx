@@ -1,5 +1,6 @@
 // "Needs you" (os/9-evolution/README.md §14.1): the node's own list of what waits for a person, one card each. A repair is a card from the
 // parsed JSON; its consent text is the node's, shown in the dialog the other accepts use. A peer's fix is never accepted from here.
+import { hrefTo } from "../../../app/location";
 import { Button } from "../../../components/button";
 import { Panel } from "../../../components/panel";
 import { apiStore, getAdapter } from "../../../lib/api";
@@ -7,7 +8,7 @@ import type { Decision, Incident, NeedsYouItem, Proposal } from "../../../lib/ap
 import { decideProposal } from "../../agent/proposals";
 import { useConsentFlow } from "../../messages/net/consent";
 import { useAct } from "./act";
-import { actionArgs, actionWords, CONFIRM_LABEL, confirmWords, parseRepairBody, probeText, quoted, restore } from "./model";
+import { actionArgs, actionWords, CONFIRM_LABEL, confirmWords, parseRepairBody, probeText, quoted, restore, reviewHref } from "./model";
 
 const Quote = ({ children, label }: { children: string; label: string }) => (
   <div>
@@ -79,7 +80,12 @@ function ProposalItem({ item, proposal, onDone }: { item: NeedsYouItem; proposal
         <RepairProposal proposal={proposal} />
       )}
       {proposal?.kind === "fix" ? (
-        <p className="text-xs text-muted-foreground">A fix from another node is accepted only on its full review screen, never from this row.</p>
+        <p className="text-xs text-muted-foreground">
+          A fix from another node is accepted only on its full review screen, never from this row.{" "}
+          <a className="underline" href={hrefTo(reviewHref(proposal.id))}>
+            Review it
+          </a>
+        </p>
       ) : null}
       {item.kind === "refused" ? (
         <p className="text-xs text-destructive">The node refused this and applied nothing.</p>

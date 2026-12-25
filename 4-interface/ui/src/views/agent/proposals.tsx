@@ -6,6 +6,7 @@ import { redirectIfUnauthenticated } from "../../app/AuthGate";
 import { formatAgo } from "../../app/format";
 import { useNow } from "../../app/hooks";
 import { announce } from "../../app/LiveRegion";
+import { hrefTo } from "../../app/location";
 import { Badge } from "../../components/badge";
 import { Button } from "../../components/button";
 import { Disclosure } from "../../components/disclosure";
@@ -156,7 +157,15 @@ function ProposalCard({ proposal, now, onWhy, onDecided }: CardProps) {
         ) : (
           <p className="basis-full text-xs text-muted-foreground">
             A fix from another node is accepted on its review screen, on the
-            Repairs page.
+            Repairs page.{" "}
+            <a
+              className="underline"
+              href={hrefTo(
+                `/settings/l9#fix=${encodeURIComponent(proposal.id)}`,
+              )}
+            >
+              Open it
+            </a>
           </p>
         )}
         <Button

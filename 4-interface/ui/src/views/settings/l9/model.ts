@@ -128,6 +128,10 @@ export const actionArgs = ({ action: _name, ...args }: RepairAction): string =>
     .map(([k, v]) => `${quoted(k, 40)}: ${quoted(v, 2100)}`)
     .join("\n");
 
+/** The route fragment of a received fix's full review screen (§11.4 step 7), the only place it is accepted. */
+export const REVIEW_PREFIX = "fix=";
+export const reviewHref = (proposalId: string): string => `/settings/l9#${REVIEW_PREFIX}${encodeURIComponent(proposalId)}`;
+
 // ---------------------------------------------------------------- display phases (§14.2)
 
 export const PHASES = [
@@ -368,19 +372,34 @@ export async function restore(attempt: Attempter, a: Pick<RepairsAdapter, "resto
 
 export type RepairsSource = Pick<typeof apiStore, "getState" | "subscribe" | "refreshRepairs" | "refreshIncidents" | "refreshProposals">;
 
-/**
- * What the store does not hold: the kept changes and, when `all` (or not read yet), the settings. One pass at a time; calls during a pass
- * become one trailing pass, so a flapping service costs no overlapping walks.
- */
+/** One pass at a time; calls during a pass become one trailing pass, so a flapping service costs no overlapping walks. */
+export function oneAtATime(pass: () => Promise<void>): () => void {
+  let running = false;
+  let again = false;
+  return () => {
+    if (running) {
+      again = true;
+      return;
+    }
+    running = true;
+    void (async () => {
+      do {
+        again = false;
+        await pass();
+      } while (again);
+      running = false;
+    })();
+  };
+}
+
+/** What the store does not hold: the kept changes and, when `all` (or not read yet), the settings. */
 export function repairsReader(
   load: () => Promise<Pick<RepairsAdapter, "changes" | "settings">>,
   on: { changes: (list: Change[] | null) => void; askHub: (v: boolean) => void },
 ): (all: boolean) => void {
-  let running = false;
-  let again = false;
   let wanted = false;
   let known = false;
-  const pass = async (): Promise<void> => {
+  const read = oneAtATime(async () => {
     const all = wanted || !known;
     wanted = false;
     try {
@@ -394,21 +413,10 @@ export function repairsReader(
     } catch {
       on.changes(null);
     }
-  };
+  });
   return (all) => {
     wanted ||= all;
-    if (running) {
-      again = true;
-      return;
-    }
-    running = true;
-    void (async () => {
-      do {
-        again = false;
-        await pass();
-      } while (again);
-      running = false;
-    })();
+    read();
   };
 }
 

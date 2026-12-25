@@ -1,4 +1,5 @@
-// Settings, Repairs: /settings/l9 (os/9-evolution/README.md §14.1): the verdict, Needs you, the Timeline and the Changes. The page is its own
+// Settings, Repairs: /settings/l9 (os/9-evolution/README.md §14.1): the verdict, Needs you, the Timeline, the Changes and the Fixes, or one
+// received fix's review screen. The page is its own
 // lazy chunk `l9`, and Layer 9's adapter is imported lazily: nothing of them loads until the person opens it or an `incident` frame comes.
 // Fed by the `incident` and `proposal` frames and re-read after `reset`; no timer, no countdown.
 import { useEffect, useState, useSyncExternalStore } from "react";
@@ -7,11 +8,13 @@ import { Empty } from "../../../components/empty";
 import { SectionHeader } from "../../../components/section-header";
 import { apiStore, getRepairs } from "../../../lib/api";
 import { useProposals } from "../../../lib/api/hooks";
-import type { Change, Incident, Proposal, RepairsStatus } from "../../../lib/api/types";
+import type { Change, Fix, Incident, Proposal, RepairsStatus } from "../../../lib/api/types";
 import { layerBySlug } from "../../../lib/layers";
 import { ChangesSection } from "./changes";
+import { FixesSection, useFixes } from "./fixes";
 import { repairsReader, watchRepairs } from "./model";
 import { NeedsSection } from "./needs";
+import { ReviewScreen, useReviewTarget } from "./review";
 import { TimelineSection } from "./timeline";
 import { Verdict } from "./verdict";
 
@@ -21,12 +24,14 @@ export interface RepairsViewProps {
   proposals: readonly Proposal[] | null;
   changes: readonly Change[] | null;
   changesFailed: boolean;
+  fixes?: readonly Fix[] | null;
+  fixesFailed?: boolean;
   /** `heal.ask_hub`; undefined while the settings are not read. */
   askHub: boolean | undefined;
   onDone: () => void;
 }
 
-export function RepairsView({ status, incidents, proposals, changes, changesFailed, askHub, onDone }: RepairsViewProps) {
+export function RepairsView({ status, incidents, proposals, changes, changesFailed, fixes = null, fixesFailed = false, askHub, onDone }: RepairsViewProps) {
   const layer = layerBySlug("l9")!;
   return (
     <div className="flex flex-col gap-6" data-testid="repairs-settings">
@@ -46,6 +51,7 @@ export function RepairsView({ status, incidents, proposals, changes, changesFail
           <NeedsSection items={status.needs_you} proposals={proposals} incidents={incidents} onDone={onDone} />
           <TimelineSection incidents={incidents} proposals={proposals} needs={status.needs_you} tasks={status.model_tasks} askHub={askHub} onDone={onDone} />
           <ChangesSection changes={changes} failed={changesFailed} onDone={onDone} />
+          <FixesSection fixes={fixes} failed={fixesFailed} />
         </>
       )}
     </div>
@@ -53,6 +59,11 @@ export function RepairsView({ status, incidents, proposals, changes, changesFail
 }
 
 export default function RepairsSettingsView() {
+  const review = useReviewTarget();
+  return review === null ? <RepairsPage /> : <ReviewScreen proposalId={review} />;
+}
+
+function RepairsPage() {
   const getStatus = () => apiStore.getState().repairs;
   const getIncidents = () => apiStore.getState().incidents;
   const status = useSyncExternalStore(apiStore.subscribe, getStatus, getStatus);
@@ -71,7 +82,22 @@ export default function RepairsSettingsView() {
     }),
   );
   useEffect(() => watchRepairs(apiStore, reload), [reload]);
+  const fixes = useFixes();
+  useEffect(() => void apiStore.refreshContacts(), []);
   return (
-    <RepairsView status={status} incidents={incidents} proposals={proposals} changes={changes} changesFailed={changesFailed} askHub={askHub} onDone={() => reload(true)} />
+    <RepairsView
+      status={status}
+      incidents={incidents}
+      proposals={proposals}
+      changes={changes}
+      changesFailed={changesFailed}
+      fixes={fixes.fixes}
+      fixesFailed={fixes.failed}
+      askHub={askHub}
+      onDone={() => {
+        reload(true);
+        fixes.reload();
+      }}
+    />
   );
 }

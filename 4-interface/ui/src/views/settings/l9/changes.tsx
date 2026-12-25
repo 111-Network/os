@@ -5,6 +5,7 @@ import { Panel } from "../../../components/panel";
 import type { Change } from "../../../lib/api/types";
 import { useAct } from "./act";
 import { quoted, undoReasonText } from "./model";
+import { SendFix } from "./send";
 
 /** What the node does by itself (§2.2), so that the list below is not read as the whole of it. */
 export const SELF_TEXT =
@@ -31,6 +32,7 @@ export function ChangeRow({ change: c, onDone }: { change: Change; onDone: () =>
         <p className="text-xs text-muted-foreground">{undoReasonText(c)}</p>
       )}
       {line}
+      <SendFix attemptId={c.attempt_id} onDone={onDone} />
     </li>
   );
 }
