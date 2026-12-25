@@ -1593,9 +1593,12 @@ mod tests {
         assert_eq!(KINDS[9], "storage");
         if let Some(contract) = contract_kinds() {
             assert_eq!(
-                contract, KINDS,
+                contract[..KINDS.len()],
+                KINDS,
                 "openapi.yaml Proposal.kind and KINDS differ"
             );
+            // Layer 9's four are in the contract ahead of their row (L9 C3 before D25)
+            assert_eq!(contract[10..], ["repair", "fix", "human_step", "kb_draft"]);
         }
     }
 

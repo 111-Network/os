@@ -639,6 +639,12 @@ impl Budget {
         Ok((s, wrote))
     }
 
+    /// The one way to read the settings in force while the daemon runs (row D14); `None` while the
+    /// file cannot be read. From memory: it waits neither for the file nor for a write of it.
+    pub fn settings(&self) -> Option<StorageSettings> {
+        lock(&self.inner).settings.clone()
+    }
+
     /// §4.3 steps 2 to 4. Called by one task only, the housekeeping's; `inner` is never held over
     /// the settings file's, the fabric's or the store's work, so a route that reads the figures never
     /// waits for it.
@@ -1990,6 +1996,23 @@ mod tests {
         let keep = n.budget.figures().keep.unwrap();
         assert_eq!((keep.bytes, keep.rule), (1_610_612_736, Rule::Linux));
         assert!(!n.budget.update(clear).unwrap().1, "no change, no write");
+    }
+
+    #[test]
+    fn the_settings_in_force_are_told_while_the_file_is_written() {
+        let n = Node::new();
+        assert!(n.budget.settings().is_none(), "not read yet");
+        n.budget.refresh(None);
+        let in_force = || n.budget.settings().unwrap();
+        assert_eq!(in_force().keep_default(), Some(1_610_612_736));
+        let set = |s: &mut StorageSettings| {
+            // under the file's lock, as the write after it is
+            assert!(n.budget.inner.try_lock().is_ok(), "no reader waits for it");
+            assert_eq!(in_force().keep_bytes(), None, "what held before");
+            s.set_keep_bytes(Some(KEEP))
+        };
+        n.budget.update(set).unwrap();
+        assert_eq!(in_force().keep_bytes(), Some(KEEP));
     }
 
     /// While another hand holds the settings file, a pass that reads it, and one that stores the

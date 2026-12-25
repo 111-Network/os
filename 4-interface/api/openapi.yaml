@@ -682,6 +682,7 @@ paths:
       description: "Every figure is computed on request. The four budgeted classes (`fabric`, `agent`, `heal`, `logs`) come from what the housekeeping pass already holds; the others (`datasets`, `updates`, `components`, `bridge`, `kb`) come from the holdings index, the registry or one bounded walk each, kept for at most 60 s (§4.1), and a walk that stopped at its entry bound says `at_least: true`. The `agent` class carries `beside` (the spool, `agent/work/` and `agent/legacy-v0/`, measured on request, never budgeted). No secret and no consent hash is in it: the agent's bearer reads it (`storage.read`). A change §16.3 lists publishes the SSE `storage` frame."
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StorageStatus" } } } }
+        "503": { description: "store_unavailable: the node is starting, its stores are not open yet", $ref: "#/components/responses/Problem" }
   /api/v1/storage/settings:
     patch:
       operationId: patchStorageSettings
@@ -692,6 +693,8 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "409": { description: "consent_required (`datasets_serve`, `components_serve`; `consent` carries the text and its hash), needs_hub, lan_off", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `state/storage.json` could not be written (a full disk); nothing changed", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable: the node is starting, its stores are not open yet", $ref: "#/components/responses/Problem" }
   /api/v1/storage/export-offer:
     post:
       operationId: answerStorageExportOffer
@@ -700,7 +703,8 @@ paths:
       responses:
         "204": { description: Recorded }
         "400": { $ref: "#/components/responses/Problem" }
-        "503": { description: "store_unavailable: the node-state store is unavailable (`agent`, `heal`)", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the answer could not be saved (a full disk); the offer stands", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable: the store that class lives in is not open (`fabric`: the message store; `agent`, `heal`: the node-state store), or the node is starting", $ref: "#/components/responses/Problem" }
   /api/v1/storage/update-without-copy:
     post:
       operationId: acceptUpdateWithoutCopy

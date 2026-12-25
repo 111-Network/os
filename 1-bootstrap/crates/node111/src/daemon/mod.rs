@@ -1065,7 +1065,16 @@ async fn daemon_main() -> anyhow::Result<()> {
     // Layer 8 (`os/8-storage/README.md` §4.2, row D10): the node's one budget, which the pass
     // below runs; the node's first start with it writes `keep_default`
     let category = state.read().unwrap().category.clone();
-    storage::budget::start(&layout, node_state.store(), category.as_deref(), &fabric);
+    let budget = storage::budget::start(&layout, node_state.store(), category.as_deref(), &fabric);
+    // §16 (row D14): the storage state behind `GET /api/v1/storage` and the pass's last step
+    storage::start(
+        &dashboard.api,
+        &layout.root,
+        budget,
+        node_state.store(),
+        &fabric,
+    )
+    .await;
     // Layer 8 (`os/8-storage/README.md` §4.3, row D1): the one housekeeping interval (5 s; a
     // capacity pass every 12th tick, the first at once), the daemon's with or without a live
     // fabric; the fabric spawns none

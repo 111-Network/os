@@ -1411,8 +1411,6 @@ fn concrete(path: &str) -> String {
 const UNROUTED: &[&str] = &[
     "flashDevice",
     // Layer 8 (`8-storage/TASKS.md` C1 before the D-rows): the row that routes one removes it
-    "patchStorageSettings",
-    "answerStorageExportOffer",
     "acceptUpdateWithoutCopy",
     "deleteStorageSetAside",
     "startEmptyStore",
@@ -1430,6 +1428,11 @@ const UNROUTED: &[&str] = &[
     "dismissRepairIncident",
     // Layer 9, part 2 (C2 before D24): the incident task; the playbooks read needs no entry
     "startRepairIncidentTask",
+    // Layer 9, part 3 (C3 before D25 and D26): the Undo and the attempt's confirm, restore and dismissal; the changes list needs no entry
+    "undoRepairChange",
+    "confirmRepairAttempt",
+    "restoreRepairAttempt",
+    "dismissRepairAttempt",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

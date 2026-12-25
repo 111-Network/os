@@ -1433,6 +1433,29 @@ covered_by = "l1.gate"
 strength = "F"
 needs = ["cargo"]
 
+# Layer 8 row D14, GET /storage, PATCH /storage/settings, the export offer and the storage frame (8-storage/README.md §16.1 to
+# §16.3, §4.5; G14 (7) and (11)): one node with the real identity handle, fabric and node-state store, driven through the
+# real dashboard app and the real housekeeping steps, every answer and frame held to the contract digest: figures that add up
+# to keep.effective, no write on a GET, a frame on the listed changes only (the disk's figure is the test's), no directory of a
+# walked class opened by a pass (inotify), the fabric's history kept until its offer is answered, the budget written on
+# loopback only (403 to a paired session, 401 to the bearer). No fake: strength I.
+[[check]]
+id = "l1.node111.storage_budget"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "storage_budget"]
+tier = "slow"
+layers = [1, 4, 5, 8]
+seams = ["L4-L8:hub-content", "L1-L8:state-service"]
+requires = ["l4.contract.fresh"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test storage_budget -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
 # Layer 8 row L3, 111 store export and 111 store import (8-storage/README.md §13.1, §13.2; G13 (9) but the unit's restart,
 # row V3's): the real binary on a scratch root with a real id111 identity and real SQLCipher stores. Both verbs refused
 # while node/lock is held; an export after a real SIGKILL carries the WALs' last commits and the attachments; a flipped
