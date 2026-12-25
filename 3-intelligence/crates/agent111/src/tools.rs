@@ -64,7 +64,7 @@ use serde_json::{json, Value};
 use crate::config::{Config, DaemonToken};
 use crate::events::Journal;
 use crate::kb::Kb;
-use crate::model::Client;
+use crate::model::{break_markers, Client};
 use crate::store::Store;
 use crate::tasks::{
     incident_id_ok, SubmitError, TaskEngine, TaskKind, EVIDENCE_KINDS, INCIDENT_LABEL, MAX_CHECKS,
@@ -930,30 +930,13 @@ fn clean_text(s: &str, max: usize) -> String {
 }
 
 /// Hostile text (a log line, an incident's excerpt) as one line of an
-/// untrusted block, the `incident` input's included (Layer 9 §5.2, §18.3).
-/// JSON's quoting keeps it from closing the block, but a chat template's
-/// control markers are read inside quotes too: with one, the text would end
-/// the turn the block stands in and open a system turn of its own. The
-/// markers open with `<`, or are a bracketed upper-case word; a space after
-/// the opening character leaves none whole. [`clean_line`] runs first, so a
-/// character it drops joins no marker; a tab and a line's end become a space.
-/// `max` counts the characters before the spaces are added.
+/// untrusted block, the `incident` input's included (Layer 9 §5.2, §18.3),
+/// a chat template's markers broken here already ([`break_markers`], which
+/// every message passes again on its way to the model). [`clean_line`] runs
+/// first, so a character it drops joins no marker; a tab and a line's end
+/// become a space. `max` counts the characters before the spaces are added.
 pub(crate) fn fence_line(s: &str, max: usize) -> String {
-    let line = clean_line(&s.replace(['\t', '\n'], " "), max);
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        out.push(c);
-        let opens = match (c, chars.peek()) {
-            ('<', Some(next)) => *next != ' ',
-            ('[', Some(next)) => *next == '/' || next.is_ascii_uppercase(),
-            _ => false,
-        };
-        if opens {
-            out.push(' ');
-        }
-    }
-    out
+    break_markers(&clean_line(&s.replace(['\t', '\n'], " "), max))
 }
 
 /// An untrusted JSON value with every string cleaned and capped, nesting

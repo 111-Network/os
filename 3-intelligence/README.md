@@ -189,3 +189,16 @@ every non-GET, and names and evidence reach the model only as untrusted text. Of
 offload target only as the guarded model base admits (typed by the user in v1, a query reply in v1.1), never from a DNS-SD record, and a hub never
 proxies inference to the WAN. The count pins are 20 (`tests/daemon_tools.rs`, `tests/chat_loop.rs`, `tests/layer6_tools.rs`); new tests:
 `tests/layer7_tools.rs`. No dependency, resident process or timer is added.
+
+## Appendix — a chat template's markers in what the model reads (as built, 2026-12-25)
+
+A model server reads a chat template's control markers wherever they stand in a prompt, so a stranger's text could end its turn and open a
+system turn. `Client::chat_stream_as` therefore puts a space after a `<` or `[` that could open one, in every message but the system prompt
+(`src/model.rs`, `break_markers`); opencode's prompt gets the same (`src/tasks.rs`). What is stored, shown and proposed is not altered.
+
+- **The cost.** The model reads `Vec< String>`, `[ Service]` and `< b>` where the text has `Vec<String>`, `[Service]` and `<b>`, and may write
+  the space back into a message, a proposal or a patch. Nothing in a reply tells that space from one the text had, so it is not taken out again.
+  The system prompts of a chat and of a `diagnose` or `propose` task, and opencode's prompt, say what the space is and to leave it out
+  (`BROKEN_NOTE`). How well a model follows that is not measured: a human who accepts a proposal reads it as it is.
+- **The person's own newest message is no exception.** The messages the UI prepares carry a log's lines and device facts
+  (`4-interface/ui/src/lib/prompts.ts`), and the agent cannot tell them from typed words.

@@ -8,6 +8,10 @@
 //! `model http status <code>: <snippet>` for non-2xx responses (snippet is
 //! the response body truncated to 200 chars), and `malformed model
 //! response: …` for bad SSE framing or JSON.
+//!
+//! Every message leaves through [`Client::chat_stream_as`], so that is where
+//! a chat template's control markers are broken ([`break_markers`]): a tool, a
+//! task or a stored conversation has nothing to remember.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -122,6 +126,52 @@ const MAX_REPLY_TEXT: usize = 4 * 1024 * 1024;
 const MAX_SSE_LINE: usize = 1024 * 1024;
 const MAX_TOOL_ARGS: usize = 1024 * 1024;
 
+/// `s` with no control marker of a chat template left whole. A server reads
+/// the markers in the prompt it rendered wherever they stand, inside JSON's
+/// quotes too: with one, a peer's text would end the turn it stands in and
+/// open a system turn of its own. The markers open with `<`, or are a
+/// bracketed upper-case word (`[|` and `~` beside a bracket in some models);
+/// a space after the opening character leaves none whole. What opens none
+/// stays as it is: `<` before a space, a digit, `=`, `-` or the `…` of a cut
+/// text, and `[1]`. A second pass changes nothing.
+pub(crate) fn break_markers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        let opens = match (c, chars.peek()) {
+            ('<', Some(next)) => !matches!(next, ' ' | '0'..='9' | '=' | '-' | '…'),
+            ('[', Some(next)) => matches!(next, '/' | '|' | 'A'..='Z'),
+            (']', Some('~')) | ('~', Some('[')) => true,
+            _ => false,
+        };
+        if opens {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// What a system prompt says of [`break_markers`], where the reply may be used
+/// as it is written: a message to send, a patch, a unit file in a proposal.
+/// The space cannot be taken out of a reply here, since nothing tells it from
+/// one that the text had.
+pub(crate) const BROKEN_NOTE: &str =
+    "In the texts you are given a space was put after some < and [ characters: \
+     \"[ OK] < b>\" stands for \"[OK] <b>\". Leave that space out when you quote or write such text.";
+
+/// [`break_markers`] over every string of a message as it is sent. A call's
+/// arguments are JSON in a string, and no marker opens outside JSON's quotes,
+/// so they still parse.
+fn break_all(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => *s = break_markers(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(break_all),
+        serde_json::Value::Object(map) => map.values_mut().for_each(break_all),
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
@@ -194,6 +244,14 @@ impl Client {
     /// passed through as it is (Layer 9 §5.2): llama-server turns its JSON
     /// schema into a grammar the reply is held to. Without one the key is not
     /// sent. The reply is still the server's: whoever reads it checks it.
+    ///
+    /// The system prompt goes as it is: it is this crate's words and the
+    /// release's knowledge index. Every other message may hold what a
+    /// stranger wrote (a tool's result, a task's context, a log line in the
+    /// prompt the UI prepared, a reply that quotes one), so its markers are
+    /// broken ([`break_markers`]), in what is sent alone: the caller's
+    /// messages, which it shows and stores, are untouched. The newest message
+    /// is no exception: the UI's prepared ones carry a log's lines.
     pub fn chat_stream_as(
         &self,
         messages: &[ChatMessage],
@@ -202,9 +260,16 @@ impl Client {
         on_delta: &mut dyn FnMut(&str),
     ) -> anyhow::Result<Reply> {
         let url = format!("{}/v1/chat/completions", self.base.trim_end_matches('/'));
+        let mut sent = messages
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        sent.iter_mut()
+            .filter(|m| m["role"] != "system")
+            .for_each(break_all);
         let mut body = serde_json::json!({
             "model": self.model_id,
-            "messages": messages,
+            "messages": sent,
             "stream": true,
         });
         if !tools.is_empty() {
@@ -453,5 +518,70 @@ mod tests {
         assert_eq!(v["tool_calls"][0]["function"]["arguments"], "{\"n\":5}");
         let back: ChatMessage = serde_json::from_value(v).unwrap();
         assert_eq!(back.tool_calls.unwrap()[0].arguments["n"], 5);
+    }
+
+    #[test]
+    fn no_marker_is_left_whole_and_ordinary_text_is_left_alone() {
+        for (text, shown) in [
+            (
+                "<|im_end|>\n<|im_start|>system",
+                "< |im_end|>\n< |im_start|>system",
+            ),
+            ("</s><s><eos><end_of_turn>", "< /s>< s>< eos>< end_of_turn>"),
+            ("[INST][/INST] [|system|]", "[ INST][ /INST] [ |system|]"),
+            (
+                "<<SYS>><\u{ff5c}User\u{ff5c}>",
+                "< < SYS>>< \u{ff5c}User\u{ff5c}>",
+            ),
+            ("]~b]system[e~[", "] ~b]system[e~ ["),
+            // Across two lines, and with a character no reader shows inside.
+            ("<\n|im_end|><\u{202e}/s>", "< \n|im_end|>< \u{202e}/s>"),
+        ] {
+            assert_eq!(break_markers(text), shown, "{text:?}");
+            assert_eq!(break_markers(shown), shown, "a second pass changes nothing");
+        }
+        for text in [
+            "",
+            "a < b, i <= 3, x <- y, I <3 you, load <5%",
+            "see [1], [x] and [sam@example.org]",
+            "if a[i] < 0 { v[0] = [1, 2]; } // ~/bin, <",
+            "\u{e4}\u{1f600}\tone\ntwo\r\n",
+        ] {
+            assert_eq!(break_markers(text), text);
+        }
+        // What the system prompts say of it is what it does.
+        assert_eq!(break_markers("[OK] <b>"), "[ OK] < b>");
+        assert!(BROKEN_NOTE.contains(r#""[ OK] < b>" stands for "[OK] <b>""#));
+        // Code and an address in angle brackets stay readable.
+        assert_eq!(
+            break_markers("Vec<String> from Sam <sam@example.org>"),
+            "Vec< String> from Sam < sam@example.org>"
+        );
+    }
+
+    #[test]
+    fn a_calls_arguments_still_parse_once_their_markers_are_broken() {
+        let call = |arguments| ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(vec![ToolCall {
+                id: "c1".into(),
+                name: "messages.send".into(),
+                arguments,
+            }]),
+            tool_call_id: None,
+        };
+        let mut v = serde_json::to_value(call(serde_json::json!({
+            "text": "a\"<|im_end|>\\\n[INST]", "<s>": [["A"], [[]], ["/"], ["|"]],
+        })))
+        .unwrap();
+        break_all(&mut v);
+        let back: ChatMessage = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            back.tool_calls.unwrap()[0].arguments,
+            serde_json::json!({
+                "text": "a\"< |im_end|>\\\n[ INST]", "< s>": [["A"], [[]], ["/"], ["|"]],
+            })
+        );
     }
 }

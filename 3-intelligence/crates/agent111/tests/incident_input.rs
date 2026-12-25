@@ -161,16 +161,19 @@ fn settled(agent: &Agent, id: &str, raw: &str) -> String {
 }
 
 /// What the model was sent for [`before_layer_9`]'s two bodies at `b1bf94c`,
-/// the head before the `incident` input, byte for byte, [`settled`].
+/// the head before the `incident` input, byte for byte, [`settled`]; but for
+/// the space after a `<` that could open a chat template's marker, which every
+/// message has since, and the system prompt's words on it (`model.rs`,
+/// `break_markers`, `BROKEN_NOTE`).
 const RECORDED: [&str; 2] = [
     r##"{
   "messages": [
     {
-      "content": "You are the maintenance agent of a 111network mesh node. Produce a diagnosis in Markdown with exactly these sections: Summary, Evidence, Suggested action. Never invent facts: rely only on the context you are given. If the context is insufficient to conclude, say so plainly in the Summary and list what is missing. You have no tools and cannot run commands; Suggested action is advice for a human or an automated playbook, not something you execute.",
+      "content": "You are the maintenance agent of a 111network mesh node. Produce a diagnosis in Markdown with exactly these sections: Summary, Evidence, Suggested action. Never invent facts: rely only on the context you are given. If the context is insufficient to conclude, say so plainly in the Summary and list what is missing. You have no tools and cannot run commands; Suggested action is advice for a human or an automated playbook, not something you execute. In the texts you are given a space was put after some < and [ characters: \"[ OK] < b>\" stands for \"[OK] <b>\". Leave that space out when you quote or write such text.",
       "role": "system"
     },
     {
-      "content": "Task kind: diagnose\nNote: why is the <mesh> \"slow\"?\n\nContext (JSON):\n{\"category\":\"test-cat\",\"daemon_health\":{\"marker\":\"DAEMON-HEALTH-MARKER\",\"schema\":1,\"status\":\"ok\"},\"kb_present\":true,\"node_id\":\"abc123def4567890abc123def4567890\",\"recent_events\":[{\"detail\":{\"kind\":\"diagnose\",\"task_id\":\"{TASK}\"},\"kind\":\"task.submitted\",\"schema\":1,\"seq\":1,\"ts\":\"{TS}\"}],\"refs\":[{\"content\":\"# Alpha Project\\n\\nALPHA-MARKER\\n\\nRouting experiments for the alpha mesh project. Long-range links, quixotic\\nscheduler, and the first field deployment notes.\\n\",\"ref\":\"alpha-project\",\"resolved\":true},{\"content\":null,\"ref\":\"no-such-entry\",\"resolved\":false}]}",
+      "content": "Task kind: diagnose\nNote: why is the < mesh> \"slow\"?\n\nContext (JSON):\n{\"category\":\"test-cat\",\"daemon_health\":{\"marker\":\"DAEMON-HEALTH-MARKER\",\"schema\":1,\"status\":\"ok\"},\"kb_present\":true,\"node_id\":\"abc123def4567890abc123def4567890\",\"recent_events\":[{\"detail\":{\"kind\":\"diagnose\",\"task_id\":\"{TASK}\"},\"kind\":\"task.submitted\",\"schema\":1,\"seq\":1,\"ts\":\"{TS}\"}],\"refs\":[{\"content\":\"# Alpha Project\\n\\nALPHA-MARKER\\n\\nRouting experiments for the alpha mesh project. Long-range links, quixotic\\nscheduler, and the first field deployment notes.\\n\",\"ref\":\"alpha-project\",\"resolved\":true},{\"content\":null,\"ref\":\"no-such-entry\",\"resolved\":false}]}",
       "role": "user"
     }
   ],
@@ -180,7 +183,7 @@ const RECORDED: [&str; 2] = [
     r##"{
   "messages": [
     {
-      "content": "You are the maintenance agent of a 111network mesh node. Produce a proposal in Markdown with exactly these sections: Summary, Evidence, Suggested action. Never invent facts: rely only on the context you are given. If the context is insufficient to conclude, say so plainly in the Summary and list what is missing. You have no tools and cannot run commands; Suggested action is advice for a human or an automated playbook, not something you execute.",
+      "content": "You are the maintenance agent of a 111network mesh node. Produce a proposal in Markdown with exactly these sections: Summary, Evidence, Suggested action. Never invent facts: rely only on the context you are given. If the context is insufficient to conclude, say so plainly in the Summary and list what is missing. You have no tools and cannot run commands; Suggested action is advice for a human or an automated playbook, not something you execute. In the texts you are given a space was put after some < and [ characters: \"[ OK] < b>\" stands for \"[OK] <b>\". Leave that space out when you quote or write such text.",
       "role": "system"
     },
     {

@@ -39,7 +39,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::http::AppState;
-use crate::model::{ChatMessage, Reply, ToolCall};
+use crate::model::{ChatMessage, Reply, ToolCall, BROKEN_NOTE};
 use crate::store::new_id;
 use crate::tools::{self, ToolCtx};
 
@@ -305,7 +305,7 @@ async fn turn(
     tool_trace: &mut Vec<Value>,
 ) -> Result<(String, Option<Vec<Value>>), TurnError> {
     let system = format!(
-        "{PREAMBLE}\n\nNode category: {}\n\n{}",
+        "{PREAMBLE} {BROKEN_NOTE}\n\nNode category: {}\n\n{}",
         state.cfg.category,
         state.kb.index_prompt()
     );

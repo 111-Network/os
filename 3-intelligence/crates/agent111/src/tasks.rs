@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use crate::config::Config;
 use crate::events::{now_rfc3339, Journal};
 use crate::kb::Kb;
-use crate::model::{ChatMessage, Client};
+use crate::model::{break_markers, ChatMessage, Client, BROKEN_NOTE};
 use crate::store::{new_id, Store, Task, TaskState};
 use crate::tools::fence_line;
 
@@ -415,7 +415,7 @@ impl Ctx {
              Never invent facts: rely only on the context you are given. If the context is \
              insufficient to conclude, say so plainly in the Summary and list what is missing. \
              You have no tools and cannot run commands; Suggested action is advice for a \
-             human or an automated playbook, not something you execute."
+             human or an automated playbook, not something you execute. {BROKEN_NOTE}"
         );
         let user = format!(
             "Task kind: {}\nNote: {}\n\nContext (JSON):\n{}",
@@ -481,15 +481,19 @@ impl Ctx {
         std::fs::create_dir_all(&work)
             .map_err(|e| format!("cannot create work dir {}: {e}", work.display()))?;
 
+        // opencode sends it to the same model, not through `Client`: the
+        // markers a journal line or a note may hold are broken here.
+        let given = break_markers(&format!(
+            "Note: {}\n\nContext (JSON):\n{}",
+            task.note.as_deref().unwrap_or("(none)"),
+            self.gather_context(task)
+        ));
         let prompt = cap_str(
             &format!(
                 "You are the maintenance agent of a 111network mesh node, running headless. \
                  Produce a patch (a unified diff plus a short rationale) for the task below, \
                  working only inside the current directory. Never invent facts: if the context \
-                 is insufficient, say so instead of guessing.\n\n\
-                 Note: {}\n\nContext (JSON):\n{}",
-                task.note.as_deref().unwrap_or("(none)"),
-                self.gather_context(task)
+                 is insufficient, say so instead of guessing. {BROKEN_NOTE}\n\n{given}"
             ),
             MAX_PATCH_PROMPT,
         );

@@ -4,6 +4,13 @@
 //! API for Layer 9, and an offload client mode. Behavior (monitor cadence,
 //! diagnosis playbooks, sandbox, PR gate) is Layer 9's, per D10.
 
+/// This crate's `eprintln!`, in the place of std's for every module below: a
+/// line stderr cannot take is dropped, where std's macro panics (`stderr`).
+/// It has to stand before the `mod`s.
+macro_rules! eprintln {
+    ($($arg:tt)*) => { $crate::stderr::line(format_args!($($arg)*)) };
+}
+
 pub mod chat;
 pub mod config;
 pub mod events;
@@ -12,6 +19,7 @@ pub mod http;
 pub mod kb;
 pub mod model;
 pub mod status;
+mod stderr;
 pub mod store;
 pub mod tasks;
 pub mod tools;
@@ -22,6 +30,7 @@ use std::sync::Arc;
 /// Boot the agent: load config, open state, serve the HTTP contract.
 /// This is the process 111d spawns and supervises as a child (rnsd pattern).
 pub async fn run() -> anyhow::Result<()> {
+    stderr::never_panic();
     let cfg = Arc::new(config::Config::load()?);
     log_line(&format!(
         "starting 111-agent v{} (category={}, kb={}, model_base={})",
