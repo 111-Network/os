@@ -515,6 +515,11 @@ const ALIASES = [
   ["PlaybookState", "PlaybookState"],
   ["Playbook", "Playbook"],
   ["PlaybookList", "PlaybookList"],
+  ["DecisionApplied", "DecisionApplied"],
+  ["ChangeUndoReason", "ChangeUndoReason"],
+  ["Change", "Change"],
+  ["ChangeList", "ChangeList"],
+  ["RestoreRequest", "RestoreRequest"],
 ];
 
 // Runtime enum tuples. [exportedName, schemaName, path inside the schema to the enum array]
@@ -573,6 +578,7 @@ const ENUMS = [
   ["COMPONENT_STARTS", "Component", ["properties", "start"]],
   // Layer 9 (part 1: the incidents)
   ["REPAIRS_VERDICTS", "RepairsVerdict", []],
+  ["CHANGE_UNDO_REASONS", "ChangeUndoReason", []],
   ["NEEDS_YOU_KINDS", "NeedsYouKind", []],
   ["REPAIRS_STORE_STATES", "RepairsStoreState", []],
   ["INCIDENT_STATES", "IncidentState", []],

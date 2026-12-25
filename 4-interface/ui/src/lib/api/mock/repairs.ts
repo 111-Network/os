@@ -1,11 +1,11 @@
 // Layer 9 mock (os/9-evolution/README.md §3.4, §3.5, §18): the Repairs status, the incidents and their dismissal, the audit trail and the
-// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
+// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2) and the changes and attempts of part 3 (task C3). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
 // them in its latency, auth gate and structuredClone, and republishes the frames this file hands to `publish`. The verdict and the open
 // count are computed from the incidents held; the verdict is always `clear` here (the mock holds no proposal, confirm or refusal yet). Nothing here is imported by production code.
 import { ApiError } from "../problem";
 import type { IncidentQuery, PageQuery } from "../repairs";
-import { INCIDENT_TASK_MODES, type AuditEntry, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsStatus } from "../types";
-import { buildIncident, buildRepairsStatus } from "./fixtures";
+import { INCIDENT_TASK_MODES, type AttemptState, type AuditEntry, type Change, type ChangeList, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsStatus } from "../types";
+import { buildChange, buildIncident, buildRepairsStatus } from "./fixtures";
 
 const problem = (status: number, code: ProblemCode, title: string, detail?: string): ApiError => {
   const p: Problem = { type: "about:blank", title, status, code, ...(detail === undefined ? {} : { detail }) };
@@ -14,6 +14,8 @@ const problem = (status: number, code: ProblemCode, title: string, detail?: stri
 
 const MAX_OPEN = 64;
 const PAGE_MAX = 1000;
+/** The hash the mock's blocked restore asks the person to echo. */
+export const RESTORE_HASH = "b".repeat(64);
 
 export interface RepairsMockDeps {
   /** Publish a frame on the mock's bus; returns its id. */
@@ -29,6 +31,11 @@ export interface RepairsRoutes {
   incidentTask(id: string, mode: IncidentTaskMode): IncidentTaskAccepted | null;
   playbooks(): PlaybookList;
   audit(query?: PageQuery): RepairAudit;
+  changes(query?: PageQuery): ChangeList;
+  undoChange(id: string): void;
+  confirmAttempt(id: string): void;
+  restoreAttempt(id: string, accept_warning?: string): void;
+  dismissAttempt(id: string): void;
   /** Mock controls for tests and scenario scripts. */
   readonly control: {
     /** Open an incident (the next number picks its id and `seq`), one `incident` frame; past 64 open it opens nothing and `overflow` counts. Returns the incident, or null on overflow. */
@@ -43,6 +50,13 @@ export interface RepairsRoutes {
     finishTask(id: string): void;
     /** Add one audit entry (the next `seq`). */
     audit(entry: Partial<AuditEntry> & Pick<AuditEntry, "kind">): AuditEntry;
+    /** A kept change (the next `seq` is its `kept_seq`). */
+    keep(patch?: Partial<Change>): Change;
+    /** Put one attempt in a state (`awaiting_confirm`, `revert_blocked`, …). */
+    setAttempt(id: string, state: AttemptState): void;
+    attemptState(id: string): AttemptState | undefined;
+    /** Another change holds the node: the Undo and the restore answer 409 `busy` with its attempt's id. */
+    setBusy(attemptId: string | null): void;
   };
 }
 
@@ -69,6 +83,16 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
   let agent = true;
   let tasks = 0;
   const running = new Set<string>();
+  const changes: Change[] = [];
+  const attempts = new Map<string, AttemptState>();
+  let holder: string | null = null;
+  const free = (): void => {
+    if (holder) throw problem(409, "busy", "Busy", holder);
+  };
+  const attemptIn = (id: string, ...states: AttemptState[]): void => {
+    const state = attempts.get(id);
+    if (state === undefined || !states.includes(state)) throw problem(404, "not_found", "Not found", "No such attempt waits.");
+  };
 
   const frame = (i: Incident): void => void deps.publish({ event: "incident", data: structuredClone(i) });
   const find = (id: string): Incident => {
@@ -123,7 +147,53 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
       const page = all.slice(0, limit);
       return { schema: 1, entries: structuredClone(page), next_after_seq: page.length === all.length ? null : page[page.length - 1]!.seq };
     },
+    changes(query) {
+      const { after, limit } = paging(query);
+      const all = changes.filter((c) => after === undefined || c.kept_seq > after);
+      const page = all.slice(0, limit);
+      return { schema: 1, changes: structuredClone(page), next_after_seq: page.length === all.length ? null : page[page.length - 1]!.kept_seq };
+    },
+    undoChange(id) {
+      const c = changes.find((r) => r.attempt_id === id);
+      if (!c) throw problem(404, "not_found", "Not found", "No such change.");
+      free();
+      if (c.undo_reason === "changed_since") throw problem(409, "changed_since", "Changed since, cannot undo");
+      if (!c.undo_available) throw problem(409, "nothing_to_undo", "Nothing to undo");
+      c.undo_available = false;
+      c.undo_reason = "not_kept";
+    },
+    confirmAttempt(id) {
+      if (!attempts.has(id)) throw problem(404, "not_found", "Not found", "No such attempt.");
+      if (attempts.get(id) !== "awaiting_confirm") throw problem(409, "confirm_window_closed", "The confirm window closed");
+      attempts.set(id, "kept");
+    },
+    restoreAttempt(id, accept_warning) {
+      attemptIn(id, "revert_blocked");
+      free();
+      if (accept_warning !== RESTORE_HASH) {
+        const consent = { action: "component_enable" as const, subject: "kiwix", warning_text: "Turn this on again to restore it.", hash: RESTORE_HASH, addons: [] };
+        throw new ApiError({ type: "about:blank", title: "Consent required", status: 409, code: "consent_required", consent });
+      }
+      attempts.set(id, "reverted");
+    },
+    dismissAttempt(id) {
+      attemptIn(id, "revert_blocked", "revert_failed");
+      attempts.set(id, "dismissed");
+    },
     control: {
+      keep(patch) {
+        seq += 1;
+        const c: Change = { ...buildChange(seq), ...patch };
+        changes.push(c);
+        return structuredClone(c);
+      },
+      setAttempt(id, state) {
+        attempts.set(id, state);
+      },
+      attemptState: (id) => attempts.get(id),
+      setBusy(attemptId) {
+        holder = attemptId;
+      },
       open(patch) {
         if (rows.filter((r) => r.state === "open").length >= MAX_OPEN) {
           overflow += 1;

@@ -116,7 +116,7 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     only, never the header badge.
   - *Problem codes:* `consent_required` (409), `oversize` (409), `component_unavailable` (409: the optional component is not
     enabled, its payload is missing from the cache or fails its pin, or `[requires]` is unmet; nothing is installed),
-    `unsupported_action` (a `device` proposal action outside the four applied and two one-shot actions). `not_supervised`
+    `unsupported_action` (a `device` proposal action outside the closed vocabulary, which is the applied actions and the one-shots `identify` and `service.restart`). `not_supervised`
     already exists (Layer 4/5) and is what `service.restart` on an unsupervised child answers.
   - *Enum growth (all additive; unknown values render as `unknown`):* `Proposal.kind` + `bridge_message`, `bridge_edge`,
     `device`; `NearbySource.kind` + `reticulum`; `Problem.code` as above; new schemas `ForeignMessageState`, `ForeignAuth`
@@ -339,6 +339,23 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     `kb_draft` is refused until the task that writes the draft is built. `111d` submits these itself; its relay on `POST /agent/task` forwards `kind`, `refs` and `note` only.
   - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `INCIDENT_TASK_MODES` and `PLAYBOOK_STATES`, `PROBLEM_CODES` grown by `heal_full`. (4) no new SSE event. (5) `test/gen.test.ts`,
     `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors sit beside their routes (D24); until then the task route is in `UNROUTED` of `tests/dashboard_auth.rs`.
+- **Layer 9 additions, part 3 (the engine; `os/9-evolution/README.md` §7, §16 rows 10 and 17, §18, D35, D39) — additive under `/api/v1`:**
+  - *Routes:* `GET /repairs/changes` (`ChangeList {schema, changes, next_after_seq}`, `?after_seq&limit`, the cursor being `kept_seq`; the bearer reads); `POST /repairs/changes/{id}/undo` (`id` = the change's `attempt_id`;
+    202, no body; 409 `busy`, `nothing_to_undo`, `changed_since`); `POST /repairs/attempts/{id}/confirm` (204; 409 `confirm_window_closed`, `refused`); `…/restore` (`RestoreRequest {accept_warning?}`; 202; 409
+    `consent_required`, `busy`) and `…/dismiss` (204). 404 `not_found` for an id the node holds nothing for. All four writes are a human's (the agent's bearer 401): the confirm only the accept's session or, with
+    loopback trusted and no session, its peer address; restore and dismiss any session or loopback.
+  - *The decision route:* an accept of an action on a loopback-only key from a peer off loopback is **403 `loopback_only`** (§16 row 17); a `repair`, `fix` or `human_step` accept whose record is missing or no
+    longer matches its `action_hash` is **409 `refused`**; a removal asks `consent_required` with `consent.action` = `heal_remove`.
+  - *Codes and enums, appended:* `Problem.code` + `nothing_to_undo`, `changed_since`, `confirm_window_closed`, `refused` (`would_lock_out` is not added); `ConsentRequired.action` + `heal_remove`; `Proposal.kind` +
+    `repair`, `fix`, `human_step`, `kb_draft`; the `device` vocabulary + `bridge.edge.pause`, `bridge.edge.set`, `bridge.order.set`.
+  - *Shapes:* `Change {attempt_id, incident_id|null, action, target, kept_seq, undo_available, undo_reason|null, issue_url|null}`, `undo_reason` ∈ `changed_since`, `not_kept`, `one_shot`. `Proposal.decision.applied`
+    is `DecisionApplied`, a `oneOf`: `{pending: true}` (a `device` record also carries `actions`), `{message_id}`, `{group_id, items}`, `{edge_id}`, a relay's `{actions, flush_started?}`, the applier's `ApplyReport`,
+    `{attempt_id, state}`, `{withdrawn: true}`, and last any object none of these names, so `applied` stays open as it was. Fixed here from prose: the routes' 404s, the 409 `refused` of a confirm by someone else,
+    the 404 of a restore or dismissal of an attempt in another state, the empty 202s, and the edge, relay and open members of `applied`.
+  - *Untrusted text:* a `repair`, `fix`, `human_step` or `kb_draft` body renders as a card from the parsed JSON, never as Markdown; a body that is not its kind's shape renders as plain text.
+  - *Pin list for these items:* (1) `Proposal.kind` 10 → 14: the UI's card (`views/agent/proposal-body.tsx`); `KINDS` is node111's (D25), the agent's writer (`kb_draft` only) Layer 3's. (3) `pnpm gen:types`, then
+    `node scripts/gen-sse.mjs --check`; the tuple `CHANGE_UNDO_REASONS`. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors
+    sit beside their routes (D25, D26 and later); until then the four writes are in `UNROUTED` of `tests/dashboard_auth.rs`.
 - **Not gated:** `/`, static assets, `/health` (body is booleans), `/origin/v1/*` (Layer 7, §9.1: the hub's verified update files, GET only,
   404 unless the hub serves them; outside `openapi.yaml`; Layer 8 adds `/origin/v1/catalogue/*` and `/origin/v1/notice/*`, §16.7: GET and HEAD only, 405
   otherwise, served only while `hub_role`, LAN sharing and `origin.datasets` (or `origin.components`, or `origin.serve` for the release's source, for a notice) are on, outside `API`) and `/api/v1/auth/*`. Everything

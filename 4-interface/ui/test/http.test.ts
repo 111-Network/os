@@ -482,11 +482,16 @@ describe("adapter <-> openapi.yaml", () => {
     listRepairAudit: (a) => a.audit({ after_seq: 3, limit: 10 }),
     startRepairIncidentTask: (a) => a.incidentTask("inc-0123456789ab", "explain"),
     listRepairPlaybooks: (a) => a.playbooks(),
+    listRepairChanges: (a) => a.changes({ after_seq: 3, limit: 10 }),
+    undoRepairChange: (a) => a.undoChange("att-0123456789ab"),
+    confirmRepairAttempt: (a) => a.confirmAttempt("att-0123456789ab"),
+    restoreRepairAttempt: (a) => a.restoreAttempt("att-0123456789ab", HASH),
+    dismissRepairAttempt: (a) => a.dismissAttempt("att-0123456789ab"),
   };
 
   const NO_CLIENT = ["adoptDatasets", "getTile"];
 
-  it("covers every operation except the event stream (the Layer 6, 7, 8 and 9 parts 1 and 2 operations included), the two with no client method named", () => {
+  it("covers every operation except the event stream (the Layer 6, 7, 8 and 9 parts 1 to 3 operations included), the two with no client method named", () => {
     expect([...Object.keys(CALLS), ...Object.keys(RELAY_CALLS), ...Object.keys(STORAGE_CALLS), ...Object.keys(REPAIRS_CALLS), ...NO_CLIENT].sort()).toEqual(Object.keys(operations).filter((id) => id !== "events").sort());
   });
 

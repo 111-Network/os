@@ -62,7 +62,11 @@ export const schemas: Record<string, JsonSchema> = {
           "store_unavailable",
           "range_not_satisfiable",
           "busy",
-          "heal_full"
+          "heal_full",
+          "nothing_to_undo",
+          "changed_since",
+          "confirm_window_closed",
+          "refused"
         ]
       },
       "errors": {
@@ -409,9 +413,13 @@ export const schemas: Record<string, JsonSchema> = {
           "bridge_edge",
           "device",
           "relay",
-          "storage"
+          "storage",
+          "repair",
+          "fix",
+          "human_step",
+          "kb_draft"
         ],
-        "description": "Layer 8 adds `storage` (§16.4; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `quota.set {class, bytes or null}` (class: `keep`, `agent`, `heal` or a Layer 5 refusable class), `dataset.remove {publisher?, id, version}`, `dataset.fetch {publisher?, id, version}` (`publisher` defaults to the home hub); accepting it runs the routes' own validation, consent and refusal paths, a consent gate answering 409 `consent_required` and the human repeating the decision with `accept_warning`; a `quota.set` applies through `PATCH /storage/settings` or `PATCH /fabric/settings` with that route's own `loopback_only` check, so a decision from a session that is not on loopback answers 403 `loopback_only`, applies nothing and leaves the proposal open; any other action is `unsupported_action`; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 7 adds `relay` (§13.2; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `gateway.enable {carrier, mode}`, `hub.pair {}`, `presence.interval {transport, minutes}`, `carrier.flush {}`; accepting it runs the same validation, consent and refusal paths as the routes (a consent gate answers 409 `consent_required` and the human repeats the decision with `accept_warning`); `presence.interval` is refused `unsupported_action` in v1; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 6 adds `bridge_message` (body: `to: <fc-id>` lines, a blank line, then the text verbatim; accepting runs the fan-out validation and, if a consent gate applies, the 409 `consent_required` round-trip), `bridge_edge` (body: a `from: <fc-id>` line and a `to: <fc-id>` line, then the agent's reason; accepting runs the edge-enable consent round-trip) and `device` (body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `rns.interface.upsert {device_id, type, params}`, `rns.interface.remove {name}`, `rns.posture.set {share_instance, enable_transport}`, `radio.region.set {region}`, plus the one-shots `identify {device_id}` and `service.restart {service_id}`; 111d validates, applies, probes and reverts; the other vocabulary entries are refused `unsupported_action`; a body that is not that shape is 502 `upstream_error`). RENDERING RULE: the text part of a `bridge_message` or `bridge_edge` body quotes foreign, untrusted text and is rendered as a preformatted text block, never as Markdown (no links, no emphasis); `device` bodies render as a card from the parsed JSON. Layer 5 adds `message` (§17 `messages.send`): the body is exactly `to: <64 lowercase hex>` + a blank line + the text verbatim; accepting it (POST /proposals/{id}/decision) makes 111d send it — only to an accepted contact and only when the proposal's `node_id` names this node — and the decision is recorded after the store committed the message"
+        "description": "Layer 9 adds `repair`, `fix` and `human_step`, which only 111d writes, and `kb_draft`, which the agent writes (§7.3, §13 item 4). The body of `repair`, `fix` and `human_step` is one JSON object `{\"why\": string, \"incident\": string, \"playbook\": string, \"cause\": string, \"actions\": [Action]}` (at most 8 actions and 16 KiB; `advise {text}` and `human_step {steps}` run nothing); that of `kb_draft` is `{\"target\": string, \"body\": string, \"not_verified\": …, \"incidents\": […]}`. All four render as a card from the parsed JSON, never as Markdown. Layer 8 adds `storage` (§16.4; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `quota.set {class, bytes or null}` (class: `keep`, `agent`, `heal` or a Layer 5 refusable class), `dataset.remove {publisher?, id, version}`, `dataset.fetch {publisher?, id, version}` (`publisher` defaults to the home hub); accepting it runs the routes' own validation, consent and refusal paths, a consent gate answering 409 `consent_required` and the human repeating the decision with `accept_warning`; a `quota.set` applies through `PATCH /storage/settings` or `PATCH /fabric/settings` with that route's own `loopback_only` check, so a decision from a session that is not on loopback answers 403 `loopback_only`, applies nothing and leaves the proposal open; any other action is `unsupported_action`; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 7 adds `relay` (§13.2; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `gateway.enable {carrier, mode}`, `hub.pair {}`, `presence.interval {transport, minutes}`, `carrier.flush {}`; accepting it runs the same validation, consent and refusal paths as the routes (a consent gate answers 409 `consent_required` and the human repeats the decision with `accept_warning`); `presence.interval` is refused `unsupported_action` in v1; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 6 adds `bridge_message` (body: `to: <fc-id>` lines, a blank line, then the text verbatim; accepting runs the fan-out validation and, if a consent gate applies, the 409 `consent_required` round-trip), `bridge_edge` (body: a `from: <fc-id>` line and a `to: <fc-id>` line, then the agent's reason; accepting runs the edge-enable consent round-trip) and `device` (body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `rns.interface.upsert {device_id, type, params}`, `rns.interface.remove {name}`, `rns.posture.set {share_instance, enable_transport}`, `radio.region.set {region}`, plus the one-shots `identify {device_id}` and `service.restart {service_id}`, and from Layer 9 `bridge.edge.pause {edge_id}`, `bridge.edge.set {edge_id, oversize?, honour_ok_to_mqtt?}` and `bridge.order.set {order}`; 111d validates, applies, probes and reverts; the other vocabulary entries are refused `unsupported_action`; a body that is not that shape is 502 `upstream_error`). RENDERING RULE: the text part of a `bridge_message` or `bridge_edge` body quotes foreign, untrusted text and is rendered as a preformatted text block, never as Markdown (no links, no emphasis); `device` bodies render as a card from the parsed JSON. Layer 5 adds `message` (§17 `messages.send`): the body is exactly `to: <64 lowercase hex>` + a blank line + the text verbatim; accepting it (POST /proposals/{id}/decision) makes 111d send it — only to an accepted contact and only when the proposal's `node_id` names this node — and the decision is recorded after the store committed the message"
       },
       "title": {"type":"string"},
       "body": {"type":"string","description":"markdown"},
@@ -421,15 +429,129 @@ export const schemas: Record<string, JsonSchema> = {
         "properties": {
           "decision": {"$ref":"#/components/schemas/Decision"},
           "at": {"type":"string","format":"date-time"},
-          "applied": {
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {"pending":{"type":"boolean"}},
-            "description": "Layer 8 (§2.4 rule 5), optional: the record's `applied` as the node-state store holds it, `{pending: true}` while an apply runs and then the result, so a half-applied decision is readable through `GET /proposals/{id}`. Absent for a decision with nothing to apply and from older nodes."
+          "applied": {"$ref":"#/components/schemas/DecisionApplied"}
+        }
+      }
+    }
+  },
+  "DecisionApplied": {
+    "type": "object",
+    "description": "Layer 8 (§2.4 rule 5), optional: the record's `applied` as the node-state store holds it, `{pending: true}` while an apply runs and then the result, so a half-applied decision is readable through `GET /proposals/{id}`. Absent for a decision with nothing to apply and from older nodes. Layer 9 (§18.4) names the results.",
+    "properties": {"pending":{"type":"boolean"}},
+    "oneOf": [
+      {"$ref":"#/components/schemas/AppliedPending"},
+      {"$ref":"#/components/schemas/AppliedMessage"},
+      {"$ref":"#/components/schemas/AppliedGroup"},
+      {"$ref":"#/components/schemas/AppliedEdge"},
+      {"$ref":"#/components/schemas/AppliedRelay"},
+      {"$ref":"#/components/schemas/ApplyReport"},
+      {"$ref":"#/components/schemas/AppliedAttempt"},
+      {"$ref":"#/components/schemas/AppliedWithdrawn"},
+      {"$ref":"#/components/schemas/AppliedOther"}
+    ]
+  },
+  "AppliedOther": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "pending": {"type":"null"},
+      "message_id": {"type":"null"},
+      "group_id": {"type":"null"},
+      "edge_id": {"type":"null"},
+      "applied": {"type":"null"},
+      "actions": {"type":"null"},
+      "attempt_id": {"type":"null"},
+      "withdrawn": {"type":"null"}
+    },
+    "description": "a result none of the members above names (a `storage` proposal's, or a newer node's): the record's `applied` stays open, as before Layer 9. Their marker keys are barred here by type, not by `not`, so that a validator of the schema subset still finds exactly one member"
+  },
+  "AppliedPending": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["pending"],
+    "properties": {
+      "pending": {"type":"boolean","enum":[true]},
+      "actions": {"type":"array","items":{},"description":"a `device` record's actions"}
+    }
+  },
+  "AppliedMessage": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["message_id"],
+    "properties": {"message_id":{"type":"string"}},
+    "description": "a `message` proposal"
+  },
+  "AppliedGroup": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["group_id","items"],
+    "properties": {
+      "group_id": {"type":"string"},
+      "items": {"type":"array","items":{"type":"object","additionalProperties":true}}
+    },
+    "description": "a `bridge_message` proposal"
+  },
+  "AppliedEdge": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["edge_id"],
+    "properties": {"edge_id":{"type":"string"}},
+    "description": "a `bridge_edge` proposal"
+  },
+  "AppliedRelay": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["actions"],
+    "properties": {
+      "pending": {"type":"null"},
+      "applied": {"type":"null"},
+      "actions": {"type":"array","items":{"type":"string"}},
+      "flush_started": {"type":"boolean"}
+    },
+    "description": "a `relay` proposal"
+  },
+  "ApplyReport": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["applied","reverted","reason","actions"],
+    "description": "a `device` proposal: what became of each action",
+    "properties": {
+      "applied": {"type":"boolean"},
+      "reverted": {"type":"boolean"},
+      "reason": {"type":["string","null"]},
+      "actions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["action","applied","reverted","skipped","reason"],
+          "properties": {
+            "action": {"type":"string"},
+            "applied": {"type":"boolean"},
+            "reverted": {"type":"boolean"},
+            "skipped": {"type":"boolean"},
+            "reason": {"type":["string","null"]},
+            "result": {}
           }
         }
       }
     }
+  },
+  "AppliedAttempt": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["attempt_id","state"],
+    "properties": {
+      "attempt_id": {"$ref":"#/components/schemas/AttemptId"},
+      "state": {"$ref":"#/components/schemas/AttemptState"}
+    },
+    "description": "a `repair` or `fix` proposal"
+  },
+  "AppliedWithdrawn": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["withdrawn"],
+    "properties": {"withdrawn":{"type":"boolean","enum":[true]}},
+    "description": "a `repair`, `fix` or `human_step` proposal 111d withdrew when its incident closed"
   },
   "Settings": {
     "type": "object",
@@ -1881,9 +2003,10 @@ export const schemas: Record<string, JsonSchema> = {
           "datasets_serve",
           "components_serve",
           "update_without_copy",
-          "store_start_empty"
+          "store_start_empty",
+          "heal_remove"
         ],
-        "description": "which confirmation this is. Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)"
+        "description": "which confirmation this is. Layer 9 appends `heal_remove` (subject the proposal id: a repair that turns a capability off or evicts stored items, §7.3 rule 3). Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)"
       },
       "subject": {
         "type": "string",
@@ -3902,6 +4025,50 @@ export const schemas: Record<string, JsonSchema> = {
       "schema": {"type":"integer","enum":[1]},
       "playbooks": {"type":"array","maxItems":256,"items":{"$ref":"#/components/schemas/Playbook"}}
     }
+  },
+  "ChangeUndoReason": {
+    "type": "string",
+    "enum": ["changed_since","not_kept","one_shot"],
+    "description": "why a change cannot be undone: the target changed since the keep; its snapshot was reclaimed; it was a restart"
+  },
+  "Change": {
+    "type": "object",
+    "required": ["attempt_id","incident_id","action","target","kept_seq","undo_available","undo_reason","issue_url"],
+    "properties": {
+      "attempt_id": {"$ref":"#/components/schemas/AttemptId"},
+      "incident_id": {"oneOf":[{"$ref":"#/components/schemas/IncidentId"},{"type":"null"}]},
+      "action": {"type":"string","minLength":1,"maxLength":64,"description":"a name of the closed vocabulary (§7.3)"},
+      "target": {"type":"string","maxLength":256,"description":"as `Attempt.target`; text only"},
+      "kept_seq": {"type":"integer","minimum":0,"description":"the store's `seq` of the keep; the paging cursor"},
+      "undo_available": {"type":"boolean"},
+      "undo_reason": {
+        "oneOf": [{"$ref":"#/components/schemas/ChangeUndoReason"},{"type":"null"}],
+        "description": "null while `undo_available`"
+      },
+      "issue_url": {
+        "type": ["string","null"],
+        "maxLength": 8192,
+        "description": "a phone's prefilled issue URL for a kept typed change (§9 item 3): typed fields only; the person opens it"
+      }
+    }
+  },
+  "ChangeList": {
+    "type": "object",
+    "required": ["schema","changes","next_after_seq"],
+    "properties": {
+      "schema": {"type":"integer","enum":[1]},
+      "changes": {"type":"array","maxItems":1000,"items":{"$ref":"#/components/schemas/Change"}},
+      "next_after_seq": {"type":["integer","null"],"minimum":0}
+    }
+  },
+  "RestoreRequest": {
+    "type": "object",
+    "properties": {
+      "accept_warning": {
+        "$ref": "#/components/schemas/Sha256Hex",
+        "description": "the `ConsentRequired.hash` the user was shown; absent on the first call"
+      }
+    }
   }
 };
 
@@ -5159,7 +5326,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": [],
-    "errors": []
+    "errors": [503]
   },
   "patchStorageSettings": {
     "method": "PATCH",
@@ -5171,7 +5338,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/StorageSettingsPatch"},
     "query": [],
     "pathParams": [],
-    "errors": [400,403,409]
+    "errors": [400,403,409,500,503]
   },
   "answerStorageExportOffer": {
     "method": "POST",
@@ -5183,7 +5350,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/StorageExportOfferRequest"},
     "query": [],
     "pathParams": [],
-    "errors": [400,503]
+    "errors": [400,500,503]
   },
   "acceptUpdateWithoutCopy": {
     "method": "POST",
@@ -5495,6 +5662,66 @@ export const operations: Record<string, ContractOperation> = {
     "query": [],
     "pathParams": [],
     "errors": []
+  },
+  "listRepairChanges": {
+    "method": "GET",
+    "path": "/api/v1/repairs/changes",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/ChangeList"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/ChangeList"}},
+    "requestSchema": null,
+    "query": [{"name":"after_seq","required":false},{"name":"limit","required":false}],
+    "pathParams": [],
+    "errors": [400]
+  },
+  "undoRepairChange": {
+    "method": "POST",
+    "path": "/api/v1/repairs/changes/{id}/undo",
+    "success": 202,
+    "contentType": null,
+    "schema": null,
+    "schemasByType": {},
+    "requestSchema": null,
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [401,404,409]
+  },
+  "confirmRepairAttempt": {
+    "method": "POST",
+    "path": "/api/v1/repairs/attempts/{id}/confirm",
+    "success": 204,
+    "contentType": null,
+    "schema": null,
+    "schemasByType": {},
+    "requestSchema": null,
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [401,404,409]
+  },
+  "restoreRepairAttempt": {
+    "method": "POST",
+    "path": "/api/v1/repairs/attempts/{id}/restore",
+    "success": 202,
+    "contentType": null,
+    "schema": null,
+    "schemasByType": {},
+    "requestSchema": {"$ref":"#/components/schemas/RestoreRequest"},
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [400,401,404,409]
+  },
+  "dismissRepairAttempt": {
+    "method": "POST",
+    "path": "/api/v1/repairs/attempts/{id}/dismiss",
+    "success": 204,
+    "contentType": null,
+    "schema": null,
+    "schemasByType": {},
+    "requestSchema": null,
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [401,404]
   }
 };
 

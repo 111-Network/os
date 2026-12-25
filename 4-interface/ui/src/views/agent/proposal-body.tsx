@@ -12,6 +12,10 @@
 //
 // Layer 8 (os/8-storage/README.md §16.4): a `storage` body is the same JSON shape over `quota.set`, `dataset.remove` and `dataset.fetch`,
 // rendered the same way: a card from the parsed JSON, never Markdown.
+//
+// Layer 9 (os/9-evolution/README.md §7.3, §13 item 4, §18.2): `repair`, `fix` and `human_step` bodies are one JSON object
+// `{why, incident, playbook, cause, actions}`, a `kb_draft` body `{target, body, not_verified, incidents}`. Each renders as a card from
+// the parsed JSON, never Markdown; a body that is not that shape is plain text.
 import { useMemo } from "react";
 import { useServices } from "../../lib/api/hooks";
 import { cleanPeerText } from "../../lib/api/messages";
@@ -128,6 +132,11 @@ export function parseDeviceBody(body: string): DeviceBody | null {
   return { why: o.why, actions };
 }
 
+const isNameList = (v: unknown): v is string[] => Array.isArray(v) && v.every((e) => typeof e === "string");
+
+/** False when the card could not show every part of an action: the body is then drawn whole, as plain text. */
+const showable = (a: DeviceAction): boolean => a.action !== "bridge.order.set" || isNameList(a.order);
+
 /** What each action of the closed vocabulary does, in the exact words the card shows. */
 export function actionSentence(
   a: DeviceAction,
@@ -164,6 +173,22 @@ export function actionSentence(
       return {
         title: `remove the interface ${text(a.name, 60)}`,
         detail: null,
+      };
+    case "bridge.edge.pause":
+      return {
+        title: "pause one relay",
+        detail: `relay ${text(a.edge_id, 80)}. Nothing more is relayed on it until it is resumed.`,
+      };
+    case "bridge.edge.set":
+      return {
+        title: "change one relay's settings",
+        detail: `relay ${text(a.edge_id, 80)}${a.oversize === undefined ? "" : ` · oversize: ${text(a.oversize, 32)}`}${a.honour_ok_to_mqtt === undefined ? "" : ` · honour ok-to-MQTT: ${text(a.honour_ok_to_mqtt, 8)}`}. Copies already relayed stay sent.`,
+      };
+    case "bridge.order.set":
+      return {
+        title: "set the order of the bridge interfaces",
+        // Quoted and clipped entry by entry: a comma inside a name is not read as two, and no entry is cut off the end.
+        detail: `order: ${isNameList(a.order) ? a.order.map((e) => JSON.stringify(text(e, 80))).join(", ") : ""}`,
       };
     default:
       return {
@@ -413,6 +438,71 @@ function DeviceCard({ body }: { body: DeviceBody }) {
   );
 }
 
+// --- repair / fix / human_step / kb_draft ---------------------------------------------------------------------------------------
+
+const REPAIR_KINDS: readonly string[] = ["repair", "fix", "human_step", "kb_draft"];
+
+/** Everything an action carries but its name, so nothing that would run is left off the card. */
+const actionArgs = ({ action: _name, ...args }: DeviceAction): string =>
+  Object.entries(args)
+    .map(([k, v]) => `${text(k, 40)}: ${text(v, 2100)}`)
+    .join(" · ");
+
+/** The `kb_draft` body (§13 item 4): the two strings it must have, the rest drawn when present. Anything else is null. */
+function parseDraft(body: string): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(body) as Record<string, unknown> | null;
+    return typeof v?.target === "string" && typeof v.body === "string" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A Layer 9 card, or null for a body that is not its kind's shape. */
+function RepairCard({ body, kind }: { body: string; kind: string }) {
+  const draft = kind === "kb_draft" ? parseDraft(body) : null;
+  const plan = kind === "kb_draft" ? null : parseDeviceBody(body);
+  if (!draft && !plan) return <Unshaped body={body} />;
+  const o = draft ?? (JSON.parse(body) as Record<string, unknown>);
+  const facts = (draft ? ["target", "incidents", "not_verified"] : ["incident", "playbook", "cause"]).filter((k) => o[k] !== undefined);
+  return (
+    <div className="flex max-h-72 flex-col gap-2 overflow-auto border border-border bg-secondary/20 p-3" data-testid="repair-card" data-kind={kind}>
+      {plan ? <p className="text-sm text-foreground">{cleanPeerText(plan.why)}</p> : null}
+      <p className="break-all font-mono text-xs text-muted-foreground">
+        {facts.map((k) => `${k.replace("_", " ")}: ${text(o[k])}`).join(" · ")}
+      </p>
+      {draft ? (
+        <pre className="whitespace-pre-wrap break-words font-mono text-sm text-foreground">{cleanPeerText(String(draft.body))}</pre>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {plan!.actions.map((a, i) => (
+            <li key={i} className="border border-border p-2" data-testid="repair-action">
+              <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">{text(a.action, 40)}</p>
+              <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                {a.action === "human_step" && Array.isArray(a.steps) ? a.steps.map((st, n) => `${n + 1}. ${text(st, 256)}`).join("\n") : a.action === "advise" ? text(a.text, 512) : actionArgs(a)}
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+      {kind === "fix" ? <p className="text-xs text-muted-foreground">Accepting tells the sender that you accepted, and whether it was reverted.</p> : null}
+    </div>
+  );
+}
+
+function Unshaped({ body }: { body: string }) {
+  return (
+    <div className="max-h-72 overflow-auto border border-border bg-secondary/20 p-3">
+      <p className="mb-2 text-xs text-muted-foreground">
+        This body is not in the expected shape, so it is shown as plain text.
+      </p>
+      <pre className="whitespace-pre-wrap break-words font-mono text-sm text-foreground">
+        {cleanPeerText(body)}
+      </pre>
+    </div>
+  );
+}
+
 export function ProposalBody({
   body,
   kind,
@@ -426,7 +516,8 @@ export function ProposalBody({
       kind === "bridge_edge" ||
       kind === "device" ||
       kind === "relay" ||
-      kind === "storage"
+      kind === "storage" ||
+      REPAIR_KINDS.includes(kind ?? "")
         ? null
         : parseMarkdown(body),
     [body, kind],
@@ -445,44 +536,19 @@ export function ProposalBody({
   );
   if (kind === "bridge_message" || kind === "bridge_edge")
     return <BridgeText body={body} kind={kind} />;
+  if (kind !== undefined && REPAIR_KINDS.includes(kind))
+    return <RepairCard body={body} kind={kind} />;
   if (kind === "relay") {
     if (relay) return <RelayCard body={relay} />;
-    return (
-      <div className="max-h-72 overflow-auto border border-border bg-secondary/20 p-3">
-        <p className="mb-2 text-xs text-muted-foreground">
-          This body is not in the expected shape, so it is shown as plain text.
-        </p>
-        <pre className="whitespace-pre-wrap break-words font-mono text-sm text-foreground">
-          {cleanPeerText(body)}
-        </pre>
-      </div>
-    );
+    return <Unshaped body={body} />;
   }
   if (kind === "storage") {
     if (storage) return <StorageCard body={storage} />;
-    return (
-      <div className="max-h-72 overflow-auto border border-border bg-secondary/20 p-3">
-        <p className="mb-2 text-xs text-muted-foreground">
-          This body is not in the expected shape, so it is shown as plain text.
-        </p>
-        <pre className="whitespace-pre-wrap break-words font-mono text-sm text-foreground">
-          {cleanPeerText(body)}
-        </pre>
-      </div>
-    );
+    return <Unshaped body={body} />;
   }
   if (kind === "device") {
-    if (device) return <DeviceCard body={device} />;
-    return (
-      <div className="max-h-72 overflow-auto border border-border bg-secondary/20 p-3">
-        <p className="mb-2 text-xs text-muted-foreground">
-          This body is not in the expected shape, so it is shown as plain text.
-        </p>
-        <pre className="whitespace-pre-wrap break-words font-mono text-sm text-foreground">
-          {cleanPeerText(body)}
-        </pre>
-      </div>
-    );
+    if (device && device.actions.every(showable)) return <DeviceCard body={device} />;
+    return <Unshaped body={body} />;
   }
   if (!doc) return null;
   return (

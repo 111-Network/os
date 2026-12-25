@@ -2,14 +2,17 @@
 // SSE map's `incident`, the operations, fixtures for `RepairsStatus`, `Incident`, `Attempt`, the lists and the audit entry validated against
 // api/openapi.yaml, the repairs adapter's calls and the paging rule, its mock, the store's handling of the `incident` event and the lazy
 // `getRepairs()` seam. Part 2 (§5, §6.3, task C2) is in the last block: the incident task, the playbooks, the task request's four members held
-// to what `111-agent` parses, and `heal_full`. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
+// to what `111-agent` parses, and `heal_full`. Part 3 (§7, task C3) is the last block: the changes and attempts, their codes, `applied`'s
+// shapes and the four proposal cards. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
 import { readFileSync } from "node:fs";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Adapter, EventsFrameWithId } from "../src/lib/api/adapter";
 import { getRepairs, resetAdapterForTests } from "../src/lib/api/index";
 import { createMockAdapter, type MockAdapter } from "../src/lib/api/mock";
-import { buildFixtures, buildIncident, buildRepairsStatus } from "../src/lib/api/mock/fixtures";
-import { createRepairsMock } from "../src/lib/api/mock/repairs";
+import { buildChange, buildFixtures, buildIncident, buildRepairsStatus } from "../src/lib/api/mock/fixtures";
+import { createRepairsMock, RESTORE_HASH } from "../src/lib/api/mock/repairs";
 import { ApiError } from "../src/lib/api/problem";
 import { createHttpRepairs, pageQuery, type RepairsAdapter } from "../src/lib/api/repairs";
 import { ApiStore, listAllIncidents, mergeIncidentFrame } from "../src/lib/api/store";
@@ -37,6 +40,8 @@ import {
   type TaskIncident,
   type TaskRequest,
 } from "../src/lib/api/types";
+import { ProposalBody } from "../src/views/agent/proposal-body";
+import { acceptRunsConsent, ProposalCards } from "../src/views/agent/proposals";
 import { operations, schemas, sse } from "./contract.gen";
 import { FakeClock, flush, jsonResponse, problemResponse } from "./helpers/fakes";
 import { validate, validateAgainst } from "./helpers/validate";
@@ -694,5 +699,203 @@ describe("Layer 9 part 2: the incident task and the playbooks (task C2)", () => 
     const id = a.mock.repairsControl.open()!.id;
     await expect(a.mock.repairs.incidentTask(id, "explain")).resolves.toMatchObject({ schema: 1 });
     expect((await a.mock.repairs.playbooks()).playbooks.length).toBeGreaterThan(0);
+  });
+});
+
+describe("part 3: the engine's changes, attempts, `applied` and cards (task C3)", () => {
+  const ATT = "att-0123456789ab";
+  it("the operations: a read and four writes, with their success codes and refusals", () => {
+    const want: Record<string, [string, string, number, number[]]> = {
+      listRepairChanges: ["GET", "/api/v1/repairs/changes", 200, [400]],
+      undoRepairChange: ["POST", "/api/v1/repairs/changes/{id}/undo", 202, [401, 404, 409]],
+      confirmRepairAttempt: ["POST", "/api/v1/repairs/attempts/{id}/confirm", 204, [401, 404, 409]],
+      restoreRepairAttempt: ["POST", "/api/v1/repairs/attempts/{id}/restore", 202, [400, 401, 404, 409]],
+      dismissRepairAttempt: ["POST", "/api/v1/repairs/attempts/{id}/dismiss", 204, [401, 404]],
+    };
+    for (const [id, [method, path, success, errors]] of Object.entries(want)) {
+      const op = operations[id]!;
+      expect([op.method, op.path, op.success, [...op.errors].sort()], id).toEqual([method, path, success, errors]);
+    }
+    const yaml = readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8");
+    for (const [id, codes] of [["undoRepairChange", "busy, nothing_to_undo or changed_since"], ["confirmRepairAttempt", "confirm_window_closed or refused"], ["restoreRepairAttempt", "consent_required (`consent` carries text and hash) or busy"]] as const) {
+      const block = yaml.slice(yaml.indexOf(`operationId: ${id}\n`)).split("\n  /api/")[0]!;
+      expect(block, id).toContain(`"409": { description: "${codes}`);
+    }
+    const decide = yaml.slice(yaml.indexOf("operationId: decideProposal")).split("\n  /api/")[0]!;
+    for (const word of ["403 `loopback_only`", "`action_hash`, answers 409 `refused`", "`heal_remove`"]) expect(decide).toContain(word);
+    expect(PROBLEM_CODES as readonly string[]).not.toContain("would_lock_out");
+  });
+  it("a change and the list: every member there, the reasons closed", () => {
+    const c = buildChange(3);
+    expect(validateAgainst("Change", c)).toEqual([]);
+    for (const undo_reason of ["changed_since", "not_kept", "one_shot"]) expect(validateAgainst("Change", { ...c, undo_available: false, undo_reason })).toEqual([]);
+    expect(validateAgainst("Change", { ...c, incident_id: "inc-0123456789ab", issue_url: "https://example.org/new?title=x" })).toEqual([]);
+    for (const bad of [{ undo_reason: "old" }, { attempt_id: "inc-0123456789ab" }, { kept_seq: -1 }])
+      expect(validateAgainst("Change", { ...c, ...bad }), JSON.stringify(bad)).not.toEqual([]);
+    for (const k of Object.keys(c)) {
+      const { [k]: _gone, ...rest } = c as unknown as Record<string, unknown>;
+      expect(validateAgainst("Change", rest), k).not.toEqual([]);
+    }
+    expect(validateAgainst("ChangeList", { schema: 1, changes: [c], next_after_seq: null })).toEqual([]);
+    expect(validateAgainst("ChangeList", { schema: 1, changes: [c] })).not.toEqual([]);
+    expect(validateAgainst("RestoreRequest", {})).toEqual([]);
+    expect(validateAgainst("RestoreRequest", { accept_warning: "x" })).not.toEqual([]);
+  });
+  it("each `applied` shape is its own member", () => {
+    const report = { applied: false, reverted: true, reason: "probe_failed", actions: [{ action: "identify", applied: false, reverted: true, skipped: false, reason: null }] };
+    const shapes: [string, unknown][] = [
+      ["AppliedPending", { pending: true }],
+      ["AppliedPending", { pending: true, actions: [] }],
+      ["AppliedMessage", { message_id: "msg-1" }],
+      ["AppliedGroup", { group_id: "g", items: [{ target: "fc-1", id: "i" }] }],
+      ["AppliedEdge", { edge_id: "e" }],
+      ["AppliedRelay", { actions: ["carrier.flush"], flush_started: true }],
+      ["ApplyReport", report],
+      ["AppliedAttempt", { attempt_id: ATT, state: "awaiting_confirm" }],
+      ["AppliedWithdrawn", { withdrawn: true }],
+    ];
+    for (const [name, value] of shapes) {
+      expect(validateAgainst(name, value), name).toEqual([]);
+      expect(validateAgainst("DecisionApplied", value), name).toEqual([]);
+      // exactly one member takes it (the helper reads `oneOf` as `anyOf`; node111's validators do not)
+      const takes = (schemas.DecisionApplied as { oneOf: { $ref: string }[] }).oneOf.map((m) => m.$ref.split("/").pop()!).filter((m) => validateAgainst(m, value).length === 0);
+      expect(takes, name).toEqual([name]);
+    }
+    // a result no member names stays allowed, and is no named member's
+    expect(validateAgainst("AppliedOther", { quota: 1 })).toEqual([]);
+    expect(validateAgainst("AppliedPending", { pending: false })).not.toEqual([]);
+    expect(validateAgainst("AppliedWithdrawn", { withdrawn: false })).not.toEqual([]);
+    expect(validateAgainst("AppliedAttempt", { attempt_id: ATT, state: "running" })).not.toEqual([]);
+    expect(validateAgainst("ApplyReport", { ...report, actions: [{ action: "identify" }] })).not.toEqual([]);
+    expect((schemas.DecisionApplied as { oneOf: unknown[] }).oneOf).toHaveLength(9);
+  });
+  it("the adapter: the paths, the restore's body and a refusal's consent", async () => {
+    const consent = { action: "component_enable", subject: "kiwix", warning_text: "t", hash: "c".repeat(64), addons: [] };
+    const replies = [new Response(null, { status: 202 }), new Response(null, { status: 204 }), new Response(JSON.stringify({ type: "about:blank", title: "Consent required", status: 409, code: "consent_required", consent }), { status: 409, headers: { "Content-Type": "application/problem+json" } })];
+    const r = recorder(() => replies.shift() ?? new Response(null, { status: 202 }));
+    const a = createHttpRepairs({ fetch: r.fetch });
+    await a.undoChange("../x");
+    await a.confirmAttempt(ATT);
+    await expect(a.restoreAttempt(ATT)).rejects.toMatchObject({ code: "consent_required" });
+    await a.restoreAttempt(ATT, "c".repeat(64));
+    await a.dismissAttempt(ATT);
+    expect(r.calls.map((c) => c.path)).toEqual([
+      "/api/v1/repairs/changes/..%2Fx/undo",
+      `/api/v1/repairs/attempts/${ATT}/confirm`,
+      `/api/v1/repairs/attempts/${ATT}/restore`,
+      `/api/v1/repairs/attempts/${ATT}/restore`,
+      `/api/v1/repairs/attempts/${ATT}/dismiss`,
+    ]);
+    expect([r.calls[2]!.init.body, r.calls[3]!.init.body]).toEqual(["{}", `{"accept_warning":"${"c".repeat(64)}"}`]);
+    expect(r.calls.every((c) => c.headers["Content-Type"] === "application/json")).toBe(true);
+  });
+  it("the mock: the Undo, the confirm, the restore round trip and the dismissal", () => {
+    const m = createRepairsMock({ publish: () => 1 });
+    const code = (f: () => unknown) => {
+      try {
+        f();
+      } catch (e) {
+        return [(e as ApiError).status, (e as ApiError).code];
+      }
+      return null;
+    };
+    const a = m.control.keep();
+    const b = m.control.keep({ undo_available: false, undo_reason: "changed_since" });
+    const c = m.control.keep({ undo_available: false, undo_reason: "one_shot" });
+    expect(validateAgainst("ChangeList", m.changes())).toEqual([]);
+    expect(m.changes({ limit: 1 }).next_after_seq).toBe(a.kept_seq);
+    expect(m.changes({ after_seq: a.kept_seq }).changes.map((x) => x.attempt_id)).toEqual([b.attempt_id, c.attempt_id]);
+    m.control.setBusy(ATT);
+    expect(code(() => m.undoChange(a.attempt_id))).toEqual([409, "busy"]);
+    m.control.setBusy(null);
+    m.undoChange(a.attempt_id);
+    expect(code(() => m.undoChange(a.attempt_id))).toEqual([409, "nothing_to_undo"]);
+    expect(code(() => m.undoChange(b.attempt_id))).toEqual([409, "changed_since"]);
+    expect(code(() => m.undoChange(c.attempt_id))).toEqual([409, "nothing_to_undo"]);
+    expect(code(() => m.undoChange(ATT))).toEqual([404, "not_found"]);
+    m.control.setAttempt(ATT, "awaiting_confirm");
+    expect(code(() => m.restoreAttempt(ATT))).toEqual([404, "not_found"]);
+    m.confirmAttempt(ATT);
+    expect(m.control.attemptState(ATT)).toBe("kept");
+    expect(code(() => m.confirmAttempt(ATT))).toEqual([409, "confirm_window_closed"]);
+    m.control.setAttempt(ATT, "revert_blocked");
+    expect(code(() => m.restoreAttempt(ATT))).toEqual([409, "consent_required"]);
+    expect(m.control.attemptState(ATT)).toBe("revert_blocked");
+    m.restoreAttempt(ATT, RESTORE_HASH);
+    expect(m.control.attemptState(ATT)).toBe("reverted");
+    m.control.setAttempt(ATT, "revert_failed");
+    m.dismissAttempt(ATT);
+    expect(m.control.attemptState(ATT)).toBe("dismissed");
+    expect(code(() => m.dismissAttempt(ATT))).toEqual([404, "not_found"]);
+  });
+  it("through the mock adapter too", async () => {
+    const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(T0), tokenDelayMs: 0 });
+    made.push(a);
+    const change = a.mock.repairsControl.keep();
+    await a.mock.repairs.undoChange(change.attempt_id);
+    expect((await a.mock.repairs.changes()).changes[0]!.undo_available).toBe(false);
+    await expect(a.mock.repairs.confirmAttempt(ATT)).rejects.toMatchObject({ code: "not_found" });
+    await expect(a.mock.repairs.restoreAttempt(ATT)).rejects.toMatchObject({ code: "not_found" });
+    await expect(a.mock.repairs.dismissAttempt(ATT)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  const card = (kind: string, body: unknown) => renderToStaticMarkup(createElement(ProposalBody, { kind, body: typeof body === "string" ? body : JSON.stringify(body) }));
+  const plan = (actions: unknown[]) => ({ why: "**bold** [x](http://e)", incident: "inc-0123456789ab", playbook: "repair-x", cause: "oom", actions });
+  it("`repair`, `fix` and `human_step` render from the parsed JSON, every argument shown, never as Markdown", () => {
+    for (const kind of ["repair", "fix", "human_step"]) {
+      const out = card(kind, plan([{ action: "settings.set", key: "fabric.hub_role", value: true }, { action: "human_step", steps: ["Run it.", "<b>again</b>"] }, { action: "advise", text: "*wait*" }]));
+      expect(out, kind).toContain('data-testid="repair-card"');
+      expect(out).toContain("key: fabric.hub_role · value: true");
+      expect(out).toContain("1. Run it.\n2. &lt;b&gt;again&lt;/b&gt;");
+      expect(out).toContain("**bold** [x](http://e)");
+      expect(out).toContain("*wait*");
+      expect(out).toContain("incident: inc-0123456789ab · playbook: repair-x · cause: oom");
+      expect(out).not.toMatch(/<a |<strong|<em>|<b>/);
+      expect(out.includes("Accepting tells the sender"), kind).toBe(kind === "fix");
+    }
+  });
+  it("`kb_draft` renders its target, incidents and text preformatted", () => {
+    const out = card("kb_draft", { target: "N03/transport/x.md", body: "## Details\n[x](http://e)", not_verified: ["alternatives"], incidents: ["inc-0123456789ab"] });
+    expect(out).toContain("target: N03/transport/x.md · incidents: [&quot;inc-0123456789ab&quot;] · not verified: [&quot;alternatives&quot;]");
+    expect(out).toMatch(/<pre[^>]*>## Details\n\[x\]\(http:\/\/e\)<\/pre>/);
+    expect(out).not.toContain("<a ");
+  });
+  it("a body that is not the kind's shape is plain text, never a card and never Markdown", () => {
+    for (const [kind, body] of [["repair", "**no**"], ["fix", "[]"], ["human_step", '{"actions":[]}'], ["kb_draft", "null"], ["kb_draft", '{"why":"w","actions":[]}']] as const) {
+      const out = card(kind, body);
+      expect(out, `${kind} ${body}`).not.toContain("repair-card");
+      expect(out).toContain("not in the expected shape");
+      expect(out).not.toContain("<strong");
+    }
+  });
+  it("the `device` card names the three bridge actions", () => {
+    const out = card("device", { why: "w", actions: [{ action: "bridge.edge.pause", edge_id: "e1" }, { action: "bridge.edge.set", edge_id: "e2", oversize: "drop", honour_ok_to_mqtt: true }, { action: "bridge.order.set", order: ["meshtastic", "tcp"] }] });
+    for (const words of ["pause one relay", "relay e1.", "change one relay&#x27;s settings", "relay e2 · oversize: drop · honour ok-to-MQTT: true", "set the order of the bridge interfaces", "order: &quot;meshtastic&quot;, &quot;tcp&quot;"]) expect(out).toContain(words);
+    expect(out).not.toContain("unknown action");
+  });
+  it("`bridge.order.set` shows every entry as its own, and no card for an order it cannot show", () => {
+    const order = (o: unknown) => card("device", { why: "w", actions: [{ action: "bridge.order.set", order: o }] });
+    const out = order(["tcp, meshtastic", ...Array.from({ length: 30 }, (_, n) => `interface-${n}`), "last"]);
+    expect(out).toContain("order: &quot;tcp, meshtastic&quot;, &quot;interface-0&quot;");
+    expect(out).toContain("&quot;interface-29&quot;, &quot;last&quot;");
+    for (const bad of [["tcp", { name: "lora" }], ["tcp", 1], "tcp, lora", undefined]) {
+      expect(order(bad), JSON.stringify(bad)).toContain("not in the expected shape");
+      expect(order(bad)).not.toContain("set the order");
+    }
+  });
+  it("a `fix` has no accept on a list row (§11.4 step 7); every other kind has, and a repair's runs its consent", () => {
+    const row = (kind: (typeof PROPOSAL_KINDS)[number]) =>
+      renderToStaticMarkup(createElement(ProposalCards, { proposals: [{ id: "p-1", title: "t", schema: 1, node_id: null, task_id: null, kind, created_at: "2026-11-16T09:00:00Z", body: "{}", decision: null }], onWhy: () => {}, onDecided: () => {} }));
+    for (const kind of PROPOSAL_KINDS) {
+      expect(row(kind).includes("Mark accepted"), kind).toBe(kind !== "fix");
+      expect(row(kind), kind).toContain("Dismiss");
+      expect(row(kind).includes("accepted on its review screen"), kind).toBe(kind === "fix");
+    }
+    expect(acceptRunsConsent("repair")).toBe(true);
+    expect(acceptRunsConsent("fix")).toBe(true);
+  });
+  it("no text of the decision route counts the `device` vocabulary as it was before the bridge actions", () => {
+    const api = readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8") + readFileSync(new URL("../../api/README.md", import.meta.url), "utf8");
+    expect(api).not.toContain("four applied");
   });
 });

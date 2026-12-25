@@ -34,6 +34,7 @@ import {
   PAIR_TLS,
   PAIR_VIAS,
   PROBLEM_CODES,
+  CHANGE_UNDO_REASONS,
   PROPOSAL_KINDS,
   REGISTRY_ANSWERS,
   RELAY_GATEWAY_STATES,
@@ -178,5 +179,12 @@ describe("runtime tuples mirror the contract", () => {
     for (const id of ["patchTransportPosture", "decideProposal"] as const) {
       expect(operations[id]!.errors).toContain(409);
     }
+  });
+
+  it("Layer 9 part 3: the codes, `heal_remove` and the four kinds, each by position", () => {
+    expect(PROBLEM_CODES.slice(34, 38)).toEqual(["nothing_to_undo", "changed_since", "confirm_window_closed", "refused"]);
+    expect(CONSENT_ACTIONS[15]).toBe("heal_remove");
+    expect(PROPOSAL_KINDS.slice(10, 14)).toEqual(["repair", "fix", "human_step", "kb_draft"]);
+    expect([...CHANGE_UNDO_REASONS]).toEqual(["changed_since", "not_kept", "one_shot"]);
   });
 });

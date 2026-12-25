@@ -1,7 +1,7 @@
 // Base fixtures for the dev-only mock: one believable laptop node ("Node2B") with all endpoints'
 // data, shaped exactly like api/openapi.yaml. Scenarios (scenarios.ts) clone and bend these.
 // Nothing here is imported by production code: the mock is reached only via a DEV-guarded dynamic import.
-import type { AgentStatus, DeviceRecord, Incident, Proposal, RepairsStatus, ServiceId, ServiceRecord, Settings, Status, StorageStatus } from "../types";
+import type { AgentStatus, Change, DeviceRecord, Incident, Proposal, RepairsStatus, ServiceId, ServiceRecord, Settings, Status, StorageStatus } from "../types";
 import { buildBridgeQuiet, type BridgeData } from "./bridge";
 import { buildMessaging, type MessagingData } from "./messaging";
 
@@ -659,5 +659,19 @@ export function buildIncident(n = 1): Incident {
     attempts: [],
     dismissed: null,
     outcome: "open",
+  };
+}
+
+/** A kept change with its Undo on offer (§18.4 `Change`); `n` picks the attempt id and `kept_seq`. */
+export function buildChange(n = 1): Change {
+  return {
+    attempt_id: `att-${n.toString(16).padStart(12, "0")}`,
+    incident_id: null,
+    action: "rns.posture.set",
+    target: "rns",
+    kept_seq: n,
+    undo_available: true,
+    undo_reason: null,
+    issue_url: null,
   };
 }

@@ -454,6 +454,11 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
     audit: (query) => rest(() => RP.audit(query)),
     incidentTask: (id, mode) => rest(() => RP.incidentTask(id, mode)),
     playbooks: () => rest(() => RP.playbooks()),
+    changes: (query) => rest(() => RP.changes(query)),
+    undoChange: (id) => rest(() => RP.undoChange(id)).then(() => undefined),
+    confirmAttempt: (id) => rest(() => RP.confirmAttempt(id)).then(() => undefined),
+    restoreAttempt: (id, hash) => rest(() => RP.restoreAttempt(id, hash)).then(() => undefined),
+    dismissAttempt: (id) => rest(() => RP.dismissAttempt(id)).then(() => undefined),
   };
 
   const ctx: ScriptContext = {

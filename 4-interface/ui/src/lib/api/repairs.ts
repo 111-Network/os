@@ -1,9 +1,10 @@
-// Layer 9 adapter (os/9-evolution/README.md §18; contract: api/openapi.yaml "Layer 9", parts 1 and 2: the incidents, their task and
-// the playbooks). What the Repairs view
+// Layer 9 adapter (os/9-evolution/README.md §18; contract: api/openapi.yaml "Layer 9", parts 1 to 3: the incidents, their task,
+// the playbooks and the engine's changes and attempts). What the Repairs view
 // reads: the verdict and what needs the person (`GET /repairs`), the incidents with their attempts (`GET /repairs/incidents`, `/{id}`),
 // the dismissal of one (`POST /repairs/incidents/{id}/dismiss`), the question about one (`POST /repairs/incidents/{id}/task`), the
-// playbooks (`GET /repairs/playbooks`) and the audit trail (`GET /repairs/audit`). The routes of the contract's later parts (the changes
-// and their undo, the confirms, the settings, the fixes, the drafts) join this adapter with the rows that land them.
+// playbooks (`GET /repairs/playbooks`), the audit trail (`GET /repairs/audit`), the kept changes and their Undo (`/repairs/changes`) and
+// an attempt's confirm, restore and dismissal (`/repairs/attempts/{id}/…`). The routes of the contract's later parts (the settings, the
+// fixes, the drafts) join this adapter with the rows that land them.
 //
 // A separate module on purpose (the Pi floor, the lazy budget of §14): the Repairs view is lazy, so this adapter is reached only through
 // `getRepairs()` in ./index.ts, which imports it dynamically, and the store holds the loader, never the module. Nothing here runs at
@@ -14,9 +15,9 @@
 //    `seq`, or null when no row follows (an incident row's `seq` is its `last.seq`). `listAllIncidents` in ./store walks it, so the store
 //    does not import this module.
 //  - An incident's excerpts, subjects, titles and an explanation are untrusted: text only, preformatted, never Markdown or HTML.
-//  - The dismissal and the incident task are a human's (a loopback or paired session); the agent's bearer is refused (401) on every write.
+//  - The dismissals, the incident task, the Undo, the confirm and the restore are a human's (a loopback or paired session); the agent's bearer is refused (401) on every write.
 import { ApiError, errorFromResponse, synthProblem } from "./problem";
-import type { Incident, IncidentList, IncidentState, IncidentTaskAccepted, IncidentTaskMode, PlaybookList, RepairAudit, RepairsStatus } from "./types";
+import type { ChangeList, Incident, IncidentList, IncidentState, IncidentTaskAccepted, IncidentTaskMode, PlaybookList, RepairAudit, RepairsStatus } from "./types";
 
 export interface PageQuery {
   /** The `seq` of the last row already read. */
@@ -49,6 +50,16 @@ export interface RepairsAdapter {
   playbooks(): Promise<PlaybookList>;
   /** `GET /repairs/audit` (a session or loopback): one page, oldest `seq` first. */
   audit(query?: PageQuery): Promise<RepairAudit>;
+  /** `GET /repairs/changes`: one page, oldest `kept_seq` first. */
+  changes(query?: PageQuery): Promise<ChangeList>;
+  /** `POST /repairs/changes/{id}/undo` (a human), `id` the change's `attempt_id`: 202. 409 `busy`, `nothing_to_undo`, `changed_since`. */
+  undoChange(id: string): Promise<void>;
+  /** `POST /repairs/attempts/{id}/confirm` (the accept's session or peer): 204. 409 `confirm_window_closed`, `refused`. */
+  confirmAttempt(id: string): Promise<void>;
+  /** `POST /repairs/attempts/{id}/restore` (a human): 202. 409 `consent_required` (repeat with its hash), `busy`. */
+  restoreAttempt(id: string, accept_warning?: string): Promise<void>;
+  /** `POST /repairs/attempts/{id}/dismiss` (a human), "leave as is": 204. */
+  dismissAttempt(id: string): Promise<void>;
 }
 
 export interface RepairsDeps {
@@ -97,6 +108,9 @@ export function createHttpRepairs(deps: RepairsDeps = {}): RepairsAdapter {
     }
   }
 
+  const attempt = (id: string, verb: "confirm" | "restore" | "dismiss", body?: unknown): Promise<void> =>
+    call<void>("POST", `/repairs/attempts/${encodeURIComponent(id)}/${verb}`, "none", body);
+
   return {
     kind: "http",
     status: () => call<RepairsStatus>("GET", "/repairs"),
@@ -106,5 +120,10 @@ export function createHttpRepairs(deps: RepairsDeps = {}): RepairsAdapter {
     incidentTask: (id, mode) => call<IncidentTaskAccepted | null>("POST", `/repairs/incidents/${encodeURIComponent(id)}/task`, "maybe", { mode }),
     playbooks: () => call<PlaybookList>("GET", "/repairs/playbooks"),
     audit: (q) => call<RepairAudit>("GET", `/repairs/audit${pageQuery(q)}`),
+    changes: (q) => call<ChangeList>("GET", `/repairs/changes${pageQuery(q)}`),
+    undoChange: (id) => call<void>("POST", `/repairs/changes/${encodeURIComponent(id)}/undo`, "none"),
+    confirmAttempt: (id) => attempt(id, "confirm"),
+    restoreAttempt: (id, accept_warning) => attempt(id, "restore", { accept_warning }),
+    dismissAttempt: (id) => attempt(id, "dismiss"),
   };
 }
