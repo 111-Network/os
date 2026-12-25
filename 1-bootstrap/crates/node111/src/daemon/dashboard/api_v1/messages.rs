@@ -22,6 +22,8 @@
 //!   abandoned, so an empty tombstone goes in its place and the message reads
 //!   `queued`, `reason_code: cancelled` until it leaves. Any other state, or
 //!   an incoming message, is `409 bad_request`; an unknown id `404`.
+//! - An own op (Layer 9 §23 L5 item 13) is a row beside the messages and none
+//!   of them: no page holds it, and `retry` and `cancel` answer its id `404`.
 //!
 //! - **Foreign rows** (Layer 6 `6-transport/README.md` §4, §9, §10; W1): the
 //!   same two routes take a `fm-…` id (`ForeignMessageId`, [`json::parse_fm_id`]);
@@ -53,7 +55,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
-use mesh111::fabric::FabricError;
+use mesh111::fabric::{Fabric, FabricError};
 use mesh111::store::Dir;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -63,8 +65,8 @@ use std::sync::Arc;
 pub const LIMIT_MAX: usize = 500;
 /// `limit` default.
 pub const LIMIT_DEFAULT: usize = 100;
-/// Rows a `since_seq` page may scan (newest first) before it answers with
-/// the oldest page it reached (`more: true`).
+/// Messages a `since_seq` page may load (newest first) before it answers
+/// with the oldest page it reached (`more: true`). An own op is none.
 pub const SINCE_SCAN_MAX: usize = 4096;
 
 pub fn router() -> ApiRouter {
@@ -202,11 +204,9 @@ async fn thread(
 }
 
 /// The first `limit` messages with `peer` above `after` (`local_seq`), and
-/// whether newer ones exist. The store answers newest-N pages only, so the
-/// page grows (doubling, inside the fabric actor) until it reaches `after`,
-/// at most [`SINCE_SCAN_MAX`] rows — past that the oldest reached page is
-/// answered with `more: true` (recorded for the lead: a `messages_after`
-/// store query would make this exact).
+/// whether newer ones exist, cut from the newest [`SINCE_SCAN_MAX`] above
+/// `after` — past that the oldest page of those is answered with `more: true`
+/// (recorded for the lead: an ascending store query would make this exact).
 async fn since_window(
     h: &FabricHandle,
     peer: id111::keyset::NodeId,
@@ -215,18 +215,7 @@ async fn since_window(
 ) -> Result<(Vec<mesh111::fabric::MessageView>, bool), FabricError> {
     let f = h.fabric().ok_or(FabricError::Stopped)?;
     let rows = f
-        .with_store(move |s| {
-            let mut k = (limit + 1).min(SINCE_SCAN_MAX);
-            loop {
-                let rows = s.messages_newest(peer.as_bytes(), k)?;
-                let reached = rows.len() < k || rows.first().is_none_or(|r| r.local_seq <= after);
-                if reached || k >= SINCE_SCAN_MAX {
-                    let above: Vec<_> = rows.into_iter().filter(|r| r.local_seq > after).collect();
-                    return Ok::<_, mesh111::store::StoreError>(above);
-                }
-                k = (k * 2).min(SINCE_SCAN_MAX);
-            }
-        })
+        .with_store(move |s| s.chat_newest(peer.as_bytes(), after, SINCE_SCAN_MAX))
         .await??;
     let more = rows.len() > limit;
     let views = rows.iter().take(limit).map(view_of_row).collect::<Vec<_>>();
@@ -306,6 +295,17 @@ async fn send(State(api): State<Arc<ApiState>>, body: Bytes) -> Response {
     }
 }
 
+/// Whether the stored row `id` is a message of a chat ([`json::shown`]), before
+/// a route acts on it. An own op lies among the same rows under a sequential id
+/// and is none (Layer 9 §23 L5 item 13): its id names no message here.
+async fn chat_message(f: &Fabric, id: i64) -> Result<(), Problem> {
+    match f.message(id).await {
+        Ok(v) if json::shown(&v) => Ok(()),
+        Ok(_) | Err(FabricError::NotFound) => Err(not_found("message")),
+        Err(e) => Err(fabric::problem(&e)),
+    }
+}
+
 async fn retry(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Response {
     if id.starts_with(FOREIGN_PREFIX) {
         return foreign_retry(&api, &id).await;
@@ -320,6 +320,9 @@ async fn retry(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Resp
     let Some(f) = h.fabric() else {
         return fabric::not_running().into_response();
     };
+    if let Err(p) = chat_message(f, id).await {
+        return p.into_response();
+    }
     match f.retry(id).await {
         Ok(v) => Json(h.message_json(&v)).into_response(),
         Err(FabricError::NotFound) => not_found("message").into_response(),
@@ -341,16 +344,14 @@ async fn cancel(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Res
     let Some(f) = h.fabric() else {
         return fabric::not_running().into_response();
     };
+    if let Err(p) = chat_message(f, id).await {
+        return p.into_response();
+    }
     match f.cancel(id).await {
         Ok(v) => (StatusCode::ACCEPTED, Json(h.message_json(&v))).into_response(),
-        // `NotFound` from the fabric: not an own message in flight — it
-        // exists (incoming, or done) ⇒ 409; it does not ⇒ 404
-        Err(FabricError::NotFound) => match f.message(id).await {
-            Ok(_) => not_cancellable().into_response(),
-            Err(FabricError::NotFound) => not_found("message").into_response(),
-            Err(e) => fabric::problem(&e).into_response(),
-        },
-        Err(FabricError::NotRetryable) => not_cancellable().into_response(),
+        // `NotFound` from the fabric: not an own message in flight, and it
+        // exists (incoming, or done)
+        Err(FabricError::NotFound | FabricError::NotRetryable) => not_cancellable().into_response(),
         Err(e) => fabric::problem(&e).into_response(),
     }
 }

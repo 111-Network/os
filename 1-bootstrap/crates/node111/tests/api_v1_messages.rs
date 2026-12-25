@@ -46,6 +46,7 @@ use mesh111::link::lossy::{self, EndSpec, LossyConfig, LossyEnd};
 use mesh111::link::{LinkId, LinkKind, PathProfile};
 use node111::daemon::dashboard::api_v1::auth;
 use node111::daemon::dashboard::api_v1::events::Frame;
+use node111::daemon::dashboard::api_v1::messages::SINCE_SCAN_MAX;
 use node111::daemon::dashboard::{
     routes, serve_listener, ApiConfig, ApiState, DashboardState, SharedState,
 };
@@ -1373,6 +1374,122 @@ async fn sse_coalesces_a_sixteen_fragment_transfer() {
     assert_eq!(inc.len(), 1, "{inc:?}");
     assert_eq!(inc[0]["change"], "new");
     assert_eq!(inc[0]["message"]["text"], text);
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
+/// Layer 9 §23 L5 item 13: an own op is no message of the chat. A `since_seq`
+/// page is counted, cut and continued as if it lay in no thread, however many
+/// there are, and the stream carries no `message` event for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_shows_no_own_op() {
+    use mesh111::envelope::Kind;
+    use mesh111::store::{Class, NewMessage};
+    let a = node(Opts::default()).await;
+    let b = node(Opts::default()).await;
+    a.add(&b);
+    let peer = fjson::parse_node_id(&b.id).unwrap();
+    let f = a.fabric.fabric().unwrap();
+    let mut rx = a.sub();
+    let send = |text: &str| {
+        let r = a.post("/api/v1/messages", json!({ "to": b.id, "text": text }));
+        assert_eq!(r.status, 202, "{}", r.body);
+    };
+    let page = |since: u64, limit: usize| {
+        let r = a.get(&format!(
+            "/api/v1/messages/threads/{}?since_seq={since}&limit={limit}",
+            b.id
+        ));
+        check_op("getThread", &r);
+        let v = r.json();
+        let of = |k: &str| -> Vec<Value> {
+            let m = v["messages"].as_array().unwrap();
+            m.iter().map(|m| m[k].clone()).collect()
+        };
+        (of("text"), of("local_seq"), v["more"] == true)
+    };
+    send("one");
+    f.send_op(peer, Kind::Patch, b"a fix".to_vec(), false, false)
+        .await
+        .expect("queued");
+    send("two");
+    let (texts, seqs, more) = page(0, 2);
+    assert_eq!((texts, more), (vec![json!("one"), json!("two")], false));
+    let (one, two) = (seqs[0].as_u64().unwrap(), seqs[1].as_u64().unwrap());
+    assert!(two > one + 1, "the op's row lies between");
+    assert_eq!(page(0, 1), (vec![json!("one")], vec![json!(one)], true));
+    for after in one..two {
+        assert_eq!(
+            page(after, 1),
+            (vec![json!("two")], vec![json!(two)], false)
+        );
+    }
+    assert_eq!(page(u64::MAX, 1), (vec![], vec![], false));
+
+    let frames = drain(&mut rx, Duration::from_millis(400)).await;
+    check_frames(&frames);
+    let mut said: Vec<Value> = frames
+        .iter()
+        .filter(|f| f.event == "message")
+        .map(|f| serde_json::from_str::<Value>(&f.data).unwrap()["message"]["text"].clone())
+        .collect();
+    said.dedup();
+    assert_eq!(said, ["one", "two"], "no event for the op");
+    // and none of the bounded display times goes to it
+    let times = a.layout.root.join("fabric").join(fabric::times::TIMES_FILE);
+    let timed: Vec<i64> = std::fs::read(times)
+        .unwrap()
+        .chunks(16)
+        .map(|r| i64::from_le_bytes(r[..8].try_into().unwrap()))
+        .collect();
+    assert_eq!(timed.len(), 2, "one per text: {timed:?}");
+
+    // nor does a route that acts on a message take its id, though ids are
+    // sequential: it waits on as it was
+    let row = || async {
+        let rows = f.with_store(move |s| s.messages_newest(&peer.to_bytes(), 10));
+        let mut rows = rows.await.unwrap().unwrap();
+        rows.retain(|r| r.kind == Kind::Patch.byte());
+        assert_eq!(rows.len(), 1);
+        rows.remove(0)
+    };
+    let op = row().await;
+    assert_eq!(op.body.as_deref(), Some(&b"a fix"[..]));
+    for (act, operation) in [("retry", "retryMessage"), ("cancel", "cancelMessage")] {
+        let r = a.post(
+            &format!("/api/v1/messages/{}/{act}", fjson::msg_id(op.id)),
+            json!({}),
+        );
+        check_op(operation, &r);
+        r.problem(404, "not_found");
+        assert_eq!(row().await, op, "{act}");
+    }
+
+    // more ops than a page may load messages, then a text
+    let own = fjson::parse_node_id(&a.id).unwrap().to_bytes();
+    f.with_store(move |s| {
+        for _ in 0..=SINCE_SCAN_MAX {
+            s.queue_own_message(&NewMessage {
+                peer: peer.to_bytes(),
+                sender: own,
+                stream: 0,
+                kind: Kind::AgentOp.byte(),
+                class: Class::Agent,
+                body: b"an op",
+                blob_refs: Some(&[1, 1, 1]),
+                reason: None,
+                pinned: false,
+            })
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    send("three");
+    let (texts, _, more) = page(0, 2);
+    assert_eq!((texts, more), (vec![json!("one"), json!("two")], true));
+    let (texts, _, more) = page(two, 2);
+    assert_eq!((texts, more), (vec![json!("three")], false));
     a.shutdown().await;
     b.shutdown().await;
 }

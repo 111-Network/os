@@ -277,6 +277,8 @@ pub struct MessageRow {
     pub reason: Option<String>,
     pub received_local_seq: Option<u64>,
     pub body: Option<Vec<u8>>,
+    /// Blob references; in an own op's row (`dir` own, `kind` 0x10 or 0x13)
+    /// the op's three bytes of terms instead, never a hash.
     pub blob_refs: Option<Vec<u8>>,
     pub pinned: bool,
 }
@@ -400,6 +402,27 @@ pub(crate) fn insert_message(
     Ok(c.last_insert_rowid())
 }
 
+/// The kinds of an op this node sends (`AGENT_OP`, `PATCH`; Layer 9 §23 L5
+/// item 11).
+pub(crate) const OP_KINDS: [u8; 2] = [0x10, 0x13];
+
+/// Whether a `messages` row belongs to the chat with its peer: a chat shows
+/// what people wrote, so an own op, kept as a row like every own message, is
+/// none of it (Layer 9 §23 L5 item 13). The one rule for a page, a thread's
+/// newest message, its counts and a message event; [`CHAT_ROW`] is the same
+/// in SQL.
+pub fn is_chat_row(dir: Dir, kind: u8) -> bool {
+    match dir {
+        Dir::Own => !OP_KINDS.contains(&kind),
+        Dir::In => true,
+        Dir::Transit => false,
+    }
+}
+
+/// [`is_chat_row`] of a `messages` row. Both columns lie before `body`, so a
+/// row it passes over is read without its body.
+pub(crate) const CHAT_ROW: &str = "(dir = 1 OR dir = 0 AND kind NOT IN (16, 19))";
+
 /// One thread's counts (§15 thread list), computed in SQL so a listing
 /// never loads a whole history.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -414,6 +437,17 @@ pub struct ThreadCounts {
     pub delivered: u64,
     /// Incoming messages above the read mark (`local_seq > read_mark`).
     pub unread: u64,
+}
+
+/// [`Store::thread_counts`]' statement. `dir` and `state` are in no index, so
+/// it reads each row of the thread anyway (never its body), and [`CHAT_ROW`]
+/// asks only that row.
+pub(crate) fn thread_counts_sql() -> String {
+    format!(
+        "SELECT dir, state, count(*),
+                coalesce(sum(CASE WHEN local_seq > ?2 THEN 1 ELSE 0 END), 0)
+         FROM messages WHERE peer = ?1 AND {CHAT_ROW} GROUP BY dir, state"
+    )
 }
 
 /// A §7.1 contact row. On upsert the store assigns `first_seen_seq` /
@@ -651,8 +685,8 @@ impl Store {
         Ok(out)
     }
 
-    /// The newest `limit` messages with `peer`, returned oldest first (a
-    /// thread page: one indexed range scan, never the whole history).
+    /// The newest `limit` rows with `peer`, own ops included, returned oldest
+    /// first (one indexed range scan, never the whole history).
     pub fn messages_newest(&self, peer: &[u8; 32], limit: usize) -> Result<Vec<MessageRow>> {
         let mut st = self.conn.prepare(&format!(
             "SELECT {MSG_COLS} FROM messages WHERE peer = ?1 ORDER BY local_seq DESC LIMIT ?2"
@@ -669,14 +703,41 @@ impl Store {
         Ok(out)
     }
 
-    /// Own messages per §9 state and incoming messages above `read_mark`
-    /// with `peer` (aggregates only; nothing is loaded).
-    pub fn thread_counts(&self, peer: &[u8; 32], read_mark: u64) -> Result<ThreadCounts> {
-        let mut st = self.conn.prepare(
-            "SELECT dir, state, count(*),
-                    coalesce(sum(CASE WHEN local_seq > ?2 THEN 1 ELSE 0 END), 0)
-             FROM messages WHERE peer = ?1 GROUP BY dir, state",
+    /// The newest `limit` messages of the chat with `peer` ([`is_chat_row`])
+    /// above `after` (`local_seq`; 0 for all), returned oldest first: a
+    /// thread page. An own op between them counts for nothing and its body is
+    /// never loaded, however many there are.
+    pub fn chat_newest(
+        &self,
+        peer: &[u8; 32],
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages WHERE peer = ?1 AND local_seq > ?2 AND {CHAT_ROW}
+             ORDER BY local_seq DESC LIMIT ?3"
+        ))?;
+        let rows = st.query_map(
+            params![
+                &peer[..],
+                i64::try_from(after).unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            message_from_row,
         )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?.into_row()?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Own messages per §9 state and incoming messages above `read_mark`
+    /// of the chat with `peer` ([`is_chat_row`]; aggregates only, nothing is
+    /// loaded).
+    pub fn thread_counts(&self, peer: &[u8; 32], read_mark: u64) -> Result<ThreadCounts> {
+        let mut st = self.conn.prepare(&thread_counts_sql())?;
         let rows = st.query_map(params![&peer[..], to_i64(read_mark, "read_mark")?], |r| {
             Ok((
                 r.get::<_, i64>(0)?,

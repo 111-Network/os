@@ -2266,12 +2266,18 @@ impl FabricHandle {
     }
 
     async fn message_frame(&self, id: i64, change: MessageChange) -> Option<Value> {
+        let now = times::now();
+        let v = self.fabric()?.message(id).await;
+        // an own op is no message: no frame, and none of the bounded times
+        if v.as_ref().is_ok_and(|v| !json::shown(v)) {
+            return None;
+        }
         if matches!(change, MessageChange::New | MessageChange::Request) {
             if let Ok(mut t) = self.times.lock() {
-                t.record(id, times::now());
+                t.record(id, now);
             }
         }
-        let v = match self.fabric()?.message(id).await {
+        let v = match v {
             Ok(v) => v,
             Err(FabricError::NotFound) => return None,
             Err(e) => {
@@ -2279,9 +2285,6 @@ impl FabricHandle {
                 return None;
             }
         };
-        if !json::shown(&v) {
-            return None;
-        }
         let c = match change {
             MessageChange::New => "new",
             MessageChange::State => "state",

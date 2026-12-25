@@ -46,7 +46,7 @@ use mesh111::envelope::{
 };
 use mesh111::fabric::{
     Consumer, ContactPatch, Fabric, FabricError, FabricEvent, FabricSettings, HomeHub, OpError,
-    PairRole, PairVia, PairedHub, MAX_WAITING_OPS,
+    PairRole, PairVia, PairedHub, StateCounts, MAX_WAITING_OPS,
 };
 use mesh111::frag::CUSTODY_WRAP;
 use mesh111::ids::{MsgId, MsgSeq};
@@ -1396,6 +1396,9 @@ async fn waiting_ops_are_bounded_hold_no_message_back_and_are_no_chat() {
         until_state(f, row.id, MsgState::Delivered, 10).await;
     }
     assert_eq!(line.rec.calls().len(), MAX_WAITING_OPS);
+    let t = f.threads().await.unwrap().remove(0);
+    let texts = f.thread(pia, 1_000).await.unwrap().messages.len();
+    assert_eq!(t.states.delivered, texts as u64, "no delivered op");
     f.send_op(pia, Kind::Patch, FIX.to_vec(), false, true)
         .await
         .expect("room again");
@@ -1498,6 +1501,11 @@ async fn a_chat_is_listed_without_loading_its_ops() {
     };
     let list = f.threads().await.expect("listed");
     assert_eq!(list.len(), 1, "no chat with cleo");
+    let queued = StateCounts {
+        queued: 2,
+        ..StateCounts::default()
+    };
+    assert_eq!(list[0].states, queued, "the two texts, no op");
     assert_eq!(texts(list[0].last.as_slice()), ["two"]);
     let page = f.thread(ben.id(), 1).await.expect("a page");
     assert_eq!(

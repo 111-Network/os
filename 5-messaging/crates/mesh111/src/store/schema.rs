@@ -8,6 +8,10 @@
 //! Column notes (spec names kept):
 //! - `messages.dir` 0 own · 1 in · 2 transit; `state` 0 queued · 1 sent ·
 //!   2 relayed · 3 delivered (§9 states); `class` = [`super::Class`].
+//! - `messages.blob_refs` holds blob references (no v1 row has one yet),
+//!   except in an own op's row (`dir` 0, `kind` 0x10 or 0x13): there it is
+//!   the op's three bytes of terms (`fabric.rs`, "Ops"), never a hash. A
+//!   reader of references passes those rows over by `dir` and `kind`.
 //! - `tx_state` (peer, stream) → (epoch, next_n) (§4: never a global counter).
 //! - `rx_state` (peer, stream, epoch) → prefix + ranges + partials (§4);
 //!   `rx_floor` (peer, stream) → the newest epoch ever dropped, so an evicted

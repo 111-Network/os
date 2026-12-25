@@ -146,7 +146,7 @@
 //!   text exceeds Tier 1 at that size, for a stream link (the only path that
 //!   could have accepted it).
 //! - Thread listings read the newest page and SQL aggregates
-//!   (`Core::chat_rows`, `Store::thread_counts`): no call loads a whole
+//!   (`Store::chat_newest`, `Store::thread_counts`): no call loads a whole
 //!   history.
 //! - A message request (INTRO from an unknown sender) is filed in the store's
 //!   `requests` table; its messages are stored but never ACKed until the user
@@ -497,8 +497,9 @@
 //!   `receipt_strong`, the fragment count) are the row's `blob_refs` (an op
 //!   has none; every other v1 row leaves it NULL), read back at start.
 //!   Terms that do not read back mean `direct_only`.
-//! - **It is no chat row** (§23 L5 item 13): [`Fabric::thread`] and
-//!   [`Fabric::threads`] pass over it without loading it.
+//! - **It is no chat row** (§23 L5 item 13, [`crate::store::is_chat_row`]):
+//!   [`Fabric::thread`], [`Fabric::threads`] with its counts, and any page of
+//!   [`Store::chat_newest`] pass over it without loading its body.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -535,7 +536,7 @@ use crate::mailbox::{
 };
 use crate::outbox::{build_ack_block, highest_seen, MessageBody, Reason};
 use crate::sealer::{Freshness, Sealer, SealerError};
-use crate::store::rows::insert_message;
+use crate::store::rows::{insert_message, OP_KINDS};
 use crate::store::rx::{offer_fragment_in, offer_in, MAX_RANGES};
 use crate::store::tx::alloc_in;
 use crate::store::{
@@ -1437,7 +1438,7 @@ impl OpTerms {
 
 /// The kinds [`Fabric::send_op`] sends (Layer 9 §23 L5 item 11).
 fn is_op(kind: Kind) -> bool {
-    matches!(kind, Kind::AgentOp | Kind::Patch)
+    OP_KINDS.contains(&kind.byte())
 }
 
 /// Layer 9 §12.2, the size gate: the frames a `len`-byte op needs on a path
@@ -5800,15 +5801,11 @@ impl Core {
     fn threads(&self) -> Result<Vec<ThreadView>> {
         let mut out = Vec::new();
         for peer in self.thread_peers()? {
-            let Some(last) = self.chat_rows(&peer, 1)?.pop() else {
+            let Some(last) = self.store.chat_newest(peer.as_bytes(), 0, 1)?.pop() else {
                 continue;
             };
             let read = self.read_marks.get(&peer).copied().unwrap_or(0);
             let c = self.store.thread_counts(peer.as_bytes(), read)?;
-            let ops = |state| {
-                let op = |m: &&TxMsg| m.op.is_some() && m.peer == peer && m.state == state;
-                self.tx.values().filter(op).count() as u64
-            };
             let alias = self.store.contact(peer.as_bytes())?.and_then(|c| c.alias);
             out.push(ThreadView {
                 peer,
@@ -5817,9 +5814,9 @@ impl Core {
                 unread: c.unread,
                 last: Some(message_view(&last)),
                 states: StateCounts {
-                    queued: c.queued.saturating_sub(ops(MsgState::Queued)),
-                    sent: c.sent.saturating_sub(ops(MsgState::Sent)),
-                    relayed: c.relayed.saturating_sub(ops(MsgState::Relayed)),
+                    queued: c.queued,
+                    sent: c.sent,
+                    relayed: c.relayed,
                     delivered: c.delivered,
                 },
             });
@@ -5831,7 +5828,9 @@ impl Core {
     /// The newest `limit` messages (one more is read to answer `more`).
     fn thread(&self, peer: NodeId, limit: usize) -> Result<ThreadPage> {
         let limit = limit.max(1);
-        let mut rows = self.chat_rows(&peer, limit.saturating_add(1))?;
+        let mut rows = self
+            .store
+            .chat_newest(peer.as_bytes(), 0, limit.saturating_add(1))?;
         if rows.is_empty() && !self.thread_peers()?.contains(&peer) {
             return Err(FabricError::NotFound);
         }
@@ -8062,50 +8061,6 @@ impl Core {
             }
             Ok(((id, seq), true))
         })
-    }
-
-    /// The newest `limit` rows of the thread with `peer`, oldest first. An
-    /// own op has no text and is no part of the chat (Layer 9 §23 L5 item
-    /// 13): its row is passed over by its `kind`, its body (up to a frame)
-    /// never loaded, however many there are.
-    fn chat_rows(&self, peer: &NodeId, limit: usize) -> Result<Vec<MessageRow>> {
-        let (ids, ops) = self.chat_ids(peer, limit)?;
-        if !ops {
-            return Ok(self.store.messages_newest(peer.as_bytes(), limit)?);
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids.into_iter().rev() {
-            out.extend(self.store.message(id)?);
-        }
-        Ok(out)
-    }
-
-    /// The ids of those rows, newest first, and whether an op lay among them.
-    fn chat_ids(
-        &self,
-        peer: &NodeId,
-        limit: usize,
-    ) -> std::result::Result<(Vec<i64>, bool), StoreError> {
-        let mut st = self.store.conn.prepare(
-            "SELECT id, dir = ?2 AND kind IN (?3, ?4) FROM messages
-             WHERE peer = ?1 ORDER BY local_seq DESC",
-        )?;
-        let mut rows = st.query(params![
-            &peer.as_bytes()[..],
-            Dir::Own as i64,
-            Kind::AgentOp.byte(),
-            Kind::Patch.byte()
-        ])?;
-        let (mut ids, mut ops) = (Vec::new(), false);
-        while ids.len() < limit {
-            let Some(r) = rows.next()? else { break };
-            if r.get(1)? {
-                ops = true;
-            } else {
-                ids.push(r.get(0)?);
-            }
-        }
-        Ok((ids, ops))
     }
 }
 

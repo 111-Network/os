@@ -1915,6 +1915,97 @@ fn thread_queries_read_the_newest_page_and_counts_only() {
     assert_eq!(s.thread_counts(&PEER2, 0).unwrap().queued, 1);
 }
 
+/// An own op (`kind` 0x10 or 0x13), as `Fabric::send_op` queues one.
+fn own_op(peer: [u8; 32], kind: u8) -> NewMessage<'static> {
+    NewMessage {
+        kind,
+        class: Class::from_kind(kind),
+        blob_refs: Some(&[1, 1, 1]),
+        ..own(peer, 0, b"an op")
+    }
+}
+
+/// Layer 9 §23 L5 item 13: one rule, in Rust and in SQL, and a page cut by
+/// it anywhere is the same cut of the thread without its own ops.
+#[test]
+fn a_chat_page_passes_over_own_ops() {
+    let (_t, mut s) = ready();
+    let sql = format!(
+        "SELECT {} FROM (SELECT ?1 AS dir, ?2 AS kind)",
+        rows::CHAT_ROW
+    );
+    for dir in [Dir::Own, Dir::In, Dir::Transit] {
+        for kind in 0..=u8::MAX {
+            let in_sql: bool = s
+                .conn
+                .query_row(&sql, [dir as i64, i64::from(kind)], |r| r.get(0))
+                .unwrap();
+            assert_eq!(in_sql, is_chat_row(dir, kind), "{dir:?} {kind:#x}");
+        }
+    }
+
+    for n in 1..=4u64 {
+        s.queue_own_message(&own_op(PEER, 0x10)).unwrap();
+        s.queue_own_message(&own(PEER, 0, b"out")).unwrap();
+        s.queue_own_message(&own_op(PEER, 0x13)).unwrap();
+        s.receive_message(&inbound(PEER, b"in"), Seq { epoch: 1, n })
+            .unwrap();
+    }
+    let all = s.messages_with(&PEER, 100).unwrap();
+    assert_eq!(all.len(), 16);
+    let chat: Vec<_> = all.iter().filter(|r| r.kind == 0x01).cloned().collect();
+    assert_eq!(chat.len(), 8);
+    let top = all.last().unwrap().local_seq;
+    for after in (0..=top + 1).chain([u64::MAX]) {
+        let above: Vec<_> = chat.iter().filter(|r| r.local_seq > after).collect();
+        for limit in 0..=9 {
+            let want = &above[above.len().saturating_sub(limit)..];
+            let page = s.chat_newest(&PEER, after, limit).unwrap();
+            assert_eq!(page.iter().collect::<Vec<_>>(), want, "{after} {limit}");
+        }
+    }
+}
+
+/// A thread's counts are its messages': an own op is in none of them,
+/// whatever its state (Layer 9 §23 L5 item 13).
+#[test]
+fn thread_counts_leave_own_ops_out() {
+    let (_t, mut s) = ready();
+    let mut put = |m: &NewMessage<'_>, state| {
+        let (id, _) = s.queue_own_message(m).unwrap();
+        s.set_message_state(id, state, None).unwrap();
+    };
+    for _ in 0..3 {
+        put(&own(PEER, 0, b"text"), MsgState::Delivered);
+    }
+    for state in [
+        MsgState::Queued,
+        MsgState::Sent,
+        MsgState::Relayed,
+        MsgState::Delivered,
+    ] {
+        put(&own_op(PEER, 0x10), state);
+        put(&own_op(PEER, 0x13), state);
+    }
+    s.receive_message(&inbound(PEER, b"in"), Seq { epoch: 1, n: 1 })
+        .unwrap();
+    let want = ThreadCounts {
+        delivered: 3,
+        unread: 1,
+        ..ThreadCounts::default()
+    };
+    assert_eq!(s.thread_counts(&PEER, 0).unwrap(), want);
+    // The plan it has without the rule.
+    let all = rows::thread_counts_sql().replace(&format!(" AND {}", rows::CHAT_ROW), "");
+    assert!(!all.contains("kind"), "{all}");
+    let chat = plan(&s, &rows::thread_counts_sql());
+    assert_eq!(
+        chat[0],
+        "SEARCH messages USING INDEX messages_by_peer (peer=?)"
+    );
+    assert_eq!(chat, plan(&s, &all));
+}
+
 #[test]
 fn own_unplanned_lists_numbered_messages_without_outbox_rows() {
     let (_t, mut s) = ready();
