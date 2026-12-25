@@ -85,6 +85,7 @@ and `os/N-<slug>/TASKS.md`, where the layer's code is.
 | An owner decision | `DECISIONS.md` (new D-number, rejected alternatives included) |
 | Layer status change | the layer's row in `INDEX.md`, then the status line in the layer README |
 | A brief or note that spans layers | `cross-layer/` |
+| The cross-layer test system | plan and board in `cross-layer/test-system/`; code and how to read a failure in `os/verify/` (`verify/README.md`) |
 | A session handoff | `HANDOFF-YYYY-MM-DD.md` at the plan root |
 | The layer spec, task board, code | `os/N-<slug>/` (never here) |
 
