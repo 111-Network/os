@@ -1,0 +1,1 @@
+{"match": {"contains": ["Explain one incident"], "response_format": false}, "reply": {"content": "The evidence on this incident is what the node saw; it is not enough to say more."}}
