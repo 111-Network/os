@@ -1,0 +1,50 @@
+# Layer 8 row D24's known answer: signed outside 111, with the Ed25519 key whose seed's byte i is 7 ^ i.
+# `catalogue.toml.sig.hex` is the detached signature over "111/catalogue/v1", the publisher, this file.
+schema = 1
+publisher = "bbd45d431a1cbc017f4d6fdba04c49c3b88e2f599bcf6a10f1f275c4e3a5d50a"
+seq = 42
+
+[[entry]]
+id = "wikipedia-en-top"
+kind = "zim"
+name = "Wikipedia, the 1,000 top articles"
+version = "2026-10"
+seq = 42
+size = 7400000000
+sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+blake3 = "2222222222222222222222222222222222222222222222222222222222222222"
+ob_log = 14
+outboard_sha256 = "3333333333333333333333333333333333333333333333333333333333333333"
+licence = "CC-BY-SA-4.0 AND LicenseRef-kiwix"
+attribution = """
+Text by the authors of Wikipedia.
+https://example.org/wiki [archived]"""
+source_url = "https://example.org/zim/wikipedia_en_top_2026-10.zim"
+built = "October 2026"
+requires = "kiwix"
+fits = "2B"
+used_by = ["encyclopedia", "agent"]
+book = "wikipedia_en_top"
+
+# v1.1's kind: passed over whole, whatever its other keys say.
+[[entry]]
+id = "../fix"
+kind = "patch"
+patch = { of = "a", to = "b" }
+
+[[entry]]
+id = "region-north"
+kind = "pmtiles"
+name = "Harta nordului"
+version = "3.1+b2"
+seq = 17
+size = 260000000
+sha256 = "4444444444444444444444444444444444444444444444444444444444444444"
+blake3 = "5555555555555555555555555555555555555555555555555555555555555555"
+ob_log = 12
+outboard_sha256 = "6666666666666666666666666666666666666666666666666666666666666666"
+licence = "ODbL-1.0"
+attribution = "© OpenStreetMap contributors"
+source_url = "https://example.org/tiles/north.pmtiles"
+built = ""
+used_by = ["map"]
