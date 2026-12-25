@@ -2,7 +2,8 @@
 # 9-evolution/verify/record-applier-tape.sh — Layer 9 row P1 (9-evolution/TASKS.md; triage "Order for the build" 3;
 # G20 (1)): the Layer 6 applier's tape, recorded BEFORE Layer 8 row D7 moves the decision route.
 #
-#   bash 9-evolution/verify/record-applier-tape.sh [OUTDIR]     (default OUTDIR: 9-evolution/verify/tapes/applier-l6)
+#   bash 9-evolution/verify/record-applier-tape.sh OUTDIR       a check: records into OUTDIR and compares with the committed tapes
+#   bash 9-evolution/verify/record-applier-tape.sh --record     writes the committed tapes anew (9-evolution/verify/tapes/applier-l6)
 #   (a subset run, P1_CASES, replaces only the tapes of its cases; every case is asserted: HTTP 200, a decision record, kept
 #   = applied and not reverted, probe-failed = not applied, reverted, interfaces.toml and rns/config back to their bytes)
 #
@@ -31,15 +32,17 @@
 #
 # What it writes. For each case, OUTDIR/<case>.json:
 #   {case, recorded_at_commit, proposal (the body accepted), http_status, report (the ApplyReport, as the decision
-#    record holds it: `agent/decisions/<id>.json` .applied), decision (the record, `at` normalised),
+#    record holds it: its .applied), decision (the record, `at` normalised),
 #    files (path relative to the root, mode, sha256 of what the case leaves: state/interfaces.toml, rns/config with
-#    the value of its rpc_key line normalised, the decision record normalised as above)}
+#    the value of its rpc_key line normalised)}
 # Written with `jq -S`, so a second run at the same head is byte-identical (the check is `diff -r`). No wall clock,
 # pid, port or random value is in a tape: the node's identity is generated per case but never recorded, the paths
 # are the fixed /run/p1/<case> and the device id is a hash of the board's USB key.
 #
-# The head must precede Layer 8 row D7's commit (that row moves the decision route; this tape is what proves it did
-# not change what the applier does). The script does not and cannot know that: the lead runs it before D7 lands.
+# The committed tapes were recorded before Layer 8 row D7, when the record was the file agent/decisions/<id>.json (whose
+# row they still list); they are not recorded again. Since D7 the record is in the node-state store, so it is read through
+# GET /api/v1/proposals/{id} while the daemon runs. A run at a later head goes to another OUTDIR and is a check: each case
+# must equal its committed tape in what the applier decides (proposal, status, report, record, the two files it writes).
 #
 # Prerequisites: unprivileged user + network + mount namespaces, python3 >= 3.11 with venv, ip, nsenter, curl, jq,
 # git, tar, cargo, and PyPI through the proxy for the gate venv (6-transport/verify/rns-venv.sh, removed at the end).
@@ -59,6 +62,12 @@ LANIP=192.168.77.5
 if [ "${1:-}" = --inner ]; then
   EXPORT=${P1_EXPORT:?}
 else
+  P1_TAPES=$OS/9-evolution/verify/tapes/applier-l6
+  case "${1:-}" in
+    --record) P1_OUT=$P1_TAPES ;;
+    "" | -*) echo "usage: record-applier-tape.sh OUTDIR | --record (writes over the committed tapes)" >&2; exit 2 ;;
+    *) P1_OUT=$1 ;;
+  esac
   for tool in git tar mktemp; do
     command -v "$tool" >/dev/null 2>&1 || { echo "FAIL: $tool is not installed"; exit 1; }
   done
@@ -196,14 +205,11 @@ case_body() { # CASE → $BODY, $MODE, $WANT_STATUS_NOTE
   esac
 }
 
-# the decision record's raw bytes with only the `at` value replaced (key order, spacing and the trailing newline stay)
-norm_decision() { sed 's/"at":"[^"]*"/"at":"NORMALISED"/' "$1"; }
-# sha256 of one file as the tape holds it: rns/config's rpc_key value (derived from the per-case identity) and the
-# decision record's `at` are normalised, nothing else
+# sha256 of one file as the tape holds it: rns/config's rpc_key value (derived from the per-case identity) is
+# normalised, nothing else
 file_sha() { # ROOT REL
   case $2 in
     rns/config) sed 's/^\( *rpc_key = \).*/\1NORMALISED/' "$1/$2" | sha256sum | cut -c1-64 ;;
-    agent/decisions/*) norm_decision "$1/$2" | sha256sum | cut -c1-64 ;;
     *) sha256sum <"$1/$2" | cut -c1-64 ;;
   esac
 }
@@ -214,22 +220,25 @@ list_files() { # ROOT
 # "<rel> <sha>" lines of interfaces.toml and rns/config (the pre-apply snapshot a revert must restore)
 snap() { local r; for r in state/interfaces.toml rns/config; do [ -f "$1/$r" ] && printf '%s %s\n' "$r" "$(file_sha "$1" "$r")"; done; }
 
+# the decision record of a running daemon as the tapes hold it: the route leaves the record's `schema` out
+decision_record() { # NODE PID
+  local d
+  d=$(decision_file "$1" "$2" | jq -cS 'if . == null then . else .schema = 1 | .at = "NORMALISED" end')
+  printf '%s\n' "${d:-null}"
+}
+
 # write OUTDIR/<case>.json from what the case left
-record() { # CASE PID ROOT STATUS
-  local c=$1 pid=$2 root=$3 st=$4 rel sha files="[]" dec="null" dfile
-  dfile=$root/agent/decisions/$pid.json
-  if [ -f "$dfile" ]; then
-    dec=$(jq -S '.at = "NORMALISED"' "$dfile")
-  fi
+record() { # CASE ROOT STATUS DECISION
+  local c=$1 root=$2 st=$3 dec=$4 rel sha files="[]"
   [ -z "${P1_DEBUG_DIR:-}" ] || { cp "$root/rns/config" "$P1_DEBUG_DIR/$c.config" 2>/dev/null; list_files "$root" >"$P1_DEBUG_DIR/$c.files"; }
   while IFS= read -r rel; do
     [ -n "$rel" ] || continue
     [ -f "$root/$rel" ] || continue
-    # the three files the applier writes are hashed; the daemon's own state (sessions, pairing, devices, panels,
+    # the two files the applier writes are hashed; the daemon's own state (sessions, pairing, devices, panels,
     # lock) holds tokens and times of the run, so it is listed with its mode only (sha256 null): a new or missing file
     # still shows in a diff
     case $rel in
-      state/interfaces.toml | rns/config | agent/decisions/*) sha=$(file_sha "$root" "$rel") ;;
+      state/interfaces.toml | rns/config) sha=$(file_sha "$root" "$rel") ;;
       *) sha="" ;;
     esac
     files=$(jq -c --arg p "$rel" --arg m "$(stat -c %a "$root/$rel")" --arg s "$sha" \
@@ -258,8 +267,20 @@ check_outcome() { # CASE SNAP_BEFORE SNAP_AFTER
   esac
 }
 
+# a run into another OUTDIR (head comment): the case equals its committed tape in what the applier decides
+same_as_tape() { # CASE
+  local a b f='{proposal, http_status, report, decision, files: [.files[] | select(.path == "state/interfaces.toml" or .path == "rns/config")]}'
+  [ "$P1_OUT" != "$P1_TAPES" ] || return 0
+  a=$(jq -S "$f" "$P1_TAPES/$1.json")
+  b=$(jq -S "$f" "$P1_OUT/$1.json")
+  [ -n "$a" ] && [ "$a" = "$b" ] && return 0
+  fail "$1: the case differs from its committed tape"
+  diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | sed 's/^/  | /'
+  return 1
+}
+
 run_case() { # CASE
-  local c=$1 root=/run/p1/$1 pid=prop-p1-$1 n inj="" st
+  local c=$1 root=/run/p1/$1 pid=prop-p1-$1 n inj="" st dec
   W=$WORK/http-$c
   mkdir -p "$W"
   rm -rf "$root"
@@ -328,12 +349,13 @@ EOF
   st=$ST
   [ -z "$inj" ] || { kill "$inj" 2>/dev/null; wait "$inj" 2>/dev/null; }
   if [ "$c" = restart ]; then sleep 3; fi
+  dec=$(decision_record N "$pid")
   stop_node N
   [ "$RC" = 0 ] || fail "$c: the daemon did not exit 0 on SIGTERM (rc ${RC:-none})"
   wait_for 15 '[ -z "$(rnsd_pid N)" ]' || fail "$c: rnsd is left"
   after=$(snap "$root")
-  record "$c" "$pid" "$root" "$st"
-  check_outcome "$c" "$before" "$after" &&
+  record "$c" "$root" "$st" "$dec"
+  check_outcome "$c" "$before" "$after" && same_as_tape "$c" &&
     ok "$c: HTTP $st, applied $(jq -c '.report | {applied, reverted, reason}' "$P1_OUT/$c.json" | head -c 200)"
   kill "${HOLD[N]}" 2>/dev/null
   wait "${HOLD[N]}" 2>/dev/null
@@ -341,7 +363,7 @@ EOF
 }
 
 inner() {
-  : "${P1_WORK:?}" "${BIN111:?}" "${RNS_VENV:?}" "${P1_OUT:?}" "${P1_COMMIT:?}" "${P1_EXPORT:?}"
+  : "${P1_WORK:?}" "${BIN111:?}" "${RNS_VENV:?}" "${P1_OUT:?}" "${P1_TAPES:?}" "${P1_COMMIT:?}" "${P1_EXPORT:?}"
   WORK=$P1_WORK
   mkdir -p "$WORK/g5/pty" "$WORK/g5/rnodeconf"
   declare -gA PTYPID
@@ -387,14 +409,13 @@ fi
 # ------------------------------------------------------------------ outer
 echo "9-evolution/verify/record-applier-tape.sh — Layer 9 row P1: the Layer 6 applier tape"
 have_netns || { echo "FAIL: unprivileged network namespaces are not available (unshare -Urnm)"; exit 1; }
-for tool in python3 ip nsenter curl jq unshare mount sha256sum cargo stat ss; do
+for tool in python3 ip nsenter curl jq unshare mount sha256sum cargo stat; do
   command -v "$tool" >/dev/null 2>&1 || { echo "FAIL: $tool is not installed"; exit 1; }
 done
 unshare -Urm sh -c 'mount -t tmpfs tmpfs /sys/class/tty' 2>/dev/null || { echo "FAIL: a mount namespace cannot overmount /sys/class/tty"; exit 1; }
 for f in fake-rnodeconf.sh meshcore-pty.py; do
   [ -r "$FIXD/$f" ] || { echo "FAIL: fixture 6-transport/verify/devices/$f is missing"; exit 1; }
 done
-P1_OUT=${1:-$OS/9-evolution/verify/tapes/applier-l6}
 mkdir -p "$P1_OUT" || { echo "FAIL: cannot create $P1_OUT"; exit 1; }
 P1_OUT=$(cd "$P1_OUT" && pwd)
 CACHE=$SCRATCH/cache
@@ -443,7 +464,6 @@ fi
 phase "3. the cases (one fresh daemon each, in the namespaces)"
 # only the tapes of the cases about to run are replaced: a subset run never deletes the others
 for c in ${P1_CASES:-$CASES_ALL}; do rm -f "$P1_OUT/$c.json"; done
-ss -ltnup 2>/dev/null | sort >"$SCRATCH/ss.before"
 if env --default-signal true 2>/dev/null; then
   RESET_SIG=(env --default-signal)
 else
@@ -452,7 +472,7 @@ for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])')
 fi
 mkdir -p "$SCRATCH/w"
-P1_EXPORT=$EXPORT P1_WORK=$SCRATCH/w P1_OUT=$P1_OUT P1_COMMIT=$P1_COMMIT BIN111=$BIN111 RNS_VENV=$RNS_VENV RNS_LOCK=$RNS_LOCK RNS_LOCKSHA=$RNS_LOCKSHA \
+P1_EXPORT=$EXPORT P1_WORK=$SCRATCH/w P1_OUT=$P1_OUT P1_TAPES=$P1_TAPES P1_COMMIT=$P1_COMMIT BIN111=$BIN111 RNS_VENV=$RNS_VENV RNS_LOCK=$RNS_LOCK RNS_LOCKSHA=$RNS_LOCKSHA \
   G45_T0=$T0 P1_CASES=${P1_CASES:-} \
   unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc \
   "${RESET_SIG[@]}" bash "$HERE/record-applier-tape.sh" --inner 2>&1 | tee "$SCRATCH/inner.log" || true
@@ -468,10 +488,9 @@ for p in /proc/[0-9]*; do
   c=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)
   case "$c" in *"$SCRATCH"* | *"$BIN111"* | *meshcore-pty.py* | */run/p1/*) left="$left $p:${c:0:60}" ;; esac
 done
-ss -ltnup 2>/dev/null | sort >"$SCRATCH/ss.after"
-cmp -s "$SCRATCH/ss.before" "$SCRATCH/ss.after" || { left="$left listeners-changed"; diff "$SCRATCH/ss.before" "$SCRATCH/ss.after" | head -5; }
 if [ -n "$(ip netns list 2>/dev/null)" ]; then left="$left netns:$(ip netns list | head -c 60)"; fi
-if [ -z "$left" ]; then ok "no process of this run is left"; else fail "left:$left"; fi
+# a listener of this run belongs to a process of this run (its network namespace dies with it); the box's own are not ours to count
+if [ -z "$left" ]; then ok "no process, listener or network namespace of this run is left"; else fail "left:$left"; fi
 echo
 echo "P1: $(ls "$P1_OUT"/*.json 2>/dev/null | wc -l) tape(s) in $P1_OUT, $FAILS FAIL in $(elapsed)s"
 finish P1

@@ -36,8 +36,17 @@
 //! the pending record on disk: the proposal reads decided and is **never
 //! applied a second time** (a retry is `409 already_decided`).
 //!
-//! One proposal applies at a time on a node. Nothing here runs on a timer:
-//! the probe polls only inside an accepted apply.
+//! One proposal applies at a time on a node: the lock is Layer 9's node-wide
+//! one ([`NodeLock`], `os/9-evolution/README.md` §7.4), held here from before
+//! the plan to the finished record. Nothing here runs on a timer: the probe
+//! polls only inside an accepted apply.
+//!
+//! **Behind Layer 9's trait (its §7.1, row D19).** The four applied actions
+//! live in `N/heal/actions/device.rs`, with the vocabulary ([`Action`]), the
+//! snapshot and the restores, behind the engine's trait (`N/heal/engine.rs`);
+//! what stays here is the proposal: its body, its refusals and problems, the
+//! two one-shots, the decision record, the order of its actions and the words
+//! of its report.
 //!
 //! **Daemon wiring (task C1).** `N/mod.rs` builds the production applier
 //! once the spine, the rnsd child and the components exist and inserts it
@@ -56,7 +65,7 @@
 //! ```
 
 use super::registry::{DeviceRegistry, TargetError};
-use super::{valid_id, MAX_FACT};
+use super::MAX_FACT;
 use crate::daemon::components::consent::ProblemWith;
 use crate::daemon::components::registry::ComponentState;
 use crate::daemon::components::Components;
@@ -64,22 +73,21 @@ use crate::daemon::dashboard::api_v1::proposals::{self, BeginError};
 use crate::daemon::dashboard::api_v1::relay::{state_service, store_unavailable};
 use crate::daemon::dashboard::api_v1::Problem;
 use crate::daemon::dashboard::ApiState;
-use crate::daemon::ports::{port_key, Owner, PortBusy};
+pub use crate::daemon::heal::actions::device::Action;
+use crate::daemon::heal::actions::device::{DeviceAction, DeviceHost};
+use crate::daemon::heal::actions::Hosts;
+use crate::daemon::heal::engine::{self, NodeLock, Outcome};
+use crate::daemon::ports::PortBusy;
 use crate::daemon::services::ServiceId;
 use crate::daemon::state::service::{ServiceError, StateService};
 use crate::daemon::state::StateError;
-use crate::daemon::transport::config;
-use crate::daemon::transport::interfaces::{
-    self, IfKind, IfOwner, Interface, InterfacesFile, Invalid,
-};
-use crate::daemon::transport::posture::{ApplyError as SpineError, RnsdChild, Spine};
+use crate::daemon::transport::interfaces;
+use crate::daemon::transport::posture::{RnsdChild, Spine};
 use crate::daemon::transport::rnstatus::InterfaceFacts;
 use axum::http::StatusCode;
 use serde::Serialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::future::Future;
-use std::io::Read;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -110,157 +118,10 @@ pub const UPSERT_TYPE: &str = "RNodeInterface";
 /// A boxed `Send` future (object-safe async hooks without a macro crate).
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-// ---------------------------------------------------------------- vocabulary
-
-/// One action of the closed vocabulary (DEV §3, §12).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    InterfaceUpsert {
-        device_id: String,
-        kind: String,
-        params: Map<String, Value>,
-    },
-    InterfaceRemove {
-        name: String,
-    },
-    PostureSet {
-        share_instance: Option<bool>,
-        enable_transport: Option<bool>,
-    },
-    RegionSet {
-        region: String,
-    },
-    Identify {
-        device_id: String,
-    },
-    ServiceRestart {
-        service_id: String,
-    },
-}
-
-impl Action {
-    /// The vocabulary name.
-    pub fn name(&self) -> &'static str {
-        match self {
-            Action::InterfaceUpsert { .. } => "rns.interface.upsert",
-            Action::InterfaceRemove { .. } => "rns.interface.remove",
-            Action::PostureSet { .. } => "rns.posture.set",
-            Action::RegionSet { .. } => "radio.region.set",
-            Action::Identify { .. } => "identify",
-            Action::ServiceRestart { .. } => "service.restart",
-        }
-    }
-
-    /// Parse one `{"action": name, …args}` (unknown fields refused; `null`
-    /// counts as absent, as the agent writes it).
-    pub fn parse(v: &Value) -> Result<Action, Refusal> {
-        let obj = v
-            .as_object()
-            .ok_or_else(|| Refusal::Bad("an action must be an object".into()))?;
-        let name = obj
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Refusal::Bad("an action needs a string \"action\"".into()))?;
-        let allowed: &[&str] = match name {
-            "rns.interface.upsert" => &["device_id", "type", "params"],
-            "rns.interface.remove" => &["name"],
-            "rns.posture.set" => &["share_instance", "enable_transport"],
-            "radio.region.set" => &["region"],
-            "identify" => &["device_id"],
-            "service.restart" => &["service_id"],
-            other => return Err(Refusal::Unsupported(shown(other))),
-        };
-        for (k, val) in obj {
-            if k != "action" && !val.is_null() && !allowed.contains(&k.as_str()) {
-                return Err(Refusal::Bad(format!("{name} has no field {:?}", shown(k))));
-            }
-        }
-        let get = |k: &str| obj.get(k).filter(|v| !v.is_null());
-        let text = |k: &str, max: usize| -> Result<String, Refusal> {
-            let s = get(k)
-                .and_then(Value::as_str)
-                .ok_or_else(|| Refusal::Bad(format!("{name} needs a string {k:?}")))?;
-            if s.is_empty() || s.len() > max || s.chars().any(char::is_control) {
-                return Err(Refusal::Bad(format!("{name}: {k} is not acceptable")));
-            }
-            Ok(s.to_string())
-        };
-        let device = |k: &str| -> Result<String, Refusal> {
-            let id = text(k, 64)?;
-            if !valid_id(&id) {
-                return Err(Refusal::Bad(format!("{name}: {k} is not a device id")));
-            }
-            Ok(id)
-        };
-        Ok(match name {
-            "rns.interface.upsert" => {
-                let params = get("params")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .ok_or_else(|| Refusal::Bad("rns.interface.upsert needs \"params\"".into()))?;
-                Action::InterfaceUpsert {
-                    device_id: device("device_id")?,
-                    kind: text("type", 64)?,
-                    params,
-                }
-            }
-            "rns.interface.remove" => Action::InterfaceRemove {
-                name: text("name", interfaces::MAX_NAME_BYTES)?,
-            },
-            "rns.posture.set" => {
-                let flag = |k: &str| -> Result<Option<bool>, Refusal> {
-                    match get(k) {
-                        None => Ok(None),
-                        Some(Value::Bool(b)) => Ok(Some(*b)),
-                        Some(_) => Err(Refusal::Bad(format!("rns.posture.set: {k} is a boolean"))),
-                    }
-                };
-                let (s, e) = (flag("share_instance")?, flag("enable_transport")?);
-                if s.is_none() && e.is_none() {
-                    return Err(Refusal::Bad(
-                        "rns.posture.set needs share_instance and/or enable_transport".into(),
-                    ));
-                }
-                Action::PostureSet {
-                    share_instance: s,
-                    enable_transport: e,
-                }
-            }
-            "radio.region.set" => Action::RegionSet {
-                region: text("region", 32)?,
-            },
-            "identify" => Action::Identify {
-                device_id: device("device_id")?,
-            },
-            _ => {
-                let id = text("service_id", 32)?;
-                if !id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                {
-                    return Err(Refusal::Bad(
-                        "service.restart: service_id is not an id".into(),
-                    ));
-                }
-                Action::ServiceRestart { service_id: id }
-            }
-        })
-    }
-
-    fn summary(&self) -> String {
-        match self {
-            Action::InterfaceUpsert { device_id, .. } => format!("{} {device_id}", self.name()),
-            Action::InterfaceRemove { name } => format!("{} {}", self.name(), shown(name)),
-            Action::RegionSet { region } => format!("{} {}", self.name(), shown(region)),
-            Action::Identify { device_id } => format!("{} {device_id}", self.name()),
-            Action::ServiceRestart { service_id } => format!("{} {service_id}", self.name()),
-            Action::PostureSet { .. } => self.name().to_string(),
-        }
-    }
-}
+// ---------------------------------------------------------------- refusals
 
 /// Untrusted text in a message: control characters dropped, ≤ 64 chars.
-fn shown(s: &str) -> String {
+pub(crate) fn shown(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .take(MAX_FACT)
@@ -272,6 +133,9 @@ fn shown(s: &str) -> String {
 pub enum Refusal {
     /// Not one of the six actions applied here (`409 unsupported_action`).
     Unsupported(String),
+    /// A human's or a `device` proposal's action in a repair or a peer's fix
+    /// (`409 unsupported_action`; `os/9-evolution/README.md` §7.2 †).
+    NotInRepair(String),
     /// A malformed or unacceptable action (`400 bad_request`).
     Bad(String),
     /// An RNode entry with no region in effect (`400`, `reason_code:
@@ -294,6 +158,10 @@ impl std::fmt::Display for Refusal {
                 APPLIED_ACTIONS.join(", "),
                 ONE_SHOT_ACTIONS.join(", ")
             ),
+            Refusal::NotInRepair(n) => write!(
+                f,
+                "{n:?} is a person's or a device proposal's change; a repair or a fix never makes it"
+            ),
             Refusal::Bad(e) | Refusal::NotFound(e) => f.write_str(e),
             Refusal::RegionUnset(name) => write!(
                 f,
@@ -312,7 +180,7 @@ impl Refusal {
     pub fn problem(&self) -> ProblemWith {
         let detail = self.to_string();
         match self {
-            Refusal::Unsupported(_) => ProblemWith::new(
+            Refusal::Unsupported(_) | Refusal::NotInRepair(_) => ProblemWith::new(
                 Problem::new(
                     StatusCode::CONFLICT,
                     "unsupported_action",
@@ -805,82 +673,20 @@ impl Default for ApplierConfig {
     }
 }
 
-/// One action resolved against the simulated file.
-#[derive(Debug, Clone)]
-enum Planned {
-    Upsert(Interface),
-    Remove(String),
-    Posture {
-        share_instance: Option<bool>,
-        enable_transport: Option<bool>,
-    },
-    Region(String),
+/// One action of a proposal, planned.
+enum Step {
     Identify(String),
     Restart(String),
-}
-
-/// What an action left behind to restore.
-struct Snapshot {
-    file: InterfacesFile,
-    toml: Option<Vec<u8>>,
-    config: Option<Vec<u8>>,
-}
-
-fn read_bytes(p: &Path) -> Option<Vec<u8>> {
-    let f = std::fs::File::open(p).ok()?;
-    let mut buf = Vec::new();
-    f.take(config::MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    Some(buf)
-}
-
-/// `Spine::update` saved `interfaces.toml` before it failed (the render or
-/// the `rns/config` write failed): the change is on disk and must be undone.
-fn saved_anyway(e: &SpineError) -> bool {
-    matches!(e, SpineError::Write(_) | SpineError::NewerConfig)
-}
-
-/// JSON params (flat strings, numbers, booleans) → the entry's TOML table.
-fn toml_params(params: &Map<String, Value>) -> Result<toml::Table, Refusal> {
-    let mut out = toml::Table::new();
-    for (k, v) in params {
-        let tv = match v {
-            Value::Bool(b) => toml::Value::Boolean(*b),
-            Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-                (Some(i), _) => toml::Value::Integer(i),
-                (None, Some(f)) if f.is_finite() => toml::Value::Float(f),
-                _ => return Err(Refusal::Bad(format!("params.{} is not a number", shown(k)))),
-            },
-            Value::String(s) => toml::Value::String(s.clone()),
-            _ => {
-                return Err(Refusal::Bad(format!(
-                    "params.{} must be a string, number or boolean",
-                    shown(k)
-                )))
-            }
-        };
-        out.insert(k.clone(), tv);
-    }
-    Ok(out)
-}
-
-fn invalid(e: Invalid) -> Refusal {
-    match e {
-        Invalid::NoRegion(name) => Refusal::RegionUnset(name),
-        other => Refusal::Bad(other.to_string()),
-    }
+    /// Applied, probed, kept or taken back ([`engine::attempt`]).
+    Typed(Box<dyn engine::Action>),
 }
 
 /// The applier (module doc). Shared as `Arc<Applier>` in `ApiState` ext.
 pub struct Applier {
-    spine: Arc<Spine>,
-    probe: Arc<dyn ApplyProbe>,
-    devices: Arc<dyn DeviceLookup>,
+    host: Arc<DeviceHost>,
     one_shots: Arc<dyn OneShots>,
     record: Arc<dyn DecisionRecord>,
-    cfg: ApplierConfig,
-    one: tokio::sync::Mutex<()>,
+    one: Arc<NodeLock>,
 }
 
 /// C1's call from the device proposal accept arm (module doc).
@@ -926,14 +732,28 @@ impl Applier {
         cfg: ApplierConfig,
     ) -> Arc<Self> {
         Arc::new(Applier {
-            spine,
-            probe,
-            devices,
+            host: Arc::new(DeviceHost {
+                spine,
+                probe,
+                devices,
+                cfg,
+            }),
             one_shots,
             record,
-            cfg,
-            one: tokio::sync::Mutex::new(()),
+            one: Arc::default(),
         })
+    }
+
+    /// The node-wide lock (`os/9-evolution/README.md` §7.4), for an apply that is not this one's.
+    pub fn node_lock(&self) -> Arc<NodeLock> {
+        Arc::clone(&self.one)
+    }
+
+    /// What the typed actions act through on this node (`N/heal/actions/mod.rs`).
+    pub fn hosts(&self) -> Hosts {
+        Hosts {
+            device: Arc::clone(&self.host),
+        }
     }
 
     /// The production applier (module doc, "Daemon wiring"): the registry
@@ -978,7 +798,7 @@ impl Applier {
     /// The loop of [`Self::apply`] (`Some(id)`: the decision record of proposal `id` is
     /// written pending first and finished last) and [`Self::apply_unrecorded`] (`None`).
     async fn run(&self, id: Option<&str>, actions: &[Action]) -> Result<ApplyReport, ApplyError> {
-        let _one = self.one.lock().await;
+        let _one = self.one.hold().await;
         let plan = self.plan(actions).map_err(ApplyError::Refused)?;
         let label = id.unwrap_or("an unrecorded change");
         if let Some(id) = id {
@@ -1062,407 +882,73 @@ impl Applier {
 
     /// Resolve and check every action against a copy of the file as the
     /// earlier actions leave it (nothing written).
-    fn plan(&self, actions: &[Action]) -> Result<Vec<Planned>, Refusal> {
-        let applies = actions
-            .iter()
-            .any(|a| !matches!(a, Action::Identify { .. } | Action::ServiceRestart { .. }));
-        if applies && self.spine.read_only() {
-            return Err(Refusal::Locked);
-        }
-        let mut sim = self.spine.file();
+    fn plan(&self, actions: &[Action]) -> Result<Vec<Step>, Refusal> {
+        let mut facts = self.host.facts();
         let mut out = Vec::new();
         for a in actions {
             out.push(match a {
-                Action::InterfaceUpsert {
-                    device_id,
-                    kind,
-                    params,
-                } => {
-                    if kind != UPSERT_TYPE {
-                        return Err(Refusal::Bad(format!(
-                            "a device interface is an {UPSERT_TYPE} (not {:?})",
-                            shown(kind)
-                        )));
-                    }
-                    let port = self.devices.serial_port(device_id).map_err(|e| match e {
-                        TargetError::NotFound => {
-                            Refusal::NotFound(format!("no device {device_id}"))
-                        }
-                        TargetError::NotOffered(why) => {
-                            Refusal::Bad(format!("device {device_id}: {why}"))
-                        }
-                        TargetError::Busy { port, owner } => Refusal::Busy(PortBusy {
-                            port: port_key(&port),
-                            owner: Owner {
-                                task: owner,
-                                since_tick: 0,
-                            },
-                        }),
-                    })?;
-                    let key = port_key(&port);
-                    let name = sim
-                        .interfaces
-                        .iter()
-                        .find(|i| {
-                            i.kind == IfKind::RNode
-                                && (i.device.as_deref() == Some(device_id.as_str())
-                                    || i.port.as_deref().map(port_key).as_deref()
-                                        == Some(key.as_str()))
-                        })
-                        .map(|i| i.name.clone())
-                        .unwrap_or_else(|| {
-                            format!("RNode {}", &device_id[..8.min(device_id.len())])
-                        });
-                    let entry = Interface {
-                        name: name.clone(),
-                        owner: IfOwner::Rnsd,
-                        kind: IfKind::RNode,
-                        device: Some(device_id.clone()),
-                        port: Some(port),
-                        region: None,
-                        uplink: None,
-                        params: toml_params(params)?,
-                    };
-                    sim.upsert(entry.clone());
-                    sim.check_proposal(&name).map_err(invalid)?;
-                    Planned::Upsert(entry)
+                Action::Identify { device_id } => Step::Identify(device_id.clone()),
+                Action::ServiceRestart { service_id } => Step::Restart(service_id.clone()),
+                _ => {
+                    let mut action = DeviceAction::new(&self.host, a.clone());
+                    let plan = engine::Action::plan(&mut action, &facts);
+                    plan.preflight?;
+                    facts.follow(plan.diff);
+                    Step::Typed(Box::new(action))
                 }
-                Action::InterfaceRemove { name } => {
-                    let i = sim.interface(name).ok_or_else(|| {
-                        Refusal::NotFound(format!("no interface named {:?}", shown(name)))
-                    })?;
-                    if i.owner != IfOwner::Rnsd {
-                        return Err(Refusal::Bad(
-                            "the Meshtastic binding is removed by forgetting its board".into(),
-                        ));
-                    }
-                    let stored = i.name.clone();
-                    sim.remove(&stored);
-                    sim.validate().map_err(invalid)?;
-                    Planned::Remove(stored)
-                }
-                Action::PostureSet {
-                    share_instance,
-                    enable_transport,
-                } => {
-                    if let Some(s) = share_instance {
-                        sim.posture.share_instance = *s;
-                    }
-                    if let Some(e) = enable_transport {
-                        sim.posture.enable_transport = Some(*e);
-                    }
-                    sim.validate().map_err(invalid)?;
-                    Planned::Posture {
-                        share_instance: *share_instance,
-                        enable_transport: *enable_transport,
-                    }
-                }
-                Action::RegionSet { region } => {
-                    if interfaces::region(region).is_none() {
-                        return Err(Refusal::Bad(format!(
-                            "region {:?} is not in the region table",
-                            shown(region)
-                        )));
-                    }
-                    sim.radio.region = Some(region.clone());
-                    sim.validate().map_err(invalid)?;
-                    Planned::Region(region.clone())
-                }
-                Action::Identify { device_id } => Planned::Identify(device_id.clone()),
-                Action::ServiceRestart { service_id } => Planned::Restart(service_id.clone()),
             });
         }
         Ok(out)
     }
 
-    fn snapshot(&self) -> Snapshot {
-        let layout = self.spine.layout();
-        Snapshot {
-            file: self.spine.file(),
-            toml: read_bytes(&interfaces::path(&layout.state_dir())),
-            config: read_bytes(&config::config_path(layout)),
-        }
-    }
-
-    /// Restore `snap` through the spine (which detaches, attaches back or
-    /// restarts again), then put the TOML bytes back byte-exact. Returns a
-    /// note when `rns/config` does not match its snapshot afterwards.
-    async fn restore(&self, snap: &Snapshot) -> Result<Option<String>, String> {
-        let file = snap.file.clone();
-        let res = self.spine.update(move |f| *f = file).await;
-        if let Err(e) = &res {
-            if !saved_anyway(e) {
-                // nothing was saved: the file on disk and in memory still
-                // agree, so the bytes are not touched either
-                return Err(e.to_string());
-            }
-        }
-        let layout = self.spine.layout();
-        let toml_path = interfaces::path(&layout.state_dir());
-        if let Some(bytes) = &snap.toml {
-            if read_bytes(&toml_path).as_deref() != Some(bytes.as_slice()) {
-                crate::util::fs::atomic_write(&toml_path, bytes, 0o600)
-                    .map_err(|e| format!("interfaces.toml not restored: {e:#}"))?;
-            }
-        }
-        if let Err(e) = res {
-            return Err(format!("interfaces.toml restored, but {e}"));
-        }
-        let now = read_bytes(&config::config_path(layout));
-        Ok((now != snap.config)
-            .then(|| "rns/config was re-rendered and differs from its snapshot".to_string()))
-    }
-
-    /// `Spine::update` refused or failed: when it had already saved the file
-    /// (the render or its write failed after the save), the snapshot is
-    /// restored; otherwise nothing changed.
-    async fn not_applied(&self, snap: Snapshot, e: SpineError) -> ActionResult {
-        if saved_anyway(&e) {
-            return self
-                .keep_or_revert(snap, Err(format!("not_applied: {e}")))
-                .await;
-        }
-        ActionResult {
-            action: String::new(),
-            applied: false,
-            reverted: false,
-            skipped: false,
-            reason: Some(format!("not_applied: {e}")),
-            result: None,
-        }
-    }
-
-    /// Keep or revert after a probe verdict.
-    async fn keep_or_revert(&self, snap: Snapshot, verdict: Result<(), String>) -> ActionResult {
-        let mut r = ActionResult {
-            action: String::new(),
-            applied: true,
-            reverted: false,
-            skipped: false,
-            reason: None,
-            result: None,
-        };
-        let Err(why) = verdict else {
-            return r;
-        };
-        r.applied = false;
-        match self.restore(&snap).await {
-            Ok(note) => {
-                r.reverted = true;
-                r.reason = Some(match note {
-                    Some(n) => format!("probe_failed: {why} (reverted; {n})"),
-                    None => format!("probe_failed: {why} (reverted)"),
-                });
-            }
-            Err(e) => {
-                r.reason = Some(format!("probe_failed: {why}; revert_failed: {e}"));
-            }
-        }
-        r
-    }
-
-    /// Poll `check` until it passes or the window closes (the last reason).
-    async fn probe_until<F>(&self, mut check: F) -> Result<(), String>
-    where
-        F: FnMut() -> BoxFut<'static, Result<(), String>>,
-    {
-        let deadline = tokio::time::Instant::now() + self.cfg.probe_window;
-        loop {
-            let last = match check().await {
-                Ok(()) => return Ok(()),
-                Err(e) => e,
-            };
-            if tokio::time::Instant::now() + self.cfg.probe_interval > deadline {
-                return Err(last);
-            }
-            tokio::time::sleep(self.cfg.probe_interval).await;
-        }
-    }
-
-    fn facts_check(
-        &self,
-        verdict: impl Fn(&[InterfaceFacts]) -> Result<(), String> + Send + Sync + Clone + 'static,
-    ) -> impl FnMut() -> BoxFut<'static, Result<(), String>> {
-        let probe = Arc::clone(&self.probe);
-        move || {
-            let probe = Arc::clone(&probe);
-            let verdict = verdict.clone();
-            Box::pin(async move {
-                let facts = probe
-                    .interfaces()
-                    .await
-                    .map_err(|e| format!("rnstatus: {e}"))?;
-                verdict(&facts)
-            })
-        }
-    }
-
     /// One planned action (`Err`: a one-shot refused before any effect).
-    async fn run_one(&self, step: Planned) -> Result<ActionResult, ProblemWith> {
-        let failed = |reason: String| ActionResult {
-            action: String::new(),
-            applied: false,
-            reverted: false,
-            skipped: false,
-            reason: Some(reason),
-            result: None,
+    async fn run_one(&self, step: Step) -> Result<ActionResult, ProblemWith> {
+        let (ran, failed) = match step {
+            Step::Typed(mut action) => return Ok(attempted(engine::attempt(&mut *action).await)),
+            Step::Identify(id) => (self.one_shots.identify(&id).await, "identify_failed"),
+            Step::Restart(id) => (self.one_shots.restart(&id).await, "restart_failed"),
         };
-        match step {
-            Planned::Identify(id) => match self.one_shots.identify(&id).await {
-                Ok(v) => Ok(ActionResult {
-                    action: String::new(),
-                    applied: true,
-                    reverted: false,
-                    skipped: false,
-                    reason: None,
-                    result: Some(v),
-                }),
-                Err(OneShotError::Refused(p)) => Err(p),
-                Err(OneShotError::Failed(e)) => Ok(failed(format!("identify_failed: {e}"))),
-            },
-            Planned::Restart(id) => match self.one_shots.restart(&id).await {
-                Ok(v) => Ok(ActionResult {
-                    action: String::new(),
-                    applied: true,
-                    reverted: false,
-                    skipped: false,
-                    reason: None,
-                    result: Some(v),
-                }),
-                Err(OneShotError::Refused(p)) => Err(p),
-                Err(OneShotError::Failed(e)) => Ok(failed(format!("restart_failed: {e}"))),
-            },
-            Planned::Upsert(entry) => {
-                let snap = self.snapshot();
-                let name = entry.name.clone();
-                let applied = match self.spine.update(move |f| f.upsert(entry)).await {
-                    Ok(a) => a,
-                    Err(e) => return Ok(self.not_applied(snap, e).await),
-                };
-                let early = applied
-                    .left_out
-                    .iter()
-                    .find(|l| l.name.eq_ignore_ascii_case(&name))
-                    .map(|l| format!("not rendered: {}", l.reason))
-                    .or_else(|| applied.failures.first().cloned());
-                let verdict = match early {
-                    Some(e) => Err(e),
-                    None => {
-                        let n = name.clone();
-                        self.probe_until(self.facts_check(move |facts| {
-                            match facts.iter().find(|f| f.name.eq_ignore_ascii_case(&n)) {
-                                Some(f) if f.up => Ok(()),
-                                Some(_) => Err(format!("interface {n:?} is down")),
-                                None => Err(format!("rnsd does not list interface {n:?}")),
-                            }
-                        }))
-                        .await
-                    }
-                };
-                Ok(self.keep_or_revert(snap, verdict).await)
-            }
-            Planned::Remove(name) => {
-                let snap = self.snapshot();
-                let n = name.clone();
-                let applied = match self
-                    .spine
-                    .update(move |f| {
-                        f.remove(&n);
-                    })
-                    .await
-                {
-                    Ok(a) => a,
-                    Err(e) => return Ok(self.not_applied(snap, e).await),
-                };
-                let verdict = match applied.failures.first() {
-                    Some(e) => Err(e.clone()),
-                    None => {
-                        let n = name.clone();
-                        self.probe_until(self.facts_check(move |facts| {
-                            if facts.iter().any(|f| f.name.eq_ignore_ascii_case(&n)) {
-                                Err(format!("rnsd still lists interface {n:?}"))
-                            } else {
-                                Ok(())
-                            }
-                        }))
-                        .await
-                    }
-                };
-                Ok(self.keep_or_revert(snap, verdict).await)
-            }
-            Planned::Posture {
-                share_instance,
-                enable_transport,
-            } => {
-                let snap = self.snapshot();
-                let applied = match self
-                    .spine
-                    .update(move |f| {
-                        if let Some(s) = share_instance {
-                            f.posture.share_instance = s;
-                        }
-                        if let Some(e) = enable_transport {
-                            f.posture.enable_transport = Some(e);
-                        }
-                    })
-                    .await
-                {
-                    Ok(a) => a,
-                    Err(e) => return Ok(self.not_applied(snap, e).await),
-                };
-                let sharing = self.spine.file().posture.share_instance;
-                let verdict = match applied.failures.first() {
-                    Some(e) => Err(e.clone()),
-                    None if applied.diff.is_empty() => Ok(()),
-                    None => {
-                        let probe = Arc::clone(&self.probe);
-                        self.probe_until(move || {
-                            let probe = Arc::clone(&probe);
-                            Box::pin(async move {
-                                if !probe.rnsd_running() {
-                                    return Err("rnsd is not running".to_string());
-                                }
-                                if sharing {
-                                    let facts = probe
-                                        .interfaces()
-                                        .await
-                                        .map_err(|e| format!("rnstatus: {e}"))?;
-                                    if !facts.iter().any(|f| f.kind == "Shared Instance" && f.up) {
-                                        return Err("the shared instance is not up".to_string());
-                                    }
-                                }
-                                if !probe.helpers_attached().await {
-                                    return Err("a helper did not re-attach".to_string());
-                                }
-                                Ok(())
-                            })
-                        })
-                        .await
-                    }
-                };
-                Ok(self.keep_or_revert(snap, verdict).await)
-            }
-            Planned::Region(region) => {
-                let snap = self.snapshot();
-                let r = region.clone();
-                if let Err(e) = self.spine.update(move |f| f.radio.region = Some(r)).await {
-                    return Ok(self.not_applied(snap, e).await);
-                }
-                let probe = Arc::clone(&self.probe);
-                let verdict = self
-                    .probe_until(move || {
-                        let probe = Arc::clone(&probe);
-                        let region = region.clone();
-                        Box::pin(async move {
-                            match probe.file_region().await? {
-                                Some(r) if r == region => Ok(()),
-                                _ => Err("interfaces.toml does not hold the region".to_string()),
-                            }
-                        })
-                    })
-                    .await;
-                Ok(self.keep_or_revert(snap, verdict).await)
-            }
+        match ran {
+            Ok(v) => Ok(ActionResult {
+                applied: true,
+                result: Some(v),
+                ..not_kept(None)
+            }),
+            Err(OneShotError::Refused(p)) => Err(p),
+            Err(OneShotError::Failed(e)) => Ok(not_kept(Some(format!("{failed}: {e}")))),
+        }
+    }
+}
+
+/// An action that was not kept, and why (its name is the caller's to fill in).
+fn not_kept(reason: Option<String>) -> ActionResult {
+    ActionResult {
+        action: String::new(),
+        applied: false,
+        reverted: false,
+        skipped: false,
+        reason,
+        result: None,
+    }
+}
+
+/// An attempt's outcome in the words of the report.
+fn attempted(outcome: Outcome) -> ActionResult {
+    match outcome {
+        Outcome::Kept => ActionResult {
+            applied: true,
+            ..not_kept(None)
+        },
+        Outcome::NotApplied(why) => not_kept(Some(why)),
+        Outcome::Reverted { why, note } => ActionResult {
+            reverted: true,
+            ..not_kept(Some(match note {
+                Some(n) => format!("probe_failed: {why} (reverted; {n})"),
+                None => format!("probe_failed: {why} (reverted)"),
+            }))
+        },
+        Outcome::RevertFailed { why, error } => {
+            not_kept(Some(format!("probe_failed: {why}; revert_failed: {error}")))
         }
     }
 }
@@ -1545,23 +1031,6 @@ mod tests {
         assert_eq!(
             BodyError::Shape("x".into()).problem().problem.code,
             "upstream_error"
-        );
-    }
-
-    #[test]
-    fn params_convert_flat_only() {
-        let m: Map<String, Value> = serde_json::from_str(
-            r#"{"frequency":869525000,"airtime_limit_long":1.5,"flow_control":false,"id_callsign":"N0CALL"}"#,
-        )
-        .unwrap();
-        let t = toml_params(&m).unwrap();
-        assert_eq!(t["frequency"], toml::Value::Integer(869_525_000));
-        assert_eq!(t["airtime_limit_long"], toml::Value::Float(1.5));
-        let nested: Map<String, Value> = serde_json::from_str(r#"{"x":{"y":1}}"#).unwrap();
-        assert!(toml_params(&nested).is_err());
-        assert_eq!(
-            Refusal::RegionUnset("R".into()).problem().body()["reason_code"],
-            "region_unset"
         );
     }
 }

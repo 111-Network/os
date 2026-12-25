@@ -760,6 +760,29 @@ covered_by = "l1.gate"
 strength = "F"
 needs = ["cargo"]
 
+# Layer 9 row D19, the change engine's Action trait over the Layer 6 applier (9-evolution/README.md §7.1, §7.4, §7.5; G20
+# (1) and (14)'s one-shot half): the four device actions and the two one-shots through the real applier, spine and
+# decision records, each case held against the tape of the applier before the move (9-evolution/verify/tapes/applier-l6/):
+# files with their mode, the record read through J9's get, the report; the same four dispatched from the typed action, a †
+# action and identify refused in a repair or a fix (§7.2); a plan that writes nothing; the cold restore of a run that died,
+# twice, cut, and from a snapshot that does not read; the one node-wide lock. rnsd is a stand-in for its rnstatus and the
+# one-shots answer from the tape: strength F.
+[[check]]
+id = "l1.node111.heal_engine"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_engine"]
+tier = "slow"
+layers = [1, 6, 9]
+seams = ["L6-L9:typed-actions"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_engine -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
 # Layer 9 row D10 (9-evolution/README.md §3.1, §3.4 rules 2 and 3; G19 (1) and (9)): the observer over real supervised
 # children (killed by signal), the real Supervised and Components control lists and a real ApiState: a SIGKILL opens one
 # incident with signal 9, five kills are one incident at count 5 (from ExitFacts.seq) and severity error, closed
