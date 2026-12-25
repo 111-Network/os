@@ -74,7 +74,9 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     `GET /networks/{net}/conversations/{conv}` (`?limit&since_seq`); `POST /networks/{net}/conversations/{conv}/messages`
     (`{text, size_mode?}` → 202 `{id, plan}`); `POST /messages/fanout/preview`, `POST /messages/fanout` (→ `{group_id, items}`);
     `GET|POST /bridge/edges`, `GET|PATCH|DELETE /bridge/edges/{id}`; `GET|PATCH /bridge/settings`; `GET /bridge/components`,
-    `POST /bridge/components/{id}/enable|disable|remove-files`; `GET /transport`, `PATCH /transport/posture`,
+    `POST /bridge/components/{id}/enable|disable|remove-files`; `GET /transport`, `PATCH /transport/posture`
+    (500 `internal` when it could not be saved: nothing changed, or `detail` names what holds; `PATCH /settings` and
+    `PATCH /bridge/settings` too),
     `POST /transport/join`. `{net}` is a network id (`meshtastic`, `lxmf`, `app:deltachat`, `app:simplex`; the colon is
     percent-encoded), `{conv}` an `fc-…` id. Lists use the `{schema, <plural>}` envelope; single resources are bare.
   - *Ids and order:* `fc-…` conversations, `fm-…` foreign messages (one per stored row; a split send is one row per part),

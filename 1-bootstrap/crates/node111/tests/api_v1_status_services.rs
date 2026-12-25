@@ -1490,6 +1490,50 @@ async fn settings_offer_dual_write() {
     assert_eq!(get(lo, "/api/v1/settings").json()["offer"], "dismissed");
 }
 
+/// An answer to the offer is written to two files. When the second cannot be
+/// (a full disk; a directory in its place, for a box that runs as root) the
+/// first is put back, so nothing is in force that the owner was told is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settings_patch_that_half_fails_changes_nothing() {
+    let n = node();
+    let lo = serve(&n.api, None).await;
+    let patch = |body: &str| send_json(lo, "PATCH", "/api/v1/settings", body, None);
+    let all = r#"{"alias":"roof","lan_enabled":true,"offer":"dismissed"}"#;
+    let file = n.state_dir().join("settings.json");
+    let blocker = n.state_dir().join("offer.json");
+    std::fs::create_dir_all(blocker.join("full")).unwrap();
+    let refused = || {
+        let r = patch(all);
+        r.problem(500, "internal");
+        let detail = r.json()["detail"].as_str().unwrap().to_string();
+        assert!(detail.starts_with("Nothing changed: "), "{detail}");
+    };
+
+    let none = get(lo, "/api/v1/settings").json();
+    refused();
+    assert!(!file.exists(), "there was no file");
+    assert_eq!(get(lo, "/api/v1/settings").json(), none);
+
+    // byte for byte: a line this release does not know stays too
+    n.write(
+        "state/settings.json",
+        "{\"alias\":\"attic\", \"later\":1}\n",
+    );
+    let before = get(lo, "/api/v1/settings").json();
+    refused();
+    let held = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(held, "{\"alias\":\"attic\", \"later\":1}\n");
+    assert_eq!(get(lo, "/api/v1/settings").json(), before);
+    assert!(get(lo, "/api/v1/status").json()["offer"].is_null());
+
+    std::fs::remove_dir_all(&blocker).unwrap();
+    let now = patch(all).json();
+    assert_eq!(
+        (&now["alias"], &now["offer"]),
+        (&json!("roof"), &json!("dismissed"))
+    );
+}
+
 // ---------------------------------------------------------------- kb
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

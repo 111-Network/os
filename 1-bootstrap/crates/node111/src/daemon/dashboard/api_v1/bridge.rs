@@ -614,8 +614,8 @@ async fn patch_settings(
         Err(e) => return bridge_problem(e),
     };
     if let (Some(o), Some(spine)) = (order, spine) {
-        if let Err(e) = spine.update(move |f| f.order.networks = o).await {
-            return super::transport::apply_problem(&e).into_response();
+        if let Err(e) = spine.change(move |f| f.order.networks = o).await {
+            return super::transport::rest_problem(&e, &p.named()).into_response();
         }
     }
     if let Some(order) = spine_order(&api) {

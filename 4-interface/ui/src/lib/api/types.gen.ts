@@ -4520,7 +4520,7 @@ export interface operations {
                 content?: never;
             };
             404: components["responses"]["Problem"];
-            /** @description internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, but a restart would accept it again; the node saves it as soon as it can */
+            /** @description internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, and the node saves it as soon as it can; until then a restart signs every browser out, or, when not even a note of it could be left, would accept the session again (`detail` says which) */
             500: components["responses"]["Problem"];
         };
     };
@@ -4861,6 +4861,8 @@ export interface operations {
             403: components["responses"]["Problem"];
             /** @description settings_locked */
             409: components["responses"]["Problem"];
+            /** @description internal: a settings file could not be written (a full disk); nothing changed, unless `detail` names what holds */
+            500: components["responses"]["Problem"];
         };
     };
     restartNode: {
@@ -5019,7 +5021,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk), so a restart would accept the session again; the node saves it as soon as it can */
+            /** @description internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk); the node saves it as soon as it can, and until then a restart signs every browser out, or, when not even a note of it could be left, would accept the session again (`detail` says which) */
             500: components["responses"]["Problem"];
         };
     };
@@ -5878,6 +5880,8 @@ export interface operations {
             404: components["responses"]["Problem"];
             /** @description consent_required (HAM confirmation or uplinked-channel send switch without a current `accept_warning`), component_unavailable */
             409: components["responses"]["Problem"];
+            /** @description internal: `state/bridge.json`, or `interfaces.toml` and the rendered config for `order`, could not be written (a full disk); nothing changed, or `detail` names what of the request was saved and holds */
+            500: components["responses"]["Problem"];
         };
     };
     listBridgeComponents: {
@@ -6031,6 +6035,8 @@ export interface operations {
             400: components["responses"]["Problem"];
             /** @description bad_request or settings_locked: the transport settings are read-only in this release (a spine from a newer release, or a locked setting); Layer 9 adds busy (§7.4 step 2): another change holds the node-wide apply lock, or the undo file exists in any phase; nothing is applied, nothing is armed and the call does not wait on the lock (a correction: it waited before; it was a 409 bad_request `another change is applying`). The problem's `detail` carries that attempt's id (`att-…`); only `code: busy` renders as the posture control's `busy`, any other 409 is not held by an attempt */
             409: components["responses"]["Problem"];
+            /** @description internal: `interfaces.toml` or the rendered config could not be written (a full disk); nothing changed, or `detail` names what of the request was applied and holds */
+            500: components["responses"]["Problem"];
         };
     };
     joinTransport: {

@@ -17,16 +17,18 @@
 //!   restores the previous `interfaces.toml` byte-exact and answers `applied: false,
 //!   reverted: true`. Only when they were kept does the rest (`instance_name`, `lan`,
 //!   `stock_autointerface`, `propagation_node`, callsign, order — no applier action
-//!   exists for them) follow through `Spine::update` (validate → save 0600 → re-render →
+//!   exists for them) follow through `Spine::change` (validate → save 0600 → re-render →
 //!   diff → `rnstatus --attach|--detach|--reload` or an rnsd restart with its dependants
 //!   in order); a failed step there is `applied: false, reverted: false` with the
-//!   `reason`. The PATCH is no proposal: it goes through
+//!   `reason`, and one whose file or config cannot be written is `500` with
+//!   `interfaces.toml` put back (`detail` names what the applier kept before it, and what
+//!   holds when the file could not be put back). The PATCH is no proposal: it goes through
 //!   [`Applier::apply_unrecorded`] (the same one-at-a-time lock, no decision record;
 //!   FB1). Without an applier in ext (a node without the device registry, tests) the
-//!   whole merge goes through `Spine::update` as before and `reverted` is `false`.
+//!   whole merge goes through `Spine::change` and `reverted` is `false`.
 //!   **A client that goes away does not cancel the change (V5-1):** everything past
 //!   the validation runs in a task of its own that the handler awaits, so the apply,
-//!   the probe (≤ 30 s) and the revert — or the `Spine::update` steps — run to the end
+//!   the probe (≤ 30 s) and the revert — or the `Spine::change` steps — run to the end
 //!   whether or not the answer is still wanted.
 //! - `POST /transport/join` → `TransportJoin` with `Cache-Control: no-store`: the
 //!   phone-relay descriptor (address, port, and the IFAC name and passphrase when IFAC is
@@ -132,6 +134,27 @@ pub fn apply_problem(e: &ApplyError) -> Problem {
             "The change could not be saved.",
         )
         .detail(e.to_string()),
+        ApplyError::Kept(_) => Problem::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The change was saved but not applied.",
+        )
+        .detail(e.to_string()),
+    }
+}
+
+/// [`apply_problem`] for the last step of a PATCH, which says what holds:
+/// `kept` is what holds of the same request before it (the applier's parts, the
+/// bridge's own settings).
+pub(super) fn rest_problem(e: &ApplyError, kept: &[String]) -> Problem {
+    let p = apply_problem(e);
+    match e {
+        _ if !kept.is_empty() => p.detail(format!(
+            "Applied and kept: {}. The rest: {e}",
+            kept.join(", ")
+        )),
+        ApplyError::Save(_) | ApplyError::Write(_) => p.detail(format!("Nothing changed: {e}")),
+        _ => p,
     }
 }
 
@@ -257,7 +280,7 @@ impl TransportPatch {
         out
     }
 
-    /// This patch without the applier's parts (what follows through `Spine::update`).
+    /// This patch without the applier's parts (what follows through `Spine::change`).
     fn without_applier_parts(mut self) -> Self {
         if let Some(p) = &mut self.posture {
             p.share_instance = None;
@@ -270,7 +293,7 @@ impl TransportPatch {
         self
     }
 
-    /// Apply the merge to the file (validation follows in `Spine::update`).
+    /// Apply the merge to the file (validation follows in `Spine::change`).
     fn merge(self, f: &mut crate::daemon::transport::interfaces::InterfacesFile) {
         if let Some(p) = self.posture {
             let d = &mut f.posture;
@@ -375,7 +398,7 @@ fn backbone_port_held(
 
 /// Everything a PATCH does past its validation (module doc): the applier's parts
 /// through [`Applier::apply_unrecorded`] when an applier is in ext (only a kept change
-/// lets the rest follow), then the rest through `Spine::update`. Owns what it needs: it
+/// lets the rest follow), then the rest through `Spine::change`. Owns what it needs: it
 /// runs in a task of its own (V5-1).
 async fn apply_patch(
     t: Arc<TransportApi>,
@@ -383,8 +406,10 @@ async fn apply_patch(
     p: TransportPatch,
 ) -> Response {
     let actions = p.applier_actions();
+    let mut kept = Vec::new();
     let rest = match applier {
         Some(ap) if !actions.is_empty() => {
+            kept.extend(actions.iter().map(Action::summary));
             match ap.apply_unrecorded(actions).await {
                 Ok(report) if report.applied => {}
                 Ok(report) => return Json(report_json(&report, &t)).into_response(),
@@ -399,9 +424,9 @@ async fn apply_patch(
         }
         _ => p,
     };
-    match t.spine.update(move |f| rest.merge(f)).await {
+    match t.spine.change(move |f| rest.merge(f)).await {
         Ok(applied) => Json(result_json(&applied, &t)).into_response(),
-        Err(e) => apply_problem(&e).into_response(),
+        Err(e) => rest_problem(&e, &kept).into_response(),
     }
 }
 

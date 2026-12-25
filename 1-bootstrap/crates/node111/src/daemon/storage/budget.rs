@@ -401,6 +401,8 @@ pub struct Budget {
     logs: fn(&Path) -> logs::Figure,
     /// [`logs::opened`].
     opened: fn(&Path),
+    /// [`crate::config::TERMUX_LOG`] on a Termux node: the daemon's own log, outside the root.
+    own_log: Option<PathBuf>,
     /// [`RECLAIM_PER_PASS`].
     per_pass: u64,
     /// Held over each read and write of the settings file until `inner` holds what it said, so the
@@ -471,8 +473,13 @@ fn logs_there(layout: &DaemonLayout) -> Vec<PathBuf> {
         let dir = registry::Paths::of(&layout.root, c).bridge;
         dir.join(format!("{}.log", c.id))
     }));
-    there.retain(|log| std::fs::symlink_metadata(log).is_ok_and(|m| m.is_file()));
+    there.retain(|log| is_log(log));
     there
+}
+
+/// A regular file: a link is neither rotated nor counted (§13.8).
+fn is_log(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
 /// `class`'s place in [`Class::ALL`].
@@ -529,6 +536,7 @@ impl Budget {
             disk: disk_of,
             logs: logs::figure,
             opened: logs::opened,
+            own_log: crate::config::on_termux().then(|| crate::config::TERMUX_LOG.into()),
             per_pass: RECLAIM_PER_PASS,
             file: Mutex::default(),
             inner: Mutex::default(),
@@ -538,7 +546,8 @@ impl Budget {
     /// What a start does before the first pass: the logs on disk told to the rings, the settings
     /// read, `keep_default` stored once.
     fn begin(&self, layout: &DaemonLayout) {
-        for log in logs_there(layout) {
+        let own = self.own_log.iter().filter(|log| is_log(log)).cloned();
+        for log in logs_there(layout).into_iter().chain(own) {
             (self.opened)(&log);
         }
         self.refresh(None);
@@ -1032,6 +1041,7 @@ mod tests {
             disk: fake_disk,
             logs: fake_logs,
             opened: fake_opened,
+            own_log: None,
             per_pass: RECLAIM_PER_PASS,
             file: Mutex::default(),
             inner: Mutex::default(),
@@ -1540,6 +1550,42 @@ mod tests {
         let link = dir.path().join("bridge/simplex/simplex.log");
         std::os::unix::fs::symlink(dir.path().join("agent/other.log"), link).unwrap();
         assert_eq!(logs_there(&at), own.map(|name| dir.path().join(name)));
+    }
+
+    /// On Termux the daemon's stderr is a file outside the root, which only `run` names: the rings
+    /// are told of it as of a child's log.
+    #[test]
+    fn a_start_on_termux_finds_the_daemons_own_log() {
+        let run = include_str!("../../../../../termux/sv/111node/run");
+        let path = crate::config::TERMUX_LOG;
+        let under = path
+            .strip_prefix("/data/data/com.termux/files/usr/")
+            .unwrap();
+        assert!(run.contains("PREFIX=${PREFIX:-/data/data/com.termux/files/usr}\n"));
+        assert!(
+            run.contains(&format!("\nLOG=\"$PREFIX/{under}\"\n")),
+            "{under}"
+        );
+        assert!(run.contains("\nexec >>\"$LOG\" 2>&1\n"), "appended to");
+
+        let mut n = Node::new();
+        let at = layout(n.dir.path());
+        let real = Budget::new(&at, n.budget.service.store(), None, &n.fabric);
+        let named = real.own_log.as_deref();
+        assert_eq!(named, real.termux.then_some(Path::new(path)));
+
+        let own = n.dir.path().join("111node.log");
+        let told = || RING.with_borrow(|r| r.contains(&own));
+        n.budget.own_log = Some(own.clone());
+        n.budget.begin(&at);
+        assert!(!told(), "there is none");
+        std::os::unix::fs::symlink("/dev/null", &own).unwrap();
+        n.budget.begin(&at);
+        assert!(!told(), "a link");
+        std::fs::remove_file(&own).unwrap();
+        std::fs::write(&own, b"111node: starting\n").unwrap();
+        n.budget.begin(&at);
+        assert!(told());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -25,11 +25,15 @@
 //!   present, else the file) and `lan_locked` says whether the env pins it;
 //!   `offer` from `state/offer.json` (Layer 1's record), else the file's last
 //!   write.
+//! - A PATCH that cannot be written is `500 internal`: nothing changed, or its
+//!   detail names what holds.
 //! - Every successful PATCH publishes a `status` frame (alias shows in status).
 
 use super::{auth, status, ApiRouter, ApiState, Problem};
 use crate::daemon::dashboard::bind::{self, SETTINGS_FILE};
 use crate::daemon::dashboard::OfferState;
+use crate::util::fs;
+use anyhow::Context;
 use axum::extract::State;
 use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -43,6 +47,8 @@ use std::sync::{Arc, Mutex};
 /// Alias length cap (characters, after trimming).
 pub const ALIAS_MAX: usize = 64;
 pub const OFFER_FILE: &str = "offer.json";
+/// Opens the detail of a failed `PATCH` that left both files as they were.
+const UNCHANGED: &str = "Nothing changed";
 
 pub fn router() -> ApiRouter {
     axum::Router::new().route("/api/v1/settings", get(get_settings).patch(patch_settings))
@@ -89,8 +95,8 @@ pub struct Settings {
 
 /// Read `state/settings.json` (absent/garbled → defaults).
 pub fn read_file(state_dir: &Path) -> SettingsFile {
-    use crate::util::fs::{read_regular, SMALL_FILE_MAX}; // `sudo 111 config` reads it too
-    read_regular(&state_dir.join(SETTINGS_FILE), SMALL_FILE_MAX)
+    // `sudo 111 config` reads it too
+    fs::read_regular(&state_dir.join(SETTINGS_FILE), fs::SMALL_FILE_MAX)
         .ok()
         .and_then(|(b, _)| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
@@ -244,18 +250,20 @@ pub fn write_offer(state_dir: &Path, state: &str) -> anyhow::Result<()> {
         "state": state,
         "recorded_at": rfc3339_now(),
     });
-    crate::util::fs::atomic_write(
+    fs::atomic_write(
         &state_dir.join(OFFER_FILE),
         body.to_string().as_bytes(),
         0o644,
     )
 }
 
-/// Apply a validated patch to disk (+ the in-memory offer mirror).
+/// Apply a validated patch to disk (+ the in-memory offer mirror). When the
+/// second file cannot be written the first is put back; the error says what
+/// holds.
 pub fn apply(api: &ApiState, p: &Patch) -> anyhow::Result<()> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state_dir = api.layout.state_dir();
-    std::fs::create_dir_all(&state_dir)?;
+    std::fs::create_dir_all(&state_dir).context(UNCHANGED)?;
     let mut f = read_file(&state_dir);
     f.schema = 1;
     if let Some(alias) = &p.alias {
@@ -268,9 +276,24 @@ pub fn apply(api: &ApiState, p: &Patch) -> anyhow::Result<()> {
         f.offer = Some(offer.to_string());
     }
     let json = serde_json::to_vec_pretty(&f)?;
-    crate::util::fs::atomic_write(&state_dir.join(SETTINGS_FILE), &json, 0o644)?;
+    let path = state_dir.join(SETTINGS_FILE);
+    let held = fs::read_regular(&path, fs::SMALL_FILE_MAX).ok();
+    fs::atomic_write(&path, &json, 0o644).context(UNCHANGED)?;
     if let Some(offer) = p.offer {
-        write_offer(&state_dir, offer)?;
+        if let Err(e) = write_offer(&state_dir, offer) {
+            let undone = match held {
+                Some((bytes, _)) => fs::atomic_write(&path, &bytes, 0o644),
+                None => std::fs::remove_file(&path)
+                    .map_err(Into::into)
+                    .and_then(|()| fs::fsync_dir(&state_dir)),
+            };
+            return Err(match undone {
+                Ok(()) => e.context(UNCHANGED),
+                Err(undo) => e.context(format!(
+                    "{SETTINGS_FILE} holds the change and {OFFER_FILE} does not ({undo:#})"
+                )),
+            });
+        }
         api.dash.write().unwrap().offer = Some(OfferState {
             tier: "standard".into(),
             state: offer.into(),

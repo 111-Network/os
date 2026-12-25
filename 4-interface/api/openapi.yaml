@@ -84,7 +84,7 @@ paths:
       responses:
         "204": { description: Forgotten }
         "404": { $ref: "#/components/responses/Problem" }
-        "500": { description: "internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, but a restart would accept it again; the node saves it as soon as it can", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, and the node saves it as soon as it can; until then a restart signs every browser out, or, when not even a note of it could be left, would accept the session again (`detail` says which)", $ref: "#/components/responses/Problem" }
   /api/v1/devices/{id}/flash:
     post:
       operationId: flashDevice
@@ -188,6 +188,7 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
         "403": { $ref: "#/components/responses/Problem" }
         "409": { description: settings_locked, $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: a settings file could not be written (a full disk); nothing changed, unless `detail` names what holds", $ref: "#/components/responses/Problem" }
   /api/v1/node/restart:
     post:
       operationId: restartNode
@@ -232,7 +233,7 @@ paths:
       operationId: authLogout
       responses:
         "204": { description: Session revoked }
-        "500": { description: "internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk), so a restart would accept the session again; the node saves it as soon as it can", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk); the node saves it as soon as it can, and until then a restart signs every browser out, or, when not even a note of it could be left, would accept the session again (`detail` says which)", $ref: "#/components/responses/Problem" }
   # ---- Layer 5: Messaging & Data (5-messaging/README.md §15; additive) ----
   /api/v1/messages/threads:
     get:
@@ -520,6 +521,7 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { description: "consent_required (HAM confirmation or uplinked-channel send switch without a current `accept_warning`), component_unavailable", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `state/bridge.json`, or `interfaces.toml` and the rendered config for `order`, could not be written (a full disk); nothing changed, or `detail` names what of the request was saved and holds", $ref: "#/components/responses/Problem" }
   /api/v1/bridge/components:
     get:
       operationId: listBridgeComponents
@@ -571,6 +573,7 @@ paths:
         "200": { description: "The outcome and the transport facts after it", content: { application/json: { schema: { $ref: "#/components/schemas/TransportPostureResult" } } } }
         "400": { $ref: "#/components/responses/Problem" }
         "409": { description: "bad_request or settings_locked: the transport settings are read-only in this release (a spine from a newer release, or a locked setting); Layer 9 adds busy (§7.4 step 2): another change holds the node-wide apply lock, or the undo file exists in any phase; nothing is applied, nothing is armed and the call does not wait on the lock (a correction: it waited before; it was a 409 bad_request `another change is applying`). The problem's `detail` carries that attempt's id (`att-…`); only `code: busy` renders as the posture control's `busy`, any other 409 is not held by an attempt", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `interfaces.toml` or the rendered config could not be written (a full disk); nothing changed, or `detail` names what of the request was applied and holds", $ref: "#/components/responses/Problem" }
   /api/v1/transport/join:
     post:
       operationId: joinTransport

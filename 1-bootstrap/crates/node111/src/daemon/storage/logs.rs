@@ -4,8 +4,10 @@
 //! **What is capped**: every file `supervise::open_log` opened since the daemon started, and the
 //! children's logs an earlier run left, which the budget's start names (`agent/111-agent.log`,
 //! `agent/llama-server.log`, `rns/rnsd.log`, the Meshtastic children's, each component's), recorded
-//! with [`opened`] and listed by [`capped`]. `agent/events.jsonl` keeps its own FIFO and is only
-//! counted; the journald namespace keeps its own cap.
+//! with [`opened`] and listed by [`capped`]. On Termux the budget's start names one more, the
+//! daemon's own (`config::TERMUX_LOG`), which `termux/sv/111node/run` appends to as `open_log`
+//! does. `agent/events.jsonl` keeps its own FIFO and is only counted; the journald namespace keeps
+//! its own cap.
 //!
 //! **The ring** ([`on_pass`], §4.3 step 5). One `stat` per log; one over `logs.max_file_bytes` is
 //! rotated ([`rotate`]): its last half is copied to `<name>.1`, replacing it, and the log is
@@ -516,6 +518,47 @@ mod tests {
         for child in &children {
             child.stop_and_wait(Duration::from_secs(5)).await;
         }
+    }
+
+    /// The daemon's own log on Termux: the shipped `run`, with a stand-in for the daemon that writes
+    /// to its stderr before and after the pass.
+    #[test]
+    fn the_log_termuxs_run_script_appends_to_rotates_under_it() {
+        let prefix = tempfile::tempdir().unwrap();
+        let bin = prefix.path().join("var/lib/111/current/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let daemon = b"#!/bin/sh\necho before >&2\nread -r _\necho after >&2\n";
+        fs::write(bin.join("111"), daemon).unwrap();
+        fs::set_permissions(bin.join("111"), fs::Permissions::from_mode(0o755)).unwrap();
+        let log = prefix.path().join("var/log/111node.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, lines(3 * CAP as usize)).unwrap();
+        let run = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../termux/sv/111node/run");
+        let mut child = std::process::Command::new("sh")
+            .arg(run)
+            .env("PREFIX", prefix.path())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !fs::read(&log).unwrap().ends_with(b"before\n") {
+            assert!(std::time::Instant::now() < end, "it never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let rings = Rings::new();
+        *lock(&rings.max) = Some(CAP);
+        rings.record(&log);
+        rings.on_pass(None);
+        assert_eq!(size(&log), Some(0));
+        let kept = fs::read(beside(&log, KEPT)).unwrap();
+        assert_eq!(kept.len() as u64, CAP / 2);
+        assert!(kept.ends_with(b"111node: starting\nbefore\n"));
+
+        child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read(&log).unwrap(), b"after\n", "at the new end");
+        assert_eq!(rings.figure(prefix.path()).bytes, CAP / 2 + 6);
     }
 
     #[test]

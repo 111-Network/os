@@ -503,7 +503,7 @@ async fn died_mid_apply(case: &str) -> (Node, &'static str, Vec<u8>, Files) {
     let n = node(reads(case), Value::Null);
     let before = files(&n.layout);
     let (mut a, ..) = planned(&n, &typed(&tape(case)));
-    let snapshot = a.snapshot();
+    let snapshot = a.snapshot().await;
     a.apply().await.unwrap();
     assert_ne!(files(&n.layout)[0], before[0], "{case} applied");
     let name = a.name();
@@ -589,7 +589,7 @@ async fn a_cold_restore_never_leaves_a_file_that_does_not_load() {
     let file = n.layout.root.join(WRITTEN[0]);
     std::fs::write(&file, "[radio\n").unwrap();
     let (a, ..) = planned(&n, &typed(&tape("region-kept")));
-    let snapshot = a.snapshot();
+    let snapshot = a.snapshot().await;
     restore_cold(&n.layout, a.name(), &snapshot).unwrap();
     assert_eq!(interfaces::read(&file).unwrap(), n.spine.file());
 }

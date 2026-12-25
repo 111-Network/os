@@ -1521,6 +1521,24 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# A log line stderr cannot take (under Termux it is a file, on the disk that is full) is dropped, never a panic: a sign-out
+# that could be neither saved nor logged leaves sign-in working, and the binary still answers (util/stderr.rs).
+[[check]]
+id = "l1.node111.stderr_full"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "stderr_full"]
+tier = "slow"
+layers = [1, 4]
+seams = ["L1-L4:pairing-auth"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test stderr_full -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
 # THE node111 --lib TESTS, SPLIT BY MODULE PATH. One `cargo test -p node111 --lib` runs them all (in a gate run too: l1.gate's
 # one cargo test prints them under the single binary `unittests src/lib.rs`), and the libtest adapter gives each test to
 # the unit whose filter (a substring of the test's path, the longest wins) it contains, and to the unit with no filter when

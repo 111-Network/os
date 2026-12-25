@@ -238,7 +238,7 @@ pub async fn apply_join(spine: &Spine, d: &JoinDescriptor) -> Result<(String, Ap
         }
         None => None,
     };
-    match spine.update(move |f| f.upsert(entry)).await {
+    match spine.change(move |f| f.upsert(entry)).await {
         Ok(applied) => {
             if prior.is_none() {
                 if let Err(e) = config::remove_client_ifac(&root, &name) {
@@ -248,7 +248,8 @@ pub async fn apply_join(spine: &Spine, d: &JoinDescriptor) -> Result<(String, Ap
             Ok((name, applied))
         }
         Err(e) => {
-            if let Some(prior) = prior {
+            // a file that kept the entry keeps its passphrase too
+            if let Some(prior) = prior.filter(|_| !matches!(e, ApplyError::Kept(_))) {
                 let undo = match prior {
                     Some(p) => config::write_client_ifac(&root, &name, &p),
                     None => config::remove_client_ifac(&root, &name),

@@ -47,6 +47,10 @@ pub fn on_termux() -> bool {
 /// Restart command on a Termux node (runit service dir; explicit `SVDIR` so it
 /// also works in a non-login `ssh … 'cmd'` session).
 pub const TERMUX_RESTART: &str = "SVDIR=$PREFIX/var/service sv restart 111node";
+/// The file the daemon's stdout and stderr are appended to on a Termux node
+/// (`termux/sv/111node/run`, with Termux's own `$PREFIX`); on Linux they go to
+/// the journal, which caps itself.
+pub const TERMUX_LOG: &str = "/data/data/com.termux/files/usr/var/log/111node.log";
 /// Restart command on a systemd host.
 pub const HOST_RESTART: &str = "sudo systemctl restart 111node";
 

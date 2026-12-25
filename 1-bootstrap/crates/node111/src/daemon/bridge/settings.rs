@@ -275,6 +275,23 @@ pub struct SettingsPatch {
     pub announce: Option<AnnouncePatch>,
 }
 
+impl SettingsPatch {
+    /// The parts this patch has that `state/bridge.json` keeps, by their name.
+    pub fn named(&self) -> Vec<String> {
+        [
+            ("adapters", self.adapters.is_some()),
+            ("recipient_lists", self.recipient_lists.is_some()),
+            ("channels", !self.channels.is_empty()),
+            ("ham", !self.ham.is_empty()),
+            ("announce", self.announce.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, has)| *has)
+        .map(|(name, _)| name.to_string())
+        .collect()
+    }
+}
+
 fn list_id_ok(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id

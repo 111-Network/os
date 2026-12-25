@@ -508,8 +508,9 @@ impl engine::Action for DeviceAction {
         }
     }
 
-    fn snapshot(&self) -> Bytes {
-        Snapshot::take(&self.host.spine).encode()
+    fn snapshot(&self) -> BoxFut<'_, Bytes> {
+        let spine = &self.host.spine;
+        Box::pin(async move { spine.settled(|| Snapshot::take(spine).encode()).await })
     }
 
     fn apply(&mut self) -> BoxFut<'_, Result<(), NotApplied>> {
@@ -723,7 +724,10 @@ fn config_note(layout: &DaemonLayout, before: &Option<String>) -> Option<String>
 /// `Spine::update` saved `interfaces.toml` before it failed (the render or
 /// the `rns/config` write failed): the change is on disk and must be undone.
 fn saved_anyway(e: &SpineError) -> bool {
-    matches!(e, SpineError::Write(_) | SpineError::NewerConfig)
+    matches!(
+        e,
+        SpineError::Write(_) | SpineError::Kept(_) | SpineError::NewerConfig
+    )
 }
 
 /// JSON params (flat strings, numbers, booleans) → the entry's TOML table.

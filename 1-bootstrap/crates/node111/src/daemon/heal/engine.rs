@@ -125,8 +125,9 @@ pub trait Action: Send + Sync {
     /// action keeps what it resolved (a device's port), which `apply()` then does.
     fn plan(&mut self, facts: &Facts) -> Plan;
 
-    /// The target as it is now, for the two restores.
-    fn snapshot(&self) -> Bytes;
+    /// The target as it is now, for the two restores: once no other route's change of it is half
+    /// done, which could still be put back.
+    fn snapshot(&self) -> BoxFut<'_, Bytes>;
 
     /// Do what `plan()` resolved; without a plan, nothing.
     fn apply(&mut self) -> BoxFut<'_, Result<(), NotApplied>>;
@@ -165,7 +166,7 @@ pub enum Outcome {
 /// One planned action (§7.4 steps 3 to 5, as Layer 6 runs them): snapshot, apply, probe, and keep,
 /// or restore.
 pub async fn attempt(action: &mut dyn Action) -> Outcome {
-    let snapshot = action.snapshot();
+    let snapshot = action.snapshot().await;
     let verdict = match action.apply().await {
         Ok(()) => action.probe().await,
         Err(NotApplied { why, wrote: true }) => Err(why),

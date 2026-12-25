@@ -6,6 +6,18 @@
 /// downgrade an install below this floor; release machinery bumps it (T15).
 pub const MIN_INSTALLER_VERSION: &str = "2026.10.01";
 
+/// This crate's `eprintln!`, in the place of std's for every module below: a line stderr cannot
+/// take is dropped, where std's macro panics ([`util::stderr`]). It has to stand before the `mod`s.
+macro_rules! eprintln {
+    () => { $crate::util::stderr::line(format_args!("")) };
+    ($($arg:tt)*) => { $crate::util::stderr::line(format_args!($($arg)*)) };
+}
+
+/// This crate's `eprint!`, as [`eprintln!`].
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::util::stderr::text(format_args!($($arg)*)) };
+}
+
 pub mod calver;
 pub mod cli;
 pub mod config;

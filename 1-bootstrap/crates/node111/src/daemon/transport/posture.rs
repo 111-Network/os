@@ -46,6 +46,7 @@ use crate::daemon::services::ServiceId;
 use crate::daemon::supervise::{ChildControl, ChildState};
 use crate::daemon::DaemonLayout;
 use crate::install::categorize::Category;
+use crate::util::fs;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
@@ -209,6 +210,9 @@ pub enum ApplyError {
     Invalid(Invalid),
     Save(String),
     Write(String),
+    /// The config was not written and `interfaces.toml` holds the change all
+    /// the same: it could not be put back ([`Spine::change`]).
+    Kept(String),
 }
 
 impl std::fmt::Display for ApplyError {
@@ -223,6 +227,11 @@ impl std::fmt::Display for ApplyError {
             ApplyError::Invalid(e) => write!(f, "refused: {e}"),
             ApplyError::Save(e) => write!(f, "not saved: {e}"),
             ApplyError::Write(e) => write!(f, "rns/config not written: {e}"),
+            ApplyError::Kept(e) => write!(
+                f,
+                "interfaces.toml holds the change and rns/config does not, so it takes effect when \
+                 the node restarts: {e}"
+            ),
         }
     }
 }
@@ -630,12 +639,71 @@ impl Spine {
     }
 
     /// Change the file through `f`, validate, save (0600, atomic), mirror
-    /// the binding into `devices.json`, then apply.
+    /// the binding into `devices.json`, then apply. When only the apply fails
+    /// the file stays changed: the applier restores its own snapshot; a caller
+    /// without one uses [`Self::change`].
     pub async fn update<F>(&self, f: F) -> Result<Applied, ApplyError>
     where
         F: FnOnce(&mut InterfacesFile) + Send,
     {
         let _g = self.apply_lock.lock().await;
+        self.update_locked(f).await
+    }
+
+    /// [`Self::update`], all or nothing: when `rns/config` cannot be written
+    /// the file is put back, so an error means that nothing changed, but for
+    /// [`ApplyError::Kept`].
+    pub async fn change<F>(&self, f: F) -> Result<Applied, ApplyError>
+    where
+        F: FnOnce(&mut InterfacesFile) + Send,
+    {
+        let _g = self.apply_lock.lock().await;
+        if !config::should_regenerate(&self.layout) {
+            return Err(ApplyError::NewerConfig);
+        }
+        let before = self.file();
+        let path = interfaces::path(&self.layout.state_dir());
+        let held = fs::read_regular(&path, fs::SMALL_FILE_MAX).ok();
+        let why = match self.update_locked(f).await {
+            Err(ApplyError::Write(why)) => why,
+            done => return done,
+        };
+        let undone = match held {
+            Some((bytes, _)) => {
+                fs::atomic_write(&path, &bytes, 0o600).map_err(|e| format!("{e:#}"))
+            }
+            None => interfaces::save(&self.layout.state_dir(), &before).map_err(|e| e.to_string()),
+        };
+        match undone {
+            Ok(()) => {
+                self.hold(before);
+                Err(ApplyError::Write(why))
+            }
+            Err(undo) => Err(ApplyError::Kept(format!("{why}; {undo}"))),
+        }
+    }
+
+    /// What `read` finds while no change is under way: [`Self::change`] may
+    /// still put back what the files and [`Self::file`] hold until it returns.
+    pub async fn settled<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _g = self.apply_lock.lock().await;
+        read()
+    }
+
+    /// `f` is the file on disk now: keep it, and mirror its binding.
+    fn hold(&self, f: InterfacesFile) {
+        let binding = f.meshtastic_binding();
+        write(&self.file, f);
+        let mirror = read(&self.mirror);
+        if let Some(line) = mirror(binding.as_ref().map(|(id, b)| (id.as_str(), b))) {
+            eprintln!("111 transport: {line}");
+        }
+    }
+
+    async fn update_locked<F>(&self, f: F) -> Result<Applied, ApplyError>
+    where
+        F: FnOnce(&mut InterfacesFile) + Send,
+    {
         if self.read_only {
             return Err(ApplyError::ReadOnly);
         }
@@ -646,12 +714,7 @@ impl Spine {
             interfaces::SaveError::Invalid(i) => ApplyError::Invalid(i),
             other => ApplyError::Save(other.to_string()),
         })?;
-        let binding = next.meshtastic_binding();
-        write(&self.file, next);
-        let mirror = read(&self.mirror);
-        if let Some(line) = mirror(binding.as_ref().map(|(id, b)| (id.as_str(), b))) {
-            eprintln!("111 transport: {line}");
-        }
+        self.hold(next);
         self.apply_locked(false).await
     }
 

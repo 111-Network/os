@@ -4409,7 +4409,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/SettingsPatch"},
     "query": [],
     "pathParams": [],
-    "errors": [403,409]
+    "errors": [403,409,500]
   },
   "restartNode": {
     "method": "POST",
@@ -5050,7 +5050,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/BridgeSettingsPatch"},
     "query": [],
     "pathParams": [],
-    "errors": [400,404,409]
+    "errors": [400,404,409,500]
   },
   "listBridgeComponents": {
     "method": "GET",
@@ -5138,7 +5138,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": {"$ref":"#/components/schemas/TransportPosturePatch"},
     "query": [],
     "pathParams": [],
-    "errors": [400,409]
+    "errors": [400,409,500]
   },
   "joinTransport": {
     "method": "POST",
