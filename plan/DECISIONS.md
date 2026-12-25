@@ -686,5 +686,10 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
   `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
   takes any value from 1 byte: a floor of 64 KiB?
+- **A gateway retries what it owes (2026-12-25; the lead's pick after lab scenario S3, built until the owner flips it):** after a 429, a 5xx or an
+  outage the hub's own link does not see, nothing was sent until somebody pressed "Flush now", and a revoked token lost messages for good. The root
+  README says that gateways flush "whenever connectivity appears" and G10 item 4 of Layer 7 says "`Retry` with back-off", while §5.9 says "no
+  timer". Picked: one wake with back-off, armed only while something is owed to a pair and gone when nothing is, so an idle node still has no
+  timer; a reopened stream asks for the post; 401 and 403 speak about the carrier, never about a message. §5.9 is amended additively.
 - **Layers 8 and 9 are locked (D38, D39)**: Layer 8's board is written (T0 next); Layer 9's board comes next; no Layer 9 code before its board.
 - **The cross-layer test system (D36, D37)**: building per `plan/cross-layer/test-system/TASKS.md`.
