@@ -502,7 +502,7 @@ impl NearbySource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn doc(nodes: serde_json::Value) -> Vec<u8> {
         json!({"schema": 1, "nodes": nodes})
@@ -714,5 +714,136 @@ mod tests {
         assert_eq!(s.label, "heard via Meshtastic on Bench radio");
         assert_eq!(s.id, "meshtastic:abcd1234abcd1234");
         assert_eq!(serde_json::to_value(&s).unwrap()["kind"], "meshtastic");
+    }
+
+    /// `presence.schema.json`, the rules the reader and its stand-ins write by (their side: the sidecar's
+    /// `tests/test_schema.py`).
+    fn schema() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../5-messaging/sidecars/meshtastic-presence/presence.schema.json"
+        );
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    fn resolve<'a>(s: &'a Value, rule: &'a Value) -> &'a Value {
+        match rule["$ref"].as_str() {
+            Some(r) => s.pointer(r.trim_start_matches('#')).unwrap(),
+            None => rule,
+        }
+    }
+
+    /// The values `rule` allows at its edges (the upper one first) and the nearest ones it refuses.
+    fn edges(rule: &Value) -> (Vec<Value>, Vec<Value>) {
+        let mut bad = vec![json!(true)];
+        let good = match (rule["minimum"].as_i64(), rule["maximum"].as_i64()) {
+            (Some(lo), Some(hi)) => {
+                bad.extend([json!(lo - 1), json!(hi + 1)]);
+                if rule["type"] == "number" {
+                    bad.extend([json!(lo as f64 - 0.01), json!(hi as f64 + 0.01)]);
+                }
+                vec![json!(hi), json!(lo)]
+            }
+            _ => match (rule["x-maxUtf8Bytes"].as_u64(), rule["pattern"].as_str()) {
+                (Some(max), None) => vec![json!("x".repeat(max as usize)), json!("")],
+                (None, Some("^![0-9a-f]{8}$")) => {
+                    bad.extend(["", "!FFFFFFFE", "fffffffe", "!0fffffffe"].map(|b| json!(b)));
+                    vec![json!("!fffffffe")]
+                }
+                (None, Some("^[A-Za-z0-9+/]{43}=$")) => {
+                    let of = |n: usize, end: &str| json!("A".repeat(n) + end);
+                    bad.extend([of(44, ""), of(42, "="), of(42, "=="), of(42, "-=")]);
+                    vec![of(43, "=")]
+                }
+                _ => panic!("no probe for the rule {rule}"),
+            },
+        };
+        (good, bad)
+    }
+
+    /// An object with every property of `rule` at its upper edge.
+    fn full(s: &Value, rule: &Value) -> Value {
+        let props = rule["properties"].as_object().unwrap();
+        let of = |r: &Value| match r["type"].as_str() {
+            Some("object") => full(s, r),
+            _ => edges(r).0.remove(0),
+        };
+        Value::Object(
+            props
+                .iter()
+                .map(|(k, r)| (k.clone(), of(resolve(s, r))))
+                .collect(),
+        )
+    }
+
+    /// One schema, three sides (§14 "Presence reader"): everything the schema lets a writer write is
+    /// read, nothing outside its bounds is, and no field is known to one side alone.
+    #[test]
+    fn the_schema_the_writers_keep_is_the_one_read_here() {
+        let s = schema();
+        assert_eq!(s["properties"]["schema"]["const"], SCHEMA);
+        assert_eq!(s["properties"]["nodes"]["maxItems"], MAX_NODES);
+        assert_eq!(s["$defs"]["name"]["x-maxUtf8Bytes"], MAX_NAME_BYTES);
+        assert_eq!(s["x-maxDocumentBytes"], MAX_FILE_BYTES);
+
+        let node = &s["$defs"]["node"];
+        let row = full(&s, node);
+        let read = |row: &Value| parse(&doc(json!([row])));
+        let published = serde_json::to_value(&read(&row).unwrap()[0]).unwrap();
+        for (k, v) in published.as_object().unwrap() {
+            assert!(!v.is_null(), "{k}: published, and not in the schema");
+        }
+        assert!(!published["position"]["alt_m"].is_null());
+
+        for (parent, rule) in [("", node), ("/position", &node["properties"]["position"])] {
+            for (k, r) in rule["properties"].as_object().unwrap() {
+                let at = format!("{parent}/{k}");
+                let mut absent = row.clone();
+                let object = absent.pointer_mut(parent).unwrap();
+                object.as_object_mut().unwrap().remove(k);
+                let required = rule["required"].as_array().unwrap().contains(&json!(k));
+                assert_eq!(read(&absent).is_err(), required, "{at} absent");
+
+                let r = resolve(&s, r);
+                let (good, bad) = match r["type"].as_str() {
+                    Some("object") => (vec![], vec![json!(true)]),
+                    _ => edges(r),
+                };
+                for (v, ok) in good
+                    .iter()
+                    .map(|v| (v, true))
+                    .chain(bad.iter().map(|v| (v, false)))
+                {
+                    let mut row = row.clone();
+                    *row.pointer_mut(&at).unwrap() = v.clone();
+                    if at == "/num" {
+                        row["id"] = json!(format!("!{:08x}", v.as_i64().unwrap_or(0)));
+                    }
+                    assert_eq!(read(&row).is_ok(), ok, "{at} = {v}");
+                }
+            }
+        }
+    }
+
+    /// The reader's other output, the `--once` line, is `$defs/identify` of the same schema.
+    #[test]
+    fn the_identify_line_of_the_schema_is_read_whole() {
+        use super::super::identify::{parse_once, MAX_ONCE_BYTES};
+        let s = schema();
+        let rule = &s["$defs"]["identify"];
+        assert_eq!(rule["x-maxDocumentBytes"], MAX_ONCE_BYTES);
+        assert_eq!(rule["properties"]["schema"]["const"], 1);
+        let info = full(&s, &rule["properties"]["my_node_info"]);
+        let line = json!({"schema": 1, "my_node_info": info}).to_string();
+        let read = parse_once(line.as_bytes()).unwrap();
+        assert_eq!((read.num, read.id.as_str()), (0xffff_fffe, "!fffffffe"));
+        for (what, text) in [
+            ("long_name", read.long_name),
+            ("short_name", read.short_name),
+            ("hw_model", read.hw_model),
+            ("firmware_version", read.firmware_version),
+        ] {
+            assert_eq!(info[what], text, "{what}");
+        }
     }
 }

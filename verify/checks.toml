@@ -3435,7 +3435,7 @@ needs = ["python3", "docker", "dockerd", "root", "nft", "iptables"]
 path = "5-messaging/sidecars/meshtastic-presence/tests/test_presence.py"
 mirrors = "b"
 seam = "L5-L6:presence-file"
-parity = "none"
+parity = "l5.presence-sidecar"
 
 # a fake RNS + LXMF surface injected through sys.modules (Reticulum, Identity, Destination, Transport, LXMRouter, LXMessage),
 # semantics read from rns 1.5.7 / lxmf 1.2.1; nothing imports the real libraries (l6.lxmf-sidecar). Unverified against them: G3.
@@ -3567,7 +3567,15 @@ parity = "none"
 path = "4-interface/verify/stub-meshmud.py"
 mirrors = "a"
 seam = "L5-L6:presence-file"
-parity = "none"
+parity = "l5.presence-sidecar"
+
+# FakeReader and the loopback board of the daemon's own test: test_schema.py (RustFakeTests) runs the reader's text out of this
+# file and holds both its outputs, and the board's field names, to presence.schema.json
+[[fake]]
+path = "1-bootstrap/crates/node111/tests/api_v1_meshtastic.rs"
+mirrors = "a"
+seam = "L5-L6:presence-file"
+parity = "l5.presence-sidecar"
 
 # the stub meshmud and presence children the real daemon supervises in S2 and panel-lint
 [[fake]]

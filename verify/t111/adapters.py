@@ -1167,10 +1167,11 @@ _UT_DOC_RESULT_RE = re.compile(r"^.* \.\.\. (?P<rest>ok|FAIL|ERROR|expected fail
 _UT_HEAD_RE = re.compile(r"^(?P<kind>FAIL|ERROR): (?P<name>\w+) \((?P<cls>[\w.]+)\)")
 _UT_RAN_RE = re.compile(r"^Ran (?P<n>\d+) tests? in ")
 _UT_END_RE = re.compile(r"^(?P<res>OK|FAILED|NO TESTS RAN)(?: \((?P<extra>.*)\))?\s*$")
-_PY_FAILED_RE = re.compile(r"^(?P<kind>FAILED|ERROR) (?P<node>\S+?)(?: - (?P<msg>.*))?$")
+# pytest 9 names a failed unittest subtest SUBFAILED[message] (params); its summary counts it as failed, a green one apart
+_PY_FAILED_RE = re.compile(r"^(?P<kind>FAILED|ERROR|SUBFAILED(?:\[.*?\])?(?: ?\(.*?\))?) (?P<node>\S+?)(?: - (?P<msg>.*))?$")
 _PY_SKIPPED_RE = re.compile(r"^SKIPPED \[\d+\] (?P<where>\S+?):? (?P<msg>.*)$")
 _PY_SUMMARY_RE = re.compile(r"^=*\s*(?P<body>(?:\d+ (?:failed|passed|skipped|errors?|xfailed|xpassed|deselected|"
-                            r"warnings?)(?:, )?)+) in [\d.]+s(?: \([^)]*\))?\s*=*$")
+                            r"warnings?|subtests passed)(?:, )?)+) in [\d.]+s(?: \([^)]*\))?\s*=*$")
 _PY_SECTION_RE = re.compile(r"^_{3,} (?P<name>.+?) _{3,}$")
 
 

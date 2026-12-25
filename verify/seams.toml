@@ -1122,14 +1122,18 @@ gap = "Three fakes of one peer (two stub-meshmud.py with JSON payloads, one hand
 id = "L5-L6:presence-file"
 status = "built"
 spec = ["5-messaging/README.md §14"]
-a = { layer = 5, files = ["5-messaging/sidecars/meshtastic-presence/meshtastic_presence.py"] }
+a = { layer = 5, files = [
+  "5-messaging/sidecars/meshtastic-presence/meshtastic_presence.py",
+  "5-messaging/sidecars/meshtastic-presence/presence.schema.json",
+] }
 b = { layer = 6, files = [
   "1-bootstrap/crates/node111/src/daemon/meshtastic/presence.rs",
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/nearby.rs",
+  "1-bootstrap/crates/node111/tests/api_v1_meshtastic.rs",
 ] }
 read_first = "a"
 symptom = "Nearby is empty: GET /nearby shows no meshtastic source"
-gap = "No shared schema between the real reader and the daemon; S2 uses a stub presence role (N7)."
+gap = "presence.schema.json holds the reader, the daemon and the three stand-ins to one shape; what a real radio library feeds the reader is a hardware gate."
 
 [[seam]]
 id = "L5-L7:custody-store"

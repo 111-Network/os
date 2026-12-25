@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "meshtastic.json, the presence file (Layer 5 README §14)",
+  "$comment": "What the reader (meshtastic_presence.py) and its stand-ins (the two stub-meshmud.py, the fake in node111's tests/api_v1_meshtastic.rs) may write, and what 111d (daemon/meshtastic/presence.rs) must read; $defs/identify is the one line of --once. The daemon ignores a key it does not know, a writer adds none. Two keywords are ours: x-maxUtf8Bytes (a string's size) and x-maxDocumentBytes (the whole document's). JSON Schema cannot say that id is '!' and num in 8 hex digits, or that no num comes twice: tests/presence_schema.py checks both.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "nodes"],
+  "x-maxDocumentBytes": 1048576,
+  "properties": {
+    "schema": { "const": 1 },
+    "nodes": { "type": "array", "maxItems": 4096, "items": { "$ref": "#/$defs/node" } }
+  },
+  "$defs": {
+    "num": { "type": "integer", "minimum": 1, "maximum": 4294967294 },
+    "id": { "type": "string", "pattern": "^![0-9a-f]{8}$" },
+    "name": { "type": "string", "x-maxUtf8Bytes": 40 },
+    "pubkey": { "type": "string", "pattern": "^[A-Za-z0-9+/]{43}=$" },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "num", "long_name", "short_name"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "num": { "$ref": "#/$defs/num" },
+        "long_name": { "$ref": "#/$defs/name" },
+        "short_name": { "$ref": "#/$defs/name" },
+        "pubkey": { "$ref": "#/$defs/pubkey" },
+        "snr": { "type": "number", "minimum": -100, "maximum": 100 },
+        "rssi": { "type": "integer", "minimum": -200, "maximum": 0 },
+        "hops_away": { "type": "integer", "minimum": 0, "maximum": 7 },
+        "last_heard_hint": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "position": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lat", "lon"],
+          "properties": {
+            "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+            "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+            "alt": { "type": "integer", "minimum": -1000, "maximum": 100000 }
+          }
+        },
+        "channel_utilization": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "identify": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "my_node_info"],
+      "x-maxDocumentBytes": 65536,
+      "properties": {
+        "schema": { "const": 1 },
+        "my_node_info": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["num", "id", "long_name", "short_name", "hw_model", "firmware_version"],
+          "properties": {
+            "num": { "$ref": "#/$defs/num" },
+            "id": { "$ref": "#/$defs/id" },
+            "long_name": { "$ref": "#/$defs/name" },
+            "short_name": { "$ref": "#/$defs/name" },
+            "hw_model": { "$ref": "#/$defs/name" },
+            "firmware_version": { "$ref": "#/$defs/name" },
+            "pio_env": { "$ref": "#/$defs/name" },
+            "pubkey": { "$ref": "#/$defs/pubkey" }
+          }
+        }
+      }
+    }
+  }
+}

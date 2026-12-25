@@ -18,16 +18,21 @@ JSON payloads standing in for protobufs (111d never decodes the identify answer 
                    the reader's CLI (--endpoint host:port --out DIR [--once] [--timeout s]). --once: send
                    want_config, print {"schema":1,"my_node_info":…} and exit 0 on an answer, exit 3 when the
                    downlink closes without one. Without --once (the service reader after a match): connect, ask,
-                   and idle.
+                   and idle: it writes no meshtastic.json.
+  --role presence --selfcheck   (no --g5) hold the --once line of a `match` board to $defs/identify of
+                   5-messaging/sidecars/meshtastic-presence/presence.schema.json; exit 0 or 1.
 
 <g5> is the directory named by --g5 (the wrappers devices.sh installs pass it).
 """
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 
@@ -155,10 +160,45 @@ def presence(args):
                     sys.exit(0)
 
 
+PRESENCE_TESTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "5-messaging", "sidecars",
+                              "meshtastic-presence", "tests")
+
+
+def selfcheck():
+    """The meshmud and presence roles over a loopback socket: the --once line must conform to the schema the real reader
+    and 111d are tested against."""
+    sys.path.insert(0, PRESENCE_TESTS)
+    import presence_schema
+
+    srv = socket.create_server(("127.0.0.1", 0))
+    out, code = io.StringIO(), None
+    with tempfile.TemporaryDirectory(prefix="stub-meshmud-") as g5:
+        os.mkdir(os.path.join(g5, "meshmud"))
+        with open(os.path.join(g5, "meshmud", "selfcheck"), "w") as f:
+            f.write("match\n")
+        threading.Thread(target=lambda: serve(srv.accept()[0], g5, "selfcheck"), daemon=True).start()
+        endpoint = "127.0.0.1:%d" % srv.getsockname()[1]
+        try:
+            with contextlib.redirect_stdout(out):
+                presence(argparse.Namespace(rest=["--endpoint", endpoint, "--once", "--timeout", "20"]))
+        except SystemExit as e:
+            code = e.code
+    bad = presence_schema.errors(out.getvalue().encode("utf-8"), presence_schema.IDENTIFY)
+    if code != 0:
+        bad = ["the reader's --once exited %s" % code]
+    for e in bad:
+        print("stub-meshmud: selfcheck: FAIL: %s" % e)
+    if not bad:
+        print("stub-meshmud: selfcheck: ok: the --once line conforms to presence.schema.json $defs/identify")
+    return 1 if bad else 0
+
+
 def main():
     # `--role R --g5 DIR` come first (the wrappers put them there); everything after is the caller's own argv
     # (meshmud's `start-daemon -config …`, the reader's `--endpoint … --out … --once …`), kept verbatim.
     argv = sys.argv[1:]
+    if argv == ["--role", "presence", "--selfcheck"]:
+        sys.exit(selfcheck())
     if len(argv) < 4 or argv[0] != "--role" or argv[2] != "--g5" or argv[1] not in ("meshmud", "presence"):
         print("usage: stub-meshmud.py --role meshmud|presence --g5 DIR [ARGS…]", file=sys.stderr)
         sys.exit(2)

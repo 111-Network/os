@@ -1,0 +1,16 @@
+..                                                                 [100%]
+=================================== FAILURES ===================================
+_______________________________ T.test_bad (i=1) _______________________________
+
+self = <test_x.T testMethod=test_bad>
+
+    def test_bad(self):
+        for i in range(3):
+>           with self.subTest(i=i): self.assertNotEqual(i, 1)
+                                    ^^^^^^^^^^^^^^^^^^^^^^^^^
+E           AssertionError: 1 == 1
+
+test_x.py:8: AssertionError
+=========================== short test summary info ============================
+SUBFAILED(i=1) test_x.py::T::test_bad - AssertionError: 1 == 1
+1 failed, 2 passed, 5 subtests passed in 0.01s

@@ -1,0 +1,2 @@
+{"exit_declared": true}
+{"id": "fx.py/test_x.py::T::test_bad", "status": "FAIL", "assertion": "AssertionError: 1 == 1", "log_line": 15, "test": "test_x.py::T::test_bad"}
