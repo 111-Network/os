@@ -146,8 +146,8 @@
 //!   text exceeds Tier 1 at that size, for a stream link (the only path that
 //!   could have accepted it).
 //! - Thread listings read the newest page and SQL aggregates
-//!   (`Store::messages_newest`, `Store::thread_counts`): no call loads a
-//!   whole history.
+//!   (`Core::chat_rows`, `Store::thread_counts`): no call loads a whole
+//!   history.
 //! - A message request (INTRO from an unknown sender) is filed in the store's
 //!   `requests` table; its messages are stored but never ACKed until the user
 //!   accepts; accepting ACKs exactly the receive state, i.e. what is shown.
@@ -463,6 +463,42 @@
 //!   The hold is kept in memory; the stored cursor, below the item, does
 //!   the same after a restart. `MSG` and every other kind move the cursor
 //!   as before.
+//!
+//! ### Ops (Layer 9 `9-evolution/README.md` §11.2, §12.2)
+//!
+//! [`Fabric::send_op`] (§23 L5 item 11) sends an `AGENT_OP` or a `PATCH`
+//! beside [`Fabric::send`], whose rows and frames are unchanged. An op is an
+//! own message like any other (numbered and stored before anything is
+//! sealed, retransmitted on the module's events until its ACK, released by
+//! it) with four differences:
+//!
+//! - **The size gate** counts the 64 B `sig` its kinds carry and answers
+//!   before a number is taken: one frame on `tcp-lan`, the sum of 16
+//!   fragments' budgets on any other path, else
+//!   [`OpError::NeedsLongerLink`]. An op that may go through a hub is
+//!   planned with room for the custody wrap even while its recipient is
+//!   connected (`Core::op_frames`), so it still fits a put afterwards.
+//! - **`direct_only`** (always, for an `AGENT_OP`): the op is sealed only for
+//!   a connection attributed to its recipient. With none [`Fabric::send_op`]
+//!   queues nothing ([`OpError::NotAttributed`]: the caller keeps its request
+//!   and asks again on the next `Fabric` event); one queued and not yet
+//!   ACKed when its connection goes waits for the next attributed one, over
+//!   a retry and a restart too, and is never offered to a hub, so neither
+//!   to a mailbox, a paired hub or a carrier. An own dial that only claims
+//!   the recipient (enough for a `MSG`) is not enough for it, nor is a
+//!   connection its recipient did not announce (`Core::direct_conn`). Its
+//!   number waits with it, a hole in the recipient's §4 ranges when later
+//!   messages go through a hub; [`MAX_WAITING_OPS`] keeps those within the
+//!   ranges a recipient holds, and asking again for an op that still waits
+//!   adds none.
+//! - **One transaction** commits its number, its content, its outbox rows
+//!   and its terms (`Core::queue_op`): a store that fails half-way keeps
+//!   nothing the caller's next try would double. The terms (`direct_only`,
+//!   `receipt_strong`, the fragment count) are the row's `blob_refs` (an op
+//!   has none; every other v1 row leaves it NULL), read back at start.
+//!   Terms that do not read back mean `direct_only`.
+//! - **It is no chat row** (§23 L5 item 13): [`Fabric::thread`] and
+//!   [`Fabric::threads`] pass over it without loading it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -471,7 +507,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use id111::announce::Announce;
 use id111::keyset::NodeId;
-use rusqlite::{Transaction, TransactionBehavior};
+use rusqlite::{params, Transaction, TransactionBehavior};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -484,7 +520,8 @@ use crate::custody::{pkt_ref, CustodyAck, CustodyReceipt, CustodyStatus};
 use crate::enroll::{Code, EnrollError, Offer as EnrollOffer, OfferState};
 use crate::envelope::{
     open_envelope, payload_budget, seal_envelope, FragPos, Inner, Kind, Opened, PeerKeys, Priority,
-    DEST_HUB_ALONE_LEN, DEST_HUB_LEN, MAX_PACKET_LEN, MIN_PACKET_LEN, OUTER_OVERHEAD,
+    DEST_HUB_ALONE_LEN, DEST_HUB_LEN, MAX_FRAGMENTS, MAX_PACKET_LEN, MIN_PACKET_LEN,
+    OUTER_OVERHEAD,
 };
 use crate::frag::{frag_slice, plan, FragError, TxTracker, CUSTODY_WRAP, MAX_OUTSTANDING};
 use crate::ids::{MsgId, MsgSeq, STREAM_1TO1};
@@ -498,13 +535,16 @@ use crate::mailbox::{
 };
 use crate::outbox::{build_ack_block, highest_seen, MessageBody, Reason};
 use crate::sealer::{Freshness, Sealer, SealerError};
-use crate::store::rx::{offer_fragment_in, offer_in};
+use crate::store::rows::insert_message;
+use crate::store::rx::{offer_fragment_in, offer_in, MAX_RANGES};
+use crate::store::tx::alloc_in;
 use crate::store::{
-    Class, ContactRow, CustodyPut, Dir, EdgeConsent, EdgeCounter, EdgeNew, EdgeOversize, EdgeRow,
-    EpochDecision, EpochState, ForeignConversationRow, ForeignDir, ForeignInsert, ForeignKind,
-    ForeignMessageRow, ForeignSend, ForeignState, ForwardHead, ForwardItem, FragOffer, Fwd,
-    GroupPart, MessageRow, MetaValue, MsgState, NewMessage, Offer as RxOffer, RequestPut,
-    SendGroupRow, Seq, StateChange, Store, StoreError, Trust, MAX_FOREIGN_BATCH,
+    next_local_seq, to_i64, Class, ContactRow, CustodyPut, Dir, EdgeConsent, EdgeCounter, EdgeNew,
+    EdgeOversize, EdgeRow, EpochDecision, EpochState, ForeignConversationRow, ForeignDir,
+    ForeignInsert, ForeignKind, ForeignMessageRow, ForeignSend, ForeignState, ForwardHead,
+    ForwardItem, FragOffer, Fwd, GroupPart, MessageRow, MetaValue, MsgState, NewMessage,
+    Offer as RxOffer, RequestPut, SendGroupRow, Seq, StateChange, Store, StoreError, Trust,
+    MAX_FOREIGN_BATCH,
 };
 
 /// Bytes a stream link's fragment plan keeps free for the INTRO card
@@ -1281,11 +1321,16 @@ pub struct FabricStatus {
 ///   actor that is waiting on it), and never panic (a panic on the actor
 ///   stops the fabric; the open transaction is rolled back).
 ///
-/// The arguments: the frame's kind; its `msg_id` (`sender` authenticated by
-/// `pair_mac`, never by `sig`; `recipient` this node; `stream`, `epoch`,
-/// `n`); whether it arrived on a connection attributed to its sender
-/// (`false` for a mailbox item); and its whole body (a Tier 1 message
-/// reassembled): untrusted bytes, which the consumer parses strictly.
+/// The arguments (Layer 9 §11.4 step 1 and §12.3 judge by them): the frame's
+/// kind; its `msg_id` (`sender` authenticated by `pair_mac`, never by `sig`
+/// nor by the connection; `recipient` this node; `stream`, `epoch`, `n`), the
+/// same at every redelivery; whether it arrived on a connection attributed to
+/// its sender (`false` for a mailbox item and for a replay on another node's
+/// connection; a frame of the sender's not seen before attributes whatever
+/// connection brought it, so this is a path, never the proof of who sent it;
+/// a Tier 1 message's completing fragment decides); and its whole body (a
+/// Tier 1 message reassembled): untrusted bytes, which the consumer parses
+/// strictly.
 pub trait Consumer: Send + Sync {
     /// Take one new frame (the trait doc).
     fn consume(
@@ -1295,6 +1340,138 @@ pub trait Consumer: Send + Sync {
         attributed: bool,
         body: &[u8],
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// Un-ACKed `direct_only` ops to one recipient at most ([`Fabric::send_op`]):
+/// each is a hole in the recipient's receive state while the messages after
+/// it go through a hub, and a recipient holds at most this many ranges above
+/// its prefix (§4). It also bounds what a recipient that connects and never
+/// ACKs makes this node store. They all go again on each connection of the
+/// recipient's own, so there is room as soon as it takes ops; until then
+/// another one would only wait too.
+pub const MAX_WAITING_OPS: usize = MAX_RANGES;
+
+/// Why [`Fabric::send_op`] refused an op (Layer 9 §12.2): nothing of it was
+/// numbered, stored or sealed.
+#[derive(Debug, thiserror::Error)]
+pub enum OpError {
+    /// It exceeds what the path carries: one frame on `tcp-lan`, 16 fragments
+    /// elsewhere.
+    #[error("needs a longer link: {len} B, and this path carries {max} B")]
+    NeedsLongerLink {
+        /// The payload's length.
+        len: usize,
+        /// The largest payload the path carries.
+        max: usize,
+    },
+    /// A `direct_only` op, and no connection its recipient announced is
+    /// attributed to it ([`Fabric::attributed_on`]).
+    #[error("no link is attributed to that node")]
+    NotAttributed,
+    /// [`MAX_WAITING_OPS`] `direct_only` ops to this recipient still wait for
+    /// its ACK.
+    #[error("earlier ops to that node still wait for its receipt")]
+    TooManyWaiting,
+    /// Everything [`Fabric::send`] refuses too, and a kind that is no op.
+    #[error(transparent)]
+    Fabric(#[from] FabricError),
+}
+
+impl From<StoreError> for OpError {
+    fn from(e: StoreError) -> Self {
+        OpError::Fabric(e.into())
+    }
+}
+
+/// The terms one own op was queued with (module doc, "Ops").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpTerms {
+    direct_only: bool,
+    /// Ask for the payload hash in the ACK (`RECEIPT_STRONG`, §6.1).
+    strong: bool,
+    /// Fragments (1–16), fixed when it was queued.
+    count: u8,
+}
+
+impl OpTerms {
+    const VERSION: u8 = 1;
+    const DIRECT_ONLY: u8 = 0x01;
+    const STRONG: u8 = 0x02;
+
+    fn encode(self) -> [u8; 3] {
+        let mut flags = 0;
+        if self.direct_only {
+            flags |= Self::DIRECT_ONLY;
+        }
+        if self.strong {
+            flags |= Self::STRONG;
+        }
+        [Self::VERSION, flags, self.count]
+    }
+
+    /// The terms of a stored own message: `None` when it is no op. Terms this
+    /// build does not read fail closed, as `direct_only`.
+    fn of_row(row: &MessageRow) -> Option<OpTerms> {
+        if !Kind::from_byte(row.kind).is_some_and(is_op) {
+            return None;
+        }
+        let known = Self::DIRECT_ONLY | Self::STRONG;
+        Some(match row.blob_refs.as_deref() {
+            Some(&[Self::VERSION, flags, count])
+                if flags & !known == 0 && (1..=MAX_FRAGMENTS).contains(&count) =>
+            {
+                OpTerms {
+                    direct_only: flags & Self::DIRECT_ONLY != 0,
+                    strong: flags & Self::STRONG != 0,
+                    count,
+                }
+            }
+            _ => OpTerms {
+                direct_only: true,
+                strong: false,
+                count: 1,
+            },
+        })
+    }
+}
+
+/// The kinds [`Fabric::send_op`] sends (Layer 9 §23 L5 item 11).
+fn is_op(kind: Kind) -> bool {
+    matches!(kind, Kind::AgentOp | Kind::Patch)
+}
+
+/// Layer 9 §12.2, the size gate: the frames a `len`-byte op needs on a path
+/// of `mtu` bytes, each carrying a `sig`. `one_frame` (`tcp-lan`) allows no
+/// fragment; elsewhere the bound is the sum of 16 fragments' budgets.
+fn plan_op(
+    len: usize,
+    mtu: usize,
+    shim: bool,
+    seq: MsgSeq,
+    one_frame: bool,
+) -> std::result::Result<u8, OpError> {
+    let budget = |frag| payload_budget(mtu, shim, seq, frag, true).unwrap_or(0);
+    let whole = budget(None);
+    if len <= whole {
+        return Ok(1);
+    }
+    let part = |idx| {
+        budget(Some(FragPos {
+            idx,
+            count: MAX_FRAGMENTS,
+        }))
+    };
+    let max = if one_frame {
+        whole
+    } else {
+        (0..MAX_FRAGMENTS).map(part).sum()
+    };
+    if len > max {
+        return Err(OpError::NeedsLongerLink { len, max });
+    }
+    // Every fragment's budget is the same (`idx` and `count` are one byte
+    // each), so the even split of `frag_slice` fits.
+    Ok(u8::try_from(len.div_ceil(part(0).max(1))).unwrap_or(MAX_FRAGMENTS))
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,6 +2028,43 @@ impl Fabric {
     }
 }
 
+/// Layer 9 §23 L5 item 11 (an additive amendment of locked Layer 5): the
+/// sender of `AGENT_OP` and `PATCH` (module doc, "Ops").
+impl Fabric {
+    /// Send `payload` to `to` as one `AGENT_OP` or `PATCH`, signed, on stream
+    /// 0, and return the `msg_id` its consumer will see
+    /// ([`Consumer::consume`]). Any other kind, an empty payload (that is a
+    /// cancelled message's tombstone) and a `to` that is no contact are
+    /// refused as [`Fabric::send`] refuses them. `receipt_strong` asks for
+    /// the payload's hash in the ACK (a whole frame's, §6.1).
+    ///
+    /// `direct_only` (always on for an `AGENT_OP`, Layer 9 §12.2): the op
+    /// leaves only on a connection attributed to `to`
+    /// ([`Fabric::attributed_on`]) and never through a hub, now or later.
+    /// Without it a `PATCH` takes the route a message takes, the home hub's
+    /// mailbox included, and is sized for both; only one that a link of
+    /// fragments carries, but not in a hub's put, waits for `to`'s own link.
+    ///
+    /// Asking again for a `direct_only` op that still waits for its ACK (the
+    /// same kind, payload and terms) queues nothing and returns the waiting
+    /// one's `msg_id`: it is sent again by itself. Once it is ACKed the same
+    /// payload is a new op.
+    ///
+    /// The op's state follows as a message's does: a [`FabricEvent::Message`]
+    /// whose [`Fabric::message`] has this `msg_id`'s peer, stream and `seq`.
+    pub async fn send_op(
+        &self,
+        to: NodeId,
+        kind: Kind,
+        payload: Vec<u8>,
+        receipt_strong: bool,
+        direct_only: bool,
+    ) -> std::result::Result<MsgId, OpError> {
+        self.call(move |c| c.send_op(to, kind, &payload, receipt_strong, direct_only))
+            .await?
+    }
+}
+
 /// Layer 9 §23 "Code seams in locked crates": the evictions a quota change
 /// would cause, read before the change is made (Layer 9 §7.1 `evicts`, §7.3
 /// rule 3).
@@ -2028,6 +2242,15 @@ struct TxMsg {
     reason: Option<Reason>,
     cancelled: bool,
     hub_rejected: bool,
+    /// Its terms when it is an op ([`Fabric::send_op`]).
+    op: Option<OpTerms>,
+}
+
+impl TxMsg {
+    /// Layer 9 §12.2: sealed only for a connection attributed to `peer`.
+    fn direct_only(&self) -> bool {
+        self.op.is_some_and(|o| o.direct_only)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3175,9 +3398,11 @@ impl Core {
                 self.pending_keys.insert(id);
             }
         }
+        // (A `direct_only` op asks nobody: the ask goes to the hub.)
         let missing: Vec<NodeId> = self
             .tx
             .values()
+            .filter(|m| !m.direct_only())
             .map(|m| m.peer)
             .filter(|p| self.keys.get(p).is_none())
             .collect();
@@ -3206,9 +3431,13 @@ impl Core {
             let len = row.body.as_ref().map_or(0, Vec::len);
             let seq = msg_seq(&row);
             let (mtu, shim) = self.plan_mtu(&peer);
-            let count = plan(len, mtu, shim, seq)
-                .or_else(|_| plan(len, MAX_PACKET_LEN - PLAN_RESERVE, false, seq))
-                .unwrap_or(1);
+            let count = match OpTerms::of_row(&row) {
+                // An op's plan is in its terms too.
+                Some(op) => op.count,
+                None => plan(len, mtu, shim, seq)
+                    .or_else(|_| plan(len, MAX_PACKET_LEN - PLAN_RESERVE, false, seq))
+                    .unwrap_or(1),
+            };
             for idx in 0..count {
                 self.store.outbox_put(row.id, idx, count, &row.peer, None)?;
             }
@@ -3233,6 +3462,7 @@ impl Core {
                 reason,
                 cancelled: reason == Some(Reason::Cancelled),
                 hub_rejected: false,
+                op: OpTerms::of_row(row),
             },
         );
     }
@@ -3750,6 +3980,7 @@ impl Core {
             frag_slice(&body, m.count, idx)?.to_vec()
         };
         let mut inner = Inner::new(&self.own, kind, m.seq, payload);
+        inner.receipt_strong = m.op.is_some_and(|o| o.strong);
         let mut used_ack = false;
         if m.count > 1 {
             inner.frag = Some(FragPos {
@@ -3885,6 +4116,10 @@ impl Core {
             }
             return;
         };
+        let ids = self.pump_direct_only(&keys, ids);
+        if ids.is_empty() {
+            return;
+        }
         match self.route(&peer) {
             Route::Direct(ck) => self.pump_direct(&keys, &ck, &ids),
             Route::Hub(ck, hub) => self.pump_hub(&keys, &ck, &hub, &ids),
@@ -3971,7 +4206,7 @@ impl Core {
             let Some(m) = self.tx.get(&id).cloned() else {
                 continue;
             };
-            if m.hub_rejected {
+            if m.hub_rejected || m.direct_only() {
                 continue;
             }
             for idx in 0..m.count {
@@ -5470,6 +5705,7 @@ impl Core {
                 reason,
                 cancelled: false,
                 hub_rejected: false,
+                op: None,
             },
         );
         self.message_event(id, to, MessageChange::New);
@@ -5564,11 +5800,15 @@ impl Core {
     fn threads(&self) -> Result<Vec<ThreadView>> {
         let mut out = Vec::new();
         for peer in self.thread_peers()? {
-            let Some(last) = self.store.messages_newest(peer.as_bytes(), 1)?.pop() else {
+            let Some(last) = self.chat_rows(&peer, 1)?.pop() else {
                 continue;
             };
             let read = self.read_marks.get(&peer).copied().unwrap_or(0);
             let c = self.store.thread_counts(peer.as_bytes(), read)?;
+            let ops = |state| {
+                let op = |m: &&TxMsg| m.op.is_some() && m.peer == peer && m.state == state;
+                self.tx.values().filter(op).count() as u64
+            };
             let alias = self.store.contact(peer.as_bytes())?.and_then(|c| c.alias);
             out.push(ThreadView {
                 peer,
@@ -5577,9 +5817,9 @@ impl Core {
                 unread: c.unread,
                 last: Some(message_view(&last)),
                 states: StateCounts {
-                    queued: c.queued,
-                    sent: c.sent,
-                    relayed: c.relayed,
+                    queued: c.queued.saturating_sub(ops(MsgState::Queued)),
+                    sent: c.sent.saturating_sub(ops(MsgState::Sent)),
+                    relayed: c.relayed.saturating_sub(ops(MsgState::Relayed)),
                     delivered: c.delivered,
                 },
             });
@@ -5591,9 +5831,7 @@ impl Core {
     /// The newest `limit` messages (one more is read to answer `more`).
     fn thread(&self, peer: NodeId, limit: usize) -> Result<ThreadPage> {
         let limit = limit.max(1);
-        let mut rows = self
-            .store
-            .messages_newest(peer.as_bytes(), limit.saturating_add(1))?;
+        let mut rows = self.chat_rows(&peer, limit.saturating_add(1))?;
         if rows.is_empty() && !self.thread_peers()?.contains(&peer) {
             return Err(FabricError::NotFound);
         }
@@ -7618,6 +7856,260 @@ impl Core {
 }
 
 // ---------------------------------------------------------------------------
+// Ops (Layer 9 §12.2; module doc, "Ops")
+// ---------------------------------------------------------------------------
+
+impl Core {
+    /// The connection a `direct_only` op to `peer` may leave on: one
+    /// attributed to it ([`Core::attributed_on`]'s choice: `tcp-lan` first)
+    /// that it also announced. A packet of `peer`'s that a hub passes on as a
+    /// bare frame attributes the hub's own connection, whose claim is the
+    /// hub's, or is gone (this node hung up on it and frames were still
+    /// queued, `Core::on_frame`). A broadcast bearer, which every listener
+    /// shares, needs no claim.
+    ///
+    /// The limit: a plain link does not authenticate its far end, and an
+    /// announce is public. A node that replays `peer`'s announce and then
+    /// passes on a packet of `peer`'s not seen before is taken for `peer`
+    /// here; what it gets is sealed to `peer`.
+    fn direct_conn(&self, peer: &NodeId) -> Option<ConnKey> {
+        let mut first = None;
+        for (ck, c) in &self.conns {
+            let (p, kind) = self.profile(ck);
+            let announced = p.broadcast || c.claimed.as_ref() == Some(peer);
+            if c.attributed.as_ref() != Some(peer) || !announced {
+                continue;
+            }
+            if kind == LinkKind::TcpLan {
+                return Some(ck.clone());
+            }
+            first.get_or_insert(ck);
+        }
+        first.cloned()
+    }
+
+    /// Pump the `direct_only` ops among `ids` (all to one peer) on a
+    /// connection of the peer's own, and return the rest for the message's
+    /// route. The one place such an op is sent from, whatever asked for the
+    /// pump (a link event, a retry, a restart); with no such connection it
+    /// stays as it is.
+    fn pump_direct_only(&mut self, keys: &PeerKeys, ids: Vec<i64>) -> Vec<i64> {
+        let (ops, rest): (Vec<i64>, Vec<i64>) = ids
+            .into_iter()
+            .partition(|id| self.tx.get(id).is_some_and(TxMsg::direct_only));
+        if !ops.is_empty() {
+            if let Some(ck) = self.direct_conn(&keys.node_id) {
+                self.pump_direct(keys, &ck, &ops);
+            }
+        }
+        rest
+    }
+
+    /// The frames a `len`-byte op to `to` is sent in, or the size gate's
+    /// refusal, on the path it would take now; with none the smallest
+    /// registered link stands in (§5's 160 B with no link).
+    ///
+    /// An op that may go through a hub leaves room for the custody wrap on
+    /// every path: its own link may go before the ACK, and what fits only
+    /// there would then wait unsaid. One that a bearer of fragments carries
+    /// only without the wrap is planned without it, not refused, and waits
+    /// for a direct connection.
+    fn op_frames(
+        &self,
+        to: &NodeId,
+        direct_only: bool,
+        len: usize,
+        seq: MsgSeq,
+    ) -> std::result::Result<u8, OpError> {
+        let route = if direct_only {
+            Route::Direct(self.direct_conn(to).ok_or(OpError::NotAttributed)?)
+        } else {
+            self.route(to)
+        };
+        let path = match &route {
+            Route::Direct(ck) | Route::Hub(ck, _) => Some(self.profile(ck)),
+            Route::None(_) => self
+                .links
+                .iter()
+                .map(|s| (s.link.profile(), s.link.kind()))
+                .min_by_key(|(p, _)| p.mtu_bytes),
+        };
+        let (mtu, shim, one_frame) = path.map_or((DEFAULT_MTU, false, false), |(p, kind)| {
+            (p.mtu_bytes, p.broadcast, kind == LinkKind::TcpLan)
+        });
+        let mtu = usize::from(mtu);
+        let within = |mtu| plan_op(len, mtu, shim, seq, one_frame);
+        if direct_only {
+            return within(mtu);
+        }
+        match within(mtu.saturating_sub(CUSTODY_WRAP + DEST_HUB_ALONE_LEN)) {
+            Err(_) if !one_frame && !matches!(route, Route::Hub(..)) => within(mtu),
+            r => r,
+        }
+    }
+
+    /// [`Fabric::send_op`]. The refusals come first; then the op is committed
+    /// ([`Core::queue_op`]), and the pump at the end of the tick seals.
+    fn send_op(
+        &mut self,
+        to: NodeId,
+        kind: Kind,
+        payload: &[u8],
+        receipt_strong: bool,
+        direct_only: bool,
+    ) -> std::result::Result<MsgId, OpError> {
+        if !is_op(kind) {
+            return Err(FabricError::Invalid("not an op kind").into());
+        }
+        if to == self.own {
+            return Err(FabricError::Invalid("cannot send an op to this node itself").into());
+        }
+        if payload.is_empty() {
+            return Err(FabricError::Invalid("empty op").into());
+        }
+        if self.keys.get(&to).is_none() && !self.pending_keys.contains(&to) {
+            return Err(FabricError::NotFound.into());
+        }
+        let EpochState::Ready { epoch } = self.store.epoch_state() else {
+            return Err(FabricError::RestorePending.into());
+        };
+        let direct_only = direct_only || kind == Kind::AgentOp;
+        let next = self
+            .store
+            .peek_next_n(to.as_bytes(), STREAM_1TO1)?
+            .map_or(MsgSeq::new(epoch, 1), |s| {
+                MsgSeq::new(s.epoch, u32::try_from(s.n).unwrap_or(u32::MAX))
+            });
+        let count = self.op_frames(&to, direct_only, payload.len(), next)?;
+        let op = OpTerms {
+            direct_only,
+            strong: receipt_strong,
+            count,
+        };
+        if direct_only {
+            let mut waiting = 0;
+            for (id, m) in &self.tx {
+                if m.peer != to || !m.direct_only() {
+                    continue;
+                }
+                waiting += 1;
+                if m.kind == kind.byte()
+                    && m.op == Some(op)
+                    && !m.cancelled
+                    && self.store.message(*id)?.and_then(|r| r.body).as_deref() == Some(payload)
+                {
+                    self.pump_set.insert(to);
+                    return Ok(MsgId::new(self.own, to, STREAM_1TO1, m.seq));
+                }
+            }
+            if waiting >= MAX_WAITING_OPS {
+                return Err(OpError::TooManyWaiting);
+            }
+        }
+        let reason = self.store.store_full().then_some(Reason::StoreFull);
+        let msg = NewMessage {
+            peer: to.to_bytes(),
+            sender: self.own.to_bytes(),
+            stream: STREAM_1TO1,
+            kind: kind.byte(),
+            class: Class::from_kind(kind.byte()),
+            body: payload,
+            blob_refs: Some(&op.encode()),
+            reason: reason.map(Reason::code),
+            pinned: false,
+        };
+        let (id, seq) = self.queue_op(&msg, epoch, count)?;
+        let n = u32::try_from(seq.n).map_err(|_| FabricError::Invalid("n out of range"))?;
+        let seq = MsgSeq::new(seq.epoch, n);
+        self.tx.insert(
+            id,
+            TxMsg {
+                peer: to,
+                seq,
+                count,
+                kind: kind.byte(),
+                state: MsgState::Queued,
+                reason,
+                cancelled: false,
+                hub_rejected: false,
+                op: Some(op),
+            },
+        );
+        self.message_event(id, to, MessageChange::New);
+        self.pump_set.insert(to);
+        Ok(MsgId::new(self.own, to, STREAM_1TO1, seq))
+    }
+
+    /// Commit an op whole in one FULL transaction: its number and content
+    /// with its terms, as `Store::queue_own_message` commits a message's, and
+    /// its `count` outbox rows, as `Store::outbox_put` writes them.
+    fn queue_op(
+        &self,
+        msg: &NewMessage<'_>,
+        epoch: u64,
+        count: u8,
+    ) -> std::result::Result<(i64, Seq), StoreError> {
+        hold_tx(&self.store, |tx| {
+            let seq = alloc_in(tx, epoch, &msg.peer, msg.stream)?;
+            let id = insert_message(tx, msg, seq, Dir::Own, MsgState::Queued)?;
+            for idx in 0..count {
+                let local = to_i64(next_local_seq(tx)?, "local_seq")?;
+                tx.execute(
+                    "INSERT INTO outbox (message_id, frag_idx, frag_count, peer, local_seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, idx, count, &msg.peer[..], local],
+                )?;
+            }
+            Ok(((id, seq), true))
+        })
+    }
+
+    /// The newest `limit` rows of the thread with `peer`, oldest first. An
+    /// own op has no text and is no part of the chat (Layer 9 §23 L5 item
+    /// 13): its row is passed over by its `kind`, its body (up to a frame)
+    /// never loaded, however many there are.
+    fn chat_rows(&self, peer: &NodeId, limit: usize) -> Result<Vec<MessageRow>> {
+        let (ids, ops) = self.chat_ids(peer, limit)?;
+        if !ops {
+            return Ok(self.store.messages_newest(peer.as_bytes(), limit)?);
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids.into_iter().rev() {
+            out.extend(self.store.message(id)?);
+        }
+        Ok(out)
+    }
+
+    /// The ids of those rows, newest first, and whether an op lay among them.
+    fn chat_ids(
+        &self,
+        peer: &NodeId,
+        limit: usize,
+    ) -> std::result::Result<(Vec<i64>, bool), StoreError> {
+        let mut st = self.store.conn.prepare(
+            "SELECT id, dir = ?2 AND kind IN (?3, ?4) FROM messages
+             WHERE peer = ?1 ORDER BY local_seq DESC",
+        )?;
+        let mut rows = st.query(params![
+            &peer.as_bytes()[..],
+            Dir::Own as i64,
+            Kind::AgentOp.byte(),
+            Kind::Patch.byte()
+        ])?;
+        let (mut ids, mut ops) = (Vec::new(), false);
+        while ids.len() < limit {
+            let Some(r) = rows.next()? else { break };
+            if r.get(1)? {
+                ops = true;
+            } else {
+                ids.push(r.get(0)?);
+            }
+        }
+        Ok((ids, ops))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Layer 6 foreign calls (`6-transport/README.md` §3, §8, §9, §10)
 // ---------------------------------------------------------------------------
 
@@ -9306,6 +9798,61 @@ mod tests {
             ..Conn::default()
         };
         assert!(d.sendable_to(&x));
+    }
+
+    /// Layer 9 §12.2: an op's terms survive in its row, and terms this build
+    /// cannot read keep it off every hub.
+    #[tokio::test]
+    async fn op_terms_read_back_or_fail_closed() {
+        let node = test_node("op-terms", FabricSettings::default());
+        node.f
+            .call(|c| {
+                let mut stored = |kind: Kind, terms: Option<&[u8]>| {
+                    let msg = NewMessage {
+                        peer: [2; 32],
+                        sender: [1; 32],
+                        stream: STREAM_1TO1,
+                        kind: kind.byte(),
+                        class: Class::from_kind(kind.byte()),
+                        body: b"op",
+                        blob_refs: terms,
+                        reason: None,
+                        pinned: false,
+                    };
+                    let (id, _) = c.store.queue_own_message(&msg).expect("queued");
+                    let row = c.store.message(id).expect("read").expect("row");
+                    OpTerms::of_row(&row)
+                };
+                for (direct_only, strong, count) in
+                    [(true, true, 1), (true, false, 16), (false, true, 7)]
+                {
+                    let t = OpTerms {
+                        direct_only,
+                        strong,
+                        count,
+                    };
+                    for kind in [Kind::AgentOp, Kind::Patch] {
+                        assert_eq!(stored(kind, Some(&t.encode())), Some(t));
+                    }
+                }
+                let unread: [Option<&[u8]>; 7] = [
+                    None,
+                    Some(&[]),
+                    Some(&[1, 0]),
+                    Some(&[2, 0, 1]),    // another version
+                    Some(&[1, 4, 1]),    // an unknown flag
+                    Some(&[1, 0, 17]),   // no such count
+                    Some(&[1, 0, 1, 0]), // a longer mark
+                ];
+                for terms in unread {
+                    let t = stored(Kind::Patch, terms).expect("an op");
+                    assert!(t.direct_only, "{terms:?}");
+                    assert!((1..=MAX_FRAGMENTS).contains(&t.count), "{terms:?}");
+                }
+                assert_eq!(stored(Kind::Msg, Some(&[1, 1, 1])), None);
+            })
+            .await
+            .expect("actor");
     }
 
     fn pair_at(b: u8, role: PairRole, via: PairVia) -> PairedHub {

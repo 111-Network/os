@@ -2274,6 +2274,27 @@ covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 9 row M2 (9-evolution/README.md §12.2, G23 (5)): Fabric::send_op, the sender of AGENT_OP and PATCH. The size gate
+# on the lossy link (a 160 B profile refuses a request and seals nothing, a 233 B one carries it in 16 signed fragments) and
+# one signed frame on tcp-lan; the commit before the seal; direct_only read at the wire, through a tap in front of the home
+# hub: no op in a put, in the hub's mailbox or among a paired hub's carrier frames, over retries, a new connection, a kill
+# and a restart, each beside a message that is there.
+[[check]]
+id = "l5.mesh111.send_op"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "send_op"]
+tier = "slow"
+layers = [5, 9]
+seams = ["L5/7-L9:fix-sharing-delegation"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test send_op -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
 # The in-crate mesh111 tests: store:: (81), the frozen-vector drift test, keys, enroll, envelope.
 [[check]]
 id = "l5.mesh111.lib"
