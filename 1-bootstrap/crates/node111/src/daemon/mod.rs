@@ -960,6 +960,8 @@ async fn daemon_main() -> anyhow::Result<()> {
     let lan = dashboard::bind::lan_configured(&env_pairs, &layout.state_dir());
     let dashboard = dashboard::start(Arc::clone(&state), layout.clone(), lan).await;
     // Layer 9 (§3.3 rule 5): the start facts' incidents, closed below once this run has served
+    let unclean = start_facts.marker.as_ref().map(|m| !m.clean);
+    dashboard.api.insert_ext(heal::facts::LastRun(unclean));
     let start_facts = start_facts.record(&dashboard.api, &tick_fn);
     // Layer 5 §17: the agent's per-spawn bearer token, checked by require_session
     if let Some(token) = intelligence.daemon_token() {

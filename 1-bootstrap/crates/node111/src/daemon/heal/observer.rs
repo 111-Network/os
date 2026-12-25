@@ -1,9 +1,10 @@
 //! Layer 9 (§3.1 the first four sources, rules 1 to 4; §3.4 rules 1 to 3, the `child_exit` row and
 //! the rows of Layers 0, 2, 3, 5, 6 and 7; §3.6; §4.1 rule 2; §5.1 "never on a timer"; §18.2 the
 //! `incident` frame): the observer. Row D10 fills the children and their exits, row D11 the service
-//! rows, the health struct and the frame. To come in this file: D13 (the two T0 calls), D16 (the
-//! open incidents at start), D18 (Layer 8's sources and the degraded modes), D25 (a `repair`
-//! withdrawn when its incident closes) and D38 (the stored fixes listed once at an incident's open).
+//! rows, the health struct and the frame, row D13 the calls into T0 (`diagnose`). To come in this
+//! file: D16 (the open incidents at start), D18 (Layer 8's sources and the degraded modes), D25 (a
+//! `repair` withdrawn when its incident closes) and D38 (the stored fixes listed once at an
+//! incident's open).
 //!
 //! **Where it runs.** One task in `111d` ([`spawn`]), started once the supervisor's children exist
 //! and ended before anything of the daemon is stopped ([`Observer::stop`], before
@@ -52,8 +53,9 @@
 //! it; that row then opens no Layer 5 incident.
 //!
 //! **The frame** (§18.2). A read that opened, bumped, degraded or closed an incident publishes it
-//! once on the `EventBus` ([`publish`]), as it then stands; an occurrence past the 64 open publishes
-//! nothing. The observer wakes to its own frame, finds nothing new and publishes nothing.
+//! once on the `EventBus` ([`publish`]), as it then stands, T0's result included; an occurrence past
+//! the 64 open publishes nothing. The observer wakes to its own frame, finds nothing new and
+//! publishes nothing.
 //!
 //! **What closes a child's incident** (§3.4 rule 3). The child whose exit holds an incident open
 //! closes it `self_recovered` once it has held `Running` for the supervisor's own
@@ -77,6 +79,7 @@
 //! other exit is counted at once, a non-zero code from a child that takes SIGTERM for a failure
 //! included.
 
+use super::diagnose::T0;
 use super::incident::{
     Closing, Fingerprint, Incident, IncidentId, Incidents, Mark, NewEvidence, Observed, Occurrence,
 };
@@ -187,6 +190,9 @@ async fn run(
     stopping: impl Future<Output = ()>,
 ) {
     tokio::pin!(stopping);
+    let Some(mut t0) = api.upgrade().map(|api| T0::of(&api)) else {
+        return;
+    };
     let registry = api.upgrade().and_then(|api| api.ext::<Arc<Registry>>());
     let mut row_change = registry.as_deref().map(next_change);
     let (mut first, mut rows_stale) = (true, true);
@@ -229,6 +235,7 @@ async fn run(
             .components;
         watch.read_identity(&health);
         watch.read();
+        t0.run(&api, &mut watch.changed).await;
         watch.publish(&api.events);
     }
 }
