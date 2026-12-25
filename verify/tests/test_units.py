@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from t111 import adapters, hygiene, locks, record, summary
 from t111.adapters import AdapterContext
@@ -277,6 +278,44 @@ class HygieneUnits(unittest.TestCase):
         # X2c C6: naming the scratch dir alone is no proof (an agent's tail -f): reported, never killed
         self.assertFalse(pids[named.pid].kill)
         self.assertIn("[not killed: it names the check's scratch dir", pids[named.pid].describe())
+
+    def test_find_leftovers_leaves_out_what_the_runner_owns(self) -> None:
+        """A process the runner started itself shows neither argv nor marker while the kernel loads its program: its pid
+        in the registry is the proof, and what descends from it is its own."""
+        d = tmpdir(self)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("T111_")}
+        owned = hygiene.SPAWNED.popen(["sh", "-c", "sleep 63 & wait"], env=env, start_new_session=True)
+        self.addCleanup(hygiene.SPAWNED.wait, owned, 10)
+        self.addCleanup(os.killpg, owned.pid, signal.SIGKILL)
+        stray = subprocess.Popen(["sleep", "64"], env=env, start_new_session=True)
+        self.addCleanup(stray.wait, 10)
+        self.addCleanup(stray.kill)
+        time.sleep(0.2)
+        found = hygiene.find_leftovers(runner_pid=os.getpid(), run_id="RUN-y", finished="c.one", scratch=d, live={},
+                                       before=set())
+        mine = {lo.proc.pid for lo in found if lo.proc.pid == stray.pid or owned.pid in (lo.proc.pid, lo.proc.sid)}
+        self.assertEqual(mine, {stray.pid})
+
+    def test_find_leftovers_reads_a_loading_process_again(self) -> None:
+        """A detached child of a check still running, caught while it loads its program: its marker is there a moment
+        later, so it is not pinned on the check that just ended."""
+        d = tmpdir(self)
+        env = dict(os.environ, T111_RUN="RUN-z", T111_CHECK="c.live")
+        child = subprocess.Popen(["sleep", "65"], env=env, start_new_session=True)
+        self.addCleanup(child.wait, 10)
+        self.addCleanup(child.kill)
+        time.sleep(0.2)
+        real = hygiene.snapshot
+
+        def loading(**kwargs):
+            procs = real(**kwargs)
+            procs[child.pid].argv, procs[child.pid].environ = [], {}
+            return procs
+
+        with mock.patch.object(hygiene, "snapshot", loading):
+            found = hygiene.find_leftovers(runner_pid=os.getpid(), run_id="RUN-z", finished="c.one", scratch=d,
+                                           live={"c.live": -5}, before=set())
+        self.assertNotIn(child.pid, [lo.proc.pid for lo in found])
 
     def test_is_ours(self) -> None:
         P = hygiene.Proc

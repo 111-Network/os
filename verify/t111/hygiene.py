@@ -20,7 +20,10 @@
   tool on PATH), once per run.
 
 Every helper subprocess (git, unshare) runs with ``T111_HELPER=<run-id>`` in its environment so the leftover scan never
-mistakes it for a check's process.
+mistakes it for a check's process. The marker alone is not enough: while the kernel loads a program, and again while a
+process exits, ``/proc/<pid>/cmdline`` and ``environ`` read empty, and ``subprocess.Popen`` returns before that ends. So
+the scan also leaves out every pid of ``SPAWNED`` and what descends from it, and reads a child without either again
+(``_settled``) before it judges it.
 
 - **Reaping (F1).** The subreaper inherits zombies, and they must be collected. ``SPAWNED`` is the one registry of every
   pid this process started through ``subprocess`` (check leaders and helper children) and has not waited for yet; a pid
@@ -306,6 +309,19 @@ def port_holders(ports: Iterable[int]) -> dict[int, tuple[int | None, str]]:
     return held
 
 
+def _settled(proc: Proc, wait_s: float = 0.25) -> Proc | None:
+    """``proc``, read again while it shows neither a command line nor an environment (it is between two programs, or on
+    its way out), for at most ``wait_s``; None when it is gone."""
+    deadline = time.monotonic() + wait_s
+    now: Proc | None = proc
+    while now is not None and now.state != "Z" and not now.argv and not now.environ and time.monotonic() < deadline:
+        time.sleep(0.002)
+        now = read_proc(proc.pid)
+        if now is not None and now.key != proc.key:
+            return None
+    return now
+
+
 def find_leftovers(*, runner_pid: int, run_id: str, finished: str, scratch: Path, live: Mapping[str, int],
                    before: set[tuple[int, int]]) -> list[Leftover]:
     """The processes check ``finished`` left behind (see the module docstring for the three rules and the report-only
@@ -315,17 +331,25 @@ def find_leftovers(*, runner_pid: int, run_id: str, finished: str, scratch: Path
     listening = listening_inodes()
     scratch_s = str(scratch)
     live_roots = set(live.values())
+    owned = SPAWNED.pids()
     runner = procs.get(runner_pid)
     out: list[Leftover] = []
     for proc in procs.values():
-        if proc.pid == runner_pid or proc.state == "Z":
+        if proc.pid == runner_pid or proc.state == "Z" or proc.pid in owned:
             continue
+        chain = ancestors(procs, proc.pid)
+        if owned.intersection(chain):
+            continue
+        if runner_pid in chain:
+            settled = _settled(proc)
+            if settled is None or settled.state == "Z":
+                continue
+            proc = settled
         if runner is not None and proc.ppid == runner_pid and proc.argv == runner.argv:
             continue  # the runner forking a helper or a check, caught between fork and exec
         env = proc.environ or {}
         if env.get("T111_HELPER"):
             continue
-        chain = ancestors(procs, proc.pid)
         if proc.pid in live_roots or proc.sid in live_roots or live_roots.intersection(chain):
             continue
         same_run = env.get("T111_RUN") == run_id
