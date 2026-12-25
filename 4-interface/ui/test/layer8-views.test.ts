@@ -3,14 +3,18 @@
 // round trips and the `l8` chunk. Task U3: Datasets and Credits (§5.4, §7.4-§7.9, §9.7, §12.4, §16.2).
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { createElement as h, isValidElement, useState, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockAdapter, type MockAdapter } from "../src/lib/api/mock";
 import { createStorageMock, MOCK_HOME_HUB, type CatalogueEntry, type StorageRoutes } from "../src/lib/api/mock/storage";
 import type { StorageAdapter } from "../src/lib/api/storage";
+import { getStorage } from "../src/lib/api";
 import { apiStore } from "../src/lib/api/store";
-import type { ConsentRequired, DatasetsListing, Job, StorageStatus } from "../src/lib/api/types";
+import type { ConsentRequired, DatasetsListing, Job, NearbySource, StorageStatus, TileSet } from "../src/lib/api/types";
+import { routeFragment } from "../src/app/location";
+import NearbyView, { RadarAndMap, readTileSets } from "../src/views/nearby";
 import AgentView from "../src/views/agent";
 import { historyNotice } from "../src/views/agent/banners";
 import { chatSession as session } from "../src/views/agent/instance";
@@ -33,6 +37,65 @@ vi.mock("../src/views/settings/l8-hub", async (original) => {
   hubChunk.asked++;
   return await original();
 });
+
+// How often the `map` chunk's entry was asked for.
+const mapChunk = vi.hoisted(() => ({ asked: 0 }));
+vi.mock("../src/views/nearby/map", async (original) => {
+  mapChunk.asked++;
+  return await original();
+});
+
+// A small hook runtime, off by default: server rendering runs no effect, so a test that turns it on holds the state and runs them itself.
+const hooks = vi.hoisted(() => ({ on: false, i: 0, slots: [] as unknown[], effects: [] as (() => unknown)[] }));
+vi.mock("react", async (original) => {
+  const react = await original<typeof import("react")>();
+  return {
+    ...react,
+    useState: (init?: unknown) => {
+      if (!hooks.on) return react.useState(init);
+      const i = hooks.i++;
+      if (!(i in hooks.slots)) hooks.slots[i] = typeof init === "function" ? (init as () => unknown)() : init;
+      return [hooks.slots[i], (v: unknown) => (hooks.slots[i] = typeof v === "function" ? (v as (old: unknown) => unknown)(hooks.slots[i]) : v)];
+    },
+    // A ref that starts null stands in for the element Leaflet is given.
+    useRef: (init?: unknown) => (hooks.on ? (hooks.slots[hooks.i++] ??= { current: init ?? {} }) : react.useRef(init)),
+    useEffect: (effect: () => unknown, deps?: unknown[]) => (hooks.on ? void hooks.effects.push(effect) : react.useEffect(effect as () => void, deps)),
+  };
+});
+
+// The map libraries need a real document: stand-ins that record what the Map tab asks of them.
+const leaf = vi.hoisted(() => ({
+  header: (async () => ({})) as () => Promise<unknown>,
+  /** Set to hand openMap the real pmtiles archive. */
+  real: null as null | (new (url: string, cancel: boolean) => { p: object }),
+  urls: [] as string[],
+  layers: [] as object[],
+  options: {} as object,
+  zooms: [] as number[],
+  rectangles: 0,
+  removed: 0,
+}));
+vi.mock("leaflet", () => {
+  const chain = { addTo: () => chain, clearLayers: () => {} };
+  return {
+    map: (_host: unknown, options: object) => {
+      leaf.options = options;
+      return { setMaxZoom: (z: number) => (leaf.zooms[1] = z), setMinZoom: (z: number) => (leaf.zooms[0] = z), fitBounds: () => {}, remove: () => leaf.removed++ };
+    },
+    layerGroup: () => chain,
+    rectangle: () => (leaf.rectangles++, chain),
+  };
+});
+vi.mock("protomaps-leaflet", () => ({
+  PmtilesSource: class {
+    p: object;
+    constructor(url: string, cancel: boolean) {
+      leaf.urls.push(url);
+      this.p = leaf.real ? new leaf.real(url, cancel).p : { getHeader: () => leaf.header(), getZxy: async () => undefined, cache: {}, source: { getBytes: async () => ({}) } };
+    }
+  },
+  leafletLayer: (options: object) => ({ addTo: () => leaf.layers.push(options) }),
+}));
 
 const made: MockAdapter[] = [];
 afterEach(() => {
@@ -825,5 +888,221 @@ describe("Publishing and Serving, the `l8-hub` chunk (§15.4)", () => {
     expect(view).not.toContain("\u202e");
     expect(isDisabled(button(view, "Publish"))).toBe(true);
     expect(html(h(PublishingView, { drafts: [], published: [], busy: false, onPublish: () => {} }))).toContain("No drafts.");
+  });
+});
+
+describe("the Map tab of Nearby (§10 (3), (5)-(8); G17)", () => {
+  const sets = (): TileSet[] => [{ id: "world-overview", publisher: MOCK_HOME_HUB, version: "2026-09", name: "World overview map", bytes: 1, licence: "ODbL-1.0", attribution: "a", url: "/elsewhere" }];
+  const mapModule = () => import("../src/views/nearby/map");
+  const radar = h("p", null, "the radar");
+  const tabs = (held: readonly TileSet[], tab: "radar" | "map") => html(h(RadarAndMap, { sets: held, tab, onTab: () => {}, sources: null, radar }));
+  const meshtastic = (position: object | null, bits?: number): NearbySource[] => [
+    { id: "board", kind: "meshtastic", nodes: [{ id: "!1", num: 1, long_name: "a", short_name: null, snr: null, rssi: null, hops_away: null, last_heard_hint: null, position, position_precision_bits: bits }] },
+  ] as unknown as NearbySource[];
+
+  it("[L4-L8:hub-content] the map chunk is never fetched when no set exists; the tab alone asks for it", async () => {
+    expect(mapChunk.asked).toBe(0);
+    for (const t of ["radar", "map"] as const) {
+      const page = tabs([], t);
+      expect(page).toContain("the radar");
+      expect(page).not.toContain("nearby-tab-map");
+    }
+    expect(tabs(sets(), "radar")).toContain('data-testid="nearby-tab-map"');
+    html(h(NearbyView));
+    await flush();
+    expect(mapChunk.asked).toBe(0);
+    tabs(sets(), "map");
+    await vi.waitFor(() => expect(mapChunk.asked).toBe(1));
+  });
+
+  it("the sets come from GET /tiles; a node that cannot answer has none", async () => {
+    expect(mock().tiles().sets).toEqual([]);
+    expect(await readTileSets(async () => ({ tiles: async () => ({ schema: 1, sets: sets() }) }) as unknown as StorageAdapter)).toHaveLength(1);
+    expect(await readTileSets(async () => Promise.reject(new Error("404")))).toEqual([]);
+  });
+
+  it("[L4-L8:hub-content] the ODbL sentence is in the rendered map, with each set's attribution and a Credits link to #credits", async () => {
+    const { default: MapTab, ODBL_NOTICE: MAP_ODBL } = await mapModule();
+    const set = { ...sets()[0]!, name: "A <img src=x onerror=1>\u202e map", attribution: '<a href="http://evil.example/">mine</a>' };
+    const raw = renderToStaticMarkup(h(MapTab, { sets: [set], sources: null }));
+    expect(raw).not.toContain("<img");
+    expect(raw).not.toContain('href="http://evil.example');
+    expect(raw).not.toContain("\u202e");
+    const page = html(h(MapTab, { sets: [set], sources: null }));
+    expect(page).toContain(ODBL_NOTICE);
+    expect(MAP_ODBL).toBe(ODBL_NOTICE);
+    expect(page).toContain('<a href="http://evil.example/">mine</a>');
+    expect(page).toMatch(/<a [^>]*href="#\/settings\/l8#credits"[^>]*>Credits<\/a>/);
+    expect(routeFragment("#/settings/l8#credits")).toBe("credits");
+    expect(page).not.toContain("<select");
+    expect(html(h(MapTab, { sets: [set, { ...set, version: "2" }], sources: null }))).toContain("<select");
+  });
+
+  it("position cells are no finer than the node gave, and the reported point is not their middle", async () => {
+    const { positionCells } = await mapModule();
+    const position = { lat: 52.3731, lon: 4.8922 };
+    const [[south, west], [north, east]] = positionCells(meshtastic(position))[0]!;
+    expect(north - south).toBeCloseTo(2 ** 22 / 1e7, 9);
+    expect(east - west).toBeCloseTo(2 ** 22 / 1e7, 9);
+    expect(south).toBeLessThanOrEqual(position.lat);
+    expect(north).toBeGreaterThan(position.lat);
+    expect((south + north) / 2).not.toBeCloseTo(position.lat, 3);
+    // Two nodes in one coarse square draw one cell; a moved point inside it draws the same.
+    expect(positionCells(meshtastic({ lat: 52.38, lon: 4.9 }))).toEqual(positionCells(meshtastic(position)));
+    const fine = positionCells(meshtastic(position, 16))[0]!;
+    expect(fine[1][0] - fine[0][0]).toBeCloseTo(2 ** 16 / 1e7, 9);
+    for (const bad of [null, { lat: 91, lon: 0 }, { lat: Number.NaN, lon: 0 }]) expect(positionCells(meshtastic(bad))).toEqual([]);
+    expect(positionCells([{ ...meshtastic(position)[0]!, kind: "111" }])).toEqual([]);
+  });
+
+  it("a file that is not a readable vector map says so and gets no layer", async () => {
+    const { headerBounds, NOT_VECTOR, openMap, UNREADABLE } = await mapModule();
+    const run = async (header: () => Promise<unknown>) => {
+      leaf.header = header;
+      leaf.layers.length = 0;
+      const said: string[] = [];
+      const open = openMap({} as HTMLElement, "/api/v1/tiles/p/i/v", (t) => said.push(t));
+      await flush();
+      return { said, open };
+    };
+    expect((await run(async () => Promise.reject(new Error("Wrong magic number")))).said).toEqual([UNREADABLE]);
+    expect((await run(async () => ({ specVersion: 3, tileType: 2 }))).said).toEqual([NOT_VECTOR]);
+    expect((await run(async () => ({ specVersion: 2, tileType: 1 }))).said).toEqual([UNREADABLE]);
+    expect(leaf.layers).toEqual([]);
+    const good = await run(async () => ({ specVersion: 3, tileType: 1, tileCompression: 2, minZoom: 0, maxZoom: 2, minLat: 500, minLon: 0, maxLat: 0, maxLon: 0 }));
+    expect(good.said).toEqual([]);
+    expect(leaf.layers).toEqual([expect.objectContaining({ maxDataZoom: 2, attribution: "" })]);
+    expect(leaf.options).toMatchObject({ attributionControl: false });
+    good.open.destroy();
+    expect(leaf.removed).toBeGreaterThan(0);
+    expect(headerBounds({ minLat: 500, minLon: 0, maxLat: 0, maxLon: 0 })).toEqual([[-85, -180], [85, 180]]);
+  });
+
+  /** One render of a component with the hook runtime on: its tree, with its effects left in `hooks.effects`. */
+  const render = <T,>(component: () => T): T => {
+    let tree: T | undefined;
+    Object.assign(hooks, { on: true, i: 0, effects: [] });
+    renderToStaticMarkup(
+      h(() => {
+        tree = component();
+        return null;
+      }),
+    );
+    hooks.on = false;
+    return tree!;
+  };
+  /** Runs what `render` collected; an effect that needs a window is not what these tests are about. */
+  const runEffects = (): void => {
+    for (const effect of hooks.effects) {
+      try {
+        effect();
+      } catch (err) {
+        if (!String(err).includes("window")) throw err;
+      }
+    }
+  };
+
+  it("Nearby reads the sets once it is mounted and hands them to the tabs", async () => {
+    const storage = await getStorage();
+    const tiles = vi.spyOn(storage, "tiles").mockResolvedValue({ schema: 1, sets: sets() });
+    const held = (): unknown => elements(render(NearbyView)).find((e) => e.type === RadarAndMap)!.props.sets;
+    hooks.slots = [];
+    expect(held()).toEqual([]);
+    runEffects();
+    await flush();
+    expect(tiles).toHaveBeenCalledTimes(1);
+    expect(held()).toEqual(sets());
+    tiles.mockRestore();
+  });
+
+  it("the Map tab opens the set by its parts, never the node's url string, and draws the cells", async () => {
+    const { default: MapTab } = await mapModule();
+    leaf.urls.length = 0;
+    leaf.rectangles = 0;
+    hooks.slots = [];
+    render(() => MapTab({ sets: sets(), sources: meshtastic({ lat: 52.3731, lon: 4.8922 }) }));
+    runEffects();
+    await flush();
+    expect(leaf.urls).toEqual([`/api/v1/tiles/${MOCK_HOME_HUB}/world-overview/2026-09`]);
+    expect(leaf.rectangles).toBe(1);
+  });
+
+  it("the zoom range never leaves what the file holds behind", async () => {
+    const { zoomRange } = await mapModule();
+    expect(zoomRange({ minZoom: 0, maxZoom: 0 })).toEqual({ data: 1, min: 1, max: 1 });
+    expect(zoomRange({ minZoom: 0, maxZoom: 2 })).toEqual({ data: 2, min: 1, max: 5 });
+    expect(zoomRange({ minZoom: 23, maxZoom: 26 })).toEqual({ data: 22, min: 22, max: 22 });
+  });
+
+  /** A version 3 vector archive of one zoom-0 tile, with the real pmtiles reader over a stubbed fetch. */
+  const archive = (o: { tile?: Uint8Array; length?: number; tileCompression?: number; internal?: number; status?: number }): Uint8Array => {
+    const tile = o.tile ?? new Uint8Array(gzipSync(Buffer.from("tile")));
+    const varint = (n: number): number[] => (n < 128 ? [n] : [(n % 128) | 128, ...varint(Math.floor(n / 128))]);
+    const dir = [1, 0, 1, ...varint(o.length ?? tile.length), 1];
+    const root = new Uint8Array(o.internal === undefined ? gzipSync(Buffer.from(dir)) : dir);
+    const file = new Uint8Array(127 + root.length + tile.length);
+    const view = new DataView(file.buffer);
+    file.set(Buffer.from("PMTiles"));
+    view.setUint8(7, 3);
+    const u64 = (at: number, n: number) => view.setBigUint64(at, BigInt(n), true);
+    u64(8, 127);
+    u64(16, root.length);
+    u64(56, 127 + root.length);
+    u64(64, tile.length);
+    file.set([o.internal ?? 2, o.tileCompression ?? 2, 1, 0, 0], 97);
+    file.set(root, 127);
+    file.set(tile, 127 + root.length);
+    return file;
+  };
+  const open = async (file: Uint8Array, status = 206) => {
+    const { openMap } = await mapModule();
+    leaf.real = (await vi.importActual<{ PmtilesSource: NonNullable<typeof leaf.real> }>("protomaps-leaflet")).PmtilesSource;
+    leaf.layers.length = 0;
+    const ranges: number[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: { headers: Headers }) => {
+      const [, from, to] = /bytes=(\d+)-(\d+)/.exec(init.headers.get("range")!)!;
+      ranges.push(Number(to) - Number(from) + 1);
+      return new Response(file.slice(Number(from), Number(to) + 1), { status: from === "0" ? 206 : status });
+    });
+    const said: string[] = [];
+    // A URL of its own each time: nothing is shared between two archives.
+    openMap({} as HTMLElement, `/t/${Math.random()}`, (t) => said.push(t));
+    await vi.waitFor(() => expect(said.length + leaf.layers.length).toBeGreaterThan(0));
+    const layer = leaf.layers[0] as { url: { getZxy(z: number, x: number, y: number): Promise<{ data: ArrayBuffer } | undefined> } } | undefined;
+    const tile = layer
+      ? await layer.url.getZxy(0, 0, 0).then(
+          (r) => new TextDecoder().decode(r!.data),
+          () => null,
+        )
+      : null;
+    vi.unstubAllGlobals();
+    leaf.real = null;
+    return { said, tile, ranges };
+  };
+
+  it("a sound archive is read through the guard", async () => {
+    const good = await open(archive({}));
+    expect([good.said, good.tile]).toEqual([[], "tile"]);
+  });
+
+  it("a compression this page cannot open says so and gets no layer", async () => {
+    const { UNSUPPORTED } = await mapModule();
+    for (const file of [archive({ tileCompression: 3 }), archive({ tileCompression: 4 }), archive({ internal: 3 })]) {
+      expect((await open(file)).said).toEqual([UNSUPPORTED]);
+      expect(leaf.layers).toEqual([]);
+    }
+  });
+
+  it("a stranger's lengths are not asked for, a tile is not inflated without limit, and a tile that fails says so", async () => {
+    const { MAX_INFLATED_BYTES, MAX_RANGE_BYTES, NOT_FETCHED, UNREADABLE } = await mapModule();
+    const huge = await open(archive({ length: MAX_RANGE_BYTES + 1 }));
+    expect([huge.said, huge.tile]).toEqual([[UNREADABLE], null]);
+    expect(Math.max(...huge.ranges)).toBeLessThanOrEqual(16384);
+    const bomb = await open(archive({ tile: new Uint8Array(gzipSync(Buffer.alloc(MAX_INFLATED_BYTES + 1))) }));
+    expect([bomb.said, bomb.tile]).toEqual([[UNREADABLE], null]);
+    const damaged = await open(archive({ tile: new Uint8Array([1, 2, 3]) }));
+    expect([damaged.said, damaged.tile]).toEqual([[UNREADABLE], null]);
+    const gone = await open(archive({}), 404);
+    expect([gone.said, gone.tile]).toEqual([[NOT_FETCHED], null]);
   });
 });

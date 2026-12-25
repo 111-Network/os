@@ -1,8 +1,9 @@
 // Nearby (os/5-messaging/README.md section 14 and 16, interface README 6.4): the nodes a Meshtastic board has heard, grouped by
 // source ("heard via Meshtastic on <board>"). Everything a node reports is an untrusted RF-origin string: it is drawn as text
 // only (cleaned and cut), never as a link, and it never goes into a prompt. A Meshtastic node is not a contact. Layer 7 (os/7-relay/README.md
-// section 10) adds the `111` source, the evidence and age behind each of its rows, and the SVG radar with its three buttons.
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+// section 10) adds the `111` source, the evidence and age behind each of its rows, and the SVG radar with its three buttons. Layer 8
+// (os/8-storage/README.md §10) adds a Map tab beside the radar on a node that holds a tile set.
+import { Component, lazy, Suspense, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { redirectIfUnauthenticated } from "../../app/AuthGate";
 import { hrefTo } from "../../app/location";
 import { useNow } from "../../app/hooks";
@@ -11,11 +12,11 @@ import { Button, ButtonLink } from "../../components/button";
 import { Empty } from "../../components/empty";
 import { Panel } from "../../components/panel";
 import { SectionHeader } from "../../components/section-header";
-import { apiStore, getRelay } from "../../lib/api";
+import { apiStore, getRelay, getStorage } from "../../lib/api";
 import { useApiMeta, useConnection, useDevices, useFabric, useNearby, usePanels, useServices, useStatus } from "../../lib/api/hooks";
 import { ageLabel, heardAgoNow, isOneOneOneSource, nodeEvidence } from "../../lib/api/nearby";
 import { panelFor } from "../../lib/api/panels";
-import type { NearbyNode, NearbySource, RegistryRow } from "../../lib/api/types";
+import type { NearbyNode, NearbySource, RegistryRow, TileSet } from "../../lib/api/types";
 import { Adv } from "../../lib/mode";
 import { NEARBY_QUESTION, questionPrompt } from "../../lib/prompts";
 import { AgentButton, useAgentReachable } from "../devices/agent-button";
@@ -231,6 +232,64 @@ function RadarPanel({ sources, now, receivedAt }: { sources: readonly NearbySour
   );
 }
 
+// The Map tab's chunk `map` (Leaflet, protomaps-leaflet): asked for only when the tab is opened, and there is a tab only with a set.
+const MapTab = lazy(() => import("./map"));
+
+/** The tile sets the node holds; none on a node older than Layer 8 or when they cannot be read, which leaves Nearby as it was. */
+export async function readTileSets(load: typeof getStorage = getStorage): Promise<readonly TileSet[]> {
+  try {
+    const listing = await (await load()).tiles();
+    return Array.isArray(listing.sets) ? listing.sets : [];
+  } catch (err) {
+    redirectIfUnauthenticated(err);
+    return [];
+  }
+}
+
+/** A map that cannot be fetched or drawn costs its own tab, not the page. */
+export class MapBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <p role="alert" className={TEXT}>
+        The map could not be loaded. Reload the page to try again; the radar and the lists still work.
+      </p>
+    );
+  }
+}
+
+export type NearbyTab = "radar" | "map";
+
+/** Radar and Map side by side as tabs (§10 (6)). With no set there is no tab and the radar stands alone; the radar stays mounted behind the map. */
+export function RadarAndMap({ sets, tab, onTab, sources, radar }: { sets: readonly TileSet[]; tab: NearbyTab; onTab: (t: NearbyTab) => void; sources: readonly NearbySource[] | null; radar: ReactNode }) {
+  const map = sets.length > 0 && tab === "map";
+  return (
+    <div className="flex flex-col gap-3">
+      {sets.length > 0 ? (
+        <div role="group" aria-label="Radar or map" className="flex gap-2">
+          {(["radar", "map"] as const).map((t) => (
+            <Button key={t} size="sm" variant={(t === "map") === map ? "primary" : "default"} arrow={false} aria-pressed={(t === "map") === map} onClick={() => onTab(t)} data-testid={`nearby-tab-${t}`}>
+              {t === "radar" ? "Radar" : "Map"}
+            </Button>
+          ))}
+        </div>
+      ) : null}
+      <div hidden={map}>{radar}</div>
+      {map ? (
+        <MapBoundary>
+          <Suspense fallback={<p className={TEXT}>Loading the map.</p>}>
+            <MapTab sets={sets} sources={sources} />
+          </Suspense>
+        </MapBoundary>
+      ) : null}
+    </div>
+  );
+}
+
 export default function NearbyView() {
   const status = useStatus();
   const nearby = useNearby();
@@ -239,6 +298,12 @@ export default function NearbyView() {
   const { ready } = useApiMeta();
   const reachable = useAgentReachable();
   const now = useNow(true, 15_000);
+  const [sets, setSets] = useState<readonly TileSet[]>([]);
+  const [tab, setTab] = useState<NearbyTab>("radar");
+  // One GET /tiles on mount, no poll.
+  useEffect(() => {
+    void readTileSets().then(setSets);
+  }, []);
   // The store keeps no receive time, so this page stamps each snapshot it is handed: an age is `heard_ago_s` plus the time this page has held it.
   const receivedAt = useMemo(() => Date.now(), [nearby]);
   const service = services?.find((s) => s.id === "meshtastic") ?? null;
@@ -321,7 +386,7 @@ export default function NearbyView() {
         </Empty>
       )}
 
-      <RadarPanel sources={nearby} now={now} receivedAt={receivedAt} />
+      <RadarAndMap sets={sets} tab={tab} onTab={setTab} sources={nearby} radar={<RadarPanel sources={nearby} now={now} receivedAt={receivedAt} />} />
 
       <div className="flex flex-wrap items-center gap-3">
         <AgentButton
