@@ -3,7 +3,8 @@ export const meta = {
   description: 'Author lab scenarios against real installed nodes, run each until its result is true, review it adversarially and fix what the review finds; product defects come back as data, never worked around',
   phases: [{ title: 'Author' }, { title: 'Review' }, { title: 'Fix' }],
 }
-// args: { sp, tree, lanes: [[{ id, file, brief }]], facts }: scenarios of one inner list run one after another, the lists side by side
+// args: { sp, tree, lanes: [[{ id, file, brief, start: 'author'|'refix', report, findings }]], facts }: scenarios of one inner list run one after another, the lists side by
+// side; start 'refix' (authored and reviewed in an earlier session): report and findings are given, or say which file holds them
 const a = args || {}, SP = a.sp, W = a.tree
 const CTX = `YOUR TREE IS ${W}, a git worktree of the 111network mesh OS; two or three scenario authors share it, each writing its own files. Read AGENTS.md, the root README.md
 (the owner's vision, never edited), plan/cross-layer/lab/design.md (binding: isolation, the world, the scenarios) and verify/lab/README.md (how to run, how to add a
@@ -30,11 +31,11 @@ const FINDINGS = { type: 'object', required: ['findings', 'sound'], properties: 
   required: ['severity', 'where', 'defect', 'fix'], properties: { severity: { type: 'string' }, where: { type: 'string' }, defect: { type: 'string' }, fix: { type: 'string' } } } },
   sound: { type: 'array', items: { type: 'string' } } } }
 const one = async (s) => {
-  const did = await agent(`Author and run lab scenario ${s.id}.\n${CTX}\n\nTHE SCENARIO ${s.id} (${s.file}):\n${s.brief}\n\nRun it for real, repeatedly if a result surprises you, until every line it
+  const did = s.start === 'refix' ? s.report : await agent(`Author and run lab scenario ${s.id}.\n${CTX}\n\nTHE SCENARIO ${s.id} (${s.file}):\n${s.brief}\n\nRun it for real, repeatedly if a result surprises you, until every line it
 prints is true. RETURN: result (the last full run), tail (its output's last 25 lines), defects (each product defect with evidence: the FAIL line, log lines, file:line of the cause, the
 smallest right fix), notes (files, commit, what it could not show, library changes; under 250 words).`, { label: s.id, phase: 'Author', model: s.model || 'opus', schema: DONE })
   if (!did) return { id: s.id, error: 'the author died' }
-  const rv = await agent(`You are a read-only adversarial reviewer. Tree: ${W}; the change: the commits titled "wip lab ${s.id}:" (git log, git show). Do not edit, commit or start a machine.
+  const rv = s.start === 'refix' ? { findings: s.findings, sound: [] } : await agent(`You are a read-only adversarial reviewer. Tree: ${W}; the change: the commits titled "wip lab ${s.id}:" (git log, git show). Do not edit, commit or start a machine.
 The brief given to the author:\n${s.brief}\nThe author's result: ${JSON.stringify(did).slice(0, 9000)}
 (1) Hunt in the scenario for: a check that passes on a broken product (an empty answer accepted, no control, a swallowed exception, a timeout into a pass); a promise of the brief not
 tested and not said; flakiness; an isolation rule of plan/cross-layer/lab/design.md broken; a leak on a crash. (2) For each product defect claimed: trace it in the product's code and say
