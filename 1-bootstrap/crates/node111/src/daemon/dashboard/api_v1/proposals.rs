@@ -94,6 +94,16 @@
 //!   screen), nothing written until all pass; then the pending record, the write and the flush
 //!   (`relay7::apply_relay`), `applied: {actions, flush_started?}`. A refusal on the way leaves
 //!   the proposal open.
+//! - `storage` (Layer 8 §16.4, row D15): the body is one JSON object `{"why": string, "actions":
+//!   [Action]}`; `quota.set {class, bytes or null}` is the one action applied, each class once.
+//!   `dataset.fetch` and `dataset.remove` (until row D36) and a name outside the vocabulary are
+//!   `409 unsupported_action`, a body that is not that shape `502 upstream_error`
+//!   ([`parse_storage_body`]). `keep`, `agent` and `heal` go through `PATCH /storage/settings`, a
+//!   Layer 5 class through `PATCH /fabric/settings`, each as one request answered by that route
+//!   itself ([`patch_as`]), so its checks and its refusals are the decision's: decided off loopback
+//!   a body that names a `quota.set` is `403 loopback_only`, before any other refusal of it.
+//!   `applied: {quotas}`, the sizes set by class. A refusal leaves the proposal open and the sizes
+//!   as they were ([`set_quotas`]).
 //!
 //! The agent's bearer never decides (the global write gate, `401`).
 //!
@@ -106,23 +116,30 @@
 use super::relay::{state_service, store_unavailable};
 use super::{ApiRouter, ApiState, Problem};
 use crate::daemon::components::consent::{ConsentRequired, ProblemWith};
+use crate::daemon::fabric::json as fabric_json;
 use crate::daemon::state::legacy;
 use crate::daemon::state::service::{
-    Ops, ServiceError, StateService, DECIDED, DECISIONS_NS, PROPOSALS_NS,
+    Class, Ops, ServiceError, StateService, DECIDED, DECISIONS_NS, PROPOSALS_NS,
 };
 use crate::daemon::state::spool::{self, UNDECIDED};
 use crate::daemon::state::{Durability, StateError};
-use axum::body::Bytes;
+use crate::daemon::storage::settings::MAX_BYTES;
+use axum::body::{Body, Bytes};
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::handler::Handler;
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any_service, get, post};
 use axum::Json;
+use mesh111::store::{Class as StoreClass, Store};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path as FsPath;
 use std::sync::Arc;
@@ -962,15 +979,11 @@ async fn decision_handler(
             let by = super::auth::session_label(&api, &headers, &ext);
             decide_layer6(&api, &svc, p, &decision, accept, by).await
         }
-        // Fail closed until the storage dispatch (D15) lands: accepting never records a
-        // decision that applied nothing.
-        kind => match storage_not_applied(kind, &decision) {
-            Some(problem) => Err(problem),
-            None => on_store(&svc, move |s| decide(s, &p.id, &decision))
-                .await
-                .and_then(|r| r)
-                .map_err(ProblemWith::new),
-        },
+        STORAGE_KIND => decide_storage(&api, &svc, p, &decision, &ext).await,
+        _ => on_store(&svc, move |s| decide(s, &p.id, &decision))
+            .await
+            .and_then(|r| r)
+            .map_err(ProblemWith::new),
     };
     match done {
         Ok(p) => {
@@ -993,18 +1006,6 @@ fn unsupported(action: &str, why: &str) -> ProblemWith {
         )
         .detail(format!("{action:?}: {why}")),
     )
-}
-
-/// `8-storage/README.md` §16.4: a `storage` proposal runs the routes' own checks when accepted.
-/// Until that dispatch exists, accepting one is `409 unsupported_action` and the proposal stays
-/// open (dismissing it is the plain decision).
-fn storage_not_applied(kind: &str, decision: &str) -> Option<ProblemWith> {
-    (kind == STORAGE_KIND && decision == "accepted").then(|| {
-        unsupported(
-            STORAGE_KIND,
-            "this node does not apply storage proposals yet",
-        )
-    })
 }
 
 fn upstream(r: &crate::daemon::fabric::proposal::Refusal) -> ProblemWith {
@@ -1281,6 +1282,274 @@ async fn decide_relay(
     }
 }
 
+// ---------------------------------------------------------------- Layer 8: storage
+
+/// The storage action this node applies.
+const QUOTA_SET: &str = "quota.set";
+/// `quota.set`'s class for the node's one budget (`keep_bytes`, Layer 8 §15.1).
+const KEEP: &str = "keep";
+
+/// The sizes of a `storage` proposal's `quota.set` actions by class, `None` the default again.
+type Quotas = BTreeMap<String, Option<u64>>;
+
+/// The class of the node's own state (`agent`, `heal`) `name` caps.
+fn state_class(name: &str) -> Option<Class> {
+    Class::ALL.into_iter().find(|c| c.id() == name)
+}
+
+/// Parse a storage proposal's body (Layer 8 §16.4) as a relay's is: not one JSON object `{"why":
+/// string, "actions": [Action]}`, an action's arguments not its own, or a class named twice: `502
+/// upstream_error`. An action this node does not apply is `409 unsupported_action`, before any
+/// action's arguments are looked at.
+fn parse_storage_body(body: &str) -> Result<Quotas, ProblemWith> {
+    let not_the_shape = |why: &str| {
+        let p = Problem::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "The local AI agent wrote a storage proposal this node cannot read.",
+        );
+        ProblemWith::new(p.detail(format!(
+            "{why}; the body must be {{\"why\": string, \"actions\": [Action]}} from the closed \
+             vocabulary. Dismiss it and ask the agent again."
+        )))
+    };
+    let top = match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(o)) => o,
+        _ => return Err(not_the_shape("the body is not one JSON object")),
+    };
+    if top.len() != 2 || !top.get("why").is_some_and(Value::is_string) {
+        return Err(not_the_shape("the object is not exactly {why, actions}"));
+    }
+    let items = top.get("actions").and_then(Value::as_array);
+    let Some(items) = items.filter(|a| !a.is_empty()) else {
+        return Err(not_the_shape("actions is not a list of at least one"));
+    };
+    let names = items
+        .iter()
+        .map(|i| i.get("action").and_then(Value::as_str));
+    let Some(names) = names.collect::<Option<Vec<_>>>() else {
+        return Err(not_the_shape("an action is not {\"action\": name, …}"));
+    };
+    for name in names {
+        let why = match name {
+            QUOTA_SET => continue,
+            "dataset.fetch" | "dataset.remove" => "this node does not apply dataset actions yet",
+            _ => "not in the storage vocabulary",
+        };
+        let name: String = name.chars().take(64).collect();
+        return Err(unsupported(&name, why));
+    }
+    let mut quotas = Quotas::new();
+    for item in items {
+        let class = item.get("class").and_then(Value::as_str).filter(|c| {
+            *c == KEEP || state_class(c).is_some() || fabric_json::quota_class(c).is_some()
+        });
+        let bytes = match item.get("bytes") {
+            Some(Value::Null) => Some(None),
+            Some(v) => v.as_u64().map(Some),
+            None => None,
+        };
+        // `action`, `class` and `bytes`, no more
+        let own = item.as_object().is_some_and(|o| o.len() == 3);
+        let (Some(class), Some(bytes), true) = (class, bytes, own) else {
+            return Err(not_the_shape(
+                "quota.set is not {\"class\": a class with a size, \"bytes\": a whole number or null}",
+            ));
+        };
+        if quotas.insert(class.to_string(), bytes).is_some() {
+            return Err(not_the_shape("a class is named twice"));
+        }
+    }
+    Ok(quotas)
+}
+
+/// Whether a storage proposal's body names a `quota.set`, the rest of it unread.
+fn sets_a_size(body: &str) -> bool {
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    let actions = body.get("actions").and_then(Value::as_array);
+    actions.is_some_and(|a| a.iter().any(|i| i["action"] == QUOTA_SET))
+}
+
+/// The bodies of `PATCH /storage/settings` and `PATCH /fabric/settings` that set `quotas`; `None`
+/// for a route no class of it is of.
+fn quota_patches(quotas: &Quotas) -> [Option<Value>; 2] {
+    let (mut storage, mut caps, mut fabric) = (Map::new(), Map::new(), Map::new());
+    for (class, bytes) in quotas {
+        if class == KEEP {
+            storage.insert("keep_bytes".into(), json!(bytes));
+        } else if state_class(class).is_some() {
+            caps.insert(class.clone(), json!(bytes));
+        } else {
+            fabric.insert(class.clone(), json!(bytes));
+        }
+    }
+    if !caps.is_empty() {
+        storage.insert("caps".into(), Value::Object(caps));
+    }
+    [
+        (!storage.is_empty()).then_some(Value::Object(storage)),
+        (!fabric.is_empty()).then(|| json!({ "quotas": fabric })),
+    ]
+}
+
+/// `PATCH path` with `body`, from `peer`, answered by `routes`' own handler: its validation and its
+/// `loopback_only` check. The session gate and the bearer's are not on it: the decision passed them.
+async fn patch_as(
+    api: &Arc<ApiState>,
+    peer: SocketAddr,
+    routes: ApiRouter,
+    path: &'static str,
+    body: &Value,
+) -> Result<(), ProblemWith> {
+    let mut req = Request::new(Body::from(body.to_string()));
+    *req.method_mut() = Method::PATCH;
+    *req.uri_mut() = Uri::from_static(path);
+    req.extensions_mut().insert(ConnectInfo(peer));
+    let route = any_service(routes.with_state(Arc::clone(api)));
+    let answer = route.call(req, ()).await;
+    // a `400` there is a `409` here (as a relay's): the decision's own body was fine
+    let status = match answer.status() {
+        s if s.is_success() => return Ok(()),
+        StatusCode::BAD_REQUEST => StatusCode::CONFLICT,
+        s => s,
+    };
+    let body = axum::body::to_bytes(answer.into_body(), 64 << 10).await;
+    let title = "The change was refused.";
+    let mut p = ProblemWith::new(Problem::new(status, "internal", title));
+    // the route's own problem, whole, over it
+    p.members = serde_json::from_slice(&body.unwrap_or_default()).unwrap_or_default();
+    p.members.insert("status".into(), json!(status.as_u16()));
+    Err(p)
+}
+
+/// What `PATCH /fabric/settings` puts `quotas`' Layer 5 classes back to; `None` when the store does
+/// not say. Transit reads a derived figure while it is unset (Layer 7 §5.8, a quarter of the custody
+/// quota or else of the high watermark): one that reads so is put back unset.
+async fn fabric_sizes(api: &ApiState, quotas: &Quotas) -> Option<Value> {
+    let fabric = super::messages::handle(api).ok()?;
+    let classes: Vec<_> = quotas
+        .keys()
+        .filter_map(|c| fabric_json::quota_class(c))
+        .collect();
+    let read = move |s: &mut Store| {
+        let base = s.quota(StoreClass::Custody)?;
+        let base = base.map_or_else(|| s.watermarks().map(|w| w.high), Ok)?;
+        let was = classes.into_iter().map(|class| {
+            let set = s.quota(class)?;
+            let derived = class == StoreClass::Transit && set == Some(base / 4);
+            Ok((class.name().to_string(), set.filter(|_| !derived)))
+        });
+        was.collect::<mesh111::store::Result<Quotas>>()
+    };
+    let was = fabric.fabric()?.with_store(read).await.ok()?.ok()?;
+    let [_, body] = quota_patches(&was);
+    body
+}
+
+/// Set `quotas` through their routes, the message store's first: the node's own change only once it
+/// has taken its own, so a store that is down or fails never leaves a lower budget in force for a
+/// pass to reclaim records under. Should the node's own then be refused, the message store's are put
+/// back; when that fails too, the answer says so. A pass between those two evicts at most what a
+/// class quota does (Layer 5 §10.4 steps 1 and 2), never the node's history or a record. The
+/// fabric's route writes one class at a time, for its own callers too: a class set before its store
+/// failed stays set, and accepting again sets them all.
+async fn set_quotas(
+    api: &Arc<ApiState>,
+    peer: SocketAddr,
+    quotas: &Quotas,
+) -> Result<(), ProblemWith> {
+    const STORAGE: &str = "/api/v1/storage/settings";
+    const FABRIC: &str = "/api/v1/fabric/settings";
+    let [storage, fabric] = quota_patches(quotas);
+    let mut before = None;
+    if let Some(body) = &fabric {
+        before = fabric_sizes(api, quotas).await;
+        patch_as(api, peer, super::fabric::router(), FABRIC, body).await?;
+    }
+    let Some(body) = &storage else { return Ok(()) };
+    let set = patch_as(api, peer, super::storage::router(), STORAGE, body).await;
+    let Err(mut refused) = set else { return Ok(()) };
+    let stands = match (fabric, before) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(_), Some(was)) => {
+            let back = patch_as(api, peer, super::fabric::router(), FABRIC, &was);
+            back.await.is_err()
+        }
+    };
+    if stands {
+        let why = refused.members.get("detail").and_then(Value::as_str);
+        let detail = format!(
+            "{} The sizes of the message store are set already: accept again, or set them back in \
+             Settings, Messaging.",
+            why.unwrap_or_default()
+        );
+        refused.members.insert("detail".into(), json!(detail));
+    }
+    Err(refused)
+}
+
+/// A decision on a `storage` proposal (module doc; Layer 8 §16.4). Under the same lock and record
+/// discipline as the Layer 6 kinds: every check first, then the pending record, then the change.
+async fn decide_storage(
+    api: &Arc<ApiState>,
+    svc: &StateService,
+    p: Proposal,
+    decision: &str,
+    ext: &axum::http::Extensions,
+) -> Result<Proposal, ProblemWith> {
+    let one = MESSAGE_DECIDE.lock().await;
+    let p = match to_apply(svc, p, decision).await.map_err(ProblemWith::new)? {
+        Ok(p) => p,
+        Err(done) => return Ok(done),
+    };
+    // a size decided off loopback is that refusal whatever else is wrong with the proposal; a body
+    // with none has no route of that posture to answer for
+    let peer = super::auth::peer_addr(ext).filter(|_| super::auth::peer_is_loopback(ext));
+    let off_loopback = || ProblemWith::new(super::auth::loopback_only());
+    if peer.is_none() && sets_a_size(&p.body) {
+        return Err(off_loopback());
+    }
+    check_own_stamp(api, &p)?;
+    let quotas = parse_storage_body(&p.body)?;
+    let peer = peer.ok_or_else(off_loopback)?;
+    // what the routes would refuse, before the pending record and before one of them has written
+    if quotas.values().flatten().any(|b| *b > MAX_BYTES) {
+        let p = bad_request("A size is at most 2^53 - 1 bytes.");
+        let status = StatusCode::CONFLICT.as_u16();
+        return Err(ProblemWith::new(Problem { status, ..p }));
+    }
+    if quota_patches(&quotas)[1].is_some() {
+        super::messages::handle(api).map_err(ProblemWith::new)?;
+    }
+    // to its end in a task of its own (as a device's): a tab that goes away never leaves one of the
+    // two sizes set, or the record pending
+    let (api, svc) = (Arc::clone(api), svc.clone());
+    let task = tokio::spawn(async move {
+        let _one = one;
+        let _hold = svc.store().hold();
+        let accepted = record_pending(&svc, &p.id)
+            .await
+            .map_err(ProblemWith::new)?;
+        match set_quotas(&api, peer, &quotas).await {
+            Ok(()) => {
+                // `AppliedOther`: `actions` is a relay's there
+                let applied = json!({ "quotas": quotas });
+                Ok(finalise(&svc, accepted, applied).await)
+            }
+            Err(e) => {
+                reopened(&svc, &p.id, "the size was refused").await;
+                Err(e)
+            }
+        }
+    });
+    task.await.unwrap_or_else(|e| {
+        let title = "The size could not be set.";
+        let p = Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", title);
+        Err(ProblemWith::new(p.detail(e.to_string())))
+    })
+}
+
 /// A `device` proposal: the device core's applier decides and records it (module doc).
 async fn accept_device(
     api: &ApiState,
@@ -1350,11 +1619,97 @@ mod tests {
             .collect()
     }
 
+    /// §16.4's one JSON object, and the two `PATCH` bodies it becomes: a class in one of them, `null`
+    /// the default again and never left out.
     #[test]
-    fn an_accepted_storage_proposal_is_refused_and_a_dismissed_one_is_not() {
-        assert!(storage_not_applied("storage", "accepted").is_some());
-        assert!(storage_not_applied("storage", "dismissed").is_none());
-        assert!(storage_not_applied("chat", "accepted").is_none());
+    fn a_storage_body_is_the_two_patches() {
+        let set = |class: &str, bytes: Value| json!({"action": "quota.set", "class": class, "bytes": bytes});
+        let patches = |actions: &[Value]| {
+            let body = json!({"why": "w", "actions": actions}).to_string();
+            quota_patches(&parse_storage_body(&body).unwrap())
+        };
+        let every: Vec<Value> = [KEEP, "agent", "heal"]
+            .into_iter()
+            .chain(fabric_json::quota_classes().map(|c| c.name()))
+            .map(|c| set(c, json!((c != "transit").then_some(7))))
+            .collect();
+        assert_eq!(every.len(), 11, "§16.4's classes");
+        let quotas = json!({"kb": 7, "update": 7, "patch": 7, "sync": 7, "object": 7, "custody": 7,
+            "foreign": 7, "transit": null});
+        assert_eq!(
+            patches(&every),
+            [
+                Some(json!({"keep_bytes": 7, "caps": {"agent": 7, "heal": 7}})),
+                Some(json!({ "quotas": quotas })),
+            ]
+        );
+        let keep = Some(json!({ "keep_bytes": null }));
+        assert_eq!(patches(&[set(KEEP, Value::Null)]), [keep, None]);
+        let heal = Some(json!({"caps": {"heal": 0}}));
+        assert_eq!(patches(&[set("heal", json!(0))]), [heal, None]);
+        let kb = Some(json!({"quotas": {"kb": u64::MAX}}));
+        assert_eq!(patches(&[set("kb", json!(u64::MAX))]), [None, kb]);
+    }
+
+    /// Any other shape is the agent's fault (502); an action of no node, or not of this one yet, is
+    /// refused by its name, whatever its arguments and whatever stands beside it.
+    #[test]
+    fn a_storage_body_is_the_closed_vocabulary() {
+        let refused = |body: &str| {
+            let p = parse_storage_body(body).unwrap_err().problem;
+            (p.status, p.code)
+        };
+        let list = |actions: &str| format!(r#"{{"why":"w","actions":{actions}}}"#);
+        let one = |a: &str| list(&format!("[{a}]"));
+        let set = r#"{"action":"quota.set","class":"keep","bytes":5}"#;
+        assert!(parse_storage_body(&one(set)).is_ok());
+        for body in [
+            String::new(),
+            "to: x".into(),
+            "[]".into(),
+            r#"{"why":"w"}"#.into(),
+            format!(r#"{{"actions":[{set}]}}"#),
+            format!(r#"{{"why":7,"actions":[{set}]}}"#),
+            format!(r#"{{"why":"w","actions":[{set}],"accept_warning":"x"}}"#),
+            format!("{} {}", one(set), one(set)),
+            list(set),
+            list("[]"),
+            one("7"),
+            one(r#"{"class":"keep","bytes":5}"#),
+            one(r#"{"action":7,"class":"keep","bytes":5}"#),
+            one(r#"{"action":"quota.set"}"#),
+            one(r#"{"action":"quota.set","bytes":5}"#),
+            one(r#"{"action":"quota.set","class":"keep"}"#),
+            one(r#"{"action":"quota.set","class":"keep","byte":5}"#),
+            one(r#"{"action":"quota.set","class":"fabric","bytes":5}"#),
+            one(r#"{"action":"quota.set","class":"logs","bytes":5}"#),
+            one(r#"{"action":"quota.set","class":"human","bytes":5}"#),
+            one(r#"{"action":"quota.set","class":null,"bytes":5}"#),
+            one(r#"{"action":"quota.set","class":"keep","bytes":-5}"#),
+            one(r#"{"action":"quota.set","class":"keep","bytes":5.5}"#),
+            one(r#"{"action":"quota.set","class":"keep","bytes":"5"}"#),
+            one(r#"{"action":"quota.set","class":"keep","bytes":5,"accept_warning":"x"}"#),
+            list(&format!("[{set},{set}]")),
+        ] {
+            assert_eq!(refused(&body), (502, "upstream_error"), "{body}");
+        }
+        for action in [
+            r#"{"action":"dataset.fetch","id":"wiki","version":"1"}"#,
+            r#"{"action":"dataset.remove"}"#,
+            r#"{"action":"origin.serve","on":true}"#,
+            r#"{"action":""}"#,
+        ] {
+            for body in [
+                one(action),
+                list(&format!("[{set},{action}]")),
+                list(&format!(r#"[{action},{{"action":"quota.set"}}]"#)),
+            ] {
+                assert_eq!(refused(&body), (409, "unsupported_action"), "{body}");
+            }
+        }
+        let long = one(&json!({"action": "é".repeat(9000)}).to_string());
+        let detail = parse_storage_body(&long).unwrap_err().problem.detail;
+        assert!(detail.unwrap().len() < 300, "a name is shown short");
     }
 
     #[test]

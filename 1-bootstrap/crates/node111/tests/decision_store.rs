@@ -5,40 +5,46 @@
 //! kept by a reclaim; `503 store_unavailable` with nothing applied; and a writer killed (`kill -9`)
 //! after `decision_begin` committed, whose record a store reopened with its key still holds, so a
 //! retried accept applies nothing. And row D8's revert: a decision on a proposal whose v0 file the
-//! legacy import kept is written beside it before the action.
+//! legacy import kept is written beside it before the action. And row D15 (§16.4, §15.1): a `storage`
+//! proposal's sizes set through `PATCH /storage/settings` and `PATCH /fabric/settings`, on loopback
+//! only, a refusal leaving every size as it was and the proposal open.
 //!
-//! The proposals are `device` ones carrying `service.restart`, a one-shot: the applier takes the
+//! The other proposals are `device` ones carrying `service.restart`, a one-shot: the applier takes the
 //! same begin, finish and reopen for it as for every action, and the stub ([`Gate`]) can hold it
 //! mid-apply, let it end, or refuse it.
 
 mod common;
 
+use axum::extract::connect_info::MockConnectInfo;
 use axum::http::StatusCode;
 use common::{decision, state_service};
 use node111::daemon::components::consent::ProblemWith;
-use node111::daemon::dashboard::api_v1::{ApiConfig, ApiState, Problem};
+use node111::daemon::dashboard::api_v1::{auth, ApiConfig, ApiState, Problem};
 use node111::daemon::dashboard::{routes, serve_listener, DashboardState};
 use node111::daemon::devices::applier::{
     Applier, ApplierConfig, ApplierRequest, ApplyError, BoxFut, DecisionFile, DeviceLookup,
     OneShotError, OneShots, SpineProbe,
 };
 use node111::daemon::devices::registry::TargetError;
+use node111::daemon::fabric::{self, FabricConfig, FabricHandle};
 use node111::daemon::state::legacy;
 use node111::daemon::state::service::{
     Class, Protected, StateService, DECIDED, DECISIONS_NS, PENDING, PROPOSALS_NS,
 };
 use node111::daemon::state::spool::{self, UNDECIDED};
 use node111::daemon::state::{db_path, NodeState};
+use node111::daemon::storage::{self, budget, settings, Storage};
 use node111::daemon::transport::rnstatus::Rnstatus;
 use node111::daemon::transport::{config, interfaces, posture::Spine};
 use node111::daemon::DaemonLayout;
 use node111::util::run::{Output, Runner};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const OWN: &str = "abababababababababababababababababababababababababababababababab";
@@ -148,26 +154,45 @@ async fn node(root: &Path, svc: Option<&StateService>) -> Node {
     }
 }
 
-/// One request from trusted loopback, off the runtime's workers: its status and JSON body.
-async fn http(port: u16, method: &'static str, path: String, body: Option<Value>) -> (u16, Value) {
+/// `method path` sent to `port`: `headers` are whole lines.
+fn send(port: u16, method: &str, path: &str, headers: &str, body: Option<Value>) -> TcpStream {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    c.write_all(head.as_bytes()).unwrap();
+    c
+}
+
+/// One request, off the runtime's workers: its status, its head and its JSON body.
+async fn http_as(
+    port: u16,
+    headers: String,
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+) -> (u16, String, Value) {
     tokio::task::spawn_blocking(move || {
-        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        let body = body.map(|b| b.to_string()).unwrap_or_default();
-        let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        c.write_all(head.as_bytes()).unwrap();
         let mut raw = String::new();
+        let mut c = send(port, method, &path, &headers, body);
         c.read_to_string(&mut raw).unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (status, serde_json::from_str(body).unwrap())
+        let body = serde_json::from_str(body).unwrap();
+        (status, head.to_string(), body)
     })
     .await
     .unwrap()
+}
+
+/// One request from trusted loopback.
+async fn http(port: u16, method: &'static str, path: String, body: Option<Value>) -> (u16, Value) {
+    let (status, _, body) = http_as(port, String::new(), method, path, body).await;
+    (status, body)
 }
 
 impl Node {
@@ -686,4 +711,426 @@ async fn a_decision_whose_older_file_cannot_be_written_applies_nothing() {
     std::fs::remove_file(&blocked).unwrap();
     assert_eq!(n.decide("prop-run", "accepted").await.0, 200);
     assert_eq!(n.ran(), 1);
+}
+
+// ---------------------------------------------------------------- row D15: a storage proposal
+
+const MIB: u64 = 1 << 20;
+const LAN_PEER: &str = "192.168.1.50:40000";
+
+/// One [`Storing`] at a time: the settings file's lock and the decisions' are one per process, as a
+/// daemon is.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A [`node`] with what a size is set in: the real fabric, budget and storage state, started in
+/// `daemon/mod.rs`'s order.
+struct Storing {
+    _one: tokio::sync::MutexGuard<'static, ()>,
+    n: Node,
+    svc: StateService,
+    fabric: Arc<FabricHandle>,
+    root: PathBuf,
+}
+
+async fn storing(root: &Path) -> Storing {
+    let _one = SERIAL.lock().await;
+    let svc = state_service(root);
+    let n = node(root, Some(&svc)).await;
+    let layout = n.api.layout.clone();
+    let identity = node111::identity::generate(&layout.identity_dir()).unwrap();
+    let mut config = FabricConfig::production(&layout, None);
+    config.listen = "127.0.0.1:0".parse().unwrap();
+    let fabric = fabric::start(config, Some(identity), &n.api).await;
+    assert!(fabric.running(), "{:?}", fabric.down_reason());
+    n.api.insert_ext(Arc::clone(&fabric));
+    let b = budget::start(&layout, svc.store(), None, &fabric);
+    storage::start(&n.api, root, b, svc.store(), &fabric).await;
+    let root = root.to_path_buf();
+    Storing {
+        _one,
+        n,
+        svc,
+        fabric,
+        root,
+    }
+}
+
+impl Storing {
+    /// The settings of both routes, and `keep.bytes` as `GET /storage` answers them.
+    async fn sizes(&self) -> (Value, Value, Value) {
+        let get = |path: &str| http(self.n.port, "GET", path.to_string(), None);
+        let (status, storage) = get("/api/v1/storage").await;
+        assert_eq!(status, 200, "{storage}");
+        let (status, fabric) = get("/api/v1/fabric").await;
+        assert_eq!(status, 200, "{fabric}");
+        (
+            storage["keep"]["bytes"].clone(),
+            storage["settings"].clone(),
+            fabric["settings"].clone(),
+        )
+    }
+
+    /// The agent's `storage.propose` of these sizes.
+    fn propose(&self, id: &str, sizes: &[(&str, Value)]) {
+        let set = |(class, bytes): &(&str, Value)| json!({"action": "quota.set", "class": class, "bytes": bytes});
+        let actions: Vec<Value> = sizes.iter().map(set).collect();
+        self.propose_actions(id, json!(actions));
+    }
+
+    fn propose_actions(&self, id: &str, actions: Value) {
+        let body = json!({"why": "test", "actions": actions}).to_string();
+        propose(&self.root, id, "storage", &body);
+    }
+
+    /// Another writer of the node's own settings, which holds the file until told.
+    fn hold_settings(&self) -> (std::thread::JoinHandle<()>, mpsc::Sender<()>) {
+        let storage = self.n.api.ext::<Arc<Storage>>().unwrap();
+        let (holds, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let wait = |_: &mut _| {
+                holds.send(()).unwrap();
+                released.recv().map_err(|e| e.to_string())
+            };
+            storage.update(wait).map(drop).unwrap();
+        });
+        held.recv().unwrap();
+        (writer, release)
+    }
+
+    /// `id` has no decision and is in no state a reclaim takes; no decision file either.
+    async fn assert_open(&self, id: &str) {
+        let (_, p) = self.n.get(id).await;
+        assert_eq!(p["decision"], Value::Null, "{p}");
+        assert_eq!(decision(&self.svc, id), None);
+        assert_eq!(
+            state_of(&self.svc, PROPOSALS_NS, id).as_deref(),
+            Some(UNDECIDED)
+        );
+        assert_no_agent_file(&self.root);
+    }
+}
+
+/// Row D15, §16.4: accepted on loopback, each size is set where its own route sets it, `keep.bytes`
+/// with it, and `null` takes each back to what it was before anyone set one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_quota_is_set_through_its_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storing(dir.path()).await;
+    let first = s.sizes().await;
+    assert_eq!(first.1["keep_bytes"], Value::Null);
+    let sizes = [("keep", 900), ("heal", 3), ("kb", 5), ("transit", 7)];
+    s.propose("prop-size", &sizes.map(|(c, n)| (c, json!(n * MIB))));
+    let (status, p) = s.n.decide("prop-size", "accepted").await;
+    assert_eq!(status, 200, "{p}");
+    let applied = json!({ "quotas": {"keep": 900 * MIB, "heal": 3 * MIB, "kb": 5 * MIB,
+        "transit": 7 * MIB} });
+    assert_eq!(p["decision"]["applied"], applied);
+    assert_eq!(s.n.get("prop-size").await.1["decision"], p["decision"]);
+    assert_no_agent_file(&s.root);
+
+    let (keep, mut storage, mut fabric) = s.sizes().await;
+    assert_eq!((&keep, &storage["keep_bytes"]), (&json!(900 * MIB), &keep));
+    assert_eq!(storage["caps"], json!({"agent": null, "heal": 3 * MIB}));
+    assert_eq!(fabric["quotas"]["kb"], json!(5 * MIB));
+    assert_eq!(fabric["quotas"]["transit"], json!(7 * MIB));
+    // no other setting of either route moved
+    storage["keep_bytes"] = Value::Null;
+    storage["caps"]["heal"] = Value::Null;
+    assert_eq!(storage, first.1);
+    for class in ["kb", "transit"] {
+        fabric["quotas"][class] = first.2["quotas"][class].clone();
+    }
+    assert_eq!(fabric, first.2);
+
+    let (status, p) = s.n.decide("prop-size", "accepted").await;
+    let code = json!("already_decided");
+    assert_eq!((status, &p["code"]), (409, &code), "{p}");
+    s.propose("prop-back", &sizes.map(|(c, _)| (c, Value::Null)));
+    let (status, p) = s.n.decide("prop-back", "accepted").await;
+    assert_eq!(status, 200, "{p}");
+    let applied = json!({ "quotas": {"keep": null, "heal": null, "kb": null, "transit": null} });
+    assert_eq!(p["decision"]["applied"], applied);
+    assert_eq!(s.sizes().await, first);
+    s.fabric.shutdown().await;
+}
+
+/// Row D15, §15.1 "Who writes them": from a paired session off loopback every size is refused as its
+/// own route refuses it, and the agent's bearer decides nothing anywhere; nothing is applied, and the
+/// proposal is still there for a human on the node, or for that session to dismiss.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quota_is_accepted_on_loopback_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storing(dir.path()).await;
+    let token = auth::DaemonToken::mint().unwrap();
+    s.n.api.insert_ext(token.clone());
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await;
+    let listener = listener.unwrap();
+    let lan = listener.local_addr().unwrap().port();
+    let peer: SocketAddr = LAN_PEER.parse().unwrap();
+    let app = routes::app(Arc::clone(&s.n.api)).layer(MockConnectInfo(peer));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let code = auth::read_pair_code(&s.n.api.layout.state_dir()).unwrap();
+    let pair = json!({ "code": code.unwrap() });
+    let path = "/api/v1/auth/pair".to_string();
+    let (status, head, _) = http_as(lan, String::new(), "POST", path, Some(pair)).await;
+    assert_eq!(status, 200, "{head}");
+    let session = head.lines().find_map(|l| {
+        let (name, value) = l.split_once(": ")?;
+        let cookie = value.split(';').next()?;
+        name.eq_ignore_ascii_case("set-cookie")
+            .then(|| format!("Cookie: {cookie}\r\n"))
+    });
+    let session = session.expect("a session");
+    let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+    let decide = |port: u16, who: &str, id: &str, d: &str| {
+        let path = format!("/api/v1/proposals/{id}/decision");
+        http_as(
+            port,
+            who.to_string(),
+            "POST",
+            path,
+            Some(json!({ "decision": d })),
+        )
+    };
+
+    let first = s.sizes().await;
+    let file = s.root.join("state/storage.json");
+    let stored = std::fs::read(&file).unwrap();
+    for (id, classes) in [
+        ("prop-keep", &["keep"][..]),
+        ("prop-agent", &["agent"]),
+        ("prop-kb", &["kb"]),
+        ("prop-all", &["keep", "heal", "transit"]),
+    ] {
+        let sizes: Vec<_> = classes.iter().map(|c| (*c, json!(700 * MIB))).collect();
+        s.propose(id, &sizes);
+        for (port, who, want) in [
+            (lan, &session, (403, "loopback_only")),
+            (lan, &bearer, (401, "unauthenticated")),
+            (s.n.port, &bearer, (401, "unauthenticated")),
+        ] {
+            let (status, _, p) = decide(port, who, id, "accepted").await;
+            assert_eq!((status, p["code"].as_str().unwrap()), want, "{id}: {p}");
+            s.assert_open(id).await;
+        }
+    }
+    // whatever else is wrong with the proposal; without a size it is not that route's to refuse
+    let size = json!({"action": "quota.set", "class": "keep", "bytes": 700 * MIB});
+    let fetch = json!({"action": "dataset.fetch", "id": "wiki", "version": "2026-10"});
+    let odd = json!({"action": "quota.set", "class": "human", "bytes": 5});
+    for (id, actions, want) in [
+        ("prop-mixed", json!([fetch, size]), (403, "loopback_only")),
+        ("prop-odd", json!([odd]), (403, "loopback_only")),
+        ("prop-fetch", json!([fetch]), (409, "unsupported_action")),
+        ("prop-none", json!([]), (502, "upstream_error")),
+    ] {
+        s.propose_actions(id, actions);
+        let (status, _, p) = decide(lan, &session, id, "accepted").await;
+        assert_eq!((status, p["code"].as_str().unwrap()), want, "{id}: {p}");
+        s.assert_open(id).await;
+    }
+    let own =
+        s.n.api
+            .dash
+            .write()
+            .unwrap()
+            .node_id
+            .replace("cd".repeat(32));
+    let (status, _, p) = decide(lan, &session, "prop-keep", "accepted").await;
+    assert_eq!((status, &p["code"]), (403, &json!("loopback_only")), "{p}");
+    s.n.api.dash.write().unwrap().node_id = own;
+    assert_eq!(s.sizes().await, first);
+    assert_eq!(std::fs::read(&file).unwrap(), stored, "not written");
+
+    let (status, _, p) = decide(lan, &session, "prop-kb", "dismissed").await;
+    assert_eq!(status, 200, "{p}");
+    let (status, p) = s.n.decide("prop-keep", "accepted").await;
+    assert_eq!(status, 200, "{p}");
+    assert_eq!(s.sizes().await.0, json!(700 * MIB));
+    s.fabric.shutdown().await;
+}
+
+/// Row D15, §16.4: another action, a body of another shape, a size no setting holds and a proposal
+/// written for another node are refused whole: the size standing beside them is not set either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storage_proposal_is_applied_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storing(dir.path()).await;
+    let first = s.sizes().await;
+    let keep = json!({"action": "quota.set", "class": "keep", "bytes": 700 * MIB});
+    let dataset = |a: &str| json!({"action": a, "id": "wiki", "version": "2026-10"});
+    let quota =
+        |class: &str, bytes: Value| json!({"action": "quota.set", "class": class, "bytes": bytes});
+    let past = json!((1u64 << 53));
+    for (i, (beside, want)) in [
+        (dataset("dataset.fetch"), (409, "unsupported_action")),
+        (dataset("dataset.remove"), (409, "unsupported_action")),
+        (
+            json!({"action": "store.prune"}),
+            (409, "unsupported_action"),
+        ),
+        (quota("human", json!(5)), (502, "upstream_error")),
+        (quota("kb", json!("5")), (502, "upstream_error")),
+        (quota("agent", past.clone()), (409, "bad_request")),
+        (quota("kb", past), (409, "bad_request")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("prop-{i}");
+        s.propose_actions(&id, json!([keep, beside]));
+        let (status, p) = s.n.decide(&id, "accepted").await;
+        assert_eq!((status, p["code"].as_str().unwrap()), want, "{beside}: {p}");
+        assert_eq!(p["status"], json!(status), "{p}");
+        s.assert_open(&id).await;
+    }
+    // copied from another node
+    s.n.api.dash.write().unwrap().node_id = Some("cd".repeat(32));
+    s.propose_actions("prop-other", json!([keep]));
+    let (status, p) = s.n.decide("prop-other", "accepted").await;
+    let code = json!("upstream_error");
+    assert_eq!((status, &p["code"]), (502, &code), "{p}");
+    s.assert_open("prop-other").await;
+    assert_eq!(s.sizes().await, first);
+    s.fabric.shutdown().await;
+}
+
+/// A settings file with no room for one more key.
+fn full_settings(root: &Path) -> String {
+    let of = |pad: usize| json!({"schema": 1, "later": "x".repeat(pad)}).to_string();
+    let full = of(settings::MAX_FILE as usize - of(0).len());
+    std::fs::write(root.join("state/storage.json"), &full).unwrap();
+    full
+}
+
+/// Row D15: what only the route itself finds is its own problem, `409` for its `400` (the decision's
+/// body was fine). The message store took its sizes before: they are put back as they were, a
+/// Transit nobody set (Layer 7 §5.8: a quarter of the custody quota) still following custody's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routes_refusal_is_the_decisions() {
+    for transit in [None, Some(9 * MIB)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = storing(dir.path()).await;
+        let patch = |quotas: Value| {
+            let path = "/api/v1/fabric/settings".to_string();
+            http(s.n.port, "PATCH", path, Some(json!({ "quotas": quotas })))
+        };
+        let quotas = json!({"kb": 3 * MIB, "custody": 20 * MIB, "transit": transit});
+        assert_eq!(patch(quotas).await.0, 200);
+        let first = s.sizes().await;
+        let set = json!(transit.unwrap_or(5 * MIB));
+        assert_eq!(first.2["quotas"]["transit"], set);
+        let full = full_settings(&s.root);
+        let sizes = ["keep", "kb", "custody", "transit", "object"];
+        s.propose("prop-size", &sizes.map(|c| (c, json!(700 * MIB))));
+        let (status, p) = s.n.decide("prop-size", "accepted").await;
+        let detail = json!("The settings would be too large.");
+        assert_eq!((status, &p["detail"]), (409, &detail), "{p}");
+        assert_eq!(
+            (&p["status"], &p["code"]),
+            (&json!(409), &json!("bad_request"))
+        );
+        s.assert_open("prop-size").await;
+        let file = s.root.join("state/storage.json");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), full);
+        assert_eq!(s.sizes().await, first);
+        let (status, v) = patch(json!({"custody": 40 * MIB})).await;
+        assert_eq!(status, 200, "{v}");
+        let follows = json!(transit.unwrap_or(10 * MIB));
+        assert_eq!(v["quotas"]["transit"], follows);
+        s.fabric.shutdown().await;
+    }
+}
+
+/// Row D15: a message store that has stopped refuses for its size, and the node's own were never set
+/// on the way: no pass could reclaim a record under a budget of a proposal that is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_size_the_fabric_refuses_sets_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storing(dir.path()).await;
+    s.propose("prop-first", &[("keep", json!(600 * MIB))]);
+    assert_eq!(s.n.decide("prop-first", "accepted").await.0, 200);
+    s.fabric.shutdown().await;
+    // held open, so no later file of that name has its inode
+    let path = s.root.join("state/storage.json");
+    let file = std::fs::File::open(&path).unwrap();
+    let sizes = ["keep", "agent", "kb"].map(|c| (c, json!(MIB)));
+    s.propose("prop-both", &sizes);
+    let (status, p) = s.n.decide("prop-both", "accepted").await;
+    assert_eq!((status, &p["code"]), (503, &json!("internal")), "{p}");
+    s.assert_open("prop-both").await;
+    let inode = |m: std::io::Result<std::fs::Metadata>| m.unwrap().ino();
+    assert_eq!(
+        inode(std::fs::metadata(&path)),
+        inode(file.metadata()),
+        "the settings were written"
+    );
+    let path = "/api/v1/storage".to_string();
+    let (_, v) = http(s.n.port, "GET", path, None).await;
+    assert_eq!(v["settings"]["keep_bytes"], json!(600 * MIB));
+    assert_eq!(v["settings"]["caps"]["agent"], Value::Null);
+}
+
+/// Row D15: when the message store stops after it took its sizes and the node's own are refused, its
+/// sizes cannot be put back: the answer says why the others were refused, and that these stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_size_that_cannot_be_put_back_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storing(dir.path()).await;
+    full_settings(&s.root);
+    s.propose("prop-both", &[("keep", json!(700 * MIB)), ("kb", json!(5))]);
+    let (writer, release) = s.hold_settings();
+    let decided = tokio::spawn(s.n.decide("prop-both", "accepted"));
+    let start = Instant::now();
+    let kb = fabric::json::quota_class("kb").unwrap();
+    while !s.fabric.quotas().await.contains(&(kb, Some(5))) {
+        assert!(start.elapsed() < Duration::from_secs(20), "never set");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    s.fabric.shutdown().await;
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    let (status, p) = decided.await.unwrap();
+    assert_eq!((status, &p["code"]), (409, &json!("bad_request")), "{p}");
+    let detail = p["detail"].as_str().unwrap();
+    assert!(detail.starts_with("The settings would be too large. "));
+    assert!(detail.contains("are set already"), "{detail}");
+    s.assert_open("prop-both").await;
+}
+
+/// Row D15 (as V5-1 for a device): the browser that goes away while the size is being set leaves no
+/// half-applied proposal: the size is set and the record says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_goes_away_leaves_no_size_half_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = storing(dir.path()).await;
+    s.propose(
+        "prop-gone",
+        &[("keep", json!(700 * MIB)), ("kb", json!(MIB))],
+    );
+    let (writer, release) = s.hold_settings();
+    let path = "/api/v1/proposals/prop-gone/decision";
+    let accept = Some(json!({ "decision": "accepted" }));
+    let client = send(s.n.port, "POST", path, "", accept);
+    let start = Instant::now();
+    let until = |state: &'static str| {
+        while state_of(&s.svc, DECISIONS_NS, "prop-gone").as_deref() != Some(state) {
+            assert!(start.elapsed() < Duration::from_secs(20), "never {state}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    tokio::task::block_in_place(|| until(PENDING));
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    tokio::task::block_in_place(|| until(DECIDED));
+    let applied = json!({ "quotas": {"keep": 700 * MIB, "kb": MIB} });
+    let (_, p) = s.n.get("prop-gone").await;
+    assert_eq!(p["decision"]["applied"], applied);
+    let (keep, _, fabric) = s.sizes().await;
+    assert_eq!(keep, json!(700 * MIB));
+    assert_eq!(fabric["quotas"]["kb"], json!(MIB));
+    s.fabric.shutdown().await;
 }
