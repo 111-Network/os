@@ -3,9 +3,9 @@
 // round trips and the `l8` chunk. Task U3: Datasets and Credits (§5.4, §7.4-§7.9, §9.7, §12.4, §16.2).
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { createElement as h, type ReactElement } from "react";
+import { createElement as h, isValidElement, useState, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockAdapter, type MockAdapter } from "../src/lib/api/mock";
 import { createStorageMock, MOCK_HOME_HUB, type CatalogueEntry, type StorageRoutes } from "../src/lib/api/mock/storage";
 import type { StorageAdapter } from "../src/lib/api/storage";
@@ -15,7 +15,9 @@ import AgentView from "../src/views/agent";
 import { historyNotice } from "../src/views/agent/banners";
 import { chatSession as session } from "../src/views/agent/instance";
 import { runConsent } from "../src/views/messages/net/consent";
-import { StorageSettings } from "../src/views/settings/l8";
+import { HubBoundary, StorageSettings } from "../src/views/settings/l8";
+import { copying, copyRequest, EMPTY_COPY, publishQuestion, publishRequest, PublishingSection, PublishingView } from "../src/views/settings/l8-hub/publishing";
+import { parseStreams, ServingSection, serving, switchPatch } from "../src/views/settings/l8-hub/serving";
 import { Credits, ODBL_NOTICE } from "../src/views/settings/l8/credits";
 import { accepting, DatasetsView, editing, fetching, refreshDue, refreshQuestion, removeReplaced, replaces, viewOpened, type Refresh } from "../src/views/settings/l8/datasets";
 import { DiskSection } from "../src/views/settings/l8/disk";
@@ -24,6 +26,13 @@ import { capPlan, parseMb, runStorageWrite, type CallState, type WriteDeps } fro
 import { CapForm, SpaceSection } from "../src/views/settings/l8/space";
 import { watchStorage } from "../src/views/settings/l8/watch";
 import { flush, FakeClock } from "./helpers/fakes";
+
+// How often the `l8-hub` chunk's entry was asked for: nothing here imports it, only the page's own `lazy()` does.
+const hubChunk = vi.hoisted(() => ({ asked: 0 }));
+vi.mock("../src/views/settings/l8-hub", async (original) => {
+  hubChunk.asked++;
+  return await original();
+});
 
 const made: MockAdapter[] = [];
 afterEach(() => {
@@ -50,6 +59,11 @@ const button = (page: string, label: string): string => {
   return all[0]!;
 };
 const isDisabled = (b: string): boolean => /\sdisabled=""/.test(b);
+
+type Props = Record<string, unknown> & { children?: ReactNode };
+/** Every element of an unrendered tree, so a handler can be called without a DOM. */
+const elements = (node: ReactNode): ReactElement<Props>[] =>
+  Array.isArray(node) ? node.flatMap(elements) : isValidElement<Props>(node) ? [node, ...elements(node.props.children)] : [];
 
 function damaged(): StorageRoutes {
   const m = mock();
@@ -347,9 +361,14 @@ describe("the page is its own lazy chunk `l8`", () => {
     const root = join(__dirname, "..", "src");
     expect(readFileSync(join(root, "views", "settings", "index.tsx"), "utf8")).toContain('lazy(() => import("./l8"))');
     const statics = readdirSync(root, { recursive: true, encoding: "utf8" })
-      .filter((f) => /\.tsx?$/.test(f) && !f.startsWith("views/settings/l8/"))
+      .filter((f) => /\.tsx?$/.test(f) && !f.startsWith("views/settings/l8/") && !f.startsWith("views/settings/l8-hub/")) // `l8-hub` is reached through `l8` only
       .filter((f) => /^import (?!type )[^;]*?["'][^"']*(settings\/|\.\/)l8(\/(index|disk|space|export))?["'];/m.test(readFileSync(join(root, f), "utf8")));
     expect(statics).toEqual([]);
+    expect(readFileSync(join(root, "views", "settings", "l8", "index.tsx"), "utf8")).toContain('lazy(() => import("../l8-hub"))');
+    const hubStatics = readdirSync(root, { recursive: true, encoding: "utf8" })
+      .filter((f) => /\.tsx?$/.test(f) && !f.startsWith("views/settings/l8-hub/"))
+      .filter((f) => /^import (?!type )[^;]*?["'][^"']*\/l8-hub(\/[a-z]+)?["'];/m.test(readFileSync(join(root, f), "utf8")));
+    expect(hubStatics).toEqual([]);
   });
 });
 
@@ -632,5 +651,179 @@ describe("Datasets and Credits (§15.4, task U3)", () => {
     expect(page).toContain('id="credits"');
     expect(page.indexOf(">datasets<")).toBeLessThan(page.indexOf(">export<"));
     expect(page.indexOf(">export<")).toBeLessThan(page.indexOf('id="credits"'));
+  });
+});
+
+describe("Publishing and Serving, the `l8-hub` chunk (§15.4)", () => {
+  const page = async (scenario: "healthy" | "hub"): Promise<MockAdapter> => {
+    const a = createMockAdapter({ scenario, clock: new FakeClock(Date.parse("2026-11-11T09:00:00Z")), tokenDelayMs: 0 });
+    made.push(a);
+    apiStore.attach(a);
+    apiStore.attachStorage(async () => a.mock.storage);
+    await flush(30);
+    await apiStore.refreshStorage();
+    return a;
+  };
+
+  it("is never fetched without `hub_role`, and is on a hub", async () => {
+    await page("healthy");
+    expect(apiStore.getState().fabric?.settings.hub_role).toBe(false);
+    const member = renderToStaticMarkup(h(StorageSettings));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(hubChunk.asked).toBe(0);
+    expect(member).not.toContain(">publishing<");
+    apiStore.detach();
+    apiStore.reset();
+
+    await page("hub");
+    renderToStaticMarkup(h(StorageSettings)); // asks for the chunk
+    await vi.waitFor(() => {
+      const hub = renderToStaticMarkup(h(StorageSettings));
+      expect(hub).toContain(">publishing<");
+      expect(hub.indexOf(">serving<")).toBeLessThan(hub.indexOf(">export<"));
+    });
+    expect(hubChunk.asked).toBe(1);
+  });
+
+  it("serving: the switches and the cap; the Termux tick only when the build offers it or the node has it on", () => {
+    const settings = mock().status().settings!;
+    const own = html(h(ServingSection, { settings, loopback: true }));
+    expect(isDisabled(button(own, "Serve dataset files"))).toBe(false);
+    expect(isDisabled(button(own, "Serve program files"))).toBe(false);
+    expect(own).toContain("Downloads at once");
+    expect(own).not.toContain("Termux install files");
+    expect(own).not.toContain("on the node itself");
+    // Offered: a tick under program files, so off limits while those are off.
+    expect(isDisabled(button(html(h(ServingSection, { settings, loopback: true, termuxOffered: true })), "Termux install files"))).toBe(true);
+    const on = { ...settings, origin: { ...settings.origin, components: true, termux: true } };
+    expect(button(html(h(ServingSection, { settings: on, loopback: true })), "Termux install files")).toContain('aria-pressed="true"');
+    expect(html(h(ServingSection, { settings: undefined, loopback: true }))).toContain("cannot be shown or changed");
+  });
+
+  it("a Termux tick left on under a switched-off parent can still be turned off", () => {
+    const settings = mock().status().settings!;
+    const left = { ...settings, origin: { ...settings.origin, components: false, termux: true } };
+    expect(isDisabled(button(html(h(ServingSection, { settings: left, loopback: true })), "Termux install files"))).toBe(false);
+  });
+
+  it("serving in a paired session is read-only and each control says why", () => {
+    const settings = mock().status().settings!;
+    const paired = html(h(ServingSection, { settings, loopback: false, termuxOffered: true }));
+    for (const label of ["Serve dataset files", "Serve program files", "Termux install files"]) expect(isDisabled(button(paired, label)), label).toBe(true);
+    expect(paired).not.toContain("<input");
+    expect(paired.match(/Changing this is available on the node itself/g)).toHaveLength(4);
+  });
+
+  it("a switch goes on only after its consent text, and off without one", async () => {
+    for (const [field, action] of [
+      ["datasets", "datasets_serve"],
+      ["components", "components_serve"],
+    ] as const) {
+      const m = mock();
+      const asked: string[] = [];
+      const storage = { patchSettings: (...a: Parameters<StorageRoutes["patchSettings"]>) => Promise.resolve().then(() => m.patchSettings(...a)) } as unknown as StorageAdapter;
+      const run = (on: boolean) =>
+        runConsent(
+          (hash, consent) => serving(switchPatch(field, on))(storage, hash, consent),
+          async (c) => asked.push(c.action) > 0,
+        );
+      expect((await run(true)).ok).toBe(true);
+      expect(asked).toEqual([action]);
+      expect(m.status().settings!.origin[field]).toBe(true);
+      expect((await run(false)).ok).toBe(true);
+      expect(asked).toEqual([action]);
+      expect(m.status().settings!.origin[field]).toBe(false);
+    }
+  });
+
+  it("the stream cap is a whole number from 1 to 16", () => {
+    expect([" 1 ", "16", "4"].map(parseStreams)).toEqual([1, 16, 4]);
+    expect(["0", "17", "1.5", "-1", "", "x", "100"].map(parseStreams)).toEqual([null, null, null, null, null, null, null]);
+  });
+
+  it("a first copy asks the `dataset_fetch` text, becomes a draft, and Publish lists it; a ticked entry is removed", async () => {
+    const m = mock();
+    const req = copyRequest({ ...EMPTY_COPY, url: " https://example.org/w.zim ", id: "wiktionary-en", name: "Wiktionary", version: "2026-11", licence: "CC-BY-SA-4.0", book: "wiktionary_en" });
+    expect(req).toMatchObject({ url: "https://example.org/w.zim", requires: "kiwix", book: "wiktionary_en", used_by: ["encyclopedia"] });
+    expect("sha256" in req).toBe(false);
+    const map = copyRequest({ ...EMPTY_COPY, kind: "pmtiles", book: "left over", sha256: " AB " });
+    expect("book" in map || "requires" in map).toBe(false);
+    expect(map.sha256).toBe("ab");
+
+    const asked: string[] = [];
+    const storage = { createDatasetDraft: (r: Parameters<StorageRoutes["createDatasetDraft"]>[0]) => Promise.resolve().then(() => m.createDatasetDraft(r)) } as StorageAdapter;
+    const out = await runConsent(
+      (hash, consent) => copying(req)(storage, hash, consent),
+      async (c) => asked.push(c.action) > 0,
+    );
+    expect(out.ok).toBe(true);
+    expect(asked).toEqual(["dataset_fetch"]);
+    const job = m.datasets().jobs[0]!;
+    m.control.advanceJob(job.id, job.total_bytes);
+    const drafts = m.datasetDrafts().drafts;
+    expect(drafts.map((d) => d.draft)).toEqual(["wiktionary-en@2026-11"]);
+
+    const first = publishRequest(drafts, [], new Set(["wiktionary-en@2026-11", "gone@1"]), new Set());
+    expect(first).toEqual({ drafts: ["wiktionary-en@2026-11"], remove: [] });
+    expect(publishQuestion(first)).toContain("Publish 1 new.");
+    m.publishDatasets(first);
+    expect(m.datasetDrafts().drafts).toEqual([]);
+    const published = m.datasets().publishers.flatMap((p) => p.entries).filter((e) => e.id === "wiktionary-en");
+    expect(published).toHaveLength(1);
+    const second = publishRequest([], published, new Set(), new Set(["wiktionary-en@2026-11"]));
+    expect(second).toEqual({ drafts: [], remove: [{ id: "wiktionary-en", version: "2026-11" }] });
+    expect(publishQuestion(second)).toContain("remove 1 from the catalogue.");
+    m.publishDatasets(second);
+    expect(m.datasets().publishers.flatMap((p) => p.entries).some((e) => e.id === "wiktionary-en")).toBe(false);
+  });
+
+  it("a tick is for one Publish: the same entry listed again is not ticked", () => {
+    const entry = mock().datasets().publishers[0]!.entries[0]!;
+    const sent: unknown[] = [];
+    const seen: boolean[][] = [];
+    const Probe = () => {
+      const [step, setStep] = useState(0);
+      const all = elements(PublishingView({ drafts: [{ draft: "x@1", entry }], published: [entry], busy: false, onPublish: (r) => sent.push(r) }));
+      const ticks = all.filter((e) => typeof e.props.onChange === "function");
+      seen[step] = ticks.map((e) => e.props.checked as boolean);
+      if (step === 0) for (const t of ticks) (t.props.onChange as (on: boolean) => void)(true);
+      if (step === 1) (all.find((e) => typeof e.props.onClick === "function")!.props.onClick as () => void)();
+      if (step < 2) setStep(step + 1);
+      return null;
+    };
+    renderToStaticMarkup(h(Probe));
+    expect(sent).toHaveLength(1);
+    expect(seen.slice(1)).toEqual([
+      [true, true],
+      [false, false],
+    ]);
+  });
+
+  it("the drafts can always be read again (`111 dataset add` may start no job)", () => {
+    expect(isDisabled(button(html(h(PublishingSection)), "Read again"))).toBe(false);
+  });
+
+  it("a hub chunk that cannot be fetched says so and leaves the rest of the page", async () => {
+    await page("hub");
+    let wrapped = false;
+    const Probe = () => {
+      wrapped = elements(StorageSettings()).some((e) => e.type === HubBoundary && elements(e.props.children).length > 1);
+      return null;
+    };
+    renderToStaticMarkup(h(Probe));
+    expect(wrapped).toBe(true);
+    const boundary = new HubBoundary({ children: "sections" });
+    expect(boundary.render()).toBe("sections");
+    boundary.state = HubBoundary.getDerivedStateFromError();
+    expect(html(boundary.render() as ReactElement)).toContain("could not be loaded");
+  });
+
+  it("publishing shows the drafts as text and offers nothing to publish until one is ticked", () => {
+    const entry = { ...mock().datasets().publishers[0]!.entries[0]!, name: "A <b>bold</b>\u202e name" };
+    const view = renderToStaticMarkup(h(PublishingView, { drafts: [{ draft: "x@1", entry }], published: [], busy: false, onPublish: () => {} }));
+    expect(view).toContain("&lt;b&gt;");
+    expect(view).not.toContain("\u202e");
+    expect(isDisabled(button(view, "Publish"))).toBe(true);
+    expect(html(h(PublishingView, { drafts: [], published: [], busy: false, onPublish: () => {} }))).toContain("No drafts.");
   });
 });

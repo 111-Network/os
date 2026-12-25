@@ -1,7 +1,7 @@
-// Settings, Storage: /settings/l8 (os/8-storage/README.md §15.4): Disk, Space set aside, Datasets, Export and Credits. The page is its own lazy chunk `l8`,
+// Settings, Storage: /settings/l8 (os/8-storage/README.md §15.4): Disk, Space set aside, Datasets, Export and Credits (and, on a hub, Publishing and Serving). The page is its own lazy chunk `l8`,
 // and Layer 8's adapter is imported lazily by the store: nothing of them loads until the person opens it. Every figure is the node's,
 // computed on request; a `storage` frame or `reset` reads it again (lib/api/store.ts). No poll, no timer.
-import { useEffect, useSyncExternalStore } from "react";
+import { Component, lazy, Suspense, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { Button } from "../../../components/button";
 import { Empty } from "../../../components/empty";
 import { SectionHeader } from "../../../components/section-header";
@@ -12,8 +12,30 @@ import { CreditsSection } from "./credits";
 import { DatasetsSection } from "./datasets";
 import { DiskSection } from "./disk";
 import { ExportSection } from "./export";
-import { SpaceSection } from "./space";
+import { Note, SpaceSection } from "./space";
 import { watchStorage } from "./watch";
+
+// Publishing and Serving are the chunk `l8-hub`, asked for only on a node with `hub_role` (§15.4).
+const HubSections = lazy(() => import("../l8-hub"));
+
+/** A chunk that cannot be fetched (the link is down, or an update renamed it) costs its own sections, not the whole page. */
+export class HubBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div>
+        <Note>Publishing and serving could not be loaded. Reload the page to try again.</Note>
+        <Button size="sm" onClick={() => window.location.reload()}>
+          Reload
+        </Button>
+      </div>
+    );
+  }
+}
 
 export function StorageSettings() {
   const layer = layerBySlug("l8")!;
@@ -41,6 +63,13 @@ export function StorageSettings() {
           {/* Only a session the node calls loopback may change anything; until it says so, the controls stay off. */}
           <SpaceSection storage={storage} loopback={status?.auth.loopback === true} hub={fabric?.settings.hub_role === true} />
           <DatasetsSection settings={storage.settings} loopback={status?.auth.loopback === true} />
+          {fabric?.settings.hub_role === true ? (
+            <HubBoundary>
+              <Suspense fallback={<Note>Loading publishing and serving.</Note>}>
+                <HubSections settings={storage.settings} loopback={status?.auth.loopback === true} />
+              </Suspense>
+            </HubBoundary>
+          ) : null}
           <ExportSection />
           <CreditsSection />
         </>
