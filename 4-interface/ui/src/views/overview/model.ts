@@ -1,6 +1,6 @@
 // Pure derivations for Overview (spec 6.2): the Needs-you block, the Nearby sentence, the Devices
 // summary, the Node facts and the activity lines. No React, no clock except what is passed in.
-import type { AgentEvent, DeviceRecord, Proposal, ServiceRecord, Status } from "../../lib/api/types";
+import type { AgentEvent, DeviceRecord, Incident, Proposal, RepairsStatus, ServiceRecord, Status } from "../../lib/api/types";
 import type { DotState } from "../../components/status-dot";
 import { IDENTITY_BACKUP_COMMAND } from "../../lib/commands";
 import { displayName, summary } from "../../lib/devices";
@@ -13,7 +13,7 @@ export const NEEDS_YOU_ID = "needs-you";
 
 export interface NeedItem {
   key: string;
-  kind: "proposal" | "service" | "device" | "request";
+  kind: "proposal" | "service" | "device" | "request" | "repair";
   /** Title of the proposal, plain name of the service, alias or name of the device; "N message requests" for requests. */
   label: string;
   detail: string;
@@ -70,6 +70,34 @@ export function requestsItem(count: number): NeedItem | null {
 }
 
 /**
+ * The Needs-you rows for Layer 9 (os/9-evolution/README.md §14.3): what `GET /repairs` says waits for the person, and an open incident whose
+ * newest attempt was put back. Counts only: nothing an incident or a title carries is shown here.
+ */
+export function repairItems(repairs: RepairsStatus | null, incidents: readonly Incident[] | null): NeedItem[] {
+  const items: NeedItem[] = [];
+  const n = repairs?.needs_you.length ?? 0;
+  if (n > 0) {
+    items.push({
+      key: "repairs:waiting",
+      kind: "repair",
+      label: n === 1 ? "1 repair waiting" : `${n} repairs waiting`,
+      detail: "The node waits for you on the Repairs page.",
+      href: "/settings/l9",
+    });
+  }
+  if (incidents?.some((i) => i.state === "open" && i.attempts[i.attempts.length - 1]?.state === "reverted")) {
+    items.push({
+      key: "repairs:reverted",
+      kind: "repair",
+      label: "a change was reverted",
+      detail: "A change was put back. The Repairs page shows which one.",
+      href: "/settings/l9",
+    });
+  }
+  return items;
+}
+
+/**
  * `requests` is the number of open message requests that still need the person (`Attention.openRequests`: the ones ignored on
  * this device are not counted). It is a count, never what the senders wrote.
  */
@@ -79,6 +107,8 @@ export function needsYou(
   devices: readonly DeviceRecord[] | null,
   proposals: readonly Proposal[] | null,
   requests = 0,
+  repairs: RepairsStatus | null = null,
+  incidents: readonly Incident[] | null = null,
 ): NeedsYou {
   const items: NeedItem[] = [];
   for (const p of proposals ?? []) {
@@ -87,6 +117,7 @@ export function needsYou(
   }
   const asked = requestsItem(requests);
   if (asked) items.push(asked);
+  items.push(...repairItems(repairs, incidents));
   for (const s of services ?? []) {
     if (s.state === "error") items.push({ key: `service:${s.id}`, kind: "service", label: s.plain_name, detail: s.reason, href: `/services/${s.id}` });
   }

@@ -264,8 +264,7 @@ export function ProposalCards({
           ))}
         </ul>
         <p className="mt-2 text-xs text-muted-foreground">
-          Applying accepted proposals arrives with Layer 9 (Repairs); for now
-          follow the steps or ask the agent.
+          Accepted repairs are applied with an automatic undo.
         </p>
       </section>
     </>

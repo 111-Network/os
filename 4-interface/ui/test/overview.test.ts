@@ -1,7 +1,11 @@
 // Overview logic: the verdict sentence rules, the Needs-you derivation, and the small summaries.
-import { describe, expect, it } from "vitest";
-import { buildFixtures, GATEWAY_CARRIER_OK } from "../src/lib/api/mock/fixtures";
-import type { AgentEvent, DeviceRecord, ServiceRecord, Status } from "../src/lib/api/types";
+import type { EffectCallback } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createMockAdapter, type MockAdapter } from "../src/lib/api/mock";
+import { buildFixtures, buildIncident, GATEWAY_CARRIER_OK } from "../src/lib/api/mock/fixtures";
+import { apiStore } from "../src/lib/api/store";
+import type { AgentEvent, Attempt, DeviceRecord, Incident, NeedsYouItem, RepairsStatus, ServiceRecord, Status } from "../src/lib/api/types";
 import { IDENTITY_BACKUP_COMMAND } from "../src/lib/commands";
 import { verdict, verdictDot } from "../src/lib/verdict";
 import {
@@ -13,8 +17,20 @@ import {
   needsYou,
   nodeFacts,
   recentActivity,
+  repairItems,
   updateText,
 } from "../src/views/overview/model";
+import OverviewView from "../src/views/overview";
+import { FakeClock, flush } from "./helpers/fakes";
+import { routed } from "./helpers/routed";
+
+// Effects do not run in a static render. While `effects.capture` is on, `useEffect` records its callback and deps so a test can run the reads.
+const effects = vi.hoisted(() => ({ capture: false, fns: [] as Array<{ fn: () => unknown; deps: readonly unknown[] | undefined }> }));
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const base = ((actual as { default?: object }).default ?? actual) as typeof import("react");
+  return { ...base, default: base, useEffect: (fn: EffectCallback, deps?: unknown[]) => (effects.capture ? void effects.fns.push({ fn, deps }) : base.useEffect(fn, deps)) };
+});
 
 const NOW = Date.parse("2026-10-13T12:00:00Z");
 const fx = buildFixtures(NOW);
@@ -350,5 +366,143 @@ describe("Needs you: message requests (Layer 5, U2)", () => {
   it("without requests nothing changes: the same items as before the argument existed", () => {
     expect(needsYou(status(), services(), devices(), [])).toEqual(needsYou(status(), services(), devices(), [], 0));
     expect(needsYou(status(), services(), devices(), []).items.find((i) => i.kind === "request")).toBeUndefined();
+  });
+});
+
+describe("Needs you: repairs (os/9-evolution/README.md §14.3)", () => {
+  const made: MockAdapter[] = [];
+  afterEach(() => {
+    apiStore.detach();
+    apiStore.reset();
+    for (const a of made.splice(0)) a.mock.dispose();
+  });
+
+  const item = (n: number): NeedsYouItem => ({ kind: "proposal", id: `p-${n}`, incident_id: null, title: "a title a peer wrote" });
+  const waiting = (n: number): RepairsStatus => ({ schema: 1, verdict: n ? "waiting" : "clear", needs_you: Array.from({ length: n }, (_, i) => item(i)), open: 0, overflow: 0, store: { state: "open", reason: null }, model_tasks: { running: 0, waiting: 0 } });
+  const attempt = (state: Attempt["state"]): Attempt => ({ id: "att-000000000001", proposal_id: "p-1", incident_id: null, action: "service.restart", target: "agent", state, probe: null, confirm_by: null });
+  const incident = (states: Attempt["state"][], state: Incident["state"] = "open"): Incident => ({ ...buildIncident(1), state, attempts: states.map(attempt) });
+
+  it("counts what waits, and carries none of its titles", () => {
+    expect(repairItems(null, null)).toEqual([]);
+    expect(repairItems(waiting(0), [])).toEqual([]);
+    expect(repairItems(waiting(1), null).map((i) => i.label)).toEqual(["1 repair waiting"]);
+    const [two] = repairItems(waiting(2), null);
+    expect(two).toMatchObject({ kind: "repair", label: "2 repairs waiting", href: "/settings/l9" });
+    expect(JSON.stringify(two)).not.toContain("a peer wrote");
+  });
+
+  it("says a change was reverted only while the incident is open and that was its newest attempt", () => {
+    expect(repairItems(null, [incident(["reverted"]), incident(["reverted"])]).map((i) => i.label)).toEqual(["a change was reverted"]);
+    expect(repairItems(null, [incident(["reverted"], "closed")])).toEqual([]);
+    expect(repairItems(null, [incident(["reverted", "kept"])])).toEqual([]);
+    expect(repairItems(null, [incident([])])).toEqual([]);
+  });
+
+  it("does not say who put the change back: a blocked revert the person restored reads reverted too", () => {
+    expect(repairItems(null, [incident(["reverted"])])[0]!.detail).toBe("A change was put back. The Repairs page shows which one.");
+  });
+
+  it("the block lists both rows and counts them as needing the person", () => {
+    const need = needsYou(status(), services(), devices(), [], 1, waiting(3), [incident(["reverted"])]);
+    expect(need.items.map((i) => i.key)).toEqual(["requests", "repairs:waiting", "repairs:reverted"]);
+    expect(need.open).toBe(true);
+  });
+
+  const overview = (): string => renderToStaticMarkup(routed("/overview", "/overview", OverviewView));
+
+  /** The deps each Layer 9 effect had at the last render, in render order. */
+  let ran: Array<readonly unknown[] | undefined> = [];
+
+  /** Render, then run the Layer 9 effects as React would (on the first render, then only when their deps changed), and let the store settle. */
+  async function render(): Promise<void> {
+    effects.capture = true;
+    try {
+      overview();
+      const mine = effects.fns.splice(0).filter((e) => /refresh(Repairs|Incidents)/.test(String(e.fn)));
+      mine.forEach(({ fn, deps }, i) => {
+        const was = ran[i];
+        if (!was || !deps || deps.length !== was.length || deps.some((d, j) => !Object.is(d, was[j]))) fn();
+        ran[i] = deps;
+      });
+    } finally {
+      effects.capture = false;
+      effects.fns.length = 0;
+    }
+    await flush(30);
+  }
+
+  /** The mock's repairs with `waits` rows in `needs_you` (the mock itself holds none), counting the two GETs. */
+  async function load(waits: number, before?: (a: MockAdapter) => void) {
+    const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(NOW), tokenDelayMs: 0 });
+    made.push(a);
+    before?.(a);
+    apiStore.attach(a);
+    ran = [];
+    const gets = { status: 0, incidents: 0, fail: 0 };
+    apiStore.attachRepairs(async () => ({
+      ...a.mock.repairs,
+      status: async () => (gets.status++, { ...(await a.mock.repairs.status()), needs_you: waiting(waits).needs_you }),
+      incidents: async (query) => {
+        gets.incidents++;
+        if (gets.fail-- > 0) throw new Error("link dropped");
+        return a.mock.repairs.incidents(query);
+      },
+    }));
+    await flush(30);
+    return { a, gets };
+  }
+
+  it("a cold load reads the verdict, and the incidents only when one is open: both rows come from the mock", async () => {
+    const { gets } = await load(2, (a) => void a.mock.repairsControl.open({ attempts: [attempt("reverted")] }));
+    expect(overview()).not.toContain("waiting</a>");
+    await render();
+    expect(gets).toMatchObject({ status: 1, incidents: 0 });
+    await render();
+    expect(gets).toMatchObject({ status: 1, incidents: 1 });
+    await render();
+    await render();
+    expect(gets).toMatchObject({ status: 1, incidents: 1 }); // no poll
+    const out = overview();
+    expect(out).toContain(">2 repairs waiting</a>");
+    expect(out).toContain(">a change was reverted</a>");
+    expect(out).toContain('href="#/settings/l9"');
+  });
+
+  it("with no incident open it reads no list and shows neither row", async () => {
+    const { gets } = await load(0);
+    await render();
+    await render();
+    expect(gets.incidents).toBe(0);
+    expect(overview()).not.toMatch(/repairs? waiting|a change was reverted/);
+  });
+
+  const reverted = (a: MockAdapter) => void a.mock.repairsControl.open({ attempts: [attempt("reverted")] });
+
+  it("a changed proposal reads the verdict again", async () => {
+    const { a, gets } = await load(1);
+    await render();
+    await render();
+    expect(gets.status).toBe(1);
+    a.mock.state.proposals.unshift({ ...structuredClone(fx.proposals[0]!), id: "p-new" });
+    await apiStore.refreshProposals();
+    await render();
+    expect(gets.status).toBe(2);
+  });
+
+  it.each([
+    ["the link", async () => apiStore.setConnection("stale")],
+    ["a proposal", async (a: MockAdapter) => (a.mock.state.proposals.unshift({ ...structuredClone(fx.proposals[0]!), id: "p-new" }), apiStore.refreshProposals())],
+  ])("a failed incidents read is tried again when %s changes", async (_, change) => {
+    const { a, gets } = await load(0, reverted);
+    gets.fail = 1;
+    await render();
+    await render();
+    await render();
+    expect(gets.incidents).toBe(1);
+    expect(overview()).not.toContain(">a change was reverted</a>");
+    await change(a);
+    await render();
+    expect(gets.incidents).toBe(2);
+    expect(overview()).toContain(">a change was reverted</a>");
   });
 });

@@ -5,7 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMockAdapter, SCENARIO_NAMES, type MockAdapter, type ScenarioName } from "../src/lib/api/mock";
 import { apiStore } from "../src/lib/api/store";
+import { layerBySlug } from "../src/lib/layers";
 import { ModeProvider, resetModeForTests } from "../src/lib/mode";
+import { ProposalCards } from "../src/views/agent/proposals";
 import OverviewView from "../src/views/overview";
 import { FakeClock, flush } from "./helpers/fakes";
 import { routed } from "./helpers/routed";
@@ -99,5 +101,18 @@ describe("Overview: no pre-Layer-5 phrasing in any scenario", () => {
     for (const out of [overview(), overview("?mode=advanced")]) {
       for (const pattern of STALE) expect(out).not.toMatch(pattern);
     }
+  });
+});
+
+describe("the two copy lines of Layer 9 (§14.3), word for word", () => {
+  it("under the agent view's proposal cards", () => {
+    const proposal = { id: "p-1", title: "t", schema: 1, node_id: null, task_id: null, kind: "repair" as const, created_at: "2026-11-16T09:00:00Z", body: "{}", decision: null };
+    const out = renderToStaticMarkup(h(ProposalCards, { proposals: [proposal], onWhy: () => {}, onDecided: () => {} }));
+    expect(out).toContain(">Accepted repairs are applied with an automatic undo.</p>");
+    expect(out).not.toContain("arrives with Layer 9");
+  });
+
+  it("on the Layer 9 card", () => {
+    expect(layerBySlug("l9")!.description).toBe("The node watches every layer, explains failures and proposes fixes with an automatic undo; code changes are drafts a person sends.");
   });
 });
