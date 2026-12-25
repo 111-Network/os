@@ -11,6 +11,11 @@
 //! - `id` is a `ComponentId` (`^[a-z0-9][a-z0-9_-]{0,39}$`, the contract
 //!   pattern), equals the file stem and is not a name the base tree already
 //!   uses under `cache/packages/` or `venvs/` (`python`, `rns`, `presence`).
+//! - `adapter` is the network the component carries. A **server component**
+//!   (Layer 8 §9.2, additive) leaves it out: it names no network (null in the
+//!   contract's `Component.adapter`), and its id is not a directory the base
+//!   tree keeps under `state/` (its own is `state/<id>/`) nor another
+//!   declaration's adapter directory ([`load`]).
 //! - `[payload] kind = "pip"`: `lock` names a hash-locked requirements file
 //!   that rides **beside the declaration** in `assets/components/` (a bare
 //!   file name ending in `.txt`; hashes only, no third-party bytes), so it is
@@ -27,17 +32,23 @@
 //!   table is validated, and the one for this binary's own target
 //!   ([`host_triple`]) becomes [`Payload::Binary`]. No table for this target ⇒
 //!   [`Payload::Unavailable`] ("there is no build of … for this machine"):
-//!   declared, nothing cached, enable refused with that copy. `kind = "none"`
-//!   (optional `note`) declares a component the release does not ship
-//!   (`Payload::Unavailable` with the note as its copy).
+//!   declared, nothing cached, enable refused with that copy. A table's
+//!   optional `program` (Layer 8 §9.2, additive) is the inner path of the
+//!   program in that target's archive (a `.tar.gz` or `.tgz`; a bare file has
+//!   no inner path), for `[run] program = "{payload}"`.
+//!   `kind = "none"` (optional `note`) declares a component the release does
+//!   not ship (`Payload::Unavailable` with the note as its copy).
 //! - `[run] program`: for `pip`, a path relative to the release tree
 //!   (`share/<dir>/<script>.py`, run as `venvs/<id>/bin/python -I <current>/<program>`);
 //!   for `binary`, a path relative to `components/<id>/`. `args` may use the
 //!   placeholders `{root}`, `{bridge}` (`bridge/<adapter dir>/`), `{install}`
 //!   (`components/<id>/`) and `{release}` (`current/`), each as a whole
-//!   argument or inside one; any other `{…}` is invalid. `program =
-//!   "{payload}"` names the installed file of a per-target binary (its URL's
-//!   file name differs per target). `env` (C5, additive) is a table of at most
+//!   argument or inside one; any other `{…}` is invalid, and so is `{bridge}`
+//!   in a server component, which has no adapter directory. `program =
+//!   "{payload}"` names the installed file of a per-target binary: the
+//!   target's `program` when its table has one, else its URL's file name
+//!   (both differ per target; an archive needs the former, or the install
+//!   finds no such file and refuses). `env` (C5, additive) is a table of at most
 //!   8 variables set on the child (`[A-Z][A-Z0-9_]*`; never `HOME`, `PATH` or
 //!   `LD_*`), values with the same placeholders.
 //! - `[requires]` (C5, additive): `glibc = "2.38"` (the host's C library must
@@ -47,7 +58,12 @@
 //!   Ubuntu 24.04"), `component = "<id>"` (another component that must be
 //!   enabled first).
 //! - `[run] health`: `ready` (the first stdout line must be a JSON object with
-//!   `"type": "ready"`, within `health_timeout_secs`, default 20) or `none`.
+//!   `"type": "ready"`, within `health_timeout_secs`, default 20), `listen`
+//!   (Layer 8 §9.2, additive: the first of `ports` accepts a loopback
+//!   connection within `health_timeout_secs`; [`Run::listen`]) or `none`.
+//! - `[run] start` (Layer 8 §9.2, §9.3, additive): `always` (default: the
+//!   child runs from enable on) or `on_demand` (enable stops after the
+//!   install; the first use starts it).
 //! - `[license] notice` is the exact text the user acknowledges; its hash
 //!   ([`Component::notice_hash`]) is what `POST …/enable` must echo.
 //! - `[install] prefetch` (C5, additive; default `true`): whether `111 install`
@@ -60,7 +76,7 @@
 //!   fails closed with `component_unavailable` naming the same command.
 
 use crate::daemon::services::ServiceId;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -76,6 +92,9 @@ pub const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Names the base tree already uses under `cache/packages/` and `venvs/`.
 const RESERVED_IDS: &[&str] = &["python", "rns", "presence"];
+/// Directories the base tree keeps under `state/`: never a server component's
+/// id, because "remove files" deletes `state/<id>/` (Layer 8 §9.2).
+const RESERVED_STATE_DIRS: &[&str] = &["heal", "origin", "staging"];
 
 /// The embedded folder (`assets/components/`: declarations and their locks).
 /// Debug builds read the folder from disk; release builds embed it.
@@ -103,7 +122,9 @@ pub fn load_embedded() -> Vec<Component> {
 
 /// Parse every `*.toml` in `files` (locks are looked up among the same
 /// files); an invalid declaration or a duplicate id is logged and not
-/// registered. Sorted by id.
+/// registered, nor is a server component whose id is the adapter directory of
+/// another declaration ("remove files" would delete that adapter's state).
+/// Sorted by id.
 pub fn load(files: &[(String, Vec<u8>)]) -> Vec<Component> {
     let mut out: Vec<Component> = Vec::new();
     for (name, bytes) in files.iter().filter(|(n, _)| n.ends_with(".toml")) {
@@ -121,6 +142,21 @@ pub fn load(files: &[(String, Vec<u8>)]) -> Vec<Component> {
             Err(e) => eprintln!("111 daemon: component {name}: not registered: {e}"),
         }
     }
+    let adapter_dirs: Vec<String> = out
+        .iter()
+        .filter(|c| c.network().is_some())
+        .map(|c| c.adapter_dir().to_string())
+        .collect();
+    out.retain(|c| {
+        let taken = c.network().is_none() && adapter_dirs.contains(&c.id);
+        if taken {
+            eprintln!(
+                "111 daemon: component {}: not registered: its id is another component's adapter directory",
+                c.id
+            );
+        }
+        !taken
+    });
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
@@ -131,7 +167,9 @@ pub fn load(files: &[(String, Vec<u8>)]) -> Vec<Component> {
 #[serde(deny_unknown_fields)]
 struct Raw {
     id: String,
-    adapter: String,
+    /// Absent for a server component (Layer 8 §9.2).
+    #[serde(default)]
+    adapter: Option<String>,
     title: String,
     #[serde(default)]
     kb_entry: Option<String>,
@@ -182,6 +220,9 @@ struct RawTarget {
     url: String,
     sha256: String,
     size: u64,
+    /// The program's inner path in this target's tree (Layer 8 §9.2).
+    #[serde(default)]
+    program: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -212,6 +253,8 @@ struct RawRun {
     health: String,
     #[serde(default)]
     health_timeout_secs: Option<u64>,
+    #[serde(default)]
+    start: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -239,7 +282,9 @@ struct RawLicense {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Component {
     pub id: String,
-    /// The network this component carries (`NetworkId`: `lxmf`, `app:deltachat`).
+    /// The network this component carries (`NetworkId`: `lxmf`,
+    /// `app:deltachat`); empty for a server component, so read it through
+    /// [`Component::network`].
     pub adapter: String,
     pub title: String,
     pub kb_entry: Option<String>,
@@ -300,8 +345,28 @@ pub struct Requires {
 pub enum Health {
     /// The first stdout line is a JSON object with `"type": "ready"`.
     Ready { timeout: Duration },
-    /// Healthy once it runs.
+    /// Healthy once it runs (and, with [`Run::listen`], once its port answers).
     None,
+}
+
+/// `[run] health = "listen"` (Layer 8 §9.2): healthy once `port`, the first
+/// declared one, accepts a loopback connection within `timeout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Listen {
+    pub port: u16,
+    pub timeout: Duration,
+}
+
+/// `[run] start` (Layer 8 §9.2, §9.3); serialised as the contract's
+/// `Component.start`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Start {
+    /// The child runs from enable on.
+    #[default]
+    Always,
+    /// Enable stops after the install; the first use starts the child.
+    OnDemand,
 }
 
 /// `[run]`.
@@ -315,6 +380,10 @@ pub struct Run {
     /// Extra environment (placeholders unexpanded; `HOME` is always set).
     pub env: Vec<(String, String)>,
     pub health: Health,
+    /// `Some` for `health = "listen"`; [`Run::health`] is then
+    /// [`Health::None`] (no stdout line is awaited).
+    pub listen: Option<Listen>,
+    pub start: Start,
 }
 
 /// `[weight]` (0 = not measured; shown before enable).
@@ -350,10 +419,21 @@ impl Component {
         }
     }
 
+    /// The network this component carries; `None` for a server component
+    /// (Layer 8 §9.2), which the contract's `Component.adapter` shows as null.
+    pub fn network(&self) -> Option<&str> {
+        (!self.adapter.is_empty()).then_some(self.adapter.as_str())
+    }
+
     /// The `bridge/<dir>/` name of this component's adapter: the part after
-    /// the last `:` (`app:deltachat` ⇒ `deltachat`, §2 "State").
+    /// the last `:` (`app:deltachat` ⇒ `deltachat`, §2 "State"). A server
+    /// component has none and answers its id, never an empty name: joined to
+    /// `bridge/`, that would be every adapter's state.
     pub fn adapter_dir(&self) -> &str {
-        self.adapter.rsplit(':').next().unwrap_or(&self.adapter)
+        match self.network() {
+            Some(n) => n.rsplit(':').next().unwrap_or(n),
+            None => &self.id,
+        }
     }
 }
 
@@ -530,7 +610,9 @@ fn python_version(s: &str) -> Result<(u32, u32), ManifestError> {
 /// The known `[run] args` placeholders.
 pub const PLACEHOLDERS: &[&str] = &["{root}", "{bridge}", "{install}", "{release}"];
 
-fn run_arg(s: &str) -> Result<String, ManifestError> {
+/// One argument or environment value; `server`: of a component without an
+/// adapter, which has no `{bridge}`.
+fn run_arg(s: &str, server: bool) -> Result<String, ManifestError> {
     if s.len() > 256 || s.chars().any(char::is_control) {
         return Err(invalid(
             "run.args",
@@ -542,6 +624,12 @@ fn run_arg(s: &str) -> Result<String, ManifestError> {
         .fold(s.to_string(), |acc, p| acc.replace(p, ""));
     if rest.contains(['{', '}']) {
         return Err(invalid("run.args", format!("unknown placeholder in {s:?}")));
+    }
+    if server && s.contains("{bridge}") {
+        return Err(invalid(
+            "run.args",
+            "{bridge} is an adapter's directory; this component names no adapter",
+        ));
     }
     Ok(s.to_string())
 }
@@ -557,6 +645,13 @@ pub fn url_file_name(url: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
     ok.then(|| name.to_string())
+}
+
+/// Whether the install step unpacks a payload of this file name into a tree
+/// (the same two endings as `registry::install_binary`); any other is one
+/// file, copied under its own name.
+fn is_archive(name: &str) -> bool {
+    name.ends_with(".tar.gz") || name.ends_with(".tgz")
 }
 
 /// The command that downloads the named components' payloads into the
@@ -682,14 +777,21 @@ pub fn parse_for<'a>(
             file: file.to_string(),
         });
     }
-    if !is_network_id(&raw.adapter) {
-        return Err(invalid("adapter", "not a network id"));
-    }
+    let adapter = match raw.adapter {
+        Some(a) if is_network_id(&a) => a,
+        Some(_) => return Err(invalid("adapter", "not a network id")),
+        None if RESERVED_STATE_DIRS.contains(&raw.id.as_str()) => {
+            return Err(invalid("id", "a directory the base tree keeps in state/"))
+        }
+        None => String::new(),
+    };
     let title = plain_text("title", &raw.title, 64)?;
     let kb_entry = raw.kb_entry.as_deref().map(kb_path).transpose()?;
 
     let p = raw.payload;
     let mut per_target = false;
+    // the chosen target's own `program`
+    let mut target_program = None;
     let payload = match p.kind.as_str() {
         "pip" => {
             if p.url.is_some()
@@ -767,8 +869,27 @@ pub fn parse_for<'a>(
                         }
                         // every target is validated, not only this machine's
                         let pin = binary_pin(Some(&t.url), Some(t.sha256), Some(t.size))?;
+                        let program = t
+                            .program
+                            .map(|p| rel_path("payload.targets.program", &p))
+                            .transpose()?;
+                        if program.is_some() && raw.run.program != PAYLOAD_PROGRAM {
+                            return Err(invalid(
+                                "payload.targets.program",
+                                "only with [run] program = \"{payload}\"",
+                            ));
+                        }
+                        if program.is_some()
+                            && !url_file_name(&pin.0).is_some_and(|n| is_archive(&n))
+                        {
+                            return Err(invalid(
+                                "payload.targets.program",
+                                "only for a .tar.gz or .tgz, which unpacks into a tree",
+                            ));
+                        }
                         if triple == target {
                             chosen = Some(pin);
+                            target_program = program;
                         }
                     }
                     match chosen {
@@ -845,9 +966,12 @@ pub fn parse_for<'a>(
     }
 
     let r = raw.run;
+    let server = adapter.is_empty();
     let program = if r.program == PAYLOAD_PROGRAM {
         match &payload {
-            Payload::Binary { url, .. } if per_target => url_file_name(url).unwrap_or_default(),
+            Payload::Binary { url, .. } if per_target => target_program
+                .or_else(|| url_file_name(url))
+                .unwrap_or_default(),
             // never run: enable refuses an unavailable payload first
             Payload::Unavailable { .. } => raw.id.clone(),
             _ => {
@@ -870,7 +994,7 @@ pub fn parse_for<'a>(
     let args = r
         .args
         .iter()
-        .map(|a| run_arg(a))
+        .map(|a| run_arg(a, server))
         .collect::<Result<Vec<_>, _>>()?;
     if r.env.len() > 8 {
         return Err(invalid("run.env", "more than 8 variables"));
@@ -883,7 +1007,7 @@ pub fn parse_for<'a>(
                 format!("{k:?} is not a name a declaration may set"),
             ));
         }
-        env.push((k.clone(), run_arg(v)?));
+        env.push((k.clone(), run_arg(v, server)?));
     }
     if r.ports.len() > 8 {
         return Err(invalid("run.ports", "more than 8 ports"));
@@ -907,21 +1031,37 @@ pub fn parse_for<'a>(
         Some(s) if (1..=300).contains(&s) => Duration::from_secs(s),
         Some(_) => return Err(invalid("run.health_timeout_secs", "1 to 300")),
     };
-    let health = match r.health.as_str() {
-        "ready" => Health::Ready { timeout },
+    let (health, listen) = match r.health.as_str() {
+        "ready" => (Health::Ready { timeout }, None),
+        "listen" => {
+            let port = *ports
+                .first()
+                .ok_or_else(|| invalid("run.health", "listen needs a port in run.ports"))?;
+            (Health::None, Some(Listen { port, timeout }))
+        }
         "none" => {
             if r.health_timeout_secs.is_some() {
                 return Err(invalid(
                     "run.health_timeout_secs",
-                    "only with health = \"ready\"",
+                    "only with health = \"ready\" or \"listen\"",
                 ));
             }
-            Health::None
+            (Health::None, None)
         }
         other => {
             return Err(invalid(
                 "run.health",
-                format!("ready or none, not {other:?}"),
+                format!("ready, listen or none, not {other:?}"),
+            ))
+        }
+    };
+    let start = match r.start.as_deref() {
+        None | Some("always") => Start::Always,
+        Some("on_demand") => Start::OnDemand,
+        Some(other) => {
+            return Err(invalid(
+                "run.start",
+                format!("always or on_demand, not {other:?}"),
             ))
         }
     };
@@ -935,7 +1075,7 @@ pub fn parse_for<'a>(
 
     Ok(Component {
         id: raw.id,
-        adapter: raw.adapter,
+        adapter,
         title,
         kb_entry,
         payload,
@@ -946,6 +1086,8 @@ pub fn parse_for<'a>(
             ports,
             env,
             health,
+            listen,
+            start,
         },
         weight: Weight {
             cached_bytes: w.cached_bytes,
@@ -1334,6 +1476,314 @@ notice = "This installs the relay. You install it."
                 parse_for("relay.toml", b.as_bytes(), |_| None, "x86_64-linux").is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    /// A server component as Layer 8 §9.2 declares one: no `adapter`, an
+    /// archive per target, started on first use, healthy once its port answers.
+    fn server_toml() -> String {
+        format!(
+            r#"id = "library"
+title = "Library server"
+[payload]
+kind = "binary"
+[payload.targets.x86_64-linux]
+url = "https://example.org/dl/library_x86_64-1.0.tar.gz"
+sha256 = "{a}"
+size = 10
+program = "library_x86_64-1.0/library-serve"
+[payload.targets.aarch64-linux]
+url = "https://example.org/dl/library-arm64"
+sha256 = "{b}"
+size = 20
+[run]
+program = "{{payload}}"
+args = ["--library", "{{root}}/state/library/library.xml", "--port", "11250"]
+ports = [11250, 11251]
+health = "listen"
+start = "on_demand"
+[license]
+spdx = "GPL-3.0-or-later"
+read_at = "https://example.org/COPYING"
+notice = "This installs the library server. You install it."
+"#,
+            a = "a".repeat(64),
+            b = "b".repeat(64),
+        )
+    }
+
+    fn parse_server(text: &str, target: &str) -> Result<Component, ManifestError> {
+        parse_for("library.toml", text.as_bytes(), |_| None, target)
+    }
+
+    /// The field `text` is refused for (`parse`: refused before validation).
+    fn refused(text: &str) -> &'static str {
+        match parse_server(text, "x86_64-linux") {
+            Err(ManifestError::Invalid { field, .. }) => field,
+            Err(ManifestError::Parse(_)) => "parse",
+            other => panic!("not refused as invalid: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_server_component_names_no_network_and_starts_on_demand() {
+        let t = server_toml();
+        let c = parse_server(&t, "x86_64-linux").unwrap();
+        assert_eq!(c.network(), None);
+        assert_eq!(c.run.start, Start::OnDemand);
+        assert_eq!(c.run.health, Health::None);
+        let listen = |timeout| {
+            Some(Listen {
+                port: 11250,
+                timeout,
+            })
+        };
+        assert_eq!(c.run.listen, listen(DEFAULT_HEALTH_TIMEOUT));
+        // the contract's Component: `adapter` null, `start` a string
+        assert_eq!(
+            serde_json::json!({ "adapter": c.network(), "start": c.run.start }),
+            serde_json::json!({ "adapter": null, "start": "on_demand" })
+        );
+        // never `bridge/` itself, which "remove files" would delete whole
+        assert_eq!(c.adapter_dir(), "library");
+        // the target's own program, else the URL's file name as built
+        assert_eq!(c.run.program, "library_x86_64-1.0/library-serve");
+        let arm = parse_server(&t, "aarch64-linux").unwrap();
+        assert_eq!(arm.run.program, "library-arm64");
+        let none = parse_server(&t, "arm-linux").unwrap();
+        assert!(matches!(none.payload, Payload::Unavailable { .. }));
+
+        let timed = t.replace("\"listen\"", "\"listen\"\nhealth_timeout_secs = 45");
+        assert_eq!(
+            parse_server(&timed, "x86_64-linux").unwrap().run.listen,
+            listen(Duration::from_secs(45))
+        );
+        for always in ["start = \"always\"\n", ""] {
+            let c = parse_server(
+                &t.replace("start = \"on_demand\"\n", always),
+                "x86_64-linux",
+            )
+            .unwrap();
+            assert_eq!(c.run.start, Start::Always);
+            assert_eq!(serde_json::json!(c.run.start), serde_json::json!("always"));
+        }
+    }
+
+    #[test]
+    fn a_target_program_never_leaves_the_installed_tree() {
+        let t = server_toml();
+        let key = "program = \"library_x86_64-1.0/library-serve\"";
+        let with = |v: &str| t.replace(key, &format!("program = \"{v}\""));
+        let long = format!("bin/{}", "a".repeat(253));
+        let bad = [
+            "",
+            "/usr/bin/env",
+            "..",
+            "../library-serve",
+            "bin/../../library-serve",
+            "bin/./library-serve",
+            "bin//library-serve",
+            "bin/",
+            ".hidden",
+            "{payload}",
+            "{root}/library-serve",
+            "bin/{install}",
+            "bin/library-serve\\u0000",
+            "bin/library-serve\\n",
+            "bin/library serve",
+            "bin\\\\library-serve",
+            "bin/libr\u{e4}ry",
+            long.as_str(),
+        ];
+        for v in bad {
+            assert_eq!(refused(&with(v)), "payload.targets.program", "{v:?}");
+        }
+        // 256 bytes is the longest path
+        let c = parse_server(&with(&long[..256]), "x86_64-linux").unwrap();
+        assert_eq!(c.run.program.len(), 256);
+        assert_eq!(refused(&t.replace(key, "program = 7")), "parse");
+        // every target is checked, not only this machine's
+        let arm = |url: &str, program: &str| {
+            t.replace("library-arm64", url).replace(
+                "size = 20\n",
+                &format!("size = 20\nprogram = \"{program}\"\n"),
+            )
+        };
+        for url in ["library-arm64.tar.gz", "library-arm64.tgz"] {
+            let c = parse_server(&arm(url, "bin/x"), "aarch64-linux").unwrap();
+            assert_eq!(c.run.program, "bin/x", "{url}");
+            assert_eq!(refused(&arm(url, "../x")), "payload.targets.program");
+        }
+        // a bare file has no tree, so no inner path could ever exist
+        for url in ["library-arm64", "library-arm64.tar", "library-tgz"] {
+            assert_eq!(
+                refused(&arm(url, "bin/x")),
+                "payload.targets.program",
+                "{url}"
+            );
+        }
+        // a program nothing would read, and one beside a single pin
+        let fixed = t.replace("program = \"{payload}\"", "program = \"library-serve\"");
+        assert_eq!(refused(&fixed), "payload.targets.program");
+        let single = t.replace("kind = \"binary\"", "kind = \"binary\"\nprogram = \"x\"");
+        assert_eq!(refused(&single), "parse");
+        // `{payload}` stands alone, in `[run] program` only
+        for p in ["{payload}/x", "x/{payload}", "{install}", "{program}"] {
+            let b = t.replace("program = \"{payload}\"", &format!("program = \"{p}\""));
+            let b = b.replace(&format!("{key}\n"), "");
+            assert_eq!(refused(&b), "run.program", "{p}");
+        }
+        for p in ["{payload}", "{state}", "{program}", "{ROOT}"] {
+            assert_eq!(refused(&t.replace("{root}", p)), "run.args", "{p}");
+        }
+    }
+
+    #[test]
+    fn a_server_component_never_shares_an_adapters_directory() {
+        let server = ("library.toml".to_string(), server_toml().into_bytes());
+        let adapter = |id: &str, network: &str| {
+            let t = per_target_toml("", "")
+                .replace("id = \"relay\"", &format!("id = \"{id}\""))
+                .replace("app:deltachat", network);
+            (format!("{id}.toml"), t.into_bytes())
+        };
+        let ids = |files: &[(String, Vec<u8>)]| {
+            let loaded = load(files);
+            loaded.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        // two adapter components of one network share its directory by design
+        let (a, b) = (adapter("relay", "app:x"), adapter("core", "app:x"));
+        assert_eq!(
+            ids(&[server.clone(), a.clone(), b]),
+            ["core", "library", "relay"]
+        );
+        // the server component is the one refused, in either file order
+        for network in ["library", "app:library"] {
+            let taken = adapter("relay", network);
+            assert_eq!(ids(&[server.clone(), taken.clone()]), ["relay"]);
+            assert_eq!(ids(&[taken, server.clone()]), ["relay"]);
+        }
+        // and it has no `{bridge}` to name, in an argument or a variable
+        let t = server_toml();
+        let arg = t.replace("{root}/state/library", "{bridge}");
+        let env = t.replace("[run]\n", "[run]\nenv = { LIBRARY_DIR = \"{bridge}/x\" }\n");
+        for b in [arg, env] {
+            assert_eq!(refused(&b), "run.args");
+            let named = format!("adapter = \"app:x\"\n{b}");
+            assert!(parse_server(&named, "x86_64-linux").is_ok());
+        }
+    }
+
+    #[test]
+    fn a_bad_adapter_start_or_listen_is_refused() {
+        let t = server_toml();
+        // absent is the only way to name no network
+        let long = "a".repeat(41);
+        for a in [
+            "",
+            "/abs",
+            "..",
+            "../bridge",
+            "app:",
+            "{root}",
+            "lxmf\\u0000",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                refused(&format!("adapter = \"{a}\"\n{t}")),
+                "adapter",
+                "{a:?}"
+            );
+        }
+        let named = parse_server(&format!("adapter = \"app:x\"\n{t}"), "x86_64-linux").unwrap();
+        assert_eq!((named.network(), named.adapter_dir()), (Some("app:x"), "x"));
+        // `state/<id>/` is never a directory the base tree keeps there
+        for id in RESERVED_STATE_DIRS {
+            let b = t.replace("id = \"library\"", &format!("id = \"{id}\""));
+            let file = format!("{id}.toml");
+            let parse = |text: &str| parse_for(&file, text.as_bytes(), |_| None, "x86_64-linux");
+            assert!(
+                matches!(parse(&b), Err(ManifestError::Invalid { field: "id", .. })),
+                "{id}"
+            );
+            assert!(parse(&format!("adapter = \"app:x\"\n{b}")).is_ok(), "{id}");
+        }
+        let long = "on_demand".repeat(100);
+        for v in [
+            "",
+            "On_Demand",
+            "on-demand",
+            "/abs",
+            "..",
+            "{payload}",
+            "always\\u0000",
+            long.as_str(),
+        ] {
+            let b = t.replace("\"on_demand\"", &format!("\"{v}\""));
+            assert_eq!(refused(&b), "run.start", "{v:?}");
+            let b = t.replace("\"listen\"", &format!("\"{v}\""));
+            assert_eq!(refused(&b), "run.health", "{v:?}");
+        }
+        assert_eq!(refused(&t.replace("\"on_demand\"", "true")), "parse");
+        // listen has a port to try, within a bounded time
+        let b = t.replace("ports = [11250, 11251]\n", "");
+        assert_eq!(refused(&b), "run.health");
+        for secs in [0, 301] {
+            let b = t.replace(
+                "\"listen\"",
+                &format!("\"listen\"\nhealth_timeout_secs = {secs}"),
+            );
+            assert_eq!(refused(&b), "run.health_timeout_secs");
+        }
+    }
+
+    #[test]
+    fn the_adapter_components_parse_as_before_the_server_keys() {
+        let files = embedded();
+        for (id, network, dir, x86, arm) in [
+            (
+                "deltachat",
+                "app:deltachat",
+                "deltachat",
+                "deltachat-rpc-server-x86_64-linux",
+                "deltachat-rpc-server-aarch64-linux",
+            ),
+            (
+                "lxmf",
+                "lxmf",
+                "lxmf",
+                "share/lxmf-sidecar/lxmf_sidecar.py",
+                "share/lxmf-sidecar/lxmf_sidecar.py",
+            ),
+            (
+                "madmail",
+                "app:deltachat",
+                "deltachat",
+                "madmail-linux-amd64",
+                "madmail-linux-arm64",
+            ),
+            (
+                "simplex",
+                "app:simplex",
+                "simplex",
+                "simplex-chat",
+                "simplex-chat",
+            ),
+        ] {
+            let name = format!("{id}.toml");
+            let bytes = |n: &str| files.iter().find(|(f, _)| f == n).map(|(_, b)| &b[..]);
+            for (target, program) in [("x86_64-linux", x86), ("aarch64-linux", arm)] {
+                let c = parse_for(&name, bytes(&name).unwrap(), bytes, target).unwrap();
+                assert_eq!((c.network(), c.adapter_dir()), (Some(network), dir));
+                assert_eq!(c.adapter, network);
+                assert_eq!(c.run.program, program, "{id} on {target}");
+                assert_eq!((c.run.start, c.run.listen), (Start::Always, None), "{id}");
+                let ready = Health::Ready {
+                    timeout: Duration::from_secs(30),
+                };
+                let health = if id == "lxmf" { ready } else { Health::None };
+                assert_eq!(c.run.health, health, "{id}");
+            }
         }
     }
 
