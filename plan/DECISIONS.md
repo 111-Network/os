@@ -691,6 +691,11 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   README says that gateways flush "whenever connectivity appears" and G10 item 4 of Layer 7 says "`Retry` with back-off", while §5.9 says "no
   timer". Picked: one wake with back-off, armed only while something is owed to a pair and gone when nothing is, so an idle node still has no
   timer; a reopened stream asks for the post; 401 and 403 speak about the carrier, never about a message. §5.9 is amended additively.
+- **The license texts leave the lazy script budget of D21 (2026-12-25; the lead's pick, built until the owner flips it):** D21's lazy bucket counted
+  the notices page, a 127 KB JavaScript string the browser had to parse to show a text. With 252.0 of 256 KB used, the pages Layers 8 and 9 still owe
+  did not fit. Picked: the two texts ship as plain files the Licenses page fetches from its own node when it opens; `pnpm budget` prints them on a line
+  of their own with a cap (64 KB gzip together, 53.4 measured). The two 256 KB budgets and the 64 KB chunk cap stand unchanged; the lazy scripts are
+  at 202.5 KB. Rejected: raising the owner's figure, and leaving pages out. To flip: import the two files with `?raw` again and raise the budget.
 - **The counter file's `clean_flag` takes a third value, 0x02 (2026-12-25; the lead's pick after lab scenario S4, built until the owner flips it):**
   an orderly stop while a peer's floor is live. Two power cuts of a hub in a row left its members deaf, because the receive jump of A12 was
   written to the disk and the next cut jumped from it. Now the jump is never written, and an orderly stop says which floors go on. Layout,

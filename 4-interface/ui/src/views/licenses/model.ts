@@ -1,6 +1,13 @@
-// Pure helpers for the Licenses page (`/settings/licenses`). No React and no file access: the view hands in the
-// text of `os/LICENSE.md` and `os/THIRD-PARTY-NOTICES.md` (imported at build time with `?raw`), these functions
-// only describe it.
+// Helpers for the Licenses page (`/settings/licenses`), without React: `os/LICENSE.md` and
+// `os/THIRD-PARTY-NOTICES.md` are read as the text files the build puts beside the scripts, and described.
+
+/** One of the dashboard's own text files. A page of the app that answers in its place is a failure, not a text. */
+export async function readText(url: string): Promise<string> {
+  const res = await fetch(url);
+  const text = res.ok ? await res.text() : "";
+  if (text === "" || /^\s*<!doctype/i.test(text)) throw new Error(`${url}: ${res.status}`);
+  return text;
+}
 
 /** Lines as an editor counts them: a final newline does not start another line, and an empty text has none. */
 export function countLines(text: string): number {
@@ -43,6 +50,6 @@ export function noticesLabel(lines: number): string {
   return `Show all notices (${linesText(lines)})`;
 }
 
-/** What the page says while the notices chunk is loading, and when it could not be. */
-export const NOTICES_LOADING = "Reading the notices…";
-export const NOTICES_FAILED = "The notices could not be loaded. Reload the page and try again.";
+/** What the page says while one of the two files ("license", "notices") is read, and when it could not be. */
+export const textLoading = (what: string): string => `Reading the ${what}…`;
+export const textFailed = (what: string): string => `The ${what} could not be loaded. Try again.`;

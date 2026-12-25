@@ -8,6 +8,8 @@
 // A third, exempt bucket, map (Layer 8 spec §10 (2)): the on-demand files that hold the map libraries (Leaflet and
 // protomaps-leaflet with pmtiles) share 90 KB gzip of their own, outside the lazy budget and the per-chunk cap. A file is
 // put there by what it holds, never by its name, and a file index.html loads is never exempt.
+// The plain texts a page fetches when it is opened (.md, .txt: the license and the third-party notices) are no script the
+// browser parses: they stand on their own line, text, with a 64 KB gzip cap of their own.
 import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { dirname, join, relative, resolve } from "node:path";
@@ -16,6 +18,7 @@ import { fileURLToPath } from "node:url";
 const LIMIT_KB = 256;
 const LAZY_CHUNK_KB = 64;
 const MAP_KB = 90;
+const TEXT_KB = 64;
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const argValue = (flag) => {
@@ -26,6 +29,7 @@ const dist = resolve(argValue("--dist") ?? join(here, "..", "dist"));
 const limitBytes = Number(argValue("--limit-kb") ?? LIMIT_KB) * 1000;
 const lazyChunkBytes = Number(argValue("--lazy-chunk-kb") ?? LAZY_CHUNK_KB) * 1000;
 const mapBytes = Number(argValue("--map-kb") ?? MAP_KB) * 1000;
+const textBytes = TEXT_KB * 1000;
 
 // Strings that only react-dom's production build contains.
 const REACT_DOM_MARKERS = ["__reactFiber$", "__reactContainer$", "_reactListening"];
@@ -91,6 +95,9 @@ for (const file of files) {
             ? "core"
             : "app";
     assets.push({ rel, bucket, raw: buf.length, gz: gzipSync(buf, { level: 9 }).length });
+  } else if (/\.(md|txt)$/i.test(file)) {
+    const buf = readFileSync(file);
+    assets.push({ rel, bucket: "text", raw: buf.length, gz: gzipSync(buf, { level: 9 }).length });
   } else if (/\.woff2?$/.test(file)) {
     fonts.push({ rel, raw: statSync(file).size });
   }
@@ -114,10 +121,10 @@ console.log(`${pad("file", W)}  ${pad("bucket", 6)}  ${"raw KB".padStart(8)}  ${
 console.log(`${"-".repeat(W)}  ${"-".repeat(6)}  ${"-".repeat(8)}  ${"-".repeat(8)}`);
 for (const a of assets) console.log(`${pad(a.rel, W)}  ${pad(a.bucket, 6)}  ${kb(a.raw)}  ${kb(a.gz)}`);
 
-const buckets = { core: 0, app: 0, css: 0, lazy: 0, map: 0 };
+const buckets = { core: 0, app: 0, css: 0, lazy: 0, map: 0, text: 0 };
 for (const a of assets) buckets[a.bucket] += a.gz;
 const eagerTotal = buckets.core + buckets.app + buckets.css;
-const total = eagerTotal + buckets.lazy + buckets.map;
+const total = eagerTotal + buckets.lazy + buckets.map + buckets.text;
 
 console.log(`\n${pad("bucket", 10)}  ${"gzip KB".padStart(8)}`);
 console.log(`${"-".repeat(10)}  ${"-".repeat(8)}`);
@@ -125,6 +132,7 @@ for (const name of ["core", "app", "css", "lazy"]) console.log(`${pad(name, 10)}
 console.log(`${pad("eager", 10)}  ${kb(eagerTotal)}   limit ${kb(limitBytes).trim()} KB  (first paint: core + app + css)`);
 console.log(`${pad("lazy", 10)}  ${kb(buckets.lazy)}   limit ${kb(limitBytes).trim()} KB  (each chunk ≤ ${kb(lazyChunkBytes).trim()} KB)`);
 console.log(`${pad("map", 10)}  ${kb(buckets.map)}   limit ${kb(mapBytes).trim()} KB  (exempt from the two budgets and the chunk cap)`);
+console.log(`${pad("text", 10)}  ${kb(buckets.text)}   limit ${kb(textBytes).trim()} KB  (plain texts a page fetches when it is opened)`);
 console.log(`${pad("TOTAL", 10)}  ${kb(total)}   (information only)`);
 
 console.log(`\nFonts (listed only, not counted; woff2 is already compressed)\n`);
@@ -151,5 +159,9 @@ if (buckets.map > mapBytes) {
   console.error(`\nFAIL: map files gzip ${kb(buckets.map).trim()} KB exceed the ${kb(mapBytes).trim()} KB map bucket.`);
   failed = true;
 }
+if (buckets.text > textBytes) {
+  console.error(`\nFAIL: plain texts gzip ${kb(buckets.text).trim()} KB exceed their ${kb(textBytes).trim()} KB cap.`);
+  failed = true;
+}
 if (failed) process.exit(1);
-console.log(`\nPASS: eager ${kb(eagerTotal).trim()} KB and lazy ${kb(buckets.lazy).trim()} KB gzip are within the ${kb(limitBytes).trim()} KB budgets (lazy chunks ≤ ${kb(lazyChunkBytes).trim()} KB), map ${kb(buckets.map).trim()} KB within ${kb(mapBytes).trim()} KB.`);
+console.log(`\nPASS: eager ${kb(eagerTotal).trim()} KB and lazy ${kb(buckets.lazy).trim()} KB gzip are within the ${kb(limitBytes).trim()} KB budgets (lazy chunks ≤ ${kb(lazyChunkBytes).trim()} KB), map ${kb(buckets.map).trim()} KB within ${kb(mapBytes).trim()} KB, text ${kb(buckets.text).trim()} KB within ${kb(textBytes).trim()} KB.`);

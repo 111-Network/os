@@ -42,6 +42,25 @@ describe("scripts/check-budget.mjs", () => {
   });
 });
 
+describe("the plain texts a page fetches", () => {
+  it("stand on their own line, outside the lazy budget", () => {
+    const d = dist(40_000);
+    writeFileSync(join(d, "assets", "NOTICES.md"), randomBytes(50_000));
+    const r = run(d);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^text +50\.\d +limit 64\.0 KB/m);
+    expect(r.stdout).toMatch(/^lazy +40\.\d /m);
+  });
+
+  it("fail over their own cap", () => {
+    const d = dist(1_000);
+    for (const n of ["a.md", "b.txt"]) writeFileSync(join(d, "assets", n), randomBytes(40_000));
+    const r = run(d);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("plain texts gzip 80");
+  });
+});
+
 // What the built map libraries hold (the signatures of check-budget.mjs).
 const LEAFLET = 'o._leaflet_id;"leaflet-tile-loaded";';
 const PMTILES = '"Wrong magic number for PMTiles archive";"PMTiles spec version 1";';

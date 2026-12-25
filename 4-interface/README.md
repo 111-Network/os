@@ -109,6 +109,9 @@ plus **64 KB per lazy chunk** so one on-demand dependency can never eat the lazy
 200 KB total; Layer 5's Messages/Contacts views and the lazy jsQR decoder moved it.) Fonts reported separately. The mock adapter is excluded from
 production builds (`import.meta.env.DEV` gate + dynamic import), so fixtures never ship. *[Layer 8 adds an exempt `map` bucket; see the Layer 8
 amendments at the top.]*
+*[As built 2026-12-25: the license and the third-party notices are no script any more. They ship as the plain text files they are, fetched when the
+Licenses page opens, and the gate prints and caps them on a line of their own, `text`, 64 KB gzip together (53.4 KB measured); the lazy scripts went
+from 252.0 to 202.5 KB. `plan/DECISIONS.md`, Pending.]*
 
 ## 3. Design system (binding)
 

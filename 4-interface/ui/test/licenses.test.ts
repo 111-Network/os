@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseMarkdown } from "../src/lib/markdown";
 import { minModeFor, titleFor } from "../src/lib/nav";
-import { NOTICES_FAILED, countLines, describeDoc, firstHeading, linesText, noticesLabel } from "../src/views/licenses/model";
+import { countLines, describeDoc, firstHeading, linesText, noticesLabel, readText, textFailed } from "../src/views/licenses/model";
 
 describe("countLines", () => {
   it("counts lines as an editor does", () => {
@@ -47,7 +47,7 @@ describe("firstHeading", () => {
 });
 
 describe("the two documents the page ships", () => {
-  // The view imports these with `?raw` from five directories up; this test reads the same files from the same place.
+  // The view names these with `?url` from five directories up; this test reads the same files from the same place.
   const read = (name: string) => readFileSync(new URL(`../../../${name}`, import.meta.url), "utf8");
   const license = read("LICENSE.md");
   const notices = read("THIRD-PARTY-NOTICES.md");
@@ -72,6 +72,22 @@ describe("the two documents the page ships", () => {
   });
 });
 
+describe("readText", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const answers = (body: string, status = 200) => vi.stubGlobal("fetch", async () => new Response(body, { status }));
+
+  it("gives the file as it is", async () => {
+    answers("# Third-party notices\n<b>not markup</b>\n");
+    expect(await readText("/assets/n.md")).toBe("# Third-party notices\n<b>not markup</b>\n");
+  });
+  it("refuses an error, an empty answer and the app's own page in the file's place", async () => {
+    for (const [body, status] of [["not found", 404], ["", 200], ["<!doctype html><p>app", 200], ["\n<!DOCTYPE html>", 200]] as const) {
+      answers(body, status);
+      await expect(readText("/assets/n.md")).rejects.toThrow("/assets/n.md");
+    }
+  });
+});
+
 describe("route and title", () => {
   it("is called Licenses, and is for everyone", () => {
     expect(titleFor("/settings/licenses")).toBe("Licenses");
@@ -79,6 +95,6 @@ describe("route and title", () => {
     expect(minModeFor("/settings/licenses")).toBeUndefined();
   });
   it("has an honest failure sentence", () => {
-    expect(NOTICES_FAILED).toMatch(/could not be loaded/);
+    expect(textFailed("notices")).toBe("The notices could not be loaded. Try again.");
   });
 });
