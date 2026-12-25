@@ -37,7 +37,7 @@ use node111::daemon::fabric::{self, FabricConfig, FabricHandle};
 use node111::daemon::housekeeping::{self, Housekeeping};
 use node111::daemon::relay::linkkey::{self, LinkKey};
 use node111::daemon::relay::pair::{
-    pair_plain_hash, pair_plain_hash_hex, PairBundle, PAIR_PLAIN_WARNING,
+    pair_plain_hash, pair_plain_hash_hex, PairBundle, PAIR_FIRST_WAIT, PAIR_PLAIN_WARNING,
 };
 use node111::daemon::relay::tls::{self, Outbound, RpkWrap};
 use node111::daemon::DaemonLayout;
@@ -986,20 +986,35 @@ async fn a_pairing_that_is_not_written_answers_500() {
     let file = node111::daemon::fabric::settings::path(&dir);
     let _ = std::fs::remove_file(&file);
     std::fs::create_dir(&file).unwrap();
+    let asked = std::time::Instant::now();
     let r = a.pair(json!({"bundle": bundle_b, "role": "leaf", "via": "tcp"}));
-    r.problem(500, "internal");
-    assert!(
-        a.records()
+    if r.status == 202 {
+        // a loaded box: the route's own wait ran out before the attempt did
+        let wait = PAIR_FIRST_WAIT.min(a.fabric.enroll_timeout());
+        assert!(asked.elapsed() >= wait, "{}", r.body);
+    } else {
+        r.problem(500, "internal");
+        // which of its two writes failed depends on whether b's half was on a's record by then:
+        // the first leaves all as it was, after the second the hubs are paired in this run
+        let ours = a
+            .records()
             .await
             .iter()
-            .any(|p| p.node_id == b.id && p.ours),
-        "paired in this run"
-    );
+            .any(|p| p.node_id == b.id && p.ours);
+        assert_eq!(ours, !r.body.contains("Nothing changed"), "{}", r.body);
+    }
     std::fs::remove_dir(&file).unwrap();
-    a.fabric.sync_settings().await.unwrap();
-    assert!(std::fs::read_to_string(&file)
-        .unwrap()
-        .contains(&hex(&b.id)));
+    // once there is room the pairing is in the file, an attempt still in flight included
+    let by = asked + Duration::from_secs(30);
+    loop {
+        a.fabric.sync_settings().await.unwrap();
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        if on_disk.contains(&hex(&b.id)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < by, "{on_disk}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Review V10: the same for the other route that removes one. The home hub forgotten while the

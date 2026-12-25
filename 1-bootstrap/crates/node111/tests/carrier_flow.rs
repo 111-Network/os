@@ -1389,7 +1389,13 @@ async fn five_b_off_then_on_never_holds_two_streams() {
         w.a.write(&on);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while streams_on(&stub, &w.t_ba) == n {
-            assert!(threads_named(ntfy::THREAD_5B) <= 1, "one 5B thread");
+            // a thread that gave its slot back is listed until the kernel has reaped it: two that
+            // stay two are the defect
+            let gone_by = tokio::time::Instant::now() + Duration::from_millis(500);
+            while threads_named(ntfy::THREAD_5B) > 1 {
+                assert!(tokio::time::Instant::now() < gone_by, "one 5B thread");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the new stream opens once the old thread ended"
@@ -1397,7 +1403,10 @@ async fn five_b_off_then_on_never_holds_two_streams() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(w.a.rt().held(), Some(w.b.id));
-        assert_eq!(threads_named(ntfy::THREAD_5B), 1);
+        until(1, "one 5B thread", || async {
+            (threads_named(ntfy::THREAD_5B) == 1).then_some(())
+        })
+        .await;
     }
     w.a.write(&off);
     until(2, "off: no thread", || async {
