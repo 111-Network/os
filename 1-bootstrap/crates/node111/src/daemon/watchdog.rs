@@ -227,3 +227,112 @@ mod tests {
         assert!(START_WINDOW_MAX.as_secs() >= 6 * crate::probation::PROBATION_SECS);
     }
 }
+
+#[cfg(test)]
+mod beat_tests {
+    use super::*;
+    use std::os::unix::net::UnixDatagram;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    /// Set on the process below.
+    const CHILD: &str = "NODE111_TEST_WATCHDOG_CHILD";
+
+    /// Not a test by itself: the daemon's calls, in a process of its own (`NOTIFY_SOCKET` is
+    /// process-wide, and this binary's other tests must not see it).
+    #[tokio::test]
+    async fn child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let beats = start_heartbeat();
+        ready();
+        extend(600_000_000).unwrap();
+        restore(30_000_000).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(120), beats).await;
+    }
+
+    /// Killed on drop.
+    struct Running(Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The next datagram, which must come before `deadline` (a socket timeout may overrun it a little).
+    fn next(sock: &UnixDatagram, deadline: Instant) -> String {
+        let left = deadline.saturating_duration_since(Instant::now());
+        sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = sock.recv(&mut buf).expect("no datagram in time");
+        assert!(Instant::now() < deadline, "the datagram came too late");
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    }
+
+    /// `WatchdogSec=` of the unit the installer writes.
+    fn watchdog_sec() -> Duration {
+        let unit = concat!(env!("CARGO_MANIFEST_DIR"), "/../../systemd/111node.service");
+        let unit = std::fs::read_to_string(unit).unwrap();
+        let secs = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("WatchdogSec="))
+            .expect("the unit has a watchdog");
+        Duration::from_secs(secs.parse().expect("plain seconds"))
+    }
+
+    /// §Supervision: `WATCHDOG=1` reaches the notify socket within one production interval of the start
+    /// and again one interval later, half of the unit's `WatchdogSec=` each, whatever an update window
+    /// sends beside it.
+    #[test]
+    fn the_heartbeat_arrives_twice_in_every_watchdog_period() {
+        let period = watchdog_sec();
+        assert!(DEFAULT_INTERVAL * 2 <= period, "{period:?}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let sock = UnixDatagram::bind(&path).unwrap();
+        let start = Instant::now();
+        let _child = Running(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["daemon::watchdog::beat_tests::child", "--exact"])
+                .env(CHILD, "1")
+                .env("NOTIFY_SOCKET", &path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+
+        // the start: the first beat and the three calls, in no fixed order between the two; counted from before
+        // the spawn, so a heartbeat that begins one interval late is late here
+        let mut seen: Vec<String> = (0..4)
+            .map(|_| next(&sock, start + DEFAULT_INTERVAL))
+            .collect();
+        let first = Instant::now();
+        let beat = seen
+            .iter()
+            .position(|m| m.trim_end() == "WATCHDOG=1")
+            .expect("a first beat");
+        seen.remove(beat);
+        assert_eq!(
+            seen.iter().map(|m| m.trim_end()).collect::<Vec<_>>(),
+            [
+                "READY=1",
+                "WATCHDOG_USEC=600000000",
+                "WATCHDOG_USEC=30000000"
+            ]
+        );
+
+        // half a period is the contract, a quarter more the slack of a loaded box; systemd acts after a whole one
+        assert_eq!(next(&sock, first + period).trim_end(), "WATCHDOG=1");
+        assert!(
+            first.elapsed() < DEFAULT_INTERVAL + period / 4,
+            "the second beat came after {:?}",
+            first.elapsed()
+        );
+    }
+}

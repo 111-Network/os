@@ -10,8 +10,9 @@
 # verify/run.py, whose stage parser reads a run that went on as if the failed stage had passed.)
 #
 # The last line says what ran: "ALL GREEN" only when every stage ran and passed. A stage whose tool
-# is absent says SKIPPED and the run ends "GREEN (… SKIPPED — not a lock run)". G2 needs both musl
-# cross toolchains; REQUIRE_G2=1 (lock runs, the release checklist) fails instead of skipping it.
+# is absent or cannot run here says SKIPPED and the run ends "GREEN (… SKIPPED — not a lock run)". G2
+# needs both musl cross toolchains; REQUIRE_G2=1 (lock runs, the release checklist) fails instead of
+# skipping it.
 #
 # CARGO_TARGET_DIR is honoured (parallel builders keep private target dirs).
 set -eu
@@ -154,20 +155,34 @@ witness_unit() {
   fi
 }
 run systemd-analyze witness_unit
-# verify resolves units by name — point it at a temp unit dir (systemd 249
-# lacks `verify --root` and absolute-path FILE handling is version-dependent)
+# verify resolves units by name — point it at a temp unit dir (systemd 249 lacks `verify --root` and absolute-path
+# FILE handling is version-dependent), then at the host's own (the trailing colon), which has sysinit.target and the
+# rest. /bin/sh stands in for the 111 binary, which no build box has installed. A misspelled key is only a message
+# (exit 0), so a line that names one of our units fails the stage as a bad exit does; a line about a host unit does not.
 systemd_verify() {
   SC_T=$(mktemp -d)
-  cp systemd/*.service systemd/*.path "$SC_T/" || { rm -rf "$SC_T"; return 1; }
-  SYSTEMD_UNIT_PATH="$SC_T" systemd-analyze verify 111node.service 111node-update.path 111node-update.service 2>&1 |
-    grep -v "not executable\|not found\|netplan\|snapd\|Failed to create" || true
+  SC_RC=0
+  for SC_U in systemd/*.service systemd/*.path; do
+    sed 's#/usr/local/bin/111#/bin/sh#' "$SC_U" >"$SC_T/${SC_U##*/}" || SC_RC=1
+  done
+  SC_OUT=$(SYSTEMD_UNIT_PATH="$SC_T:" systemd-analyze verify 111node.service 111node-update.path 111node-update.service 2>&1) || SC_RC=$?
   rm -rf "$SC_T"
+  if [ "$SC_RC" != 0 ] || printf '%s\n' "$SC_OUT" | grep -qE '(^|[/ ])111node(-update)?\.(service|path)'; then
+    printf '%s\n' "$SC_OUT" >&2
+    echo "FAIL: systemd-analyze verify refuses a unit of systemd/ (exit $SC_RC)" >&2
+    return 1
+  fi
 }
-if command -v systemd-analyze >/dev/null 2>&1 && ls systemd/*.service >/dev/null 2>&1; then
-  run systemd-analyze systemd_verify
-else
+if ! command -v systemd-analyze >/dev/null 2>&1 || ! ls systemd/*.service >/dev/null 2>&1; then
   echo "systemd-analyze or the units absent — SKIPPED"
   skipped systemd-analyze
+elif ! systemd-analyze --man=no verify basic.target; then
+  # the control: a tool that refuses the host's own basic.target (no units installed, a sandbox it cannot run in)
+  # would refuse ours whatever they say
+  echo "systemd-analyze cannot verify a host unit here — SKIPPED"
+  skipped systemd-analyze
+else
+  run systemd-analyze systemd_verify
 fi
 echo "== messaging (mesh111 workspace) =="
 # fmt, clippy -D warnings, tests, musl check ×2 (SQLCipher + vendored OpenSSL compiled for both targets).

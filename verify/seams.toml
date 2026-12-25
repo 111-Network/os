@@ -148,7 +148,7 @@ a = { layer = 1, files = ["1-bootstrap/crates/node111/src/daemon/watchdog.rs"] }
 b = { layer = 1, files = ["1-bootstrap/systemd/111node.service"] }
 read_first = "a"
 symptom = "systemd logs 'watchdog timeout' for a hung daemon, or kills a healthy one"
-gap = "None: watchdog.rs has no tests and 'systemd-analyze verify ... || true' cannot fail."
+gap = "Unit tests on a real notify socket at the production interval, and systemd-analyze on the units; that systemd kills a hung daemon and starts it again is not run here."
 
 [[seam]]
 id = "L1-L2:cli-verbs"

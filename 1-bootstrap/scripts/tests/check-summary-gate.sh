@@ -239,6 +239,28 @@ else
 fi
 : >"$B/systemd/111node-update.path"
 
+# ---- systemd-analyze (N10): a bad exit or a message about our unit is red, one about a host unit is not, and a tool that
+# refuses the host's basic.target too is SKIPPED.
+# shellcheck disable=SC2016
+stub systemd-analyze "$T/sa-exit" 'case "$*" in *basic.target) exit 0 ;; esac; exit 1'
+stub systemd-analyze "$T/sa-key" 'echo "/x/111node.service:61: Unknown key name X"'
+stub systemd-analyze "$T/sa-host" 'echo "/x/snapd.service:23: Unknown key name X"'
+stub systemd-analyze "$T/sa-dead" 'exit 1'
+while IFS='|' read -r c rc last; do
+  run "$T/home" "$T/$c:$T/opt" CHECK_KEEP_GOING=1 </dev/null
+  if [ "$RC" = "$rc" ] && [ "$LAST" = "$last" ]; then
+    pass "$c → $last"
+  else
+    fail "$c (rc=$RC, last line: $LAST)"
+    show
+  fi
+done <<'EOF'
+sa-exit|1|RED (FAILED: systemd-analyze)
+sa-key|1|RED (FAILED: systemd-analyze)
+sa-host|0|ALL GREEN
+sa-dead|0|GREEN (systemd-analyze SKIPPED — not a lock run)
+EOF
+
 run "$T/home" "$T/opt" CHECK_KEEP_GOING=1 T111_CHECK=l1.gate FAKE_FAIL=fmt
 if [ "$RC" != 0 ] && ! echo "$OUT" | grep -qF "== clippy" && echo "$OUT" | grep -qF "CHECK_KEEP_GOING is ignored"; then
   pass "keep-going is ignored under verify/run.py"
