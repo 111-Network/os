@@ -3,7 +3,7 @@
 // api/openapi.yaml, the repairs adapter's calls and the paging rule, its mock, the store's handling of the `incident` event and the lazy
 // `getRepairs()` seam. Part 2 (§5, §6.3, task C2) is in the last block: the incident task, the playbooks, the task request's four members held
 // to what `111-agent` parses, and `heal_full`. Part 3 (§7, task C3): the changes and attempts, their codes, `applied`'s
-// shapes and the four proposal cards. Part 4 (§11, §17, task C4) is the last block: the settings, the fixes and the send. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
+// shapes and the four proposal cards. Part 4 (§11, §17, task C4): the settings, the fixes and the send. Part 5 (§9, task C5) is the last block: the drafts and their two downloads. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
 import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -19,6 +19,8 @@ import { ApiStore, listAllIncidents, mergeIncidentFrame } from "../src/lib/api/s
 import {
   ATTEMPT_CONFIRM_BY,
   CONSENT_ACTIONS,
+  DRAFT_CLASSES,
+  DRAFT_STATES,
   INCIDENT_TASK_MODES,
   PLAYBOOK_STATES,
   PROBLEM_CODES,
@@ -1059,5 +1061,109 @@ describe("part 4: the settings and the fixes (task C4)", () => {
     await lan.auth.pair("aaaa bbbb");
     await expect(lan.mock.repairs.patchSettings({ "heal.notify": "off" })).rejects.toMatchObject({ status: 403, code: "loopback_only" });
     await expect(lan.mock.repairs.settings()).resolves.toEqual(buildRepairsSettings());
+  });
+});
+
+describe("part 5: the drafts (task C5)", () => {
+  const yaml = () => readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8");
+  const block = (id: string) => yaml().slice(yaml().indexOf(`operationId: ${id}\n`)).split("\n  /api/")[0]!.split("\ncomponents:")[0]!;
+  const draft = { id: "dft-0123456789ab", class: "kb", state: "open", incident_id: null, title: "A note", issue_url: null };
+
+  it("the operations: three reads, the two downloads `text/plain` with the node-id flag off by default", () => {
+    const want: Record<string, [string, number[], string[], string]> = {
+      listRepairDrafts: ["/api/v1/repairs/drafts", [400, 503], ["after_seq", "limit", "state"], "application/json"],
+      getRepairDraftMbox: ["/api/v1/repairs/drafts/{id}/mbox", [400, 401, 403, 404, 503], ["include_node_id"], "text/plain"],
+      getRepairDraftPr: ["/api/v1/repairs/drafts/{id}/pr", [400, 401, 404, 503], ["include_node_id"], "text/plain"],
+    };
+    for (const [id, [path, errors, query, type]] of Object.entries(want)) {
+      const op = operations[id]!;
+      expect([op.method, op.path, op.success, [...op.errors].sort(), op.query.map((q) => q.name).sort(), op.contentType], id).toEqual(["GET", path, 200, errors, query, type]);
+    }
+    expect(yaml()).toMatch(/includeNodeId: \{ name: include_node_id, in: query, .*default: false \} \}/);
+  });
+  it("a download is bounded, untrusted and refused to the agent's bearer; the list is not", () => {
+    for (const id of ["getRepairDraftMbox", "getRepairDraftPr"]) {
+      expect(operations[id]!.schema, id).toMatchObject({ type: "string", maxLength: 1_048_576 });
+      expect(block(id)).toContain("the agent's bearer is refused (401)");
+      expect(block(id)).toContain("preformatted");
+    }
+    expect(block("listRepairDrafts")).toContain("The agent's bearer reads it");
+  });
+  it("the fetch is the export and says so; a GET that writes refuses another origin; every held draft is servable", () => {
+    const mbox = block("getRepairDraftMbox");
+    for (const words of ["no preview leaves it `open`", "without a second fetch", "403 `bad_request`", "`Sec-Fetch-Site` is `cross-site` or `same-site`", "409 `oversize`, files nothing"]) expect(mbox).toContain(words);
+    expect(["getRepairDraftMbox", "getRepairDraftPr", "listRepairDrafts"].map((id) => operations[id]!.bearerRefused === true)).toEqual([true, true, false]);
+    // the other two GETs the bearer does not read carry the same mark
+    expect(["listRepairAudit", "getRepairsSettings"].map((id) => operations[id]!.bearerRefused)).toEqual([true, true]);
+    expect(block("decideProposal")).toContain("a `patch` or `kb_draft` accept whose draft would render past 1,048,576 bytes; nothing is filed");
+  });
+  it("a draft: every member there, the values closed, the title and URL bounded", () => {
+    expect(validateAgainst("Draft", draft)).toEqual([]);
+    expect(validateAgainst("Draft", { ...draft, class: "code", state: "exported", incident_id: "inc-0123456789ab" })).toEqual([]);
+    for (const bad of [{ class: "typed" }, { state: "sent" }, { id: "att-0123456789ab" }, { incident_id: "x" }, { title: null }]) expect(validateAgainst("Draft", { ...draft, ...bad }), JSON.stringify(bad)).not.toEqual([]);
+    for (const k of Object.keys(draft)) {
+      const { [k]: _gone, ...rest } = draft as unknown as Record<string, unknown>;
+      expect(validateAgainst("Draft", rest), k).not.toEqual([]);
+    }
+    const props = (schemas.Draft as { properties: Record<string, { maxLength?: number }> }).properties;
+    expect([props.title!.maxLength, props.issue_url!.maxLength]).toEqual([256, 8192]); // the helper does not check `maxLength` on a union
+    expect(validateAgainst("DraftList", { schema: 1, drafts: [draft], next_after_seq: null })).toEqual([]);
+    expect(validateAgainst("DraftList", { schema: 1, drafts: [draft] })).not.toEqual([]);
+    expect([[...DRAFT_CLASSES], [...DRAFT_STATES]]).toEqual([schemas.DraftClass!.enum, schemas.DraftState!.enum]);
+  });
+  it("the `agent` row's reason codes name `prompts_invalid`", () => {
+    expect((schemas.ServiceRecord as { properties: { reason_code: { description: string } } }).properties.reason_code.description).toContain("prompts_invalid");
+  });
+  it("the adapter: the paths, the flag only when ticked, the text as it came, a refusal's code", async () => {
+    const seen: [string, string | undefined][] = [];
+    let reply = () => new Response("From x\n<b>not html</b>\n", { headers: { "Content-Type": "text/plain" } });
+    const r = createHttpRepairs({ fetch: (async (input: unknown, init?: RequestInit) => (seen.push([String(input), (init?.headers as Record<string, string>).Accept]), reply())) as typeof fetch });
+    await expect(r.draftMbox("dft-0123456789ab")).resolves.toBe("From x\n<b>not html</b>\n");
+    await r.draftPr("dft-0123456789ab", true);
+    await r.draftMbox("../x?include_node_id=true");
+    reply = () => jsonResponse({ schema: 1, drafts: [], next_after_seq: null });
+    await r.drafts({ state: "exported", limit: 5 });
+    expect(seen).toEqual([
+      ["/api/v1/repairs/drafts/dft-0123456789ab/mbox", "text/plain"],
+      ["/api/v1/repairs/drafts/dft-0123456789ab/pr?include_node_id=true", "text/plain"],
+      ["/api/v1/repairs/drafts/..%2Fx%3Finclude_node_id%3Dtrue/mbox", "text/plain"],
+      ["/api/v1/repairs/drafts?state=exported&limit=5", "application/json"],
+    ]);
+    reply = () => problemResponse(503, "store_unavailable");
+    await expect(r.draftPr("dft-0123456789ab")).rejects.toMatchObject({ status: 503, code: "store_unavailable" });
+  });
+  it("the mock: the mbox download exports, `PR.md` does not, the node id only when asked, paging and refusals", () => {
+    const m = createRepairsMock({ publish: () => 1 });
+    const [a, b] = [m.control.addDraft(), m.control.addDraft({ class: "kb" })];
+    expect(validateAgainst("DraftList", m.drafts())).toEqual([]);
+    expect(m.draftPr(a.id)).not.toMatch(/[0-9a-f]{64}/);
+    expect(m.drafts({ state: "open" }).drafts).toHaveLength(2);
+    expect(m.draftMbox(a.id)).not.toMatch(/9{64}/);
+    expect(m.draftMbox(a.id, true)).toMatch(/9{64}/);
+    expect(m.drafts({ state: "exported" }).drafts.map((d) => d.id)).toEqual([a.id]);
+    const p1 = m.drafts({ limit: 1 }); // an export moved `a` past `b`
+    expect(p1.drafts.map((d) => d.id)).toEqual([b.id]);
+    expect(m.drafts({ after_seq: p1.next_after_seq! })).toMatchObject({ drafts: [{ id: a.id }], next_after_seq: null });
+    const code = (f: () => unknown): string => {
+      try {
+        f();
+      } catch (e) {
+        return (e as ApiError).code;
+      }
+      return "ok";
+    };
+    expect(code(() => m.draftMbox("dft-ffffffffffff"))).toBe("not_found");
+    expect(code(() => m.drafts({ state: "sent" as never }))).toBe("bad_request");
+    m.control.setStore("unavailable");
+    expect(code(() => m.draftPr(a.id))).toBe("store_unavailable");
+    expect(code(() => m.drafts())).toBe("store_unavailable"); // never an empty page
+  });
+  it("through the mock adapter too", async () => {
+    const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(T0), tokenDelayMs: 0, latencyMs: 0 });
+    made.push(a);
+    const d = a.mock.repairsControl.addDraft();
+    await expect(a.mock.repairs.draftMbox(d.id)).resolves.toContain("Subject: [PATCH] ");
+    await expect(a.mock.repairs.draftPr(d.id)).resolves.toContain(d.id);
+    await expect(a.mock.repairs.drafts({ state: "exported" })).resolves.toMatchObject({ drafts: [{ id: d.id }] });
   });
 });

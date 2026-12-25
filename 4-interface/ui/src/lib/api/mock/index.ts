@@ -464,6 +464,9 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
     fixes: (query) => rest(() => RP.fixes(query)),
     fix: (id) => rest(() => RP.fix(id)),
     sendFix: (id, send) => rest(() => RP.sendFix(id, send)).then(() => undefined),
+    drafts: (query) => rest(() => RP.drafts(query)),
+    draftMbox: (id, includeNodeId) => rest(() => RP.draftMbox(id, includeNodeId)),
+    draftPr: (id, includeNodeId) => rest(() => RP.draftPr(id, includeNodeId)),
   };
 
   const ctx: ScriptContext = {

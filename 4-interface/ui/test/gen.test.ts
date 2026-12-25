@@ -10,6 +10,8 @@ import {
   FIXES_RECEIVE,
   FIXES_SEND,
   FIX_DIRECTIONS,
+  DRAFT_CLASSES,
+  DRAFT_STATES,
   FIX_SHOWN,
   FIX_SHOWN_AS,
   FIX_STATES,
@@ -175,6 +177,11 @@ describe("runtime tuples mirror the contract", () => {
     expect([...FIX_SHOWN]).toEqual(["proposal", "does_not_apply_yet", "does_not_apply", "needs_later_release", "sent"]);
     expect([...FIX_SHOWN_AS]).toEqual(["action", "their_words"]);
     expect([...CONSENT_ACTIONS].slice(15)).toEqual(["heal_remove", "fix_send", "heal_delegate", "heal_serve"]);
+  });
+
+  it("Layer 9 enums, part 5: the draft's classes and states", () => {
+    expect([...DRAFT_CLASSES]).toEqual(["code", "kb"]);
+    expect([...DRAFT_STATES]).toEqual(["open", "exported"]);
   });
 
   it("the Layer 9 `incident` event is in the map and the tuple", () => {

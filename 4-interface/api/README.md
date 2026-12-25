@@ -371,6 +371,18 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
   - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `REPAIRS_AUTONOMY`, `FIXES_RECEIVE`, `FIXES_SEND`, `REPAIRS_NOTIFY`, `FIX_DIRECTIONS`, `FIX_STATES`,
     `FIX_SHOWN`, `FIX_SHOWN_AS`, and `CONSENT_ACTIONS` grown by three. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors
     sit beside their routes (D35, D36, D40); until then the PATCH and the send are in `UNROUTED` of `tests/dashboard_auth.rs`.
+- **Layer 9 additions, part 5 (the drafts; `os/9-evolution/README.md` §4.2, §9, §13 item 1, §18, D35, D39) — additive under `/api/v1`:**
+  - *Routes:* `GET /repairs/drafts` (`DraftList {schema, drafts, next_after_seq}`, `?state&after_seq&limit`; the bearer reads); `GET /repairs/drafts/{id}/mbox` and `…/pr` (`text/plain` attachments, `fix-<id>.mbox`
+    and `PR.md`; a session only). The two downloads are GETs the agent's bearer is refused (401), an exception to "the bearer reads". The first mbox fetch moves the draft `open` → `exported`; `PR.md` changes nothing.
+    Both operations carry `x-bearer: refused`, as do `GET /repairs/audit` and `GET /repairs/settings` (the same exception, parts 1 and 4), and `tests/dashboard_auth.rs` holds every routed GET so marked to the 401.
+  - *The fetch is the export:* no preview leaves a draft `open`; the client says so first and saves the text it shows. The mbox GET writes, so a cross-origin or cross-site call is 403.
+  - *The node id:* both downloads take `?include_node_id` (boolean, default `false`): §9 item 1 names the person's tick and no parameter. Without it the author is the node's short label.
+  - *Codes:* 400 `bad_request`; 404 `not_found`; 403 `bad_request` (cross-origin) on the mbox; 503 `store_unavailable` on the list and the two downloads; 409 `oversize` on the accept of a proposal whose rendering would pass the file bound. No `Problem.code` is added. The `agent` service row's reason codes gain `prompts_invalid`.
+  - *Shapes:* `Draft {id, class, state, incident_id|null, title, issue_url|null}`, `class` ∈ `code`, `kb`; `state` ∈ `open`, `exported`. A draft row's cursor is the store's `seq` of its newest write (an export moves it).
+  - *Untrusted text and bounds:* a title (at most 256 characters), an mbox and a `PR.md` (at most 1,048,576 bytes each) hold what a model or a peer wrote: shown preformatted, never as Markdown or HTML, no link followed.
+    The person reads both files before they are saved.
+  - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `DRAFT_CLASSES`, `DRAFT_STATES`. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`,
+    `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors sit beside their routes (D47, D48); until then the three operations are in `UNROUTED` of `tests/dashboard_auth.rs`.
 - **Not gated:** `/`, static assets, `/health` (body is booleans), `/origin/v1/*` (Layer 7, §9.1: the hub's verified update files, GET only,
   404 unless the hub serves them; outside `openapi.yaml`; Layer 8 adds `/origin/v1/catalogue/*` and `/origin/v1/notice/*`, §16.7: GET and HEAD only, 405
   otherwise, served only while `hub_role`, LAN sharing and `origin.datasets` (or `origin.components`, or `origin.serve` for the release's source, for a notice) are on, outside `API`) and `/api/v1/auth/*`. Everything

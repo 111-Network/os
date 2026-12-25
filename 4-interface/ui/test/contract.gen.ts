@@ -6,6 +6,7 @@ export type JsonSchema = { [key: string]: unknown };
 
 export interface ContractOperation {
   method: string;
+  bearerRefused?: boolean;
   path: string;
   success: number;
   contentType: string | null;
@@ -118,7 +119,7 @@ export const schemas: Record<string, JsonSchema> = {
       "since": {"type":"string","format":"date-time"},
       "reason_code": {
         "type": "string",
-        "description": "stable snake_case, display-only for clients. Emitted set (111d): healthy, health_pending, spawn_pending, child_degraded, child_stopped, child_backoff, health_error, health_503, health_unreachable, binary_absent, no_model, no_python, venv_unavailable, transport_degraded, joined, isolated, no_radio, radio_unbound, radio_bound_rnode, radio_bound_meshtastic, stack_waiting, stack_down, verify_failed, kb_absent, not_hub, opencode_found, opencode_absent. Layer 5 adds: store_full (fabric), port_busy (meshtastic); fabric and meshtastic rows add their own snake_case codes, additively. Layer 7 (§3.5) retires wan_ok, wan_unknown and wan_offline and emits, for the `gateway` row, gateway_none (state unset: no gateway configured), carrier_ok (live), carrier_pending (unset: the last check failed or items wait) and gateway_off (unset: off by choice)."
+        "description": "stable snake_case, display-only for clients. Emitted set (111d): healthy, health_pending, spawn_pending, child_degraded, child_stopped, child_backoff, health_error, health_503, health_unreachable, binary_absent, no_model, no_python, venv_unavailable, transport_degraded, joined, isolated, no_radio, radio_unbound, radio_bound_rnode, radio_bound_meshtastic, stack_waiting, stack_down, verify_failed, kb_absent, not_hub, opencode_found, opencode_absent. Layer 5 adds: store_full (fabric), port_busy (meshtastic); fabric and meshtastic rows add their own snake_case codes, additively. Layer 9 adds, for the `agent` row in state `error`, prompts_invalid (the release's prompts and schema under `share/agent/` are missing or do not match the payload manifest; the agent is not started, §13 item 1). Layer 7 (§3.5) retires wan_ok, wan_unknown and wan_offline and emits, for the `gateway` row, gateway_none (state unset: no gateway configured), carrier_ok (live), carrier_pending (unset: the last check failed or items wait) and gateway_off (unset: off by choice)."
       },
       "reason": {"type":"string","description":"one plain sentence"},
       "can_run_here": {"type":"boolean"},
@@ -4254,6 +4255,46 @@ export const schemas: Record<string, JsonSchema> = {
         "description": "the `ConsentRequired.hash` of the `fix_send` text the person was shown; absent on the first call"
       }
     }
+  },
+  "DraftClass": {
+    "type": "string",
+    "enum": ["code","kb"],
+    "description": "a code diff (§8) or a knowledge-base note (§13 item 4)"
+  },
+  "DraftState": {
+    "type": "string",
+    "enum": ["open","exported"],
+    "description": "§4.2: `open` until the person downloads its mbox"
+  },
+  "Draft": {
+    "type": "object",
+    "required": ["id","class","state","incident_id","title","issue_url"],
+    "description": "One draft (§18.4). Nothing is applied anywhere: the person downloads it and sends it themselves (§9).",
+    "properties": {
+      "id": {"$ref":"#/components/schemas/DraftId"},
+      "class": {"$ref":"#/components/schemas/DraftClass"},
+      "state": {"$ref":"#/components/schemas/DraftState"},
+      "incident_id": {"oneOf":[{"$ref":"#/components/schemas/IncidentId"},{"type":"null"}]},
+      "title": {
+        "type": "string",
+        "maxLength": 256,
+        "description": "written by a model: untrusted, text only, never Markdown; the mbox's subject is cut to 72 bytes (§9 item 4)"
+      },
+      "issue_url": {
+        "type": ["string","null"],
+        "maxLength": 8192,
+        "description": "for a `kb` draft, a phone's prefilled issue URL (§9 item 3): typed fields only, percent-encoded; the person opens it. null for a `code` draft"
+      }
+    }
+  },
+  "DraftList": {
+    "type": "object",
+    "required": ["schema","drafts","next_after_seq"],
+    "properties": {
+      "schema": {"type":"integer","enum":[1]},
+      "drafts": {"type":"array","maxItems":1000,"items":{"$ref":"#/components/schemas/Draft"}},
+      "next_after_seq": {"type":["integer","null"],"minimum":0}
+    }
   }
 };
 
@@ -5814,6 +5855,7 @@ export const operations: Record<string, ContractOperation> = {
   },
   "listRepairAudit": {
     "method": "GET",
+    "bearerRefused": true,
     "path": "/api/v1/repairs/audit",
     "success": 200,
     "contentType": "application/json",
@@ -5910,6 +5952,7 @@ export const operations: Record<string, ContractOperation> = {
   },
   "getRepairsSettings": {
     "method": "GET",
+    "bearerRefused": true,
     "path": "/api/v1/repairs/settings",
     "success": 200,
     "contentType": "application/json",
@@ -5967,6 +6010,48 @@ export const operations: Record<string, ContractOperation> = {
     "query": [],
     "pathParams": ["id"],
     "errors": [400,401,404,409,503]
+  },
+  "listRepairDrafts": {
+    "method": "GET",
+    "path": "/api/v1/repairs/drafts",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/DraftList"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/DraftList"}},
+    "requestSchema": null,
+    "query": [
+      {"name":"state","required":false},
+      {"name":"after_seq","required":false},
+      {"name":"limit","required":false}
+    ],
+    "pathParams": [],
+    "errors": [400,503]
+  },
+  "getRepairDraftMbox": {
+    "method": "GET",
+    "bearerRefused": true,
+    "path": "/api/v1/repairs/drafts/{id}/mbox",
+    "success": 200,
+    "contentType": "text/plain",
+    "schema": {"type":"string","maxLength":1048576,"description":"untrusted text"},
+    "schemasByType": {"text/plain":{"type":"string","maxLength":1048576,"description":"untrusted text"}},
+    "requestSchema": null,
+    "query": [{"name":"include_node_id","required":false}],
+    "pathParams": ["id"],
+    "errors": [400,401,403,404,503]
+  },
+  "getRepairDraftPr": {
+    "method": "GET",
+    "bearerRefused": true,
+    "path": "/api/v1/repairs/drafts/{id}/pr",
+    "success": 200,
+    "contentType": "text/plain",
+    "schema": {"type":"string","maxLength":1048576,"description":"untrusted text"},
+    "schemasByType": {"text/plain":{"type":"string","maxLength":1048576,"description":"untrusted text"}},
+    "requestSchema": null,
+    "query": [{"name":"include_node_id","required":false}],
+    "pathParams": ["id"],
+    "errors": [400,401,404,503]
   }
 };
 

@@ -535,6 +535,10 @@ const ALIASES = [
   ["Fix", "Fix"],
   ["FixList", "FixList"],
   ["FixSend", "FixSend"],
+  ["DraftClass", "DraftClass"],
+  ["DraftState", "DraftState"],
+  ["Draft", "Draft"],
+  ["DraftList", "DraftList"],
   ["ChangeList", "ChangeList"],
   ["RestoreRequest", "RestoreRequest"],
 ];
@@ -617,6 +621,8 @@ const ENUMS = [
   ["FIX_STATES", "FixState", []],
   ["FIX_SHOWN", "FixShown", []],
   ["FIX_SHOWN_AS", "FixShownAs", []],
+  ["DRAFT_CLASSES", "DraftClass", []],
+  ["DRAFT_STATES", "DraftState", []],
 ];
 
 function schemaRefName(ref, schemas) {
@@ -695,6 +701,7 @@ export function buildContract(doc) {
       const req = jsonSchemaOf(op.requestBody?.content);
       operations[id] = {
         method: method.toUpperCase(),
+        ...(op["x-bearer"] === "refused" ? { bearerRefused: true } : {}),
         path,
         success: Number(okStatus),
         contentType: ok.contentType,
@@ -728,7 +735,7 @@ export function renderContract(doc) {
   let out = BANNER("components.schemas + paths");
   out += `// Test-only digest: imported by vitest to validate fixtures and adapter calls. Not part of the app bundle.\n\n`;
   out += `export type JsonSchema = { [key: string]: unknown };\n\n`;
-  out += `export interface ContractOperation {\n  method: string;\n  path: string;\n  success: number;\n  contentType: string | null;\n  schema: JsonSchema | null;\n  schemasByType: Record<string, JsonSchema | null>;\n  requestSchema: JsonSchema | null;\n  query: { name: string; required: boolean }[];\n  pathParams: string[];\n  errors: number[];\n}\n\n`;
+  out += `export interface ContractOperation {\n  method: string;\n  bearerRefused?: boolean;\n  path: string;\n  success: number;\n  contentType: string | null;\n  schema: JsonSchema | null;\n  schemasByType: Record<string, JsonSchema | null>;\n  requestSchema: JsonSchema | null;\n  query: { name: string; required: boolean }[];\n  pathParams: string[];\n  errors: number[];\n}\n\n`;
   out += `export const schemas: Record<string, JsonSchema> = ${compactJson(schemas)};\n\n`;
   out += `export const operations: Record<string, ContractOperation> = ${compactJson(operations)};\n\n`;
   out += `/** SSE event name -> payload schema name, from x-sse-events. */\nexport const sse: { events: Record<string, string>; chat: Record<string, string> } = ${compactJson(sse)};\n`;

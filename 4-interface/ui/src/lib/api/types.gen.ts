@@ -1879,6 +1879,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repairs/drafts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The code and KB drafts, oldest `seq` first (§9, §18.1, Paging)
+         * @description `{schema, drafts, next_after_seq}`, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent; a row's `seq` is the store's `seq` of its newest write, so an export moves it and a row can come again on a later page: keep the newest copy by `id`), filtered by `state`. Drafts are held only in the store, so with it closed this answers 503 `store_unavailable`, never an empty page. A draft's `title` was written by a model: untrusted, text only, never Markdown. The agent's bearer reads it (a session or loopback too).
+         */
+        get: operations["listRepairDrafts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repairs/drafts/{id}/mbox": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download `fix-<id>.mbox`, a `git am` mbox; marks the draft `exported` (a session only; §9)
+         * @description `text/plain; charset=utf-8`, served as an attachment named `fix-<id>.mbox`, never as HTML. A session only (§18.1, which does not say `session or loopback` for this route): the agent's bearer is refused (401) although the call is a GET. The file holds text a model or a peer wrote (§9 item 4): a client shows it preformatted, never as Markdown or HTML, never runs it or follows a link in it, and the person reads it before sending it anywhere. At most 1,048,576 bytes: the node serves nothing larger. It names the author node by its short label (the alias); the full NodeId is in it only with `include_node_id=true`, the person's tick, because publishing it links the owner's account to the node's identity. The first fetch moves the draft from `open` to `exported` (§4.2): no preview leaves it `open`, so a client says so before it fetches, then shows and saves the same text without a second fetch. An `exported` draft can be fetched again until the store reclaims it (§4.2). Because this GET writes, it answers 403 `bad_request` and changes nothing when `Origin` is present and its host is not `Host`, or `Sec-Fetch-Site` is `cross-site` or `same-site`. Every draft the node holds renders within the size bound: an accept that would file a larger one answers 409 `oversize`, files nothing and leaves the proposal open. Nothing is sent or applied by the node. 404 `not_found` for an id the node does not hold; 503 `store_unavailable` with the store closed.
+         */
+        get: operations["getRepairDraftMbox"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repairs/drafts/{id}/pr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download `PR.md`, the pull request text of a draft (a session only; §9)
+         * @description `text/plain; charset=utf-8` (not `text/markdown`), served as an attachment named `PR.md`. A session only: the agent's bearer is refused (401) although the call is a GET. The file quotes text a model or a peer wrote in fenced blocks (§9 item 4): a client shows it preformatted, never renders it as Markdown or HTML, and never follows a link in it. At most 1,048,576 bytes. The full NodeId is in it only with `include_node_id=true`. It changes nothing: the draft's state moves on the mbox download. 404 `not_found`; 503 `store_unavailable` with the store closed.
+         */
+        get: operations["getRepairDraftPr"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1915,7 +1975,7 @@ export interface components {
             state: components["schemas"]["ServiceState"];
             /** Format: date-time */
             since: string;
-            /** @description stable snake_case, display-only for clients. Emitted set (111d): healthy, health_pending, spawn_pending, child_degraded, child_stopped, child_backoff, health_error, health_503, health_unreachable, binary_absent, no_model, no_python, venv_unavailable, transport_degraded, joined, isolated, no_radio, radio_unbound, radio_bound_rnode, radio_bound_meshtastic, stack_waiting, stack_down, verify_failed, kb_absent, not_hub, opencode_found, opencode_absent. Layer 5 adds: store_full (fabric), port_busy (meshtastic); fabric and meshtastic rows add their own snake_case codes, additively. Layer 7 (§3.5) retires wan_ok, wan_unknown and wan_offline and emits, for the `gateway` row, gateway_none (state unset: no gateway configured), carrier_ok (live), carrier_pending (unset: the last check failed or items wait) and gateway_off (unset: off by choice). */
+            /** @description stable snake_case, display-only for clients. Emitted set (111d): healthy, health_pending, spawn_pending, child_degraded, child_stopped, child_backoff, health_error, health_503, health_unreachable, binary_absent, no_model, no_python, venv_unavailable, transport_degraded, joined, isolated, no_radio, radio_unbound, radio_bound_rnode, radio_bound_meshtastic, stack_waiting, stack_down, verify_failed, kb_absent, not_hub, opencode_found, opencode_absent. Layer 5 adds: store_full (fabric), port_busy (meshtastic); fabric and meshtastic rows add their own snake_case codes, additively. Layer 9 adds, for the `agent` row in state `error`, prompts_invalid (the release's prompts and schema under `share/agent/` are missing or do not match the payload manifest; the agent is not started, §13 item 1). Layer 7 (§3.5) retires wan_ok, wan_unknown and wan_offline and emits, for the `gateway` row, gateway_none (state unset: no gateway configured), carrier_ok (live), carrier_pending (unset: the last check failed or items wait) and gateway_off (unset: off by choice). */
             reason_code: string;
             /** @description one plain sentence */
             reason: string;
@@ -4494,6 +4554,33 @@ export interface components {
             /** @description the `ConsentRequired.hash` of the `fix_send` text the person was shown; absent on the first call */
             accept_warning?: components["schemas"]["Sha256Hex"];
         };
+        /**
+         * @description a code diff (§8) or a knowledge-base note (§13 item 4)
+         * @enum {string}
+         */
+        DraftClass: "code" | "kb";
+        /**
+         * @description §4.2: `open` until the person downloads its mbox
+         * @enum {string}
+         */
+        DraftState: "open" | "exported";
+        /** @description One draft (§18.4). Nothing is applied anywhere: the person downloads it and sends it themselves (§9). */
+        Draft: {
+            id: components["schemas"]["DraftId"];
+            class: components["schemas"]["DraftClass"];
+            state: components["schemas"]["DraftState"];
+            incident_id: components["schemas"]["IncidentId"] | null;
+            /** @description written by a model: untrusted, text only, never Markdown; the mbox's subject is cut to 72 bytes (§9 item 4) */
+            title: string;
+            /** @description for a `kb` draft, a phone's prefilled issue URL (§9 item 3): typed fields only, percent-encoded; the person opens it. null for a `code` draft */
+            issue_url: string | null;
+        };
+        DraftList: {
+            /** @enum {integer} */
+            schema: 1;
+            drafts: components["schemas"]["Draft"][];
+            next_after_seq: number | null;
+        };
     };
     responses: {
         /** @description problem+json */
@@ -4528,6 +4615,9 @@ export interface components {
         attemptId: components["schemas"]["AttemptId"];
         incidentId: components["schemas"]["IncidentId"];
         fixId: components["schemas"]["FixId"];
+        draftId: components["schemas"]["DraftId"];
+        /** @description the person's tick "include the node id" (§9 item 1): `true` writes the full NodeId into the file */
+        includeNodeId: boolean;
         /** @description the store's `seq` of the last row the caller read; rows after it are returned (Layer 9 paging, §18.1) */
         afterSeq: number;
         /** @description at most 1,000 rows (Layer 8's J9 bound); an absent `limit` reads 1,000 */
@@ -5012,7 +5102,7 @@ export interface operations {
             /** @description loopback_only: a Layer 8 `storage` proposal's `quota.set`, or a Layer 9 action on a loopback-only key, decided from a session that is not on loopback; nothing is applied and the proposal stays open */
             403: components["responses"]["Problem"];
             404: components["responses"]["Problem"];
-            /** @description already_decided; for kind message also bad_request (the recipient is not a contact, or is a pending message request) and restore_pending (the identity holder reports a restore floor, so nothing is sealed yet); Layer 6 adds consent_required (`consent` carries text + hash), oversize and component_unavailable (bridge kinds), unsupported_action (a `device` action outside the closed vocabulary, which is the applied actions and the one-shots `identify` and `service.restart`) and not_supervised (`service.restart` on a child 111d does not supervise); Layer 7 adds, for a `relay` proposal, consent_required (`carrier_enable`, `gateway_bit`), unsupported_action (`presence.interval` in v1, or an action outside the vocabulary), needs_hub, no_such_transport, licensed_board and metered_cap; Layer 8 adds, for a `storage` proposal, consent_required (`dataset_fetch`, `dataset_override`), insufficient_space, untrusted_publisher, job_running and unsupported_action (an action outside the vocabulary) — the proposal stays open; Layer 9 adds busy (an accept while another change holds the node-wide apply lock or the undo file exists; `detail` names that attempt's id, `att-…`), refused (a `repair`, `fix` or `human_step` record that is missing or no longer matches) and consent_required (`heal_remove`) — the proposal stays open */
+            /** @description already_decided; for kind message also bad_request (the recipient is not a contact, or is a pending message request) and restore_pending (the identity holder reports a restore floor, so nothing is sealed yet); Layer 6 adds consent_required (`consent` carries text + hash), oversize and component_unavailable (bridge kinds), unsupported_action (a `device` action outside the closed vocabulary, which is the applied actions and the one-shots `identify` and `service.restart`) and not_supervised (`service.restart` on a child 111d does not supervise); Layer 7 adds, for a `relay` proposal, consent_required (`carrier_enable`, `gateway_bit`), unsupported_action (`presence.interval` in v1, or an action outside the vocabulary), needs_hub, no_such_transport, licensed_board and metered_cap; Layer 8 adds, for a `storage` proposal, consent_required (`dataset_fetch`, `dataset_override`), insufficient_space, untrusted_publisher, job_running and unsupported_action (an action outside the vocabulary) — the proposal stays open; Layer 9 adds busy (an accept while another change holds the node-wide apply lock or the undo file exists; `detail` names that attempt's id, `att-…`), refused (a `repair`, `fix` or `human_step` record that is missing or no longer matches) and consent_required (`heal_remove`), and oversize (a `patch` or `kb_draft` accept whose draft would render past 1,048,576 bytes; nothing is filed) — the proposal stays open */
             409: components["responses"]["Problem"];
             /** @description internal: for a `relay` proposal, the `gateway.enable` settings were saved but the role bits are not announced yet (the own announce could not be re-minted); the proposal stays open and deciding it again retries the announce */
             500: components["responses"]["Problem"];
@@ -7540,6 +7630,94 @@ export interface operations {
             /** @description consent_required (`consent` carries text and hash), refused or heal_full; nothing leaves */
             409: components["responses"]["Problem"];
             /** @description store_unavailable; nothing leaves */
+            503: components["responses"]["Problem"];
+        };
+    };
+    listRepairDrafts: {
+        parameters: {
+            query?: {
+                state?: components["schemas"]["DraftState"];
+                /** @description the store's `seq` of the last row the caller read; rows after it are returned (Layer 9 paging, §18.1) */
+                after_seq?: components["parameters"]["afterSeq"];
+                /** @description at most 1,000 rows (Layer 8's J9 bound); an absent `limit` reads 1,000 */
+                limit?: components["parameters"]["pageLimit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DraftList"];
+                };
+            };
+            400: components["responses"]["Problem"];
+            503: components["responses"]["Problem"];
+        };
+    };
+    getRepairDraftMbox: {
+        parameters: {
+            query?: {
+                /** @description the person's tick "include the node id" (§9 item 1): `true` writes the full NodeId into the file */
+                include_node_id?: components["parameters"]["includeNodeId"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["draftId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The mbox */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            /** @description cross-origin request refused; nothing changes */
+            403: components["responses"]["Problem"];
+            404: components["responses"]["Problem"];
+            503: components["responses"]["Problem"];
+        };
+    };
+    getRepairDraftPr: {
+        parameters: {
+            query?: {
+                /** @description the person's tick "include the node id" (§9 item 1): `true` writes the full NodeId into the file */
+                include_node_id?: components["parameters"]["includeNodeId"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["draftId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description PR.md */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            404: components["responses"]["Problem"];
             503: components["responses"]["Problem"];
         };
     };

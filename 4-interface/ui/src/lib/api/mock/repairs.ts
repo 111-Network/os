@@ -1,10 +1,10 @@
 // Layer 9 mock (os/9-evolution/README.md §3.4, §3.5, §18): the Repairs status, the incidents and their dismissal, the audit trail and the
-// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2) and the changes and attempts of part 3 (task C3) and the settings and fixes of part 4 (task C4; the consent texts here are stand-ins, the node holds §17.2's). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
+// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2) and the changes and attempts of part 3 (task C3) and the settings and fixes of part 4 (task C4; the consent texts here are stand-ins, the node holds §17.2's) and the drafts of part 5 (task C5; the two files are stand-ins, the node renders §9's). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
 // them in its latency, auth gate and structuredClone, and republishes the frames this file hands to `publish`. The verdict and the open
 // count are computed from the incidents held; the verdict is always `clear` here (the mock holds no proposal, confirm or refusal yet). Nothing here is imported by production code.
 import { ApiError } from "../problem";
-import type { IncidentQuery, PageQuery } from "../repairs";
-import { FIXES_RECEIVE, FIXES_SEND, INCIDENT_TASK_MODES, REPAIRS_AUTONOMY, REPAIRS_NOTIFY, type AttemptState, type AuditEntry, type Change, type ChangeList, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Fix, type FixList, type FixSend, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsSettings, type RepairsSettingsPatch, type RepairsStatus } from "../types";
+import type { DraftQuery, IncidentQuery, PageQuery } from "../repairs";
+import { DRAFT_STATES, FIXES_RECEIVE, FIXES_SEND, INCIDENT_TASK_MODES, REPAIRS_AUTONOMY, REPAIRS_NOTIFY, type AttemptState, type AuditEntry, type Change, type ChangeList, type Draft, type DraftList, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Fix, type FixList, type FixSend, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsSettings, type RepairsSettingsPatch, type RepairsStatus } from "../types";
 import { buildChange, buildFix, buildIncident, buildRepairsSettings, buildRepairsStatus } from "./fixtures";
 
 const problem = (status: number, code: ProblemCode, title: string, detail?: string): ApiError => {
@@ -14,6 +14,8 @@ const problem = (status: number, code: ProblemCode, title: string, detail?: stri
 
 const MAX_OPEN = 64;
 const NODE_ID = /^[0-9a-f]{64}$/;
+/** The mock node's own id, written into a download only when asked. */
+const NODE = "9".repeat(64);
 const PAGE_MAX = 1000;
 /** The hash the mock's blocked restore asks the person to echo. */
 export const RESTORE_HASH = "b".repeat(64);
@@ -53,6 +55,9 @@ export interface RepairsRoutes {
   fixes(query?: PageQuery): FixList;
   fix(id: string): Fix;
   sendFix(id: string, send: FixSend): void;
+  drafts(query?: DraftQuery): DraftList;
+  draftMbox(id: string, includeNodeId?: boolean): string;
+  draftPr(id: string, includeNodeId?: boolean): string;
   /** Mock controls for tests and scenario scripts. */
   readonly control: {
     /** Open an incident (the next number picks its id and `seq`), one `incident` frame; past 64 open it opens nothing and `overflow` counts. Returns the incident, or null on overflow. */
@@ -80,6 +85,8 @@ export interface RepairsRoutes {
     addFix(patch?: Partial<Fix>): Fix;
     /** The enrolled home hub (default `HUB_ID`), or none. */
     setHomeHub(id: string | null): void;
+    /** Hold a draft (the next number picks its id and `seq`), `open` by default. */
+    addDraft(patch?: Partial<Draft>): Draft;
   };
 }
 
@@ -122,6 +129,14 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
     fixes.push({ seq, fix: f });
     return structuredClone(f);
   };
+  const drafts: { seq: number; draft: Draft }[] = [];
+  const draftRow = (id: string): { seq: number; draft: Draft } => {
+    if (store.state === "unavailable") throw problem(503, "store_unavailable", "Store unavailable");
+    const r = drafts.find((x) => x.draft.id === id);
+    if (!r) throw problem(404, "not_found", "Not found", "No such draft.");
+    return r;
+  };
+  const author = (includeNodeId: boolean): string => (includeNodeId ? `mock node ${NODE}` : "mock node");
   const free = (): void => {
     if (holder) throw problem(409, "busy", "Busy", holder);
   };
@@ -265,7 +280,33 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
       if (send.accept_warning !== CONSENT_HASHES.fix_send) throw consentNeeded("fix_send", send.to.slice(0, 8));
       addFix({ direction: "sent", state: "sent", shown: "sent", actions: [{ action: { action: c.action }, shown_as: "action" }] });
     },
+    drafts(query) {
+      const { after, limit } = paging(query);
+      if (store.state === "unavailable") throw problem(503, "store_unavailable", "Store unavailable");
+      if (query?.state !== undefined && !DRAFT_STATES.includes(query.state)) throw problem(400, "bad_request", "Bad request", "state is open or exported");
+      const all = drafts.filter((r) => (query?.state === undefined || r.draft.state === query.state) && (after === undefined || r.seq > after)).sort((a, b) => a.seq - b.seq);
+      const page = all.slice(0, limit);
+      return { schema: 1, drafts: page.map((r) => structuredClone(r.draft)), next_after_seq: page.length === all.length ? null : page[page.length - 1]!.seq };
+    },
+    draftMbox(id, includeNodeId = false) {
+      const r = draftRow(id);
+      if (r.draft.state === "open") {
+        r.draft.state = "exported";
+        r.seq = seq += 1;
+      }
+      return `From ${"0".repeat(40)} Mon Sep 17 00:00:00 2001\nFrom: ${author(includeNodeId)} <node@111.invalid>\nSubject: [PATCH] ${r.draft.title}\n`;
+    },
+    draftPr(id, includeNodeId = false) {
+      const r = draftRow(id);
+      return `## 111 fix ${r.draft.id}\n\n- Author node: ${author(includeNodeId)}\n`;
+    },
     control: {
+      addDraft(patch) {
+        seq += 1;
+        const d: Draft = { id: `dft-${seq.toString(16).padStart(12, "0")}`, class: "code", state: "open", incident_id: null, title: "Retry the transport stack after a failed probe", issue_url: null, ...patch };
+        drafts.push({ seq, draft: d });
+        return structuredClone(d);
+      },
       setHub(isHub, enabled = false) {
         hub = isHub;
         opencode = enabled;

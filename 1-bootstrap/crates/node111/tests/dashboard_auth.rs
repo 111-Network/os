@@ -1370,8 +1370,8 @@ async fn daemon_bearer_on_a_trusted_loopback_node() {
 // ---------------------------------------------------------------- the global write gate
 
 /// Every contract operation (`4-interface/ui/test/contract.gen.ts`): `(operationId,
-/// method, path)`.
-fn contract_ops() -> Vec<(String, String, String)> {
+/// method, path, bearer refused)`.
+fn contract_ops() -> Vec<(String, String, String, bool)> {
     let path = format!(
         "{}/../../../4-interface/ui/test/contract.gen.ts",
         env!("CARGO_MANIFEST_DIR")
@@ -1390,6 +1390,7 @@ fn contract_ops() -> Vec<(String, String, String)> {
                 id,
                 o["method"].as_str().unwrap().to_string(),
                 o["path"].as_str().unwrap().to_string(),
+                o["bearerRefused"].as_bool().unwrap_or(false),
             )
         })
         .collect()
@@ -1402,6 +1403,16 @@ fn concrete(path: &str) -> String {
         .replace("{conv}", "fc-1")
         .replace("{id}", "abcd1234")
         .replace("{node_id}", &"cd".repeat(32))
+}
+
+/// The GETs the contract marks `x-bearer: refused`: the one exception to "the bearer
+/// reads every GET" the walk holds by name (`operationId`, path).
+fn bearer_refused_gets() -> Vec<(String, String)> {
+    contract_ops()
+        .into_iter()
+        .filter(|o| o.3 && o.1 == "GET")
+        .map(|(id, _, path, _)| (id, path))
+        .collect()
 }
 
 /// Contract operations 111d serves no route for (contract-only: `404` for everyone, so a
@@ -1436,6 +1447,13 @@ const UNROUTED: &[&str] = &[
     // Layer 9, part 4 (C4 before D35 and D36): the settings write and the send of a fix; the settings and fixes reads need no entry
     "patchRepairsSettings",
     "sendRepairFix",
+    // Layer 9, part 5 (C5 before D47): the drafts routes, D47 removes them; the two downloads are GETs the bearer is refused
+    "listRepairDrafts",
+    "getRepairDraftMbox",
+    "getRepairDraftPr",
+    // the two other GETs the bearer is refused: D22 and D35 remove them
+    "listRepairAudit",
+    "getRepairsSettings",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1459,7 +1477,7 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
     assert_eq!(paired.status, 200, "{}", paired.body);
     let cookie = format!("s111={}", cookie_of(&paired));
     let ops = contract_ops();
-    let writes: Vec<_> = ops.iter().filter(|(_, m, _)| m != "GET").collect();
+    let writes: Vec<_> = ops.iter().filter(|(_, m, _, _)| m != "GET").collect();
     assert!(
         writes.len() >= 37,
         "{} writes in the contract",
@@ -1475,9 +1493,9 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
         "joinTransport",
         "patchTransportPosture",
     ] {
-        assert!(writes.iter().any(|(id, _, _)| id == must), "{must}");
+        assert!(writes.iter().any(|(id, _, _, _)| id == must), "{must}");
     }
-    for (id, method, path) in &writes {
+    for (id, method, path, _) in &writes {
         let path = concrete(path);
         let with = |port: u16, extra: &[(&str, &str)]| {
             let mut h = vec![("Content-Type", "application/json")];
@@ -1505,7 +1523,23 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
             assert_ne!(r.status, 401, "{id} {method} {path} (paired): {}", r.body);
         }
     }
-    // the bearer still reads every GET (here: the routes that need no subsystem)
+    let refused = bearer_refused_gets();
+    for must in [
+        "getRepairDraftMbox",
+        "getRepairDraftPr",
+        "listRepairAudit",
+        "getRepairsSettings",
+    ] {
+        assert!(refused.iter().any(|(id, _)| id == must), "{must}");
+    }
+    for (id, path) in &refused {
+        let r = get_with(lo, &concrete(path), &[("Authorization", &good)]);
+        // a refusal is right even while the id is still listed
+        if !(r.status == 404 && UNROUTED.contains(&id.as_str())) {
+            r.problem(401, "unauthenticated");
+        }
+    }
+    // the bearer still reads every other GET (here: the routes that need no subsystem)
     for path in ["/api/v1/status", "/api/v1/settings", "/api/v1/proposals"] {
         let r = get_with(lo, path, &[("Authorization", &good)]);
         assert_eq!(r.status, 200, "{path}: {}", r.body);
