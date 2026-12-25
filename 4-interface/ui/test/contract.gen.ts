@@ -61,7 +61,8 @@ export const schemas: Record<string, JsonSchema> = {
           "job_running",
           "store_unavailable",
           "range_not_satisfiable",
-          "busy"
+          "busy",
+          "heal_full"
         ]
       },
       "errors": {
@@ -298,7 +299,93 @@ export const schemas: Record<string, JsonSchema> = {
     "properties": {
       "kind": {"type":"string","enum":["diagnose","propose","patch"]},
       "refs": {"type":"array","items":{"type":"string"}},
-      "note": {"type":["string","null"]}
+      "note": {"type":["string","null"]},
+      "incident": {
+        "oneOf": [{"$ref":"#/components/schemas/TaskIncident"},{"type":"null"}],
+        "description": "Layer 9 (§5.2): the incident a `diagnose` task is about; with any other kind it is 400. The four Layer 9 members are those of the task `111d` submits to the agent; `111d`'s relay on `POST /agent/task` forwards only `kind`, `refs` and `note`"
+      },
+      "causes": {
+        "type": ["array","null"],
+        "maxItems": 17,
+        "items": {"$ref":"#/components/schemas/TaskCause"},
+        "description": "Layer 9 (§5.1): the causes the diagnosis chooses among, ids distinct; only with `incident`, and required with it unless `narrative`"
+      },
+      "narrative": {
+        "type": "boolean",
+        "description": "Layer 9 (§5.2): explain the incident in prose instead of choosing a cause; only with `incident`; absent reads false"
+      },
+      "kb_draft": {"type":"boolean","description":"Layer 9 (§13 item 4): a `propose` task's KB draft; absent reads false"}
+    }
+  },
+  "TaskIncident": {
+    "type": "object",
+    "required": ["id","fingerprint","severity","count","evidence","checks","ruled_out"],
+    "description": "Layer 9 (§5.2): §3.5's record without `attempts` and `explanation`, as a task takes it. The required members are the ones the agent reads; the rest are never rendered. It is narrower than `Incident`, which takes other printable ASCII in evidence ids and check ids and states no array bounds: `111d` must submit nothing outside these bounds (a playbook's check ids and the `ev<n>` evidence ids it mints are inside them). Every text is untrusted and reaches the model only inside a labelled untrusted block. Lengths are checked in bytes.",
+    "properties": {
+      "schema": {"type":"integer","enum":[1]},
+      "id": {"$ref":"#/components/schemas/IncidentId"},
+      "fingerprint": {"$ref":"#/components/schemas/IncidentFingerprint"},
+      "severity": {"$ref":"#/components/schemas/IncidentSeverity"},
+      "count": {"type":"integer","minimum":0},
+      "state": {"$ref":"#/components/schemas/IncidentState"},
+      "opened": {"$ref":"#/components/schemas/IncidentMark"},
+      "last": {"$ref":"#/components/schemas/IncidentMark"},
+      "closed": {"oneOf":[{"$ref":"#/components/schemas/IncidentMark"},{"type":"null"}]},
+      "evidence": {
+        "type": "array",
+        "maxItems": 8,
+        "items": {"$ref":"#/components/schemas/TaskEvidence"},
+        "description": "ids distinct"
+      },
+      "checks": {
+        "type": "array",
+        "maxItems": 16,
+        "items": {"$ref":"#/components/schemas/TaskCheck"},
+        "description": "check ids distinct"
+      },
+      "ruled_out": {
+        "type": "array",
+        "maxItems": 16,
+        "items": {"type":"string","minLength":1,"maxLength":24,"pattern":"^[A-Za-z0-9_.-]+$"}
+      },
+      "diagnosis": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["cause_id"],
+            "properties": {"cause_id":{"type":"string","minLength":1,"maxLength":24,"pattern":"^[A-Za-z0-9_.-]+$"}}
+          },
+          {"type":"null"}
+        ]
+      },
+      "dismissed": {"oneOf":[{"$ref":"#/components/schemas/IncidentDismissed"},{"type":"null"}]},
+      "outcome": {"$ref":"#/components/schemas/IncidentOutcome"}
+    }
+  },
+  "TaskEvidence": {
+    "type": "object",
+    "required": ["id","kind","ref","excerpt"],
+    "properties": {
+      "id": {"type":"string","minLength":1,"maxLength":32,"pattern":"^[A-Za-z0-9_.-]+$"},
+      "kind": {"$ref":"#/components/schemas/IncidentEvidenceKind"},
+      "ref": {"type":"string","maxLength":128},
+      "excerpt": {"type":"string","maxLength":512}
+    }
+  },
+  "TaskCheck": {
+    "type": "object",
+    "required": ["check_id","result"],
+    "properties": {
+      "check_id": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},
+      "result": {"type":"string","minLength":1,"maxLength":64}
+    }
+  },
+  "TaskCause": {
+    "type": "object",
+    "required": ["id","text"],
+    "properties": {
+      "id": {"type":"string","minLength":1,"maxLength":24,"pattern":"^[A-Za-z0-9_.-]+$"},
+      "text": {"type":"string","maxLength":512,"description":"the playbook's own words"}
     }
   },
   "Decision": {"type":"string","enum":["accepted","dismissed"]},
@@ -3778,6 +3865,43 @@ export const schemas: Record<string, JsonSchema> = {
       "entries": {"type":"array","maxItems":1000,"items":{"$ref":"#/components/schemas/AuditEntry"}},
       "next_after_seq": {"type":["integer","null"],"minimum":0}
     }
+  },
+  "IncidentTaskMode": {
+    "type": "string",
+    "enum": ["diagnose","explain","kb_draft","patch"],
+    "description": "`diagnose`: ask again (§7.7); `explain`: the model's words about the incident (§5.1); `kb_draft`: a KB note (§13 item 4); `patch`: a code draft on a hub that opted in (§8.3)"
+  },
+  "IncidentTask": {"type":"object","required":["mode"],"properties":{"mode":{"$ref":"#/components/schemas/IncidentTaskMode"}}},
+  "IncidentTaskAccepted": {
+    "type": "object",
+    "required": ["schema","task_id"],
+    "properties": {"schema":{"type":"integer","enum":[1]},"task_id":{"type":"string","minLength":1,"maxLength":64}}
+  },
+  "PlaybookState": {"type":"string","enum":["loaded","refused"]},
+  "Playbook": {
+    "type": "object",
+    "required": ["slug","schema","state","reason"],
+    "properties": {
+      "slug": {"type":"string","minLength":1,"maxLength":255,"description":"the file's name without `.md`; text only"},
+      "schema": {
+        "type": ["integer","null"],
+        "description": "the block's grammar number; null when the file has none that reads as an integer"
+      },
+      "state": {"$ref":"#/components/schemas/PlaybookState"},
+      "reason": {
+        "type": ["string","null"],
+        "maxLength": 512,
+        "description": "why it is `refused`, in 111's words; null when it is `loaded`"
+      }
+    }
+  },
+  "PlaybookList": {
+    "type": "object",
+    "required": ["schema","playbooks"],
+    "properties": {
+      "schema": {"type":"integer","enum":[1]},
+      "playbooks": {"type":"array","maxItems":256,"items":{"$ref":"#/components/schemas/Playbook"}}
+    }
   }
 };
 
@@ -5347,6 +5471,30 @@ export const operations: Record<string, ContractOperation> = {
     "query": [{"name":"after_seq","required":false},{"name":"limit","required":false}],
     "pathParams": [],
     "errors": [400]
+  },
+  "startRepairIncidentTask": {
+    "method": "POST",
+    "path": "/api/v1/repairs/incidents/{id}/task",
+    "success": 202,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/IncidentTaskAccepted"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/IncidentTaskAccepted"}},
+    "requestSchema": {"$ref":"#/components/schemas/IncidentTask"},
+    "query": [],
+    "pathParams": ["id"],
+    "errors": [400,401,404,409,503]
+  },
+  "listRepairPlaybooks": {
+    "method": "GET",
+    "path": "/api/v1/repairs/playbooks",
+    "success": 200,
+    "contentType": "application/json",
+    "schema": {"$ref":"#/components/schemas/PlaybookList"},
+    "schemasByType": {"application/json":{"$ref":"#/components/schemas/PlaybookList"}},
+    "requestSchema": null,
+    "query": [],
+    "pathParams": [],
+    "errors": []
   }
 };
 

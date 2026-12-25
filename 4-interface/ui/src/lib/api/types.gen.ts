@@ -1655,6 +1655,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repairs/incidents/{id}/task": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask about one incident: diagnose again, explain it, draft a KB note or a patch (a human; §5.1, §18.1)
+         * @description 202 with the id of the task `111d` submitted. Where no agent runs, `diagnose` runs the deterministic checks (T0) again, clears the ledger block, re-sends the delegation and answers 204. A mode this node cannot run answers 409 `needs_hub` or `component_unavailable`. 409 `busy` while a task runs for that incident; 409 `heal_full` while the `heal` storage class is full (§4.1); 503 `store_unavailable` with the store closed. The agent's bearer is refused (401).
+         */
+        post: operations["startRepairIncidentTask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repairs/playbooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The release's playbooks and whether this node loaded each (§6.3, §18.1)
+         * @description Read from the release payload, not the store: no cursor. A `refused` playbook never runs, not even in part; its `reason` says why (`unsupported grammar N, needs release X`). The agent's bearer reads it (a session or loopback too).
+         */
+        get: operations["listRepairPlaybooks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1666,7 +1706,7 @@ export interface components {
             status: number;
             detail?: string;
             /** @enum {string} */
-            code: "unauthenticated" | "loopback_only" | "lan_read_only" | "agent_unavailable" | "model_unavailable" | "bad_request" | "not_found" | "rate_limited" | "already_decided" | "not_supervised" | "settings_locked" | "offer_stale" | "needs_hub" | "upstream_error" | "internal" | "port_busy" | "panel_ticket_expired" | "restore_pending" | "consent_required" | "oversize" | "component_unavailable" | "unsupported_action" | "no_such_transport" | "licensed_board" | "metered_cap" | "lan_off" | "pair_role_mismatch" | "insufficient_space" | "untrusted_publisher" | "job_running" | "store_unavailable" | "range_not_satisfiable" | "busy";
+            code: "unauthenticated" | "loopback_only" | "lan_read_only" | "agent_unavailable" | "model_unavailable" | "bad_request" | "not_found" | "rate_limited" | "already_decided" | "not_supervised" | "settings_locked" | "offer_stale" | "needs_hub" | "upstream_error" | "internal" | "port_busy" | "panel_ticket_expired" | "restore_pending" | "consent_required" | "oversize" | "component_unavailable" | "unsupported_action" | "no_such_transport" | "licensed_board" | "metered_cap" | "lan_off" | "pair_role_mismatch" | "insufficient_space" | "untrusted_publisher" | "job_running" | "store_unavailable" | "range_not_satisfiable" | "busy" | "heal_full";
             errors?: {
                 pointer?: string;
                 message: string;
@@ -1854,6 +1894,52 @@ export interface components {
             kind: "diagnose" | "propose" | "patch";
             refs?: string[];
             note?: string | null;
+            /** @description Layer 9 (§5.2): the incident a `diagnose` task is about; with any other kind it is 400. The four Layer 9 members are those of the task `111d` submits to the agent; `111d`'s relay on `POST /agent/task` forwards only `kind`, `refs` and `note` */
+            incident?: components["schemas"]["TaskIncident"] | null;
+            /** @description Layer 9 (§5.1): the causes the diagnosis chooses among, ids distinct; only with `incident`, and required with it unless `narrative` */
+            causes?: components["schemas"]["TaskCause"][] | null;
+            /** @description Layer 9 (§5.2): explain the incident in prose instead of choosing a cause; only with `incident`; absent reads false */
+            narrative?: boolean;
+            /** @description Layer 9 (§13 item 4): a `propose` task's KB draft; absent reads false */
+            kb_draft?: boolean;
+        };
+        /** @description Layer 9 (§5.2): §3.5's record without `attempts` and `explanation`, as a task takes it. The required members are the ones the agent reads; the rest are never rendered. It is narrower than `Incident`, which takes other printable ASCII in evidence ids and check ids and states no array bounds: `111d` must submit nothing outside these bounds (a playbook's check ids and the `ev<n>` evidence ids it mints are inside them). Every text is untrusted and reaches the model only inside a labelled untrusted block. Lengths are checked in bytes. */
+        TaskIncident: {
+            /** @enum {integer} */
+            schema?: 1;
+            id: components["schemas"]["IncidentId"];
+            fingerprint: components["schemas"]["IncidentFingerprint"];
+            severity: components["schemas"]["IncidentSeverity"];
+            count: number;
+            state?: components["schemas"]["IncidentState"];
+            opened?: components["schemas"]["IncidentMark"];
+            last?: components["schemas"]["IncidentMark"];
+            closed?: components["schemas"]["IncidentMark"] | null;
+            /** @description ids distinct */
+            evidence: components["schemas"]["TaskEvidence"][];
+            /** @description check ids distinct */
+            checks: components["schemas"]["TaskCheck"][];
+            ruled_out: string[];
+            diagnosis?: {
+                cause_id: string;
+            } | null;
+            dismissed?: components["schemas"]["IncidentDismissed"] | null;
+            outcome?: components["schemas"]["IncidentOutcome"];
+        };
+        TaskEvidence: {
+            id: string;
+            kind: components["schemas"]["IncidentEvidenceKind"];
+            ref: string;
+            excerpt: string;
+        };
+        TaskCheck: {
+            check_id: string;
+            result: string;
+        };
+        TaskCause: {
+            id: string;
+            /** @description the playbook's own words */
+            text: string;
         };
         /** @enum {string} */
         Decision: "accepted" | "dismissed";
@@ -3979,6 +4065,35 @@ export interface components {
             schema: 1;
             entries: components["schemas"]["AuditEntry"][];
             next_after_seq: number | null;
+        };
+        /**
+         * @description `diagnose`: ask again (§7.7); `explain`: the model's words about the incident (§5.1); `kb_draft`: a KB note (§13 item 4); `patch`: a code draft on a hub that opted in (§8.3)
+         * @enum {string}
+         */
+        IncidentTaskMode: "diagnose" | "explain" | "kb_draft" | "patch";
+        IncidentTask: {
+            mode: components["schemas"]["IncidentTaskMode"];
+        };
+        IncidentTaskAccepted: {
+            /** @enum {integer} */
+            schema: 1;
+            task_id: string;
+        };
+        /** @enum {string} */
+        PlaybookState: "loaded" | "refused";
+        Playbook: {
+            /** @description the file's name without `.md`; text only */
+            slug: string;
+            /** @description the block's grammar number; null when the file has none that reads as an integer */
+            schema: number | null;
+            state: components["schemas"]["PlaybookState"];
+            /** @description why it is `refused`, in 111's words; null when it is `loaded` */
+            reason: string | null;
+        };
+        PlaybookList: {
+            /** @enum {integer} */
+            schema: 1;
+            playbooks: components["schemas"]["Playbook"][];
         };
     };
     responses: {
@@ -6696,6 +6811,66 @@ export interface operations {
                 };
             };
             400: components["responses"]["Problem"];
+        };
+    };
+    startRepairIncidentTask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["incidentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IncidentTask"];
+            };
+        };
+        responses: {
+            /** @description A task runs; its result folds into the incident (`diagnose`, `explain`) or arrives as a proposal (`kb_draft`, `patch`) */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IncidentTaskAccepted"];
+                };
+            };
+            /** @description `diagnose` where no agent runs: done without a model */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem"];
+            401: components["responses"]["Problem"];
+            404: components["responses"]["Problem"];
+            /** @description busy, needs_hub, component_unavailable or heal_full; nothing is started */
+            409: components["responses"]["Problem"];
+            /** @description store_unavailable */
+            503: components["responses"]["Problem"];
+        };
+    };
+    listRepairPlaybooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybookList"];
+                };
+            };
         };
     };
 }

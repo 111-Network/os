@@ -931,6 +931,29 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RepairAudit" } } } }
         "400": { $ref: "#/components/responses/Problem" }
+  # ---- Layer 9, part 2: the incident task and the playbooks (§15 item 5) ----
+  /api/v1/repairs/incidents/{id}/task:
+    post:
+      operationId: startRepairIncidentTask
+      summary: "Ask about one incident: diagnose again, explain it, draft a KB note or a patch (a human; §5.1, §18.1)"
+      description: "202 with the id of the task `111d` submitted. Where no agent runs, `diagnose` runs the deterministic checks (T0) again, clears the ledger block, re-sends the delegation and answers 204. A mode this node cannot run answers 409 `needs_hub` or `component_unavailable`. 409 `busy` while a task runs for that incident; 409 `heal_full` while the `heal` storage class is full (§4.1); 503 `store_unavailable` with the store closed. The agent's bearer is refused (401)."
+      parameters: [ { $ref: "#/components/parameters/incidentId" } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/IncidentTask" } } } }
+      responses:
+        "202": { description: "A task runs; its result folds into the incident (`diagnose`, `explain`) or arrives as a proposal (`kb_draft`, `patch`)", content: { application/json: { schema: { $ref: "#/components/schemas/IncidentTaskAccepted" } } } }
+        "204": { description: "`diagnose` where no agent runs: done without a model" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "busy, needs_hub, component_unavailable or heal_full; nothing is started", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/playbooks:
+    get:
+      operationId: listRepairPlaybooks
+      summary: "The release's playbooks and whether this node loaded each (§6.3, §18.1)"
+      description: "Read from the release payload, not the store: no cursor. A `refused` playbook never runs, not even in part; its `reason` says why (`unsupported grammar N, needs release X`). The agent's bearer reads it (a session or loopback too)."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PlaybookList" } } } }
 components:
   parameters:
     serviceId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/ServiceId" } }
@@ -963,7 +986,7 @@ components:
         detail: { type: string }
         code:
           type: string
-          enum: [unauthenticated, loopback_only, lan_read_only, agent_unavailable, model_unavailable, bad_request, not_found, rate_limited, already_decided, not_supervised, settings_locked, offer_stale, needs_hub, upstream_error, internal, port_busy, panel_ticket_expired, restore_pending, consent_required, oversize, component_unavailable, unsupported_action, no_such_transport, licensed_board, metered_cap, lan_off, pair_role_mismatch, insufficient_space, untrusted_publisher, job_running, store_unavailable, range_not_satisfiable, busy]
+          enum: [unauthenticated, loopback_only, lan_read_only, agent_unavailable, model_unavailable, bad_request, not_found, rate_limited, already_decided, not_supervised, settings_locked, offer_stale, needs_hub, upstream_error, internal, port_busy, panel_ticket_expired, restore_pending, consent_required, oversize, component_unavailable, unsupported_action, no_such_transport, licensed_board, metered_cap, lan_off, pair_role_mismatch, insufficient_space, untrusted_publisher, job_running, store_unavailable, range_not_satisfiable, busy, heal_full]
         errors: { type: array, items: { type: object, required: [message], properties: { pointer: { type: string }, message: { type: string } } } }
         consent: { $ref: "#/components/schemas/ConsentRequired", description: "Layer 6 extension member (RFC 9457): present on `consent_required`; the exact text and its hash to echo back" }
         targets: { type: array, items: { $ref: "#/components/schemas/TargetRefusal" }, description: "Layer 6 extension member: the per-target report of a refused fan-out (409 `oversize` or `consent_required`); nothing was queued" }
@@ -1110,6 +1133,56 @@ components:
         kind: { type: string, enum: [diagnose, propose, patch] }
         refs: { type: array, items: { type: string } }
         note: { type: [string, "null"] }
+        incident: { oneOf: [ { $ref: "#/components/schemas/TaskIncident" }, { type: "null" } ], description: "Layer 9 (§5.2): the incident a `diagnose` task is about; with any other kind it is 400. The four Layer 9 members are those of the task `111d` submits to the agent; `111d`'s relay on `POST /agent/task` forwards only `kind`, `refs` and `note`" }
+        causes: { type: [array, "null"], maxItems: 17, items: { $ref: "#/components/schemas/TaskCause" }, description: "Layer 9 (§5.1): the causes the diagnosis chooses among, ids distinct; only with `incident`, and required with it unless `narrative`" }
+        narrative: { type: boolean, description: "Layer 9 (§5.2): explain the incident in prose instead of choosing a cause; only with `incident`; absent reads false" }
+        kb_draft: { type: boolean, description: "Layer 9 (§13 item 4): a `propose` task's KB draft; absent reads false" }
+    TaskIncident:
+      type: object
+      required: [id, fingerprint, severity, count, evidence, checks, ruled_out]
+      description: "Layer 9 (§5.2): §3.5's record without `attempts` and `explanation`, as a task takes it. The required members are the ones the agent reads; the rest are never rendered. It is narrower than `Incident`, which takes other printable ASCII in evidence ids and check ids and states no array bounds: `111d` must submit nothing outside these bounds (a playbook's check ids and the `ev<n>` evidence ids it mints are inside them). Every text is untrusted and reaches the model only inside a labelled untrusted block. Lengths are checked in bytes."
+      properties:
+        schema: { type: integer, enum: [1] }
+        id: { $ref: "#/components/schemas/IncidentId" }
+        fingerprint: { $ref: "#/components/schemas/IncidentFingerprint" }
+        severity: { $ref: "#/components/schemas/IncidentSeverity" }
+        count: { type: integer, minimum: 0 }
+        state: { $ref: "#/components/schemas/IncidentState" }
+        opened: { $ref: "#/components/schemas/IncidentMark" }
+        last: { $ref: "#/components/schemas/IncidentMark" }
+        closed: { oneOf: [ { $ref: "#/components/schemas/IncidentMark" }, { type: "null" } ] }
+        evidence: { type: array, maxItems: 8, items: { $ref: "#/components/schemas/TaskEvidence" }, description: "ids distinct" }
+        checks: { type: array, maxItems: 16, items: { $ref: "#/components/schemas/TaskCheck" }, description: "check ids distinct" }
+        ruled_out: { type: array, maxItems: 16, items: { type: string, minLength: 1, maxLength: 24, pattern: "^[A-Za-z0-9_.-]+$" } }
+        diagnosis:
+          oneOf:
+            - type: object
+              required: [cause_id]
+              properties:
+                cause_id: { type: string, minLength: 1, maxLength: 24, pattern: "^[A-Za-z0-9_.-]+$" }
+            - { type: "null" }
+        dismissed: { oneOf: [ { $ref: "#/components/schemas/IncidentDismissed" }, { type: "null" } ] }
+        outcome: { $ref: "#/components/schemas/IncidentOutcome" }
+    TaskEvidence:
+      type: object
+      required: [id, kind, ref, excerpt]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 32, pattern: "^[A-Za-z0-9_.-]+$" }
+        kind: { $ref: "#/components/schemas/IncidentEvidenceKind" }
+        ref: { type: string, maxLength: 128 }
+        excerpt: { type: string, maxLength: 512 }
+    TaskCheck:
+      type: object
+      required: [check_id, result]
+      properties:
+        check_id: { type: string, minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9_.-]+$" }
+        result: { type: string, minLength: 1, maxLength: 64 }
+    TaskCause:
+      type: object
+      required: [id, text]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 24, pattern: "^[A-Za-z0-9_.-]+$" }
+        text: { type: string, maxLength: 512, description: "the playbook's own words" }
     Decision: { type: string, enum: [accepted, dismissed] }
     Proposal:
       type: object
@@ -2861,6 +2934,34 @@ components:
         schema: { type: integer, enum: [1] }
         entries: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/AuditEntry" } }
         next_after_seq: { type: [integer, "null"], minimum: 0 }
+    # ---- Layer 9, part 2 (§5.1, §6.3, §18.4): the incident task and the playbooks ----
+    IncidentTaskMode: { type: string, enum: [diagnose, explain, kb_draft, patch], description: "`diagnose`: ask again (§7.7); `explain`: the model's words about the incident (§5.1); `kb_draft`: a KB note (§13 item 4); `patch`: a code draft on a hub that opted in (§8.3)" }
+    IncidentTask:
+      type: object
+      required: [mode]
+      properties:
+        mode: { $ref: "#/components/schemas/IncidentTaskMode" }
+    IncidentTaskAccepted:
+      type: object
+      required: [schema, task_id]
+      properties:
+        schema: { type: integer, enum: [1] }
+        task_id: { type: string, minLength: 1, maxLength: 64 }
+    PlaybookState: { type: string, enum: [loaded, refused] }
+    Playbook:
+      type: object
+      required: [slug, schema, state, reason]
+      properties:
+        slug: { type: string, minLength: 1, maxLength: 255, description: "the file's name without `.md`; text only" }
+        schema: { type: [integer, "null"], description: "the block's grammar number; null when the file has none that reads as an integer" }
+        state: { $ref: "#/components/schemas/PlaybookState" }
+        reason: { type: [string, "null"], maxLength: 512, description: "why it is `refused`, in 111's words; null when it is `loaded`" }
+    PlaybookList:
+      type: object
+      required: [schema, playbooks]
+      properties:
+        schema: { type: integer, enum: [1] }
+        playbooks: { type: array, maxItems: 256, items: { $ref: "#/components/schemas/Playbook" } }
 x-sse-events:
   events:
     status: "#/components/schemas/Status"

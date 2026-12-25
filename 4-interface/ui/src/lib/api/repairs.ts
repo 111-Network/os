@@ -1,8 +1,9 @@
-// Layer 9 adapter (os/9-evolution/README.md §18; contract: api/openapi.yaml "Layer 9", part 1: the incidents). What the Repairs view
+// Layer 9 adapter (os/9-evolution/README.md §18; contract: api/openapi.yaml "Layer 9", parts 1 and 2: the incidents, their task and
+// the playbooks). What the Repairs view
 // reads: the verdict and what needs the person (`GET /repairs`), the incidents with their attempts (`GET /repairs/incidents`, `/{id}`),
-// the dismissal of one (`POST /repairs/incidents/{id}/dismiss`) and the audit trail (`GET /repairs/audit`). The routes of the contract's
-// later parts (the incident task, the changes and their undo, the confirms, the settings, the fixes, the drafts, the playbooks) join this
-// adapter with the rows that land them.
+// the dismissal of one (`POST /repairs/incidents/{id}/dismiss`), the question about one (`POST /repairs/incidents/{id}/task`), the
+// playbooks (`GET /repairs/playbooks`) and the audit trail (`GET /repairs/audit`). The routes of the contract's later parts (the changes
+// and their undo, the confirms, the settings, the fixes, the drafts) join this adapter with the rows that land them.
 //
 // A separate module on purpose (the Pi floor, the lazy budget of §14): the Repairs view is lazy, so this adapter is reached only through
 // `getRepairs()` in ./index.ts, which imports it dynamically, and the store holds the loader, never the module. Nothing here runs at
@@ -13,11 +14,9 @@
 //    `seq`, or null when no row follows (an incident row's `seq` is its `last.seq`). `listAllIncidents` in ./store walks it, so the store
 //    does not import this module.
 //  - An incident's excerpts, subjects, titles and an explanation are untrusted: text only, preformatted, never Markdown or HTML.
-//  - The dismissal is a human's (a loopback or paired session); the agent's bearer is refused (401) on every write.
+//  - The dismissal and the incident task are a human's (a loopback or paired session); the agent's bearer is refused (401) on every write.
 import { ApiError, errorFromResponse, synthProblem } from "./problem";
-import type { Incident, IncidentList, IncidentState, RepairAudit, RepairsStatus } from "./types";
-
-
+import type { Incident, IncidentList, IncidentState, IncidentTaskAccepted, IncidentTaskMode, PlaybookList, RepairAudit, RepairsStatus } from "./types";
 
 export interface PageQuery {
   /** The `seq` of the last row already read. */
@@ -41,6 +40,13 @@ export interface RepairsAdapter {
   incident(id: string): Promise<Incident>;
   /** `POST /repairs/incidents/{id}/dismiss` (a human): 204; 404 `not_found`. */
   dismissIncident(id: string): Promise<void>;
+  /**
+   * `POST /repairs/incidents/{id}/task` (a human): 202 with the task's id, or null on 204 (`diagnose` where no agent runs). 409 `busy`,
+   * `needs_hub`, `component_unavailable`, `heal_full`; 503 `store_unavailable`; 404 `not_found`.
+   */
+  incidentTask(id: string, mode: IncidentTaskMode): Promise<IncidentTaskAccepted | null>;
+  /** `GET /repairs/playbooks`: every playbook of the release, loaded or refused. No cursor. */
+  playbooks(): Promise<PlaybookList>;
   /** `GET /repairs/audit` (a session or loopback): one page, oldest `seq` first. */
   audit(query?: PageQuery): Promise<RepairAudit>;
 }
@@ -69,19 +75,21 @@ export function createHttpRepairs(deps: RepairsDeps = {}): RepairsAdapter {
   const api = `${(deps.base ?? "").replace(/\/+$/, "")}/api/v1`;
   const doFetch = (input: string, init: RequestInit): Promise<Response> => (deps.fetch ?? globalThis.fetch)(input, init);
 
-  async function call<T>(method: string, path: string, as: "json" | "none" = "json"): Promise<T> {
+  /** `maybe`: JSON, or null on 204. */
+  async function call<T>(method: string, path: string, as: "json" | "none" | "maybe" = "json", body?: unknown): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     // The daemon's CSRF rule: every mutating route requires this header, body or not.
     if (method !== "GET") headers["Content-Type"] = "application/json";
     let res: Response;
     try {
-      res = await doFetch(`${api}${path}`, { method, headers, credentials: "same-origin", cache: "no-store" });
+      res = await doFetch(`${api}${path}`, { method, headers, credentials: "same-origin", cache: "no-store", ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     } catch (e) {
       if (isAbort(e)) throw e;
       throw ApiError.network(e);
     }
     if (!res.ok) throw await errorFromResponse(res);
     if (as === "none") return undefined as T;
+    if (as === "maybe" && res.status === 204) return null as T;
     try {
       return (await res.json()) as T;
     } catch (e) {
@@ -95,6 +103,8 @@ export function createHttpRepairs(deps: RepairsDeps = {}): RepairsAdapter {
     incidents: (q) => call<IncidentList>("GET", `/repairs/incidents${pageQuery(q)}`),
     incident: (id) => call<Incident>("GET", `/repairs/incidents/${encodeURIComponent(id)}`),
     dismissIncident: (id) => call<void>("POST", `/repairs/incidents/${encodeURIComponent(id)}/dismiss`, "none"),
+    incidentTask: (id, mode) => call<IncidentTaskAccepted | null>("POST", `/repairs/incidents/${encodeURIComponent(id)}/task`, "maybe", { mode }),
+    playbooks: () => call<PlaybookList>("GET", "/repairs/playbooks"),
     audit: (q) => call<RepairAudit>("GET", `/repairs/audit${pageQuery(q)}`),
   };
 }

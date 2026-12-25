@@ -1,7 +1,8 @@
 // Layer 9 contract pins, part 1 (9-evolution/README.md §3.4, §3.5, §4, §18.1, §18.2, §18.4, task C1): the closed enums, the id families, the
 // SSE map's `incident`, the operations, fixtures for `RepairsStatus`, `Incident`, `Attempt`, the lists and the audit entry validated against
 // api/openapi.yaml, the repairs adapter's calls and the paging rule, its mock, the store's handling of the `incident` event and the lazy
-// `getRepairs()` seam. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
+// `getRepairs()` seam. Part 2 (§5, §6.3, task C2) is in the last block: the incident task, the playbooks, the task request's four members held
+// to what `111-agent` parses, and `heal_full`. Fixtures are hand-written here, not daemon output. The Layer 8 precedent is test/layer8-contract.test.ts.
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Adapter, EventsFrameWithId } from "../src/lib/api/adapter";
@@ -15,6 +16,8 @@ import { ApiStore, listAllIncidents, mergeIncidentFrame } from "../src/lib/api/s
 import {
   ATTEMPT_CONFIRM_BY,
   CONSENT_ACTIONS,
+  INCIDENT_TASK_MODES,
+  PLAYBOOK_STATES,
   PROBLEM_CODES,
   PROPOSAL_KINDS,
   ATTEMPT_STATES,
@@ -31,6 +34,8 @@ import {
   type Attempt,
   type EventsFrame,
   type Incident,
+  type TaskIncident,
+  type TaskRequest,
 } from "../src/lib/api/types";
 import { operations, schemas, sse } from "./contract.gen";
 import { FakeClock, flush, jsonResponse, problemResponse } from "./helpers/fakes";
@@ -542,5 +547,152 @@ describe("the store handles `incident`", () => {
     const n = calls.status;
     await store.refreshRepairs();
     expect(calls.status).toBe(n);
+  });
+});
+
+describe("Layer 9 part 2: the incident task and the playbooks (task C2)", () => {
+  /** §3.5's record without `attempts` and `explanation` (§5.2). */
+  const record: TaskIncident = (() => {
+    const { attempts: _a, explanation: _e, ...rest } = FULL;
+    return rest;
+  })();
+  const request: TaskRequest = { kind: "diagnose", incident: record, causes: [{ id: "oom", text: "Killed for memory." }], narrative: false };
+  const agent = readFileSync(new URL("../../../3-intelligence/crates/agent111/src/tasks.rs", import.meta.url), "utf8");
+  type Node = { properties?: Record<string, Node>; items?: Node; maxItems?: number; minLength?: number; maxLength?: number; pattern?: string; enum?: string[]; required?: string[]; oneOf?: Node[] };
+  const of = (name: string) => schemas[name] as unknown as Node;
+
+  it("the modes, the playbook states, and `heal_full` after `busy`", () => {
+    expect([...INCIDENT_TASK_MODES]).toEqual(["diagnose", "explain", "kb_draft", "patch"]);
+    expect([...PLAYBOOK_STATES]).toEqual(["loaded", "refused"]);
+    expect([...PROBLEM_CODES].slice(32, 34)).toEqual(["busy", "heal_full"]);
+  });
+  it("the operations: a human's write answering 202 (or 204) and a read", () => {
+    const task = operations.startRepairIncidentTask!;
+    expect([task.method, task.path, task.success]).toEqual(["POST", "/api/v1/repairs/incidents/{id}/task", 202]);
+    expect([...task.errors].sort()).toEqual([400, 401, 404, 409, 503]);
+    expect([operations.listRepairPlaybooks!.method, operations.listRepairPlaybooks!.path, operations.listRepairPlaybooks!.query]).toEqual(["GET", "/api/v1/repairs/playbooks", []]);
+    const yaml = readFileSync(new URL("../../api/openapi.yaml", import.meta.url), "utf8");
+    expect(yaml).toMatch(/startRepairIncidentTask[\s\S]*?"204": \{ description:/);
+    expect(yaml).toMatch(/startRepairIncidentTask[\s\S]*?"409": \{ description: "busy, needs_hub, component_unavailable or heal_full/);
+  });
+  it("the task's bodies and the playbook list", () => {
+    for (const mode of INCIDENT_TASK_MODES) expect(validateAgainst("IncidentTask", { mode }), mode).toEqual([]);
+    for (const bad of [{}, { mode: "fix" }]) expect(validateAgainst("IncidentTask", bad), JSON.stringify(bad)).not.toEqual([]);
+    expect(validateAgainst("IncidentTaskAccepted", { schema: 1, task_id: "task-1" })).toEqual([]);
+    const row = { slug: "repair-model-child-exit", schema: null, state: "refused", reason: "unsupported grammar ?" };
+    expect(validateAgainst("PlaybookList", { schema: 1, playbooks: [row, { ...row, schema: 1, state: "loaded", reason: null }] })).toEqual([]);
+    for (const bad of [{ ...row, state: "off" }, { slug: "x", state: "loaded", reason: null }, { ...row, slug: "" }])
+      expect(validateAgainst("PlaybookList", { schema: 1, playbooks: [bad] }), JSON.stringify(bad)).not.toEqual([]);
+  });
+  it("a task request carries the record; a request of before Layer 9 stays valid", () => {
+    expect(validateAgainst("TaskRequest", request)).toEqual([]);
+    expect(validateAgainst("TaskRequest", { kind: "diagnose", refs: [], note: null })).toEqual([]);
+    expect(validateAgainst("TaskRequest", { kind: "diagnose", incident: null, causes: null })).toEqual([]);
+    expect(validateAgainst("TaskRequest", { kind: "propose", kb_draft: true })).toEqual([]);
+    const evidence = { id: "e1", kind: "exit", ref: "r", excerpt: "x" };
+    for (const patch of [{ id: "x" }, { severity: "fatal" }, { evidence: [{ ...evidence, id: "a b" }] }, { ruled_out: ["a".repeat(25)] }, { checks: [{ check_id: "c", result: "" }] }, { diagnosis: {} }])
+      expect(validateAgainst("TaskRequest", { ...request, incident: { ...record, ...patch } }), JSON.stringify(patch)).not.toEqual([]);
+    expect(validateAgainst("TaskRequest", { ...request, causes: [{ id: "oom" }] })).not.toEqual([]);
+    // `:` is printable, and outside what the agent takes as an id
+    for (const patch of [{ checks: [{ check_id: "a:b", result: "true" }] }, { ruled_out: ["a:b"] }, { diagnosis: { cause_id: "a:b" } }])
+      expect(validateAgainst("TaskRequest", { ...request, incident: { ...record, ...patch } }), JSON.stringify(patch)).not.toEqual([]);
+    expect(validateAgainst("TaskRequest", { ...request, causes: [{ id: "a:b", text: "t" }] })).not.toEqual([]);
+  });
+  it("the task record is the narrower of the two, and says so", () => {
+    const mock = createRepairsMock({ publish: () => 1 });
+    for (const incident of [FULL, buildIncident(1), buildIncident(2), mock.control.open()!]) {
+      const { attempts: _a, explanation: _e, ...rest } = incident;
+      expect(validateAgainst("TaskIncident", rest), incident.id).toEqual([]);
+    }
+    const wide: Incident = { ...FULL, checks: [{ check_id: "unit:active", result: "true" }] };
+    expect(validateAgainst("Incident", wide)).toEqual([]);
+    const { attempts: _a, explanation: _e, ...narrow } = wide;
+    expect(validateAgainst("TaskIncident", narrow)).not.toEqual([]);
+    for (const file of ["openapi.yaml", "README.md"]) {
+      const text = readFileSync(new URL(`../../api/${file}`, import.meta.url), "utf8");
+      expect(text, file).toMatch(/narrower than `Incident`.*`111d` must submit nothing outside/);
+    }
+  });
+  it("is what `111-agent` parses: the four members, the record's fields and every bound, read from its source", () => {
+    const constant = (name: string) => Number(new RegExp(`const ${name}: usize = (\\d+);`).exec(agent)![1]);
+    const task = of("TaskIncident").properties!;
+    expect([task.evidence!.maxItems, task.checks!.maxItems, task.ruled_out!.maxItems, of("TaskRequest").properties!.causes!.maxItems]).toEqual(
+      ["MAX_EVIDENCE", "MAX_CHECKS", "MAX_RULED_OUT", "MAX_CAUSES"].map(constant),
+    );
+    const evidence = of("TaskEvidence").properties!;
+    const check = of("TaskCheck").properties!;
+    const cause = of("TaskCause").properties!;
+    expect([evidence.id!, evidence.ref!, evidence.excerpt!, check.check_id!, check.result!, cause.id!, task.ruled_out!.items!, cause.text!].map((n) => n.maxLength)).toEqual(
+      ["MAX_EVIDENCE_ID", "MAX_EVIDENCE_REF", "MAX_EXCERPT", "MAX_WORD", "MAX_WORD", "MAX_CAUSE_ID", "MAX_CAUSE_ID", "MAX_CAUSE_TEXT"].map(constant),
+    );
+    // the closed lists
+    const list = (name: string) => [...new RegExp(`const ${name}: \\[&str; \\d+\\] = \\[([\\s\\S]*?)\\];`).exec(agent)![1]!.matchAll(/"(\w+)"/g)].map((m) => m[1]);
+    expect([of("IncidentSeverity").enum, of("IncidentEvidenceKind").enum]).toEqual([list("SEVERITIES"), list("EVIDENCE_KINDS")]);
+    // `id_ok`'s bytes are every id's pattern; it and `text_ok` refuse the empty string
+    const idOk = /fn id_ok\([\s\S]*?\n\}/.exec(agent)![0];
+    expect(idOk).toContain("is_ascii_alphanumeric()");
+    const punct = [...idOk.matchAll(/b'(.)'/g)].map((m) => m[1]!);
+    const pattern = `^[A-Za-z0-9${punct.filter((c) => c !== "-").join("")}${punct.includes("-") ? "-" : ""}]+$`;
+    const diagnosis = task.diagnosis!.oneOf![0]!.properties!.cause_id!;
+    const ids = [evidence.id!, check.check_id!, cause.id!, task.ruled_out!.items!, diagnosis];
+    expect(ids.map((n) => n.pattern)).toEqual(ids.map(() => pattern));
+    for (const fn of [idOk, /fn text_ok\([\s\S]*?\n\}/.exec(agent)![0]]) expect(fn).toContain("!s.is_empty()");
+    for (const call of ["id_ok(&e.id", "id_ok(&c.check_id", "id_ok(&c.id", "id_ok(c, MAX_CAUSE_ID)", "id_ok(&d.cause_id", "text_ok(&c.result"]) expect(agent).toContain(call);
+    expect([...ids, check.result!].map((n) => n.minLength)).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(diagnosis.maxLength).toBe(constant("MAX_CAUSE_ID"));
+    const struct = /struct Incident \{([\s\S]*?)\n\}/.exec(agent)![1]!;
+    const read = [...struct.matchAll(/^ {4}(\w+): (\S+),$/gm)];
+    // an `Option` may be left out
+    expect([...of("TaskIncident").required!].sort()).toEqual(read.filter((m) => !m[2]!.startsWith("Option<")).map((m) => m[1]).sort());
+    for (const m of read) expect(Object.keys(task), m[1]).toContain(m[1]);
+    const http = readFileSync(new URL("../../../3-intelligence/crates/agent111/src/http.rs", import.meta.url), "utf8");
+    const req = /pub struct TaskRequest \{([\s\S]*?)\n\}/.exec(http)![1]!;
+    expect(Object.keys(of("TaskRequest").properties!).sort()).toEqual([...req.matchAll(/pub (\w+):/g)].map((m) => m[1]).sort());
+  });
+  it("the adapter sends the mode, reads 202 and 204, and passes a refusal's code on", async () => {
+    const replies = [jsonResponse({ schema: 1, task_id: "task-4" }, 202), new Response(null, { status: 204 }), problemResponse(409, "heal_full")];
+    const r = recorder(() => replies.shift()!);
+    const a = createHttpRepairs({ fetch: r.fetch });
+    await expect(a.incidentTask("inc-0123456789ab", "explain")).resolves.toEqual({ schema: 1, task_id: "task-4" });
+    await expect(a.incidentTask("../x", "diagnose")).resolves.toBeNull();
+    await expect(a.incidentTask("inc-0123456789ab", "patch")).rejects.toMatchObject({ code: "heal_full" });
+    expect(r.calls[0]!.init.body).toBe('{"mode":"explain"}');
+    expect(r.calls[1]!.path).toBe("/api/v1/repairs/incidents/..%2Fx/task");
+    expect(r.calls[0]!.headers["Content-Type"]).toBe("application/json");
+  });
+  it("the mock: each mode's answers and refusals, and the playbooks", () => {
+    const m = createRepairsMock({ publish: () => 1 });
+    const id = m.control.open()!.id;
+    const code = (f: () => unknown) => {
+      try {
+        f();
+      } catch (e) {
+        return [(e as ApiError).status, (e as ApiError).code];
+      }
+      return null;
+    };
+    expect(validateAgainst("IncidentTaskAccepted", m.incidentTask(id, "diagnose"))).toEqual([]);
+    expect(code(() => m.incidentTask(id, "explain"))).toEqual([409, "busy"]);
+    m.control.finishTask(id);
+    expect(code(() => m.incidentTask(id, "patch"))).toEqual([409, "needs_hub"]);
+    m.control.setAgent(false);
+    expect(m.incidentTask(id, "diagnose")).toBeNull();
+    expect(code(() => m.incidentTask(id, "explain"))).toEqual([409, "component_unavailable"]);
+    m.control.setStore("full", "heal class full");
+    expect(code(() => m.incidentTask(id, "diagnose"))).toEqual([409, "heal_full"]);
+    m.control.setStore("unavailable", "no key");
+    expect(code(() => m.incidentTask(id, "diagnose"))).toEqual([503, "store_unavailable"]);
+    expect(code(() => m.incidentTask("inc-ffffffffffff", "diagnose"))).toEqual([404, "not_found"]);
+    expect(code(() => m.incidentTask(id, "fix" as never))).toEqual([400, "bad_request"]);
+    const list = m.playbooks();
+    expect(validateAgainst("PlaybookList", list)).toEqual([]);
+    expect(list.playbooks.map((p) => p.state)).toEqual(["loaded", "refused"]);
+  });
+  it("through the mock adapter too", async () => {
+    const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(T0), tokenDelayMs: 0 });
+    made.push(a);
+    const id = a.mock.repairsControl.open()!.id;
+    await expect(a.mock.repairs.incidentTask(id, "explain")).resolves.toMatchObject({ schema: 1 });
+    expect((await a.mock.repairs.playbooks()).playbooks.length).toBeGreaterThan(0);
   });
 });

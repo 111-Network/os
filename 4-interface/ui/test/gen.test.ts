@@ -161,8 +161,9 @@ describe("runtime tuples mirror the contract", () => {
     expect([...EVENTS_EVENT_NAMES]).toContain("incident");
   });
 
-  it("Layer 9 part 0: `busy` is the last Problem code, and the posture and decision routes list it", () => {
-    expect(PROBLEM_CODES[PROBLEM_CODES.length - 1]).toBe("busy");
+  it("Layer 9 parts 0 and 2: `busy`, then `heal_full`, are appended to the Problem codes, and the posture and decision routes list it", () => {
+    // by position: later rows append behind them
+    expect(PROBLEM_CODES.slice(32, 34)).toEqual(["busy", "heal_full"]);
     const yaml = readFileSync(resolve(root, "../api/openapi.yaml"), "utf8");
     for (const path of ["/api/v1/transport/posture:", "/api/v1/proposals/{id}/decision:"]) {
       const at = yaml.indexOf(`\n  ${path}`);

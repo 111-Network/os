@@ -480,11 +480,13 @@ describe("adapter <-> openapi.yaml", () => {
     getRepairIncident: (a) => a.incident("inc-0123456789ab"),
     dismissRepairIncident: (a) => a.dismissIncident("inc-0123456789ab"),
     listRepairAudit: (a) => a.audit({ after_seq: 3, limit: 10 }),
+    startRepairIncidentTask: (a) => a.incidentTask("inc-0123456789ab", "explain"),
+    listRepairPlaybooks: (a) => a.playbooks(),
   };
 
   const NO_CLIENT = ["adoptDatasets", "getTile"];
 
-  it("covers every operation except the event stream (the Layer 6, 7, 8 and 9 part 1 operations included), the two with no client method named", () => {
+  it("covers every operation except the event stream (the Layer 6, 7, 8 and 9 parts 1 and 2 operations included), the two with no client method named", () => {
     expect([...Object.keys(CALLS), ...Object.keys(RELAY_CALLS), ...Object.keys(STORAGE_CALLS), ...Object.keys(REPAIRS_CALLS), ...NO_CLIENT].sort()).toEqual(Object.keys(operations).filter((id) => id !== "events").sort());
   });
 
@@ -499,7 +501,8 @@ describe("adapter <-> openapi.yaml", () => {
       expect(c.path).toMatch(toRegex(op.path));
       expect(c.init).toMatchObject({ credentials: "same-origin", cache: "no-store" });
       if (c.method !== "GET") expect(c.headers["Content-Type"]).toBe("application/json");
-      expect(c.body).toBeUndefined();
+      if (op.requestSchema) expect(validate(c.body, op.requestSchema)).toEqual([]);
+      else expect(c.body).toBeUndefined();
     });
   }
 

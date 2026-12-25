@@ -507,6 +507,14 @@ const ALIASES = [
   ["AuditKind", "AuditKind"],
   ["RepairAudit", "RepairAudit"],
   ["IncidentEvent", "SseIncident"],
+  ["IncidentTaskMode", "IncidentTaskMode"],
+  ["IncidentTask", "IncidentTask"],
+  ["IncidentTaskAccepted", "IncidentTaskAccepted"],
+  ["TaskIncident", "TaskIncident"],
+  ["TaskCause", "TaskCause"],
+  ["PlaybookState", "PlaybookState"],
+  ["Playbook", "Playbook"],
+  ["PlaybookList", "PlaybookList"],
 ];
 
 // Runtime enum tuples. [exportedName, schemaName, path inside the schema to the enum array]
@@ -575,6 +583,9 @@ const ENUMS = [
   ["ATTEMPT_STATES", "AttemptState", []],
   ["ATTEMPT_CONFIRM_BY", "AttemptConfirmBy", []],
   ["AUDIT_KINDS", "AuditKind", []],
+  // Layer 9 (part 2: the incident task and the playbooks)
+  ["INCIDENT_TASK_MODES", "IncidentTaskMode", []],
+  ["PLAYBOOK_STATES", "PlaybookState", []],
 ];
 
 function schemaRefName(ref, schemas) {

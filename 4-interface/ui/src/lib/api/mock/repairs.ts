@@ -1,10 +1,10 @@
 // Layer 9 mock (os/9-evolution/README.md §3.4, §3.5, §18): the Repairs status, the incidents and their dismissal, the audit trail and the
-// `incident` frame, for part 1 of the contract (task C1). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
+// `incident` frame, for part 1 of the contract (task C1), and the incident task and the playbooks of part 2 (task C2). The routes are synchronous and throw ApiError; the adapter (index.ts) wraps
 // them in its latency, auth gate and structuredClone, and republishes the frames this file hands to `publish`. The verdict and the open
 // count are computed from the incidents held; the verdict is always `clear` here (the mock holds no proposal, confirm or refusal yet). Nothing here is imported by production code.
 import { ApiError } from "../problem";
 import type { IncidentQuery, PageQuery } from "../repairs";
-import type { AuditEntry, EventsFrame, Incident, IncidentList, Problem, ProblemCode, RepairAudit, RepairsStatus } from "../types";
+import { INCIDENT_TASK_MODES, type AuditEntry, type EventsFrame, type Incident, type IncidentList, type IncidentTaskAccepted, type IncidentTaskMode, type Playbook, type PlaybookList, type Problem, type ProblemCode, type RepairAudit, type RepairsStatus } from "../types";
 import { buildIncident, buildRepairsStatus } from "./fixtures";
 
 const problem = (status: number, code: ProblemCode, title: string, detail?: string): ApiError => {
@@ -26,6 +26,8 @@ export interface RepairsRoutes {
   incidents(query?: IncidentQuery): IncidentList;
   incident(id: string): Incident;
   dismissIncident(id: string): void;
+  incidentTask(id: string, mode: IncidentTaskMode): IncidentTaskAccepted | null;
+  playbooks(): PlaybookList;
   audit(query?: PageQuery): RepairAudit;
   /** Mock controls for tests and scenario scripts. */
   readonly control: {
@@ -35,10 +37,19 @@ export interface RepairsRoutes {
     close(id: string, outcome?: Incident["outcome"]): void;
     /** The store's state as `GET /repairs` reports it. */
     setStore(state: RepairsStatus["store"]["state"], reason?: string | null): void;
+    /** Whether a local agent runs (default yes). Without one, `diagnose` answers 204 and the other modes 409 `component_unavailable`. */
+    setAgent(runs: boolean): void;
+    /** The task running for this incident is over: another may start. */
+    finishTask(id: string): void;
     /** Add one audit entry (the next `seq`). */
     audit(entry: Partial<AuditEntry> & Pick<AuditEntry, "kind">): AuditEntry;
   };
 }
+
+const PLAYBOOKS: Playbook[] = [
+  { slug: "repair-model-child-exit", schema: 1, state: "loaded", reason: null },
+  { slug: "repair-transport-stack-down", schema: 2, state: "refused", reason: "unsupported grammar 2, needs release newer than 2026.12.0 (schema: this release reads grammar 1 to 1)" },
+];
 
 /** `after_seq` and `limit` as the node reads them: a whole number, `limit` 1..=1000 and 1000 when absent; anything else is 400 `bad_request`. */
 function paging(q: PageQuery | undefined): { after: number | undefined; limit: number } {
@@ -55,6 +66,9 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
   let seq = 0;
   let overflow = 0;
   let store: RepairsStatus["store"] = { state: "open", reason: null };
+  let agent = true;
+  let tasks = 0;
+  const running = new Set<string>();
 
   const frame = (i: Incident): void => void deps.publish({ event: "incident", data: structuredClone(i) });
   const find = (id: string): Incident => {
@@ -88,6 +102,21 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
       audit.push({ seq: (seq += 1), boot_id: i.last.boot_id, mono_ms: i.last.mono_ms, kind: "dismissed", proposal_id: null, action_hash: null, probe_result: null, revert_result: null, confirmer: null, by: "human" });
       frame(i);
     },
+    incidentTask(id, mode) {
+      find(id);
+      if (!INCIDENT_TASK_MODES.includes(mode)) throw problem(400, "bad_request", "Bad request", "mode is diagnose, explain, kb_draft or patch");
+      if (store.state === "unavailable") throw problem(503, "store_unavailable", "Store unavailable");
+      if (store.state === "full") throw problem(409, "heal_full", "Repairs storage is full", "Free space on the Storage page.");
+      if (running.has(id)) throw problem(409, "busy", "Busy", "A task is already running for this incident.");
+      if (mode === "patch") throw problem(409, "needs_hub", "Needs a hub", "Code drafts run on a hub that opted in.");
+      if (!agent) {
+        if (mode === "diagnose") return null;
+        throw problem(409, "component_unavailable", "No local AI", "This node runs no agent.");
+      }
+      running.add(id);
+      return { schema: 1, task_id: `task-${++tasks}` };
+    },
+    playbooks: () => ({ schema: 1, playbooks: structuredClone(PLAYBOOKS) }),
     audit(query) {
       const { after, limit } = paging(query);
       const all = audit.filter((a) => after === undefined || a.seq > after);
@@ -118,6 +147,12 @@ export function createRepairsMock(deps: RepairsMockDeps): RepairsRoutes {
       },
       setStore(state, reason = null) {
         store = { state, reason: state === "open" ? null : reason };
+      },
+      setAgent(runs) {
+        agent = runs;
+      },
+      finishTask(id) {
+        running.delete(id);
       },
       audit(entry) {
         seq += 1;

@@ -452,6 +452,8 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
     incident: (id) => rest(() => RP.incident(id)),
     dismissIncident: (id) => rest(() => RP.dismissIncident(id)).then(() => undefined),
     audit: (query) => rest(() => RP.audit(query)),
+    incidentTask: (id, mode) => rest(() => RP.incidentTask(id, mode)),
+    playbooks: () => rest(() => RP.playbooks()),
   };
 
   const ctx: ScriptContext = {

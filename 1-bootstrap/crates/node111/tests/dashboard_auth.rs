@@ -1428,6 +1428,8 @@ const UNROUTED: &[&str] = &[
     "stopBridgeComponent",
     // Layer 9 (`9-evolution/TASKS.md` C1 before D22): the incident dismissal; the row that routes it removes it. The reads need no entry: the walk holds writes only.
     "dismissRepairIncident",
+    // Layer 9, part 2 (C2 before D24): the incident task; the playbooks read needs no entry
+    "startRepairIncidentTask",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

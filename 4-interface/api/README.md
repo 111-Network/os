@@ -326,6 +326,19 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     `device` one included) answer **409 `busy`** at once where today they wait on the applier's lock. The problem's `detail` carries that attempt's id (`att-…`, the family above); nothing is armed, the
     proposal stays open and the call changes nothing. A client shows `busy` (the Layer 6 posture control, the proposal card) and lets the person try again; it never retries by itself. A dismissal of a
     proposal is not an accept and is not refused. No route is added. `ui/src/lib/api/sse.gen.ts` lists `busy` in `PROBLEM_CODES` after `range_not_satisfiable` (and `types.gen.ts` in the `Problem.code` union); the guard itself lands with D20.
+- **Layer 9 additions, part 2 (the incident task and the playbooks; `os/9-evolution/README.md` §5, §6.3, §18, D35, D39) — additive under `/api/v1` and to Layer 3's task request:**
+  - *Routes:* `POST /repairs/incidents/{id}/task` (`IncidentTask {mode}`, `mode` ∈ `diagnose`, `explain`, `kb_draft`, `patch`) → 202 `IncidentTaskAccepted {schema, task_id}`, or 204 where no agent runs and the mode is
+    `diagnose` (the checks run again, the ledger block is cleared, a delegation is re-sent); and `GET /repairs/playbooks` → `PlaybookList {schema, playbooks: [{slug, schema, state, reason}]}`, `state` ∈ `loaded`, `refused`,
+    no cursor. `Playbook.schema` is null when the file's block has no integer grammar number; `reason` is null for a loaded one.
+  - *Codes of the task route:* 400 `bad_request` (another mode); 404 `not_found`; 409 `busy` (a task runs for that incident), `needs_hub` or `component_unavailable` (a mode this node cannot run), `heal_full` (the `heal`
+    storage class is full, §4.1); 503 `store_unavailable`. `Problem.code` gains `heal_full`, appended after `busy`. The enum is append-only, so Layer 9's codes stand in the order their rows land, not in §18.2's list order.
+  - *Who may call:* the task is a human's (a loopback or paired session; the agent's bearer 401); the agent's bearer reads the playbooks.
+  - *`TaskRequest`* gains the optional `incident` (`TaskIncident`: §3.5's record without `attempts` and `explanation`), `causes` (`[{id, text}]`, at most 17), `narrative` and `kb_draft` (absent reads `false`). The shapes and
+    bounds are what `111-agent` checks before a task exists: `incident` only with `diagnose`, `causes` and `narrative` only with `incident`, causes required unless `narrative`; a refused request is 400 and repeats no value.
+    The task record is narrower than `Incident`: evidence ids and check ids are `[A-Za-z0-9_.-]` only and the arrays are bounded (8, 16, 16), so `111d` must submit nothing outside that.
+    `kb_draft` is refused until the task that writes the draft is built. `111d` submits these itself; its relay on `POST /agent/task` forwards `kind`, `refs` and `note` only.
+  - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `INCIDENT_TASK_MODES` and `PLAYBOOK_STATES`, `PROBLEM_CODES` grown by `heal_full`. (4) no new SSE event. (5) `test/gen.test.ts`,
+    `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors sit beside their routes (D24); until then the task route is in `UNROUTED` of `tests/dashboard_auth.rs`.
 - **Not gated:** `/`, static assets, `/health` (body is booleans), `/origin/v1/*` (Layer 7, §9.1: the hub's verified update files, GET only,
   404 unless the hub serves them; outside `openapi.yaml`; Layer 8 adds `/origin/v1/catalogue/*` and `/origin/v1/notice/*`, §16.7: GET and HEAD only, 405
   otherwise, served only while `hub_role`, LAN sharing and `origin.datasets` (or `origin.components`, or `origin.serve` for the release's source, for a notice) are on, outside `API`) and `/api/v1/auth/*`. Everything
