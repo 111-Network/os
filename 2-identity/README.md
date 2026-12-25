@@ -433,6 +433,28 @@ replayed after the crash, can attribute a socket for pushes of sealed items it c
 bounded residual §6.5 already hands to Layer 5 idempotency (A11). Test: `counters::tests::a12_unclean_open_keeps_a_live_peer_fresh`,
 with the `a12_*` set beside it (floor bound, clean open, batch commits, restart, small jump, `on_receive` bookkeeping).
 
+> **Note for the owner's lock amendment (2026-12-24, as built; found by the lab's power-cut scenario).** It replaces A12's
+> sentences on what a commit writes and on a restart before the peer catches up. The jumped receive high-water was written to the
+> file at the unclean open, so a second cut jumped from it again: each cut added 64, and a live peer's counters fell behind the
+> floor and stayed Stale, its hub deaf to it, until that peer's own restart. Now the receive-side jump is never written. While a peer's
+> floor is live the file holds its floor window (the un-jumped timeline), so any number of cuts is one jump from the real
+> high-water, and the peer's next counter is Fresh. The send-side jump is written as before. Two rules keep the replay residual where
+> it was. (1) The file is never marked clean while a floor is live, or `on_receive` would take a packet from before the cut. (2) A
+> counter accepted under a live floor is committed before the verdict is given: a packet a cut lost is taken once more in all, not
+> once per cut. The residual itself is unchanged, for both calls: fewer than N packets per cut, those accepted and not yet
+> committed, each taken once more (`on_receive` included, as §6.5 states). The floor is recorded for any J.
+>
+> **An orderly stop while floors are live** writes `clean_flag` 0x02 and, in the record of each peer with a floor, what is left of its
+> jump in place of the bitmap (`left << 1`; bit 0 is set in the record of every other peer something was received from). The next open
+> carries exactly those floors on: no send counter jumps, no other peer gets a floor, and a floor ends one jump after the cut it is
+> from, however many orderly stops come between. Without this one silent peer kept every later stop an unclean one, and a peer of
+> few packets a run was committed packet by packet for good. So a cut costs at most 64 commits per peer, and nothing for a peer that
+> stays silent. **For the owner to confirm:** the file's layout, length and version are unchanged, the value 0x02 is new. An older
+> release reads it as unclean and jumps from the real value. Tests: `a12_any_number_of_cuts_is_one_jump_from_the_real_high_water`,
+> `a12_a_clean_stop_with_a_live_floor_carries_it_to_the_next_open`, `a12_a_silent_peer_makes_no_later_stop_an_unclean_one`,
+> `a12_a_floor_ends_one_jump_after_the_cut_across_orderly_stops` and the random-walk model
+> `a12_model_no_order_of_cuts_and_stops_widens_the_replay_residual`.
+
 ### 13.2 Layer 7 amendments (D30-D32, locked 2026-11-02; recorded 2026-11-11)
 
 The A numbers continue §13.1's series (A1-A12) and are this spec's own, unrelated to any build-board task id.

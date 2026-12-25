@@ -380,6 +380,16 @@ impl std::fmt::Debug for FabricHandle {
     }
 }
 
+/// `503` while the daemon has not started the fabric yet: the dashboard
+/// answers first (`daemon::run`), and nothing has failed.
+pub fn starting() -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "internal",
+        "Messaging is starting; try again in a moment.",
+    )
+}
+
 /// `503` while the fabric is not running.
 pub fn not_running() -> Problem {
     Problem::new(

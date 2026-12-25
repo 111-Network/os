@@ -414,6 +414,9 @@ whose hub is not yours stays `queued`, reason "their hub is not yours; it is del
   `MAILBOX_ITEM {custody_seq = the fetched cursor}` meaning "nothing above your cursor", which the member stores
   nothing for (no item processed, no drop counted, cursor unchanged) and which, like any fresh hub packet, attributes the
   connection (§15 `reachable`).
+  *As built (2026-12-25, two power cuts in a row):* a `MAILBOX_COMMIT` opens the hub's stream on that connection as a fetch does. A
+  `CUSTODY_ACK` makes the member send again the unanswered puts it last sent before that put's first fragment, and its unanswered fetch,
+  the fetch once per link-up: a packet the hub dropped (an unproven counter) is repeated on the hub's next word, never on a timer.
 - **Cross-hub custody (Layer 7 §5)** is single-copy push: the origin hub hands each held item to the dest's hub, or to its carrier, with `CUSTODY_PUT`, and the receiving hub applies its own gate. Multi-copy replication, if built, reconciles `pkt_ref` sets; the §4 vectors are not computable by a hub (`n` is sealed).
 - The hub never opens items; it sees `dest`, size, `prio_flags`, `dest_hint`, counters.
 

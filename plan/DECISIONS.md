@@ -691,5 +691,11 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   README says that gateways flush "whenever connectivity appears" and G10 item 4 of Layer 7 says "`Retry` with back-off", while §5.9 says "no
   timer". Picked: one wake with back-off, armed only while something is owed to a pair and gone when nothing is, so an idle node still has no
   timer; a reopened stream asks for the post; 401 and 403 speak about the carrier, never about a message. §5.9 is amended additively.
+- **The counter file's `clean_flag` takes a third value, 0x02 (2026-12-25; the lead's pick after lab scenario S4, built until the owner flips it):**
+  an orderly stop while a peer's floor is live. Two power cuts of a hub in a row left its members deaf, because the receive jump of A12 was
+  written to the disk and the next cut jumped from it. Now the jump is never written, and an orderly stop says which floors go on. Layout,
+  length and version stay; an older release reads 0x02 as an unclean stop and jumps from the real value, which is safe. Rejected: writing
+  every peer packet by packet until its floor ends (one silent peer kept that cost for good), and a new file version (an older release could
+  not read it after a revert). `2-identity/README.md` §13.1, A12.
 - **Layers 8 and 9 are locked (D38, D39)**: Layer 8's board is written (T0 next); Layer 9's board comes next; no Layer 9 code before its board.
 - **The cross-layer test system (D36, D37)**: building per `plan/cross-layer/test-system/TASKS.md`.

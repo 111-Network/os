@@ -76,11 +76,17 @@ pub fn router() -> ApiRouter {
         .route("/api/v1/messages/{id}/cancel", post(cancel))
 }
 
-/// The fabric handle, or the `503` problem.
+/// The fabric handle, or the `503` problem: not started yet, or started and
+/// not running.
 pub(crate) fn handle(api: &ApiState) -> Result<Arc<FabricHandle>, Problem> {
-    api.ext::<Arc<FabricHandle>>()
-        .filter(|h| h.running())
-        .ok_or_else(fabric::not_running)
+    let h = api
+        .ext::<Arc<FabricHandle>>()
+        .ok_or_else(fabric::starting)?;
+    if h.running() {
+        Ok(h)
+    } else {
+        Err(fabric::not_running())
+    }
 }
 
 pub(crate) fn bad_request(detail: impl Into<String>) -> Problem {

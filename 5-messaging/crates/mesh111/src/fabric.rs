@@ -33,11 +33,13 @@
 //!
 //! **No timers** (§1, §9): nothing here sleeps or schedules. Retries happen on
 //! link events (a connection's announce, a disconnect), contact events (a key
-//! arrives, a request is accepted), ACK evidence (§5 loss inference), and the
-//! explicit [`Fabric::retry`] (the UI's per-message retry) and
-//! [`Fabric::retry_all`] (an operator's retry-all). The daemon never calls
-//! `retry_all` on its own: it presumes every outstanding fragment lost, so an
-//! automatic call on a link event re-sent a 16-fragment transfer in flight
+//! arrives, a request is accepted), ACK evidence (§5 loss inference), the
+//! home hub's answer to a later put (what it ignored before that goes again,
+//! `Core::resend_ignored`), and the explicit [`Fabric::retry`] (the UI's
+//! per-message retry) and [`Fabric::retry_all`] (an operator's retry-all).
+//! The daemon never calls `retry_all` on its own: it presumes every
+//! outstanding fragment lost, so an automatic call on a link event re-sent a
+//! 16-fragment transfer in flight
 //! (the lock's three-node wire count read 31 frames); members re-fetch on
 //! link-up by themselves. Keepalive is the adapter's transport detail.
 //!
@@ -1378,7 +1380,8 @@ impl Fabric {
             tracker: TxTracker::new(),
             tx: BTreeMap::new(),
             custody_pending: HashMap::new(),
-            custody_inflight: HashSet::new(),
+            custody_inflight: HashMap::new(),
+            hub_sent: 0,
             ack_owed: BTreeMap::new(),
             pump_set: BTreeSet::new(),
             commit_owed: None,
@@ -1994,6 +1997,9 @@ struct Conn {
     push: PushWindow,
     /// The outbound link-up work ran.
     ready: bool,
+    /// Member side: the link-up's `MAILBOX_FETCH`, by its number in
+    /// [`Core::hub_sent`], until the home hub answers it or it is sent again.
+    fetching: Option<u64>,
 }
 
 impl Conn {
@@ -2001,6 +2007,14 @@ impl Conn {
         self.attributed.as_ref() == Some(node)
             || (self.outbound && self.claimed.as_ref() == Some(node))
     }
+}
+
+/// A `CUSTODY_PUT` the home hub has not answered: the connection it went out
+/// on and its number in [`Core::hub_sent`].
+#[derive(Debug, Clone)]
+struct PutSent {
+    ck: ConnKey,
+    nth: u64,
 }
 
 /// An own message that is not delivered yet (the outbox index).
@@ -2919,8 +2933,15 @@ struct Core {
     pending_keys: BTreeSet<NodeId>,
     tracker: TxTracker,
     tx: BTreeMap<i64, TxMsg>,
-    custody_pending: HashMap<[u8; 16], (i64, u8)>,
-    custody_inflight: HashSet<(i64, u8)>,
+    /// By `pkt_ref`, every fragment put to the home hub and not answered,
+    /// with its **first** put on that connection: all an answer proves, for
+    /// the answer to an earlier put of the fragment reads the same.
+    custody_pending: HashMap<[u8; 16], ((i64, u8), PutSent)>,
+    /// The last put of each fragment that is not to go again yet.
+    custody_inflight: HashMap<(i64, u8), PutSent>,
+    /// Numbers the puts and fetches queued for the home hub, in the order
+    /// they go out ([`Core::resend_ignored`]).
+    hub_sent: u64,
     ack_owed: BTreeMap<NodeId, Owed>,
     pump_set: BTreeSet<NodeId>,
     commit_owed: Option<u64>,
@@ -3365,8 +3386,10 @@ impl Core {
 
     fn hub_link_up(&mut self, ck: &ConnKey) {
         let Some(hub) = self.home_hub() else { return };
-        let cursor = self.store.cursor(hub.as_bytes()).unwrap_or(0);
-        self.send_control(ck, &hub, Kind::MailboxFetch, encode_cursor(cursor));
+        let cursor = self.fetch_from_hub(ck, &hub);
+        if let Some(c) = self.conns.get_mut(ck) {
+            c.fetching = Some(self.hub_sent);
+        }
         // §9: the hub keeps max(cursor), so committing the stored cursor
         // beside every fetch is idempotent and repairs a commit lost with a
         // socket or a restart.
@@ -3395,6 +3418,14 @@ impl Core {
         }
         self.pump_all();
         self.fabric_changed();
+    }
+
+    /// `MAILBOX_FETCH` from the stored cursor, which is returned.
+    fn fetch_from_hub(&mut self, ck: &ConnKey, hub: &NodeId) -> u64 {
+        let cursor = self.store.cursor(hub.as_bytes()).unwrap_or(0);
+        self.send_control(ck, hub, Kind::MailboxFetch, encode_cursor(cursor));
+        self.hub_sent += 1;
+        cursor
     }
 
     fn drop_conn(&mut self, ck: &ConnKey) {
@@ -3820,8 +3851,8 @@ impl Core {
             return;
         };
         self.tracker.forget(id);
-        self.custody_inflight.retain(|(i, _)| *i != id);
-        self.custody_pending.retain(|_, (i, _)| *i != id);
+        self.custody_inflight.retain(|(i, _), _| *i != id);
+        self.custody_pending.retain(|_, ((i, _), _)| *i != id);
         let reason = m.cancelled.then_some(Reason::Cancelled);
         match self
             .store
@@ -3945,7 +3976,7 @@ impl Core {
             }
             for idx in 0..m.count {
                 let f = self.tracker.get(id, idx);
-                if f.held || f.sacked || self.custody_inflight.contains(&(id, idx)) {
+                if f.held || f.sacked || self.custody_inflight.contains_key(&(id, idx)) {
                     continue;
                 }
                 let item = match stored.get(&(id, idx)) {
@@ -4009,8 +4040,19 @@ impl Core {
                 if sealed.len() > room {
                     continue;
                 }
-                self.custody_pending.insert(pkt_ref(&item), (id, idx));
-                self.custody_inflight.insert((id, idx));
+                self.hub_sent += 1;
+                let put = PutSent {
+                    ck: hub_ck.clone(),
+                    nth: self.hub_sent,
+                };
+                let (_, first) = self
+                    .custody_pending
+                    .entry(pkt_ref(&item))
+                    .or_insert_with(|| ((id, idx), put.clone()));
+                if first.ck != put.ck {
+                    *first = put.clone();
+                }
+                self.custody_inflight.insert((id, idx), put);
                 self.outq.push(Out {
                     ck: hub_ck.clone(),
                     frame: Frame::sealed(sealed),
@@ -4079,7 +4121,7 @@ impl Core {
             }
             (Tag::Custody(id, idx), Err(e)) => {
                 self.custody_inflight.remove(&(id, idx));
-                self.custody_pending.retain(|_, v| *v != (id, idx));
+                self.custody_pending.retain(|_, (k, _)| *k != (id, idx));
                 self.on_send_error(ck, &e);
             }
             (Tag::None, Err(e)) => self.on_send_error(ck, &e),
@@ -4414,15 +4456,24 @@ impl Core {
                 } else {
                     AckRead::Ignored
                 };
-                self.on_custody_ack(&sender, &opened.inner.payload, read);
+                self.on_custody_ack(ck.as_ref(), &sender, &opened.inner.payload, read);
             }
             Kind::MailboxFetch => {
                 if let Some(ck) = ck.as_ref().filter(|_| attributed) {
                     self.on_fetch(ck, &sender, &opened.inner.payload);
                 }
             }
-            Kind::MailboxItem => self.on_item(&sender, &opened.inner.payload),
-            Kind::MailboxCommit => self.on_commit(&sender, &opened.inner.payload),
+            Kind::MailboxItem => {
+                if Some(sender) == self.home_hub() {
+                    if let Some(c) = ck.as_ref().and_then(|k| self.conns.get_mut(k)) {
+                        c.fetching = None;
+                    }
+                }
+                self.on_item(&sender, &opened.inner.payload);
+            }
+            Kind::MailboxCommit => {
+                self.on_commit(ck.as_ref(), &sender, &opened.inner.payload);
+            }
             Kind::Enroll => {
                 if let Some(ck) = ck.as_ref().filter(|_| attributed) {
                     self.on_enroll(ck, &opened);
@@ -4995,7 +5046,10 @@ impl Core {
         }
     }
 
-    fn on_commit(&mut self, sender: &NodeId, payload: &[u8]) {
+    /// `ck`: where the commit came. It opens the stream there as a fetch
+    /// does: the one it rides beside (`hub_link_up`) may have been ignored,
+    /// and the member takes the first item for that fetch's answer.
+    fn on_commit(&mut self, ck: Option<&ConnKey>, sender: &NodeId, payload: &[u8]) {
         if !self.settings.holds_custody() || !self.is_member(sender) {
             return;
         }
@@ -5015,11 +5069,12 @@ impl Core {
             .filter(|(_, c)| c.attributed == Some(*sender))
             .map(|(k, _)| k.clone())
             .collect();
-        for ck in cks {
-            if let Some(c) = self.conns.get_mut(&ck) {
+        for k in cks {
+            if let Some(c) = self.conns.get_mut(&k) {
                 c.push.commit(cursor);
+                c.push.active |= ck == Some(&k);
             }
-            self.stream_items(&ck, sender);
+            self.stream_items(&k, sender);
         }
         self.fabric_changed();
     }
@@ -5107,8 +5162,14 @@ impl Core {
 
     // -- member side (§9) --------------------------------------------------
 
-    /// `read`: how a pair's receipt is read (the home hub's always is).
-    fn on_custody_ack(&mut self, sender: &NodeId, payload: &[u8], read: AckRead) {
+    /// `ck`: the connection it came on. `read`: how a pair's receipt is read (the home hub's always is).
+    fn on_custody_ack(
+        &mut self,
+        ck: Option<&ConnKey>,
+        sender: &NodeId,
+        payload: &[u8],
+        read: AckRead,
+    ) {
         // Layer 7 §5.3 amendment 11: a whole `tcp` pair's receipt for a
         // forward put (today only the home hub's acks are read). A replayed
         // (stale) one, or one on a connection not attributed to it, changes
@@ -5137,10 +5198,14 @@ impl Core {
         let Ok(ack) = CustodyAck::decode(payload) else {
             return;
         };
-        let Some((id, idx)) = self.custody_pending.remove(&ack.receipt.pkt_ref) else {
+        let Some(((id, idx), first)) = self.custody_pending.remove(&ack.receipt.pkt_ref) else {
             return;
         };
         self.custody_inflight.remove(&(id, idx));
+        if ck == Some(&first.ck) {
+            let member = ack.receipt.status != CustodyStatus::RejectUnenrolled;
+            self.resend_ignored(sender, &first, member);
+        }
         let Some((count, peer)) = self.tx.get(&id).map(|m| (m.count, m.peer)) else {
             return;
         };
@@ -5168,6 +5233,46 @@ impl Core {
                 }
                 self.set_state(id, MsgState::Sent, Some(reason));
             }
+        }
+    }
+
+    /// The home hub answered a fragment whose first put on the connection was
+    /// `put`. It answers there in order and at once (§9: `on_custody_put`,
+    /// `on_fetch`), so whatever last went out before `put` and has no answer
+    /// was ignored: a packet its window judged stale, or one lost on the way.
+    /// Those fragments leave the flight and are put again in message order,
+    /// the same stored bytes (the hub dedups by `pkt_ref`); an ignored
+    /// `MAILBOX_FETCH` is sent again to a hub this node is a `member` of, or
+    /// that hub would stream nothing here.
+    ///
+    /// It cannot loop: an answer is taken once per put and settles its
+    /// fragment (held, or rejected until the next link-up or retry), and what
+    /// goes again takes a later number, so only the answer to something first
+    /// sent after it can send it once more: a late answer to a fragment's
+    /// earlier put cannot. The fetch goes again once per link-up: a hub that
+    /// holds only what does not fit this path takes it and says nothing
+    /// (`on_fetch`). A member with nothing to put gets no
+    /// such answer: its ignored fetch waits for the next link-up or
+    /// [`Fabric::retry_all`]. The keepalive could not carry it: each side
+    /// writes its own on an interval (§8.1), so it answers nothing, and a
+    /// fetch repeated on it would be a poll of a hub that never answers.
+    fn resend_ignored(&mut self, hub: &NodeId, put: &PutSent, member: bool) {
+        let ignored: Vec<(i64, u8)> = self
+            .custody_inflight
+            .iter()
+            .filter(|(_, p)| p.ck == put.ck && p.nth < put.nth)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in ignored {
+            self.custody_inflight.remove(&k);
+            if let Some(m) = self.tx.get(&k.0) {
+                self.pump_set.insert(m.peer);
+            }
+        }
+        let conn = self.conns.get_mut(&put.ck).filter(|_| member);
+        if let Some(c) = conn.filter(|c| c.fetching.is_some_and(|nth| nth < put.nth)) {
+            c.fetching = None;
+            self.fetch_from_hub(&put.ck, hub);
         }
     }
 
@@ -5410,9 +5515,8 @@ impl Core {
         // A `CUSTODY_PUT` the hub ignored or lost holds its fragments in
         // flight until a disconnect: the retry re-PUTs them now (the same
         // stored bytes, so the hub dedups by `pkt_ref`; an ACK of the
-        // earlier PUT still matches the new entry).
-        self.custody_inflight.retain(|(i, _)| *i != id);
-        self.custody_pending.retain(|_, (i, _)| *i != id);
+        // earlier PUT still settles them).
+        self.custody_inflight.retain(|(i, _), _| *i != id);
         self.try_mint();
         self.pump_set.insert(peer);
         self.message(id)
@@ -5434,7 +5538,6 @@ impl Core {
             m.hub_rejected = false;
         }
         self.custody_inflight.clear();
-        self.custody_pending.clear();
         self.pump_set.extend(peers);
     }
 
@@ -8795,6 +8898,300 @@ mod tests {
             seen,
             vec![(Kind::MailboxFetch, 9), (Kind::MailboxCommit, 9)]
         );
+    }
+
+    /// A `tcp-lan`-sized link of `node`'s, for connections made by hand.
+    async fn lan_link(node: &TestNode) -> usize {
+        let end = |label: &str| EndSpec {
+            id: LinkId::new(label),
+            announce: TestSealer::from_label(label).own_announce(),
+            events: mpsc::unbounded_channel().0,
+            cfg: LossyConfig {
+                profile: PathProfile::tcp_lan(),
+                kind: LinkKind::TcpLan,
+                ..LossyConfig::default()
+            },
+        };
+        let (near, _far) = lossy::pair(end("near"), end("far"));
+        node.f.add_link(near, None).await.expect("link")
+    }
+
+    /// The home hub, played by the test on one connection of a member's.
+    struct HubByHand {
+        hub: TestSealer,
+        member: PeerKeys,
+        bob: NodeId,
+        ck: ConnKey,
+    }
+
+    impl HubByHand {
+        /// A member with a contact, bob, and a `tcp-lan`-sized connection
+        /// attributed to its home hub.
+        async fn new() -> (TestNode, HubByHand) {
+            let (hub, bob) = (TestSealer::from_label("hub"), TestSealer::from_label("bob"));
+            let settings = FabricSettings {
+                home_hub: Some(HomeHub {
+                    node_id: hub.node_id(),
+                    address: None,
+                }),
+                ..FabricSettings::default()
+            };
+            let m = test_node("member", settings);
+            pin_on(&m, &hub, Trust::Enrolled).await;
+            pin_on(&m, &bob, Trust::Oob).await;
+            let idx = lan_link(&m).await;
+            let ck: ConnKey = (idx, PeerAddr::Opaque(b"by hand".to_vec()));
+            let (k, hub_id) = (ck.clone(), hub.node_id());
+            m.f.call(move |c| {
+                c.try_mint();
+                let conn = Conn {
+                    attributed: Some(hub_id),
+                    ..Conn::default()
+                };
+                c.conns.insert(k, conn);
+            })
+            .await
+            .expect("actor");
+            let by_hand = HubByHand {
+                member: m.sealer.keys(),
+                bob: bob.node_id(),
+                hub,
+                ck,
+            };
+            (m, by_hand)
+        }
+
+        /// What the member sends the hub now: kinds, and a put's item.
+        fn takes(&self, c: &mut Core) -> Vec<(Kind, Vec<u8>)> {
+            c.flush();
+            std::mem::take(&mut c.outq)
+                .into_iter()
+                .filter(|o| o.ck == self.ck && o.frame.frame_type == FrameType::Sealed)
+                .map(|o| {
+                    let o = open_envelope(&self.hub, &o.frame.bytes, &|_| vec![self.member])
+                        .expect("opens");
+                    let p = &o.inner.payload;
+                    let item = decode_put(p).map_or(Vec::new(), |(_, i)| i.to_vec());
+                    (o.inner.kind, item)
+                })
+                .collect()
+        }
+
+        fn says(&self, c: &mut Core, ck: &ConnKey, kind: Kind, payload: Vec<u8>) {
+            let inner = Inner::new(&self.hub.node_id(), kind, MsgSeq::CONTROL, payload);
+            let sealed =
+                seal_envelope(&self.hub, &self.member, Priority::Control, &inner).expect("sealed");
+            c.on_sealed(Some(ck.clone()), &sealed);
+        }
+
+        /// `CUSTODY_ACK` for `item`.
+        fn answers(&self, c: &mut Core, ck: &ConnKey, item: &[u8], status: CustodyStatus) {
+            let receipt = CustodyReceipt {
+                status,
+                custody_seq: u64::from(status.is_held()),
+                pkt_ref: pkt_ref(item),
+            };
+            let ack = CustodyAck::build(&self.hub, receipt, &self.bob, false)
+                .and_then(|a| a.encode())
+                .expect("ack");
+            self.says(c, ck, Kind::CustodyAck, ack);
+        }
+
+        /// One message to bob; its item, which the member puts at once.
+        fn put_one(&self, c: &mut Core, text: &str) -> Vec<u8> {
+            c.send(self.bob, text, None).expect("queued");
+            let mut out = self.takes(c);
+            assert_eq!(out.len(), 1, "{text}: one put");
+            let (kind, item) = out.remove(0);
+            assert_eq!(kind, Kind::CustodyPut);
+            item
+        }
+    }
+
+    /// A `CUSTODY_PUT` the hub ignored goes again on the same connection once
+    /// the hub answers a later one: in message order, the same bytes, and
+    /// without a loop against a hub that ignores one item for good.
+    #[tokio::test]
+    async fn a_put_the_hub_ignored_goes_again_when_it_answers_a_later_one() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let ck = h.ck.clone();
+            let put = |i: &Vec<u8>| (Kind::CustodyPut, i.clone());
+            let items: Vec<Vec<u8>> = (1..=4).map(|i| h.put_one(c, &format!("m{i}"))).collect();
+            // 1 and 2 ignored, 3 taken.
+            h.answers(c, &ck, &items[2], CustodyStatus::Accepted);
+            assert_eq!(h.takes(c), vec![put(&items[0]), put(&items[1])]);
+            // 4 went out before them: its answer says nothing about them.
+            // Nor does the answer to 2, which may be to its first try.
+            for (i, status) in [(3, CustodyStatus::Accepted), (1, CustodyStatus::Duplicate)] {
+                h.answers(c, &ck, &items[i], status);
+                assert_eq!(h.takes(c), vec![]);
+            }
+            // 1 ignored for good: one more try per later message taken or
+            // refused, none for an answer already given or on another
+            // connection.
+            for (i, status) in [CustodyStatus::Accepted, CustodyStatus::RejectFull]
+                .into_iter()
+                .cycle()
+                .take(6)
+                .enumerate()
+            {
+                let later = h.put_one(c, &format!("later {i}"));
+                h.answers(c, &ck, &later, status);
+                assert_eq!(h.takes(c), vec![put(&items[0])], "{i}");
+                h.answers(c, &ck, &later, status);
+                assert_eq!(h.takes(c), vec![], "{i}: once");
+            }
+            let elsewhere = h.put_one(c, "elsewhere");
+            let other: ConnKey = (ck.0, PeerAddr::Opaque(b"other".to_vec()));
+            h.answers(c, &other, &elsewhere, CustodyStatus::Accepted);
+            assert_eq!(h.takes(c), vec![]);
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// An answer that was only slow proves nothing about what went out after
+    /// the put it is for: neither when the user retries a message whose
+    /// answer is on its way, nor on a link that reorders.
+    #[tokio::test]
+    async fn a_late_answer_to_an_earlier_try_sends_nothing_again() {
+        for retry in ["one", "all", "none"] {
+            let (m, h) = HubByHand::new().await;
+            m.f.call(move |c| {
+                let ck = h.ck.clone();
+                c.hub_link_up(&ck);
+                assert_eq!(h.takes(c), vec![(Kind::MailboxFetch, vec![])]);
+                h.says(c, &ck, Kind::MailboxItem, encode_item(0, &[]));
+                let items: Vec<Vec<u8>> = (1..=5).map(|i| h.put_one(c, &format!("m{i}"))).collect();
+                let mut order: Vec<&Vec<u8>> = items.iter().collect();
+                let again = match retry {
+                    "one" => {
+                        let id = *c.tx.keys().next().expect("m1");
+                        c.retry(id).expect("retried");
+                        1
+                    }
+                    "all" => {
+                        c.retry_all();
+                        6 // the fetch too
+                    }
+                    _ => {
+                        // The last answer overtakes the others, which come
+                        // in reverse: 1 to 4 go again, once.
+                        order.reverse();
+                        h.answers(c, &ck, order.remove(0), CustodyStatus::Accepted);
+                        4
+                    }
+                };
+                assert_eq!(h.takes(c).len(), again, "{retry}");
+                for item in order {
+                    h.answers(c, &ck, item, CustodyStatus::Accepted);
+                    assert_eq!(h.takes(c), vec![], "{retry}");
+                }
+                assert!(c.custody_pending.is_empty() && c.custody_inflight.is_empty());
+            })
+            .await
+            .expect("actor");
+        }
+    }
+
+    /// A `MAILBOX_FETCH` the hub ignored goes again on the hub's answer to a
+    /// later put, unless a `MAILBOX_ITEM` answered it, and once per link-up:
+    /// a hub that holds only what does not fit the path never answers it.
+    /// Never to a hub that does not know this member.
+    #[tokio::test]
+    async fn a_fetch_the_hub_ignored_goes_again_once() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let ck = h.ck.clone();
+            c.hub_link_up(&ck);
+            assert_eq!(h.takes(c), vec![(Kind::MailboxFetch, vec![])]);
+            let first = h.put_one(c, "ignored too");
+            let second = h.put_one(c, "taken");
+            h.answers(c, &ck, &second, CustodyStatus::Accepted);
+            assert_eq!(
+                h.takes(c),
+                vec![
+                    (Kind::MailboxFetch, vec![]),
+                    (Kind::CustodyPut, first.clone())
+                ]
+            );
+            // Answered, item-less: the next answers to puts ask no more.
+            h.says(c, &ck, Kind::MailboxItem, encode_item(0, &[]));
+            h.answers(c, &ck, &first, CustodyStatus::Accepted);
+            assert_eq!(h.takes(c), vec![]);
+            let third = h.put_one(c, "third");
+            h.answers(c, &ck, &third, CustodyStatus::Accepted);
+            assert_eq!(h.takes(c), vec![]);
+            // Never answered: one more, whatever the messages; and one more
+            // after the next link-up.
+            for _ in 0..2 {
+                c.hub_link_up(&ck);
+                assert_eq!(h.takes(c), vec![(Kind::MailboxFetch, vec![])]);
+                let mut again = 0;
+                for i in 0..20 {
+                    let item = h.put_one(c, &format!("{i}"));
+                    h.answers(c, &ck, &item, CustodyStatus::Accepted);
+                    again += h.takes(c).len();
+                }
+                assert_eq!(again, 1);
+            }
+            // Not enrolled there any more: that hub answers no fetch.
+            c.hub_link_up(&ck);
+            assert_eq!(h.takes(c), vec![(Kind::MailboxFetch, vec![])]);
+            let fourth = h.put_one(c, "fourth");
+            h.answers(c, &ck, &fourth, CustodyStatus::RejectUnenrolled);
+            assert_eq!(h.takes(c), vec![]);
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// A `MAILBOX_COMMIT` whose fetch the hub ignored still opens the stream
+    /// on its connection, for what is held and for what comes later: the
+    /// member takes the first item for the answer to its fetch.
+    #[tokio::test]
+    async fn a_commit_without_its_fetch_opens_the_stream() {
+        let settings = FabricSettings {
+            hub_role: true,
+            ..FabricSettings::default()
+        };
+        let h = test_node("hub", settings);
+        let m = TestSealer::from_label("m1");
+        pin_on(&h, &m, Trust::Enrolled).await;
+        let (id, keys, idx) = (m.node_id(), h.sealer.keys(), lan_link(&h).await);
+        let pushed =
+            h.f.call(move |c| {
+                let ck: ConnKey = (idx, PeerAddr::Opaque(b"m1".to_vec()));
+                let other: ConnKey = (idx, PeerAddr::Opaque(b"m1 again".to_vec()));
+                for k in [&ck, &other] {
+                    c.conns.entry(k.clone()).or_default().attributed = Some(id);
+                }
+                let pushes = |c: &mut Core| {
+                    let out = std::mem::take(&mut c.outq);
+                    let on = |k: &ConnKey| {
+                        out.iter()
+                            .filter(|o| o.ck == *k && matches!(o.tag, Tag::Push(_)))
+                            .count()
+                    };
+                    (on(&ck), on(&other))
+                };
+                let inner = Inner::new(&id, Kind::MailboxCommit, MsgSeq::CONTROL, encode_cursor(0));
+                let commit = seal_envelope(&m, &keys, Priority::Control, &inner).expect("sealed");
+                c.on_sealed(Some(ck.clone()), &commit);
+                let nothing_held = pushes(c);
+                c.store
+                    .custody_put(id.as_bytes(), &[1u8; MIN_PACKET_LEN])
+                    .expect("put");
+                c.push_to(&id);
+                let later = pushes(c);
+                c.conns.remove(&ck);
+                c.conns.remove(&other);
+                (nothing_held, later)
+            })
+            .await
+            .expect("actor");
+        assert_eq!(pushed, ((0, 0), (1, 0)), "only where the commit came");
     }
 
     #[tokio::test]

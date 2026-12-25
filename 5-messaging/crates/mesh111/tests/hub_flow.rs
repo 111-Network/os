@@ -11,7 +11,8 @@
 //! abandoned wait releases what it started but never a configured peer's dial
 //! or a contact that existed before. Lock fixes (integrated review): a lost
 //! `CUSTODY_PUT` is re-PUT by the message's retry and a lost push re-fetched
-//! by `retry_all` (m1); leaving the hub keeps a configured peer's dial at
+//! by `retry_all` (m1), and a lost first fetch and put heal with the next
+//! message; leaving the hub keeps a configured peer's dial at
 //! the same address (m2); `hub.reachable` needs the hub's own answer on the
 //! current connection, never just a dialed socket and an announce (m3).
 
@@ -831,6 +832,49 @@ async fn a_lost_custody_put_is_put_again_by_the_messages_retry() {
     assert!(ea.stats().sent > sent, "a second CUSTODY_PUT went out");
     assert_eq!(ea.stats().dropped, 1);
     assert_eq!(h.f.status().await.unwrap().custody.0, 1);
+}
+
+/// Everything a member sends first on a connection is ignored (here: lost):
+/// its `MAILBOX_FETCH` and its first `CUSTODY_PUT`. The next message heals
+/// both, with no retry and no reconnect: the lost put goes again, and so does
+/// the fetch, so what the hub held for the member arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_first_fetch_and_put_heal_with_the_next_message() {
+    let d = Dirs::new();
+    let (h, haddr) = hub(&d).await;
+    let a = member(&d, "alice", &h, haddr).await;
+    let b = member(&d, "bob", &h, haddr).await;
+    exchange_cards(&a.f, &b.f).await;
+    b.t.release(haddr);
+    until(10, || async { (hub_peers(&h).await == 1).then_some(()) }).await;
+    let held = a.f.send(b.ident.id(), "held for bob", None).await.unwrap();
+    until_state(&a.f, held, MsgState::Relayed, 10).await;
+    // Bob's way back loses his first two sealed frames.
+    let seen = Arc::new(AtomicUsize::new(0));
+    let lose_two: DropFilter = Arc::new(move |f: &Frame| {
+        f.frame_type == FrameType::Sealed && seen.fetch_add(1, Ordering::SeqCst) < 2
+    });
+    let (eb, _eh) = lossy_pair(
+        (&b.f, &b.ident),
+        (&h.f, &h.ident),
+        tcp_like(Some(lose_two)),
+        tcp_like(None),
+    )
+    .await;
+    until(10, || async { (eb.stats().dropped == 1).then_some(()) }).await;
+    let first = b.f.send(a.ident.id(), "first", None).await.unwrap();
+    until(10, || async { (eb.stats().dropped == 2).then_some(()) }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.f.message(first).await.unwrap().state, MsgState::Sent);
+    assert!(inbox(&b.f, a.ident.id()).await.is_empty());
+
+    let second = b.f.send(a.ident.id(), "second", None).await.unwrap();
+    until_state(&b.f, second, MsgState::Delivered, 10).await;
+    until_state(&b.f, first, MsgState::Delivered, 10).await;
+    until_state(&a.f, held, MsgState::Delivered, 10).await;
+    assert_eq!(eb.stats().dropped, 2);
+    assert_eq!(inbox(&b.f, a.ident.id()).await.len(), 1);
+    assert_eq!(inbox(&a.f, b.ident.id()).await.len(), 2);
 }
 
 /// m1: a pushed `MAILBOX_ITEM` lost on a live connection is streamed again

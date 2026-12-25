@@ -78,7 +78,7 @@ pub fn router() -> ApiRouter {
 
 async fn status(State(api): State<Arc<ApiState>>) -> Response {
     let Some(h) = api.ext::<Arc<FabricHandle>>() else {
-        return fabric::not_running().into_response();
+        return fabric::starting().into_response();
     };
     match h.status_json().await {
         Ok(v) => Json(v).into_response(),
@@ -514,6 +514,42 @@ async fn settings(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>, body: Byt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard answers before the daemon has started the fabric: the
+    /// routes say so, and keep "did not open" for a fabric that is down.
+    #[tokio::test]
+    async fn a_fabric_not_started_yet_is_starting_not_failed() {
+        use crate::daemon::dashboard::api_v1::ApiConfig;
+        use crate::daemon::dashboard::DashboardState;
+        use crate::daemon::fabric::FabricConfig;
+        use crate::daemon::DaemonLayout;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        let layout = DaemonLayout {
+            root: dir.path().to_path_buf(),
+            etc: dir.path().join("etc"),
+        };
+        let mut cfg = ApiConfig::new(layout.clone(), false);
+        cfg.persist_auth = false;
+        let dash = std::sync::RwLock::new(DashboardState::new("t"));
+        let api = ApiState::new(Arc::new(dash), cfg);
+
+        let p = handle(&api).unwrap_err();
+        assert_eq!(p.status, 503);
+        assert_eq!(p.title, "Messaging is starting; try again in a moment.");
+        assert_eq!(p.detail, None);
+        let r = status(State(api.clone())).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Messaging is starting"));
+
+        // Started without an identity: there, and down.
+        let down = fabric::start(FabricConfig::production(&layout, None), None, &api).await;
+        api.insert_ext(down);
+        let p = handle(&api).unwrap_err();
+        assert_eq!(p.title, "Messaging is not running on this node.");
+        assert!(p.detail.unwrap().contains("did not open"));
+    }
 
     #[test]
     fn settings_body() {

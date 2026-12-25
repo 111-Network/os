@@ -94,3 +94,7 @@ stated: panel-guard #2 (LAN origin, header-less same-site GET), A12's memory-onl
 _after the build (2026-12-24): `PATCH /fabric/settings` sets the quotas first, then writes the file, then changes the switches: a file that cannot be
 written is a 500 and no switch changes (a quota sent with it stays set, and the answer says so). A pairing's half and an enrolment that could not be
 saved are a 500 too._
+
+_after the build (2026-12-25, lab scenario S4): two power cuts of a hub in a row left its members deaf. A put the hub ignored goes again on the
+hub's answer to a put first sent later, an unanswered fetch once per link-up, and a commit opens the stream (§9, as built); the cause itself was
+id111's receive jump (`2-identity/README.md` §13.1, A12)._

@@ -297,7 +297,7 @@ pub struct PushWindow {
     pub high: u64,
     /// Streamed, not yet committed.
     pub inflight: VecDeque<u64>,
-    /// The member has fetched on this connection.
+    /// The member has fetched on this connection, or committed its cursor.
     pub active: bool,
 }
 
