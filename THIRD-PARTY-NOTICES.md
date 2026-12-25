@@ -37,7 +37,7 @@ Inputs at generation time (SHA-256):
 ```
 ecc041b2f735a1b5c824b1b6df1ecccda8b8b0da707ed9ad81b36d05803a8127  1-bootstrap/Cargo.lock
 9f779bdf23242c905a0106412a0cc6aa7b1b90ad985547d18674f6639e0b1d47  3-intelligence/Cargo.lock
-08c2709c1e59a5a9274d4ac88ff32ccfaa019b3e0042ea50c7f609e35d4fb225  4-interface/ui/pnpm-lock.yaml
+f95c9ce03d5f37906809b66ec6e9c3508b53e36d17593cd8816c68f2f82d64d1  4-interface/ui/pnpm-lock.yaml
 cf48326b784772c17f4528dc6739cf2678503e094f1b3aff09e4cbf91530eaaa  1-bootstrap/scripts/meshmud-build.sh#pins
 400cb0b51eeea71a1a14af6103fe79a87fc4aa0783a917aa28a694bb614e5c82  1-bootstrap/scripts/meshtastic-web-build.sh#pins
 b077e56d26a629af7093ffeb32862f9d31381c672030a7d66e1dcdea1fcdc4a1  1-bootstrap/scripts/notices/meshmud-v1.0.0.go.mod
@@ -61,7 +61,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 | Group | Components |
 |---|---|
 | Rust crates | 233 |
-| JavaScript packages | 7 |
+| JavaScript packages | 25 |
 | Go modules (meshmud closure, CI-built binary) | 14 + meshmud + the Go standard library |
 | Python packages (presence venv) | 16 |
 | Web client bundle | 1 (Meshtastic web client, GPL-3.0-only, served unmodified) |
@@ -391,12 +391,30 @@ Notes:
 
 ## JavaScript packages (dashboard bundle)
 
-7 production packages from `4-interface/ui`.
+25 production packages from `4-interface/ui`.
 
 - `jsqr` 1.4.0 — Apache-2.0 — https://github.com/cozmo/jsQR — no copyright line found
+- `leaflet` 1.9.4 — BSD-2-Clause — git://github.com/Leaflet/Leaflet.git — Copyright (c) 2010-2023, Volodymyr Agafonkin; Copyright (c) 2010-2011, CloudMade
+- `@mapbox/vector-tile` 2.0.5 — BSD-3-Clause — https://github.com/mapbox/vector-tile-js.git — Copyright (c) 2024, Mapbox
+- `@protomaps/basemaps` 5.7.2 — BSD-3-Clause — https://github.com/protomaps/basemaps.git — none in package; license from package.json
+- `pbf` 4.0.2 — BSD-3-Clause — ssh://git@github.com/mapbox/pbf.git — Copyright (c) 2024, Mapbox
+- `pmtiles` 3.2.1 — BSD-3-Clause — https://github.com/protomaps/pmtiles — none in package; license from package.json
+- `protomaps-leaflet` 5.1.0 — BSD-3-Clause — git://github.com/protomaps/protomaps-leaflet.git — Copyright 2021-2024 Protomaps LLC
+- `@mapbox/point-geometry` 1.1.0 — ISC — git@github.com:mapbox/point-geometry.git — Copyright (c) 2024, Mapbox
+- `potpack` 1.0.2 — ISC — https://github.com/mapbox/potpack.git — Copyright (c) 2018, Mapbox
+- `quickselect` 2.0.0 — ISC — https://www.npmjs.com/package/quickselect — Copyright (c) 2018, Vladimir Agafonkin
+- `@types/css-font-loading-module` 0.0.7 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `@types/geojson` 7946.0.16 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `@types/leaflet` 1.9.23 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `@types/rbush` 3.0.4 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `color2k` 2.2.0 — MIT — https://github.com/ricokahler/color2k.git — Copyright (c) 2020 Rico Kahler
+- `fflate` 0.8.4 — MIT — https://github.com/101arrowz/fflate — Copyright (c) 2026 Arjun Barrett
+- `protocol-buffers-schema` 3.6.1 — MIT — https://github.com/mafintosh/protocol-buffers-schema — Copyright (c) 2014 Mathias Buus
+- `rbush` 3.0.1 — MIT — git://github.com/mourner/rbush.git — Copyright (c) 2016 Vladimir Agafonkin
 - `react` 19.3.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `react-dom` 19.3.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `regexparam` 3.0.0 — MIT — https://github.com/lukeed/regexparam — Copyright (c) Luke Edwards (lukeed.com)
+- `resolve-protobuf-schema` 2.1.0 — MIT — https://github.com/mafintosh/resolve-protobuf-schema.git — Copyright (c) 2014 Mathias Buus
 - `scheduler` 0.28.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `use-sync-external-store` 1.7.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `wouter` 3.13.0 — Unlicense — https://github.com/molefrog/wouter.git — none in package; license from package.json
