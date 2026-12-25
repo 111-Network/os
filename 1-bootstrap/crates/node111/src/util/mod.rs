@@ -7,3 +7,4 @@ pub mod http_async;
 pub mod paths;
 pub mod run;
 pub mod stderr;
+pub mod toml_text;

@@ -3,6 +3,7 @@
 
 use node111::floor::Floor;
 use node111::manifest::ChannelManifest;
+use std::path::{Path, PathBuf};
 
 fn fixture_text() -> String {
     String::from_utf8(
@@ -121,17 +122,19 @@ fn parse_verified_happy_path_and_floor_refusal() {
     );
 }
 
-/// T15 round-trip: the generator's output parses through the T2 parser.
-#[test]
-fn generated_manifest_parses() {
-    if std::process::Command::new("python3")
+fn python3_absent() -> bool {
+    let absent = std::process::Command::new("python3")
         .arg("--version")
         .output()
-        .is_err()
-    {
+        .is_err();
+    if absent {
         eprintln!("python3 absent — skipping generator round-trip");
-        return;
     }
+    absent
+}
+
+/// The least a release holds, under the names the generator takes them by.
+fn artifacts() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let arts = dir.path().join("artifacts");
     std::fs::create_dir_all(&arts).unwrap();
@@ -148,8 +151,12 @@ fn generated_manifest_parses() {
     )
     .unwrap();
     std::fs::write(arts.join("kb.tar.gz"), b"fake kb").unwrap();
-    let out = dir.path().join("channel-111-stable.toml");
-    let status = std::process::Command::new("python3")
+    (dir, arts)
+}
+
+/// `gen-manifest.py` over `arts`; an argument in `more` replaces its default here.
+fn generate(arts: &Path, out: &Path, more: &[&str]) -> std::process::Output {
+    std::process::Command::new("python3")
         .arg(format!(
             "{}/../../manifest/gen-manifest.py",
             env!("CARGO_MANIFEST_DIR")
@@ -170,8 +177,20 @@ fn generated_manifest_parses() {
             "--out",
             out.to_str().unwrap(),
         ])
+        .args(more)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// T15 round-trip: the generator's output parses through the T2 parser.
+#[test]
+fn generated_manifest_parses() {
+    if python3_absent() {
+        return;
+    }
+    let (dir, arts) = artifacts();
+    let out = dir.path().join("channel-111-stable.toml");
+    let status = generate(&arts, &out, &[]);
     assert!(
         status.status.success(),
         "gen-manifest failed: {}",
@@ -189,6 +208,50 @@ fn generated_manifest_parses() {
     );
     assert_eq!(payload.size, 12);
     assert_eq!(m.keychain().len(), 1);
+}
+
+/// A node refuses a manifest over its bounds before the signature, so a release that ships one is a
+/// release no fielded node updates to: the generator refuses it first, at the same count.
+#[test]
+fn the_generator_writes_nothing_a_fielded_node_refuses_unread() {
+    /// The marks a node at the first release with a bound reads: frozen, whatever a later one takes.
+    const FIELDED_MARKS: usize = 8 * 1024;
+    if python3_absent() {
+        return;
+    }
+    let (dir, arts) = artifacts();
+    let debs = dir.path().join("debs");
+    std::fs::create_dir_all(&debs).unwrap();
+    let out = dir.path().join("channel-111-stable.toml");
+    // the marks of a deb are 6, of all else 29
+    let most = (FIELDED_MARKS - 29) / 6;
+    for i in 0..=most {
+        std::fs::write(debs.join(format!("d{i}_1.deb")), b"x").unwrap();
+    }
+    let refused = |more: &[&str], why: &str| {
+        let o = generate(&arts, &out, more);
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && e.contains(why), "{why}: {e}");
+        assert!(!out.exists());
+    };
+    let with_debs = ["--debs-dir", debs.to_str().unwrap()];
+    refused(&with_debs, "marks");
+    std::fs::remove_file(debs.join("d0_1.deb")).unwrap();
+    let long = format!("https://example.invalid/{}", "a".repeat(800));
+    refused(&[&with_debs[..], &["--url-base", &long]].concat(), "bytes");
+    refused(&["--pubkey", "RW\"\na.b = \"1"], "a dotted key");
+    // one level more than a node reads; what a string holds is no level
+    let nested = |n: usize| format!("RW\"\na = {}{}\nb = \"[[{{", "[".repeat(n), "]".repeat(n));
+    refused(&["--pubkey", &nested(9)], "nested");
+    let parsed = |more: &[&str]| {
+        let o = generate(&arts, &out, more);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        ChannelManifest::parse(&std::fs::read_to_string(&out).unwrap())
+    };
+    let e = parsed(&["--pubkey", &nested(8)]).unwrap_err().to_string();
+    assert!(e.contains("unknown field"), "{e}");
+    // the most the generator writes is no more than a node reads
+    assert_eq!(parsed(&with_debs).unwrap().termux_debs().len(), most);
 }
 
 #[test]

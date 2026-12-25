@@ -8,6 +8,7 @@
 //! was the research-suggested mechanism; sysfs carries identical data. The
 //! nusb dep remains for Layer 6 radio work.)
 
+use crate::util::toml_text::{self, Limits, MARKS};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -126,8 +127,8 @@ struct RawRadio {
 /// Parse the embedded LoRa table. Panics only on a build-time-embedded corrupt
 /// table (covered by unit test, so a panic means a broken build, not bad input).
 pub fn lora_table() -> Vec<RadioRule> {
-    let raw: RawTable =
-        toml::from_str(LORA_TABLE_TOML).expect("embedded lora-table.toml is valid (unit-tested)");
+    let raw: RawTable = toml_text::read(LORA_TABLE_TOML, Limits::of(LORA_TABLE_TOML.len(), MARKS))
+        .expect("embedded lora-table.toml is valid (unit-tested)");
     raw.radio
         .into_iter()
         .map(|r| RadioRule {

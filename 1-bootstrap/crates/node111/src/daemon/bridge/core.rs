@@ -42,6 +42,7 @@ use crate::daemon::dashboard::api_v1::networks::in_order;
 use crate::daemon::dashboard::api_v1::transport::TransportApi;
 use crate::daemon::dashboard::api_v1::{ApiState, Problem};
 use crate::daemon::fabric::{self as fab, json as fjson, FabricHandle};
+use crate::util::toml_text::{self, Limits, MARKS};
 use axum::http::StatusCode;
 use futures_util::FutureExt;
 use mesh111::fabric::{Fabric, FabricError};
@@ -194,7 +195,8 @@ pub fn parse_manifest(file: &str, bytes: &[u8]) -> Result<AdapterManifest, Strin
         return Err("larger than 16 KiB".into());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
-    let raw: RawManifest = toml::from_str(text).map_err(|e| e.to_string())?;
+    let raw: RawManifest =
+        toml_text::read(text, Limits::of(MAX_MANIFEST_BYTES, MARKS)).map_err(|e| e.to_string())?;
     if !valid_network_id(&raw.id) {
         return Err(format!("id {:?} is not a network id", raw.id));
     }

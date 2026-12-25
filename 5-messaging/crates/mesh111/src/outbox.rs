@@ -440,6 +440,28 @@ mod tests {
         );
     }
 
+    /// `ciborium` reads no more than 256 levels: what it reads, a thread's stack holds.
+    #[test]
+    fn a_body_nested_as_deep_as_it_parses_is_decoded() {
+        let decode = |head: &[u8], n: usize| {
+            let key_9 = [
+                &[0xa2, 0x01, 0x61, b'a', 0x09][..],
+                &head.repeat(n),
+                &[0x00],
+            ]
+            .concat();
+            let thread = std::thread::Builder::new().stack_size(2 << 20);
+            let read = thread.spawn(move || MessageBody::decode(&key_9)).unwrap();
+            read.join().unwrap()
+        };
+        // arrays, maps and tags
+        for head in [&[0x81][..], &[0xa1, 0x00], &[0xc6]] {
+            assert_eq!(decode(head, 255), Ok(MessageBody::text("a")));
+            assert_eq!(decode(head, 256), Err(BodyError::NotCbor));
+            assert_eq!(decode(head, 100_000), Err(BodyError::NotCbor));
+        }
+    }
+
     #[test]
     fn ack_basic_prefix_and_ranges() {
         let snap = vec![ep(5, 3, &[(5, 2), (9, 1)], &[(12, 4, 0b0101)])];

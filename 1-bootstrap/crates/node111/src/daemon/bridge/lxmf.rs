@@ -2000,6 +2000,22 @@ mod tests {
         )
     }
 
+    /// `serde_json` reads no more than 128 levels: what it reads, a thread's stack holds.
+    #[test]
+    fn a_field_nested_as_deep_as_the_line_parses_is_dropped_alone() {
+        let deep = |n: usize| {
+            let line = msg(
+                &format!(r#"{{"9":{}{}}}"#, "[".repeat(n), "]".repeat(n)),
+                "",
+            );
+            let thread = std::thread::Builder::new().stack_size(2 << 20);
+            let read = thread.spawn(move || parse_line(&line)).unwrap();
+            read.join().unwrap()
+        };
+        assert!(matches!(deep(125), Ok(Line::Msg(m)) if m.fields_dropped == 1));
+        assert!(deep(126).is_err());
+    }
+
     #[test]
     fn ready_lines_validate_every_field() {
         let pk = "ab".repeat(64);

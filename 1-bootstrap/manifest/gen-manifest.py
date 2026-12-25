@@ -50,11 +50,15 @@ A wrong hash is refused like a missing entry: every node's stage-time verify_tre
 payload. The error names the first offending path: an unlisted file first (bytewise order), then a
 listed one that is absent or whose hash differs (listing order). The release checklist keeps
 `sha256sum -c share/payload.manifest` as the human cross-check.
+
+A manifest over what the nodes in the field read (WIRE_MAX_*, or one with a dotted key) is refused
+too: they refuse it before its signature, and could never update again.
 """
 import argparse
 import glob
 import hashlib
 import os
+import re
 import sys
 import tarfile
 
@@ -100,6 +104,19 @@ PAYLOAD_LISTING = "share/payload.manifest"
 TAR_MAX_MEMBERS = 262144
 # One listing line is `sha256  relpath`; the bound covers TAR_MAX_MEMBERS long lines.
 LISTING_MAX_BYTES = 64 << 20
+
+# The most a node reads of a manifest, checked before the signature (manifest.rs MANIFEST_MAX_BYTES,
+# MANIFEST_MAX_MARKS; util/toml_text.rs NESTING). Frozen by the first release that checks them: a
+# later binary may read more, the nodes still at that release do not.
+WIRE_MAX_BYTES = 1 << 20
+WIRE_MAX_MARKS = 8192
+WIRE_MAX_NESTING = 8
+# A TOML string or comment: what it holds is no mark.
+TOML_OPAQUE = re.compile(
+    r'"""(?:\\.|"{1,2}(?!")|[^"\\])*"{3,5}'
+    r"|'''(?:'{1,2}(?!')|[^'])*'{3,5}"
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'[^']*'|#[^\n]*", re.S)
 
 
 def fail(msg):
@@ -301,6 +318,28 @@ def check_payload(path, triple, meshmud, web_listing, lock, pins_any):
     check_listing(entries, kept[PAYLOAD_LISTING], what)
 
 
+def check_wire(text):
+    """The manifest is one that every node in the field parses (util/toml_text.rs `count`)."""
+    size = len(text.encode("utf-8"))
+    if size > WIRE_MAX_BYTES:
+        fail(f"the manifest is {size} bytes; a node reads at most {WIRE_MAX_BYTES}")
+    bare = TOML_OPAQUE.sub("s", text)
+    marks = sum(bare.count(c) for c in "{[=,.")
+    if marks > WIRE_MAX_MARKS:
+        fail(f"the manifest holds {marks} marks ({{[=,.); a node reads at most {WIRE_MAX_MARKS}")
+    depth = dots = 0
+    for c in bare:
+        if c == "=" and dots:
+            fail("the manifest holds a dotted key (a.b = 1), which no node reads")
+        if c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth = max(0, depth - 1)
+        dots = dots + 1 if c == "." else 0 if c in "{[}]=,\n" else dots
+        if max(depth, dots) > WIRE_MAX_NESTING:
+            fail(f"the manifest is nested over {WIRE_MAX_NESTING} deep, which no node reads")
+
+
 def sha256_of(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -429,8 +468,10 @@ def main():
         lines.append(f'signature_by_previous = """{a.sig_by_prev}"""')
     lines.append("")
 
+    text = "\n".join(lines)
+    check_wire(text)
     with open(a.out, "w") as f:
-        f.write("\n".join(lines))
+        f.write(text)
     print(f"wrote {a.out}")
 
 

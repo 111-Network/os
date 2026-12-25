@@ -88,7 +88,9 @@
 //! [`KEYCHAIN_MAX`] of them, unknown fields rejected (`deny_unknown_fields` —
 //! evolution bumps `manifest-version`). `parse_verified` refuses a manifest over
 //! [`MANIFEST_MAX_BYTES`] or a signature over [`SIGNATURE_MAX_BYTES`] before it
-//! parses either.
+//! parses either, and one over [`MANIFEST_MAX_MARKS`], nested deeper than it
+//! ever is or with a dotted key (`a.b = 1`) before the TOML parser sees it; the
+//! generator refuses to write one of those.
 //!
 //! ## Layer 5 entries (D20; `os/5-messaging/README.md` §2, §13, §14, §19 L1)
 //!
@@ -144,6 +146,7 @@
 
 use crate::calver::Calver;
 use crate::floor::Floor;
+use crate::util::toml_text::{self, Limits};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -155,6 +158,13 @@ pub const STABLE_CHANNEL: &str = "stable";
 /// Largest manifest `parse_verified` reads (checked before the TOML parse). A full
 /// release manifest is a few KB; the cap only bounds what foreign bytes can cost.
 pub const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
+
+/// Most marks (brackets, commas, dots, equals signs) a manifest holds. The keychain that names
+/// the signing key is in the file, so its bytes are parsed before any signature is checked, and
+/// each mark costs the parser about 1 KB. A release holds 90, a full keychain 1,280 more. A node
+/// never updates to a release whose manifest it refuses, so `gen-manifest.py` holds every later one
+/// to this release's bounds: raising this one gives a release no more room.
+pub const MANIFEST_MAX_MARKS: usize = 8 * 1024;
 
 /// Largest detached `.minisig` text `parse_verified` reads (a real one is ~300 B).
 pub const SIGNATURE_MAX_BYTES: usize = 8 * 1024;
@@ -392,11 +402,13 @@ fn artifact(name: String, field: &str, raw: RawArtifact) -> anyhow::Result<Pinne
 }
 
 impl ChannelManifest {
-    /// Parse and structurally validate. Does NOT verify the signature — see
-    /// `parse_verified` for the contractual chain.
+    /// Parse (within [`MANIFEST_MAX_BYTES`], [`MANIFEST_MAX_MARKS`] and `util::toml_text`'s
+    /// nesting, with no dotted key, all checked first) and structurally validate. Does NOT verify
+    /// the signature — see `parse_verified` for the contractual chain.
     pub fn parse(toml_str: &str) -> anyhow::Result<Self> {
         let raw: RawManifest =
-            toml::from_str(toml_str).map_err(|e| anyhow::anyhow!("manifest TOML: {e}"))?;
+            toml_text::read(toml_str, Limits::of(MANIFEST_MAX_BYTES, MANIFEST_MAX_MARKS))
+                .map_err(|e| anyhow::anyhow!("manifest TOML: {e}"))?;
         anyhow::ensure!(
             raw.manifest_version == 1,
             "unsupported manifest-version {}",
@@ -1088,6 +1100,64 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("signature is"), "{e}");
+    }
+
+    /// Anyone can serve a manifest, and it is parsed before its signature is checked: what the
+    /// parser would take 363 MB for is refused by a count, unread.
+    #[test]
+    fn a_manifest_of_too_many_or_of_dotted_keys_is_refused_before_the_parse() {
+        let verify = |text: &str| {
+            assert!(text.len() <= MANIFEST_MAX_BYTES);
+            ChannelManifest::parse_verified(
+                text.as_bytes(),
+                "",
+                key_line(TEST_PUB),
+                &Floor::initial(),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        // none is TOML to its end: a count refused it, not the parser
+        let many: String = (0..36_000)
+            .map(|i| format!("a{i}.b.c.d.e.f.g.h=1\n"))
+            .collect();
+        for text in [
+            many + "]",
+            "a = 1\n".repeat(MANIFEST_MAX_MARKS + 1) + "]",
+            "[[deb]]\n".repeat(MANIFEST_MAX_MARKS) + "]",
+            format!("a = [{}", "1,".repeat(500_000)),
+        ] {
+            let e = verify(&text);
+            assert!(e.ends_with("more keys and values than it may hold"), "{e}");
+        }
+        let e = verify(&format!("{CANONICAL}\n[x]\na.b = 1\n]"));
+        assert!(e.contains("a dotted key"), "{e}");
+        let e = verify(&format!("{CANONICAL}\nx = {}", "[".repeat(1_000)));
+        assert!(e.ends_with("nested too deeply"), "{e}");
+    }
+
+    /// A full keychain and more targets and packages than any release ships.
+    #[test]
+    fn a_manifest_far_larger_than_a_release_is_within_the_marks() {
+        let pin = format!(
+            "url = \"https://x/y\"\nsha256 = \"{}\"\nsize = 1\n",
+            "a".repeat(64)
+        );
+        let mut text = UNLISTED.split("[[keychain]]").next().unwrap().to_string();
+        for i in 0..100 {
+            text += &format!("[pkg.111.target.t{i}]\n{pin}[payload.t{i}]\n{pin}");
+            text += &format!("[[deb]]\nname = \"d{i}\"\n{pin}[bundle.b{i}]\n{pin}");
+            text += &format!("tree-sha256 = \"{}\"\n", "a".repeat(64));
+        }
+        for g in 0..KEYCHAIN_MAX {
+            text += &format!("[[keychain]]\ngeneration = {g}\npubkey = \"RWx\"\n");
+            if g > 0 {
+                text += "signature_by_previous = \"x\"\n";
+            }
+        }
+        let m = ChannelManifest::parse(&text).unwrap();
+        assert_eq!(m.keychain().len(), KEYCHAIN_MAX);
+        assert!(m.payloads().len() >= 100);
     }
 
     #[test]

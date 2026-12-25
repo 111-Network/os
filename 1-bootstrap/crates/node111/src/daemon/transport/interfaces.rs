@@ -38,6 +38,7 @@ use crate::daemon::devices::valid_id;
 use crate::daemon::meshtastic::meshmud::{valid_serial_path, Uplink};
 use crate::daemon::ports::port_key;
 use crate::install::categorize::Category;
+use crate::util::toml_text::{self, Limits, TomlError, MOST_NESTING};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -51,6 +52,16 @@ pub const FILE: &str = "interfaces.toml";
 pub const SCHEMA: u32 = 1;
 /// Read cap, checked before the parse (the file is a few KB).
 pub const MAX_FILE_BYTES: u64 = 64 * 1024;
+/// What is checked before the parse, as wide as a stack and the memory allow: a file refused here is
+/// moved aside with every interface in it, and it may be a newer release's (told by its schema and
+/// left alone) or one edited by hand (`params.txpower = 14`). The marks are more than
+/// [`MAX_FILE_BYTES`] of whole entries hold.
+const LIMITS: Limits = Limits {
+    bytes: MAX_FILE_BYTES as usize,
+    marks: 4 * 1024,
+    nesting: MOST_NESTING,
+    dotted_keys: true,
+};
 /// Most `[[interface]]` entries accepted.
 pub const MAX_INTERFACES: usize = 32;
 /// Longest stanza name (bytes, after sanitizing).
@@ -1138,12 +1149,12 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Parse and validate file text (size checked by the caller).
+/// Parse and validate file text (its size, marks and nesting before the parse).
 pub fn parse(text: &str) -> Result<InterfacesFile, LoadError> {
+    let refused = |e: TomlError| LoadError::Parse(short_err(&e.to_string()));
     // the schema first, leniently: a newer file may carry keys this binary
     // does not know and must be left alone, not moved aside
-    let table: toml::Table =
-        toml::from_str(text).map_err(|e| LoadError::Parse(short_err(&e.to_string())))?;
+    let table: toml::Table = toml_text::read(text, LIMITS).map_err(refused)?;
     match table.get("schema").and_then(toml::Value::as_integer) {
         Some(v) if v > i64::from(SCHEMA) => {
             return Err(LoadError::Newer(u32::try_from(v).unwrap_or(u32::MAX)))
@@ -1151,8 +1162,7 @@ pub fn parse(text: &str) -> Result<InterfacesFile, LoadError> {
         Some(_) => {}
         None => return Err(LoadError::Parse("no schema".into())),
     }
-    let f: InterfacesFile =
-        toml::from_str(text).map_err(|e| LoadError::Parse(short_err(&e.to_string())))?;
+    let f: InterfacesFile = toml_text::read(text, LIMITS).map_err(refused)?;
     f.validate().map_err(LoadError::Invalid)?;
     Ok(f)
 }
@@ -1777,6 +1787,54 @@ params = { node_num = 168430090 }
             parse("schema = 2\nfuture = { x = 1 }\n"),
             Err(LoadError::Newer(2))
         );
+    }
+
+    /// Whatever fits the size is told by its schema: the marks refuse no file that a release wrote.
+    #[test]
+    fn a_newer_file_as_large_as_it_may_be_is_known_as_one() {
+        let mut full = rnode("RNode 1", "/dev/ttyACM0");
+        (full.device, full.region) = (Some("dev-0001".into()), Some("EU_868".into()));
+        full.params.insert("flow_control".into(), true.into());
+        full.params.insert("id_interval".into(), 600.into());
+        full.params.insert("id_callsign".into(), "N0CALL".into());
+        full.params
+            .insert("airtime_limit_short".into(), 12.5.into());
+        full.params.insert("airtime_limit_long".into(), 10.5.into());
+        let mut f = InterfacesFile::default();
+        let empty = to_text(&f).unwrap().replace("schema = 1", "schema = 2");
+        f.interfaces.push(full);
+        let one = to_text(&f).unwrap();
+        let one = &one[one.find("[[interface]]").unwrap()..];
+        let n = (MAX_FILE_BYTES as usize - empty.len()) / one.len();
+        assert!(n > 2 * MAX_INTERFACES, "{n}");
+        assert_eq!(parse(&(empty + &one.repeat(n))), Err(LoadError::Newer(2)));
+    }
+
+    /// Neither a file edited by hand nor a newer release's is moved aside for how it is written.
+    #[test]
+    fn a_dotted_key_moves_no_file_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("absent");
+        let start = |text: &str| {
+            crate::util::fs::atomic_write(&path(dir.path()), text.as_bytes(), 0o600).unwrap();
+            let s = startup(dir.path(), &absent, &absent);
+            let kept = std::fs::read_to_string(path(dir.path())).unwrap();
+            assert_eq!(kept, text, "{:?}", s.notes);
+            s
+        };
+        let by_hand = "schema = 1\nposture.lan.stock_autointerface = true\n[[interface]]\n\
+            name = \"Home\"\nowner = \"rnsd\"\ntype = \"TCPClientInterface\"\n\
+            params.target_host = \"hub.lan\"\nparams.target_port = 4242\n";
+        let s = start(by_hand);
+        assert!(!s.read_only && s.file.posture.lan.stock_autointerface);
+        assert_eq!(s.file.interfaces[0].int("target_port"), Some(4242));
+        let deep = MOST_NESTING;
+        for newer in [
+            by_hand.replace("schema = 1", "schema = 2"),
+            format!("schema = 2\na = {}{}\n", "[".repeat(deep), "]".repeat(deep)),
+        ] {
+            assert!(start(&newer).read_only);
+        }
     }
 
     #[test]

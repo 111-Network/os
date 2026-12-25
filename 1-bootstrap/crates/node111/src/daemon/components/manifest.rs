@@ -76,6 +76,7 @@
 //!   fails closed with `component_unavailable` naming the same command.
 
 use crate::daemon::services::ServiceId;
+use crate::util::toml_text::{self, Limits, MARKS};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -762,7 +763,8 @@ pub fn parse_for<'a>(
         return Err(ManifestError::TooLarge(bytes.len()));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| ManifestError::Parse(e.to_string()))?;
-    let raw: Raw = toml::from_str(text).map_err(|e| ManifestError::Parse(e.message().into()))?;
+    let raw: Raw = toml_text::read(text, Limits::of(MAX_MANIFEST_BYTES, MARKS))
+        .map_err(|e| ManifestError::Parse(e.message()))?;
 
     if !is_component_id(&raw.id) {
         return Err(invalid("id", "not a component id"));

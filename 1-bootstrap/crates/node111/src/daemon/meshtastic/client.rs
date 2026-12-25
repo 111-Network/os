@@ -108,6 +108,7 @@ use crate::daemon::bridge::{
     ConvKind, ConvRef, ForeignMessageState, Honest, Inbound, InboundText, LinkState, PerKind,
     Reason, Retry, SendEvent, SendHandle, SendOpts, NETWORK_MESHTASTIC,
 };
+use crate::util::toml_text::{self, Limits, MARKS};
 use futures_util::future::BoxFuture;
 use meshtastic::protobufs as pb;
 use meshtastic::Message;
@@ -401,12 +402,12 @@ fn py_f32(x: f32) -> Option<f64> {
     if !x.is_finite() {
         return None;
     }
-    format!("{x}").parse().ok()
+    format!("{x}").parse::<f64>().ok()
 }
 
 /// Python's `round(x, digits)` (exact value, half to even).
 fn py_round(x: f64, digits: usize) -> f64 {
-    format!("{x:.digits$}").parse().unwrap_or(x)
+    format!("{x:.digits$}").parse::<f64>().unwrap_or(x)
 }
 
 fn node_id(num: u32) -> String {
@@ -903,7 +904,8 @@ impl Inner {
 fn manifest() -> &'static toml::Value {
     static M: OnceLock<toml::Value> = OnceLock::new();
     M.get_or_init(|| {
-        toml::from_str::<toml::Table>(include_str!("../../../assets/adapters/meshtastic.toml"))
+        let text = include_str!("../../../assets/adapters/meshtastic.toml");
+        toml_text::read::<toml::Table>(text, Limits::of(text.len(), MARKS))
             .map(toml::Value::Table)
             .unwrap_or(toml::Value::Table(Default::default()))
     })

@@ -1260,6 +1260,20 @@ mod tests {
         assert_eq!(out, ["deep", "in-array", "top"]);
     }
 
+    /// `serde_json` reads no more than 128 levels: what it reads, a thread's stack holds.
+    #[test]
+    fn a_line_nested_as_deep_as_it_parses_is_walked() {
+        let line = format!(r#"{}{{"text":"deep"}}{}"#, "[".repeat(126), "]".repeat(126));
+        assert!(serde_json::from_str::<Value>(&format!("[[{line}]]")).is_err());
+        let walk = move || {
+            let mut out = Vec::new();
+            collect_text(&serde_json::from_str(&line).unwrap(), &mut out);
+            out
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        assert_eq!(thread.spawn(walk).unwrap().join().unwrap(), ["deep"]);
+    }
+
     #[test]
     fn title_strips_heading_marks_and_caps() {
         assert_eq!(title_of("\n\n## Summary\nbody").as_deref(), Some("Summary"));

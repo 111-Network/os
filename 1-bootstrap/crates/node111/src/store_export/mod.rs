@@ -45,6 +45,7 @@ use crate::daemon::state::{self, companion, schema};
 use crate::daemon::storage::lock::{self, NodeLock};
 use crate::identity::{self, Identity};
 use crate::util::fs::{fsync_dir, replace_dir};
+use crate::util::toml_text::{self, Limits, MARKS};
 use format::ExportReader;
 
 pub mod format;
@@ -575,13 +576,14 @@ fn read_manifest(mut entry: tar::Entry<'_, impl Read>, node: &Node) -> anyhow::R
     struct Head {
         schema: u32,
     }
-    let head: Head = toml::from_str(&text).context("the export's manifest")?;
+    let limits = Limits::of(MANIFEST_MAX as usize, MARKS);
+    let head: Head = toml_text::read(&text, limits).context("the export's manifest")?;
     ensure!(
         head.schema == SCHEMA,
         "the export has layout {}; this release reads layout {SCHEMA}: update this node first",
         head.schema
     );
-    let manifest: Manifest = toml::from_str(&text).context("the export's manifest")?;
+    let manifest: Manifest = toml_text::read(&text, limits).context("the export's manifest")?;
     ensure!(
         manifest.node_id == node.identity.node_id_hex(),
         "the export is another node's"

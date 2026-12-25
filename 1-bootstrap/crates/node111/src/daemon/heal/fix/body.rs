@@ -1463,6 +1463,22 @@ mod tests {
         );
     }
 
+    /// `serde_json` reads no more than 128 levels: what it reads, a thread's stack holds.
+    #[test]
+    fn a_body_nested_as_deep_as_it_parses_is_walked() {
+        let walk = || {
+            let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+            let deepest = nested(127);
+            assert_eq!(no_duplicates(deepest.as_bytes()), Ok(()));
+            assert!(words_ok(&serde_json::from_str(&deepest).unwrap()));
+            for n in [128, MAX_BODY / 2] {
+                assert!(FixBody::parse(nested(n).as_bytes()).is_err());
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        thread.spawn(walk).unwrap().join().unwrap();
+    }
+
     #[test]
     fn the_builder_refuses_a_field_out_of_bounds() {
         let k = keyset(1);

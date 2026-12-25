@@ -3,10 +3,11 @@
 //! under `### Checks`; §19 hard rule 8; §24 D19, D21, D29; S19): filled by row D4.
 //!
 //! A playbook is a Layer 0 entry whose one fenced `toml` block under `### Checks` is grammar v1
-//! ([`checks_block`]). The block is at most [`MAX_BLOCK_BYTES`], checked before it is parsed with
-//! the `toml` crate node111 links; [`parse_block`] then reads it in four passes and refuses the
-//! whole playbook at the first rule it breaks ([`Refusal`], [`Rule`]): **"fail closed on
-//! grammar"** (§19 hard rule 8), a playbook with one unknown field never runs, in part or whole.
+//! ([`checks_block`]). The block is at most [`MAX_BLOCK_BYTES`] and nested at most [`MAX_NESTING`]
+//! deep, both checked before it is parsed with the `toml` crate node111 links; [`parse_block`] then
+//! reads it in four passes and refuses the whole playbook at the first rule it breaks ([`Refusal`],
+//! [`Rule`]): **"fail closed on grammar"** (§19 hard rule 8), a playbook with one unknown field never
+//! runs, in part or whole.
 //!
 //! 1. **`schema`** an integer from 1 to [`MAX_SCHEMA`], compiled in ([`Rule::Schema`]).
 //! 2. **The tree, before serde reads it:** no TOML date or time anywhere (grammar v1 takes none;
@@ -62,6 +63,7 @@ use crate::daemon::heal::action::{
 };
 use crate::daemon::heal::vocab::{self, VocabRow, ANY};
 use crate::daemon::services::ServiceId;
+use crate::util::toml_text::{self, Limits};
 use serde::de::{self, Deserializer};
 use serde::Deserialize;
 use std::fmt;
@@ -71,6 +73,9 @@ use toml::{Table, Value};
 pub const MAX_SCHEMA: i64 = 1;
 /// The block's size bound, checked before the parse (§6.2).
 pub const MAX_BLOCK_BYTES: usize = 2048;
+/// The block's nesting, checked before the parse (`util::toml_text`): enough that a test past
+/// [`MAX_DEPTH`] is still refused by its own rule.
+pub const MAX_NESTING: usize = 10;
 /// A check's deepest test; a leaf is depth 1, a combinator one more than its deepest operand.
 pub const MAX_DEPTH: usize = 3;
 /// Leaves (predicates) in the whole block.
@@ -514,7 +519,7 @@ pub enum Rule {
     ChecksBlock,
     /// The block is over [`MAX_BLOCK_BYTES`].
     BlockSize,
-    /// The block is not TOML.
+    /// The block is not TOML, or nested deeper than [`MAX_NESTING`].
     Toml,
     /// `schema` missing, not an integer, or not 1 to [`MAX_SCHEMA`].
     Schema,
@@ -844,8 +849,15 @@ pub fn parse_block(block: &str) -> Result<Playbook, Refusal> {
             format!("the block is {} B, over {MAX_BLOCK_BYTES} B", block.len()),
         ));
     }
-    let table: Table = toml::from_str(block)
-        .map_err(|e| Refusal::new(None, Rule::Toml, own_words(e.message())))?;
+    // no byte is more than one mark
+    let limits = Limits {
+        bytes: MAX_BLOCK_BYTES,
+        marks: MAX_BLOCK_BYTES,
+        nesting: MAX_NESTING,
+        dotted_keys: true,
+    };
+    let table: Table = toml_text::read(block, limits)
+        .map_err(|e| Refusal::new(None, Rule::Toml, own_words(&e.message())))?;
     let schema = match table.get("schema") {
         Some(Value::Integer(n)) => *n,
         Some(_) => return Err(Refusal::new(None, Rule::Schema, "schema is not an integer")),
@@ -1339,6 +1351,21 @@ mod tests {
         let big = "{".repeat(MAX_BLOCK_BYTES + 1);
         assert_eq!(rule_of(&big), Rule::BlockSize);
         assert_eq!(rule_of(&"{".repeat(MAX_BLOCK_BYTES)), Rule::Toml);
+    }
+
+    /// 800 bytes of a neighbour's, on the stack a spawned thread has.
+    #[test]
+    fn a_block_nested_deeper_than_a_stack_holds_is_refused() {
+        let open = format!("{}a={{", "a.".repeat(78));
+        let nested = format!("{}{}\n", open.repeat(5), "}".repeat(5));
+        assert_eq!(nested.len(), 801);
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        let read = thread.spawn(move || parse_block(&nested)).unwrap();
+        let r = read.join().unwrap().unwrap_err();
+        assert_eq!(
+            (r.rule, r.detail.as_str()),
+            (Rule::Toml, "nested too deeply")
+        );
     }
 
     #[test]

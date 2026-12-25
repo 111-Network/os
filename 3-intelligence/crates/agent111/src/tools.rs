@@ -4134,6 +4134,19 @@ mod layer6_tests {
         assert_eq!(canon_json(&v), r#"{"a":null,"b":[1,{"a":"x","z":true}]}"#);
     }
 
+    /// `serde_json` reads no more than 128 levels: what it reads, a thread's stack holds.
+    #[test]
+    fn canon_json_takes_arguments_nested_as_deep_as_they_parse() {
+        let args = format!("{}1{}", r#"{"a":"#.repeat(127), "}".repeat(127));
+        assert!(serde_json::from_str::<Value>(&format!("[{args}]")).is_err());
+        let canon = {
+            let args = args.clone();
+            move || canon_json(&serde_json::from_str(&args).unwrap())
+        };
+        let thread = std::thread::Builder::new().stack_size(2 << 20);
+        assert_eq!(thread.spawn(canon).unwrap().join().unwrap(), args);
+    }
+
     #[test]
     fn ids_are_validated_against_their_closed_shapes() {
         assert_eq!(network_arg(" app:deltachat ", "n"), Ok("app:deltachat"));

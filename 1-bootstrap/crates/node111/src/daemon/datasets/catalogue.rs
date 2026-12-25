@@ -40,6 +40,7 @@ use crate::daemon::heal::text::misleads;
 use crate::daemon::origin::{dir as origin_dir, is_sha256_hex};
 use crate::daemon::storage::settings::MAX_SOURCE_URL;
 use crate::util::fs::{atomic_write, fsync_dir, read_regular};
+use crate::util::toml_text::{self, Limits, TomlError};
 use id111::keyset::{verify_strict_tagged, NodeId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,9 +65,7 @@ pub const MAX_ENTRIES: usize = 1_000;
 /// keys would cost it 450 MB (measured, 2026-12-24).
 pub const MAX_MARKS: usize = 40 * MAX_ENTRIES;
 /// How deep a catalogue's brackets nest, and the most dots of one key, where §5.3 takes 3 and none.
-/// The TOML reader bounds each at 80 but not their product, and recurses once a level: 640 bytes of
-/// dotted keys in inline tables (316 levels) overflow a thread's 2 MiB stack in a debug build
-/// (measured, 2026-12-25), and that ends the daemon.
+/// Deeper ones would overflow a stack and end the daemon (`util::toml_text`).
 pub const MAX_NESTING: usize = 8;
 /// `state/origin/catalogue/` (§5.1).
 pub const CATALOGUE_DIR: &str = "catalogue";
@@ -528,84 +527,31 @@ fn check_signature(
     Ok(signature)
 }
 
-/// The file as TOML, once its counts are within their limits.
+/// The file as TOML, once its entries and its marks are within their limits.
 fn read_toml(bytes: &[u8]) -> Result<Table, CatalogueError> {
     let line = |at: usize| CatalogueError::NotToml {
         line: 1 + bytes[..at].iter().filter(|b| **b == b'\n').count(),
     };
     let text = std::str::from_utf8(bytes).map_err(|e| line(e.valid_up_to()))?;
-    check_counts(text.as_bytes())?;
-    toml::from_str(text).map_err(|e| line(e.span().map_or(0, |s| s.start.min(bytes.len()))))
-}
-
-/// [`MAX_ENTRIES`], [`MAX_MARKS`] and [`MAX_NESTING`], counted over the bytes before anything reads
-/// them as TOML: tables open with `[[` or `{`, and strings and comments count for nothing.
-fn check_counts(toml: &[u8]) -> Result<(), CatalogueError> {
-    let (mut tables, mut marks) = (0, 0);
-    let (mut open, mut dots, mut deepest) = (0usize, 0, 0);
-    for (c, at) in tokens(toml) {
-        tables += usize::from(c == b'{' || (c == b'[' && at.len() == 2));
-        marks += usize::from(b"{[=,.".contains(&c)) * at.len();
-        match c {
-            b'{' | b'[' => (open, dots) = (open + at.len(), 0),
-            b'}' | b']' => (open, dots) = (open.saturating_sub(1), 0),
-            b'=' | b',' | b'\n' => dots = 0,
-            b'.' => dots += 1,
-            _ => {}
-        }
-        deepest = deepest.max(open).max(dots);
-    }
-    if tables > MAX_ENTRIES {
+    // a table opens with `[[` or `{`
+    let table = |(c, at): &(u8, Range<usize>)| *c == b'{' || (*c == b'[' && at.len() == 2);
+    if toml_text::tokens(bytes).filter(table).count() > MAX_ENTRIES {
         return Err(CatalogueError::TooManyEntries);
     }
-    if marks > MAX_MARKS {
-        return Err(CatalogueError::TooManyMarks);
-    }
-    if deepest > MAX_NESTING {
-        return Err(CatalogueError::TooDeep);
-    }
-    Ok(())
-}
-
-/// What the counts tell apart in `toml`: a string, a comment, `[[`, or any other single byte, each
-/// with its first byte and its place.
-fn tokens(toml: &[u8]) -> impl Iterator<Item = (u8, Range<usize>)> + '_ {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let rest = &toml[at..];
-        let c = *rest.first()?;
-        let len = match c {
-            b'#' => (rest.iter().position(|b| *b == b'\n')).unwrap_or(rest.len()),
-            b'"' | b'\'' => string_len(rest, c),
-            b'[' if rest.starts_with(b"[[") => 2,
-            _ => 1,
-        };
-        at += len;
-        Some((c, at - len..at))
+    // an entry of an unknown `kind` may take dotted keys
+    let limits = Limits {
+        bytes: CATALOGUE_MAX_BYTES,
+        marks: MAX_MARKS,
+        nesting: MAX_NESTING,
+        dotted_keys: true,
+    };
+    toml_text::read(text, limits).map_err(|e| match e {
+        TomlError::TooLarge { bytes, .. } => CatalogueError::TooLarge(bytes),
+        TomlError::TooManyMarks => CatalogueError::TooManyMarks,
+        TomlError::TooDeep => CatalogueError::TooDeep,
+        TomlError::DottedKey => CatalogueError::Keys,
+        TomlError::Parse(e) => line(e.span().map_or(0, |s| s.start.min(bytes.len()))),
     })
-}
-
-/// The length of the TOML string `s` starts with; all of `s` when nothing closes it.
-fn string_len(s: &[u8], quote: u8) -> usize {
-    let long = s.starts_with(&[quote; 3]);
-    let mut i = if long { 3 } else { 1 };
-    while i < s.len() {
-        if s[i] == b'\\' && quote == b'"' {
-            i += 2;
-        } else if s[i] != quote {
-            i += 1;
-        } else if !long {
-            return i + 1;
-        } else {
-            // three close it, and up to two more just before them are its own
-            let run = s[i..].iter().take_while(|b| **b == quote).count();
-            i += run;
-            if run >= 3 {
-                return i;
-            }
-        }
-    }
-    s.len()
 }
 
 /// What one `[[entry]]` table is (§5.4).
@@ -781,7 +727,8 @@ impl Catalogues {
     fn kept_source(&self, publisher: &NodeId, seq: u64) -> Option<String> {
         let line = read(&self.source_file(publisher), MAX_SOURCE_URL + 21).ok()??;
         let (of, url) = std::str::from_utf8(&line).ok()?.split_once(' ')?;
-        let good = of.parse() == Ok(seq) && is_plain_url(url, MAX_SOURCE_URL, &["http", "https"]);
+        let good =
+            of.parse::<u64>() == Ok(seq) && is_plain_url(url, MAX_SOURCE_URL, &["http", "https"]);
         good.then(|| url.to_owned())
     }
 
@@ -897,7 +844,7 @@ fn standing(held: Option<&Slot>, offered: &Catalogue) -> Result<Standing, Catalo
 /// costs anything or hides it.
 fn seq_alone(bytes: &[u8]) -> Option<u64> {
     let (mut open, mut value) = (0usize, false);
-    let table = tokens(bytes).find(|(c, at)| {
+    let table = toml_text::tokens(bytes).find(|(c, at)| {
         match c {
             b'[' if !value => return true,
             b'{' | b'[' => open += at.len(),

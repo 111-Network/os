@@ -158,7 +158,9 @@ refuses a payload whose `bin/meshmud`, `panels/meshtastic-web/` tree or presence
 from the pins it is about to write (and a `meshmud` with no `111` binary and payload of its
 triple), and, pins or no pins, a readable payload whose `share/payload.manifest` leaves a file
 unlisted, lists one that is absent or lists one with a wrong sha256 (the listing is written in
-step 2). Assert a full release before signing:
+step 2). It also refuses to write a manifest that nodes in the field would refuse unread (1 MiB,
+8,192 marks, nesting 8, no dotted key: `README.md` "Updates & rollback"). Never raise those bounds
+to get a release out. Assert a full release before signing:
 
 ```sh
 grep -E '^\[(pkg\.meshmud\.target\.|bundle\.meshtastic-web|presence-lock)' dist/channel-111-stable.toml

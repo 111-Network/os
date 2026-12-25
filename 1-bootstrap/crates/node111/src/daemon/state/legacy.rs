@@ -2078,6 +2078,22 @@ mod tests {
         );
     }
 
+    /// `serde_json` reads no more than 128 levels: what it reads, a thread's stack holds.
+    #[test]
+    fn a_line_nested_as_deep_as_it_parses_is_cut() {
+        let cut = |n: usize| {
+            let (open, close) = ("[".repeat(n), "]".repeat(n));
+            let long = "x".repeat(STORED_MESSAGE_MAX);
+            let line = format!(r#"{{"role":"user","content":{open}"{long}"{close}}}"#);
+            let thread = std::thread::Builder::new().stack_size(2 << 20);
+            let read = thread.spawn(move || message_body(line.as_bytes())).unwrap();
+            read.join().unwrap()
+        };
+        let body = cut(126).unwrap();
+        assert!(body.len() <= STORED_MESSAGE_MAX && body.starts_with(b"{\"content\":[["));
+        assert_eq!(cut(127), None);
+    }
+
     #[test]
     fn a_long_line_is_cut_with_the_marker_and_a_huge_one_passed_over() {
         let t = tempfile::tempdir().unwrap();
