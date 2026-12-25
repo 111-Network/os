@@ -1,4 +1,4 @@
-// Settings, Storage: /settings/l8 (os/8-storage/README.md §15.4): Disk, Space set aside and Export. The page is its own lazy chunk `l8`,
+// Settings, Storage: /settings/l8 (os/8-storage/README.md §15.4): Disk, Space set aside, Datasets, Export and Credits. The page is its own lazy chunk `l8`,
 // and Layer 8's adapter is imported lazily by the store: nothing of them loads until the person opens it. Every figure is the node's,
 // computed on request; a `storage` frame or `reset` reads it again (lib/api/store.ts). No poll, no timer.
 import { useEffect, useSyncExternalStore } from "react";
@@ -8,6 +8,8 @@ import { SectionHeader } from "../../../components/section-header";
 import { apiStore } from "../../../lib/api";
 import { useFabric, useStatus } from "../../../lib/api/hooks";
 import { layerBySlug } from "../../../lib/layers";
+import { CreditsSection } from "./credits";
+import { DatasetsSection } from "./datasets";
 import { DiskSection } from "./disk";
 import { ExportSection } from "./export";
 import { SpaceSection } from "./space";
@@ -38,7 +40,9 @@ export function StorageSettings() {
           <DiskSection disk={storage.disk} />
           {/* Only a session the node calls loopback may change anything; until it says so, the controls stay off. */}
           <SpaceSection storage={storage} loopback={status?.auth.loopback === true} hub={fabric?.settings.hub_role === true} />
+          <DatasetsSection settings={storage.settings} loopback={status?.auth.loopback === true} />
           <ExportSection />
+          <CreditsSection />
         </>
       )}
     </div>

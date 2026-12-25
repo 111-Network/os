@@ -1,8 +1,8 @@
 // Pure helpers for the Storage page (os/8-storage/README.md §4, §13, §15.4). No React and no DOM; the adapter is only a type here, so
 // nothing of Layer 8's adapter is pulled into a chunk by this file.
-import { formatBytes } from "../../../lib/api/bridge";
+import { consentOf, formatBytes } from "../../../lib/api/bridge";
 import type { StorageAdapter } from "../../../lib/api/storage";
-import type { StorageClass, StorageClassId, StorageExportOfferRequest, StorageNotice, StorageStatus, StorageStore } from "../../../lib/api/types";
+import type { ConsentRequired, StorageClass, StorageClassId, StorageExportOfferRequest, StorageNotice, StorageStatus, StorageStore } from "../../../lib/api/types";
 import type { ConsentOutcome } from "../../messages/net/consent";
 
 /** §4.7, verbatim. */
@@ -117,7 +117,7 @@ export const IDLE: CallState = { pending: false, error: null, note: null };
 
 export interface WriteDeps {
   /** The consent round trip around `call` (`useConsentFlow().attempt`). */
-  attempt<T>(call: (hash?: string) => Promise<T>): Promise<ConsentOutcome<T>>;
+  attempt<T>(call: (hash?: string, consent?: ConsentRequired) => Promise<T>): Promise<ConsentOutcome<T>>;
   storage(): Promise<StorageAdapter>;
   set(state: CallState): void;
   refresh(): void;
@@ -125,12 +125,44 @@ export interface WriteDeps {
   errorText(err: unknown): string;
 }
 
+/** A write of the page, repeated with the hash (and the consent it belongs to) once the person confirms. */
+export type StorageWrite = (storage: StorageAdapter, hash: string | undefined, consent?: ConsentRequired) => Promise<unknown>;
+
+/** A consent for another act than the one just confirmed, carried out of the round trip so it is asked as its own question. */
+class NextQuestion {
+  constructor(readonly owed: unknown) {}
+}
+
+/** §7.8: the override is "a second explicit tap with its own text", not the first text changed: each action starts its own round trip. */
+async function confirmed(deps: WriteDeps, storage: StorageAdapter, write: StorageWrite): Promise<ConsentOutcome<unknown>> {
+  let owed: unknown;
+  for (;;) {
+    let first = owed;
+    const out = await deps.attempt(async (hash, consent) => {
+      if (first !== undefined) {
+        const error = first;
+        first = undefined;
+        throw error;
+      }
+      try {
+        return await write(storage, hash, consent);
+      } catch (error) {
+        const next = consentOf(error);
+        if (consent && next && next.action !== consent.action) throw new NextQuestion(error);
+        throw error;
+      }
+    });
+    if (out.ok || out.cancelled || !(out.error instanceof NextQuestion)) return out;
+    owed = out.error.owed;
+  }
+}
+
 /** One write of the page: pending while it runs, idle when the person cancelled, the node's words when it failed. */
-export async function runStorageWrite(deps: WriteDeps, write: (storage: StorageAdapter, hash: string | undefined) => Promise<unknown>, done: string): Promise<boolean> {
+export async function runStorageWrite(deps: WriteDeps, write: StorageWrite, done: string): Promise<boolean> {
   deps.set({ pending: true, error: null, note: null });
   try {
     const storage = await deps.storage();
-    const out = await deps.attempt((hash) => write(storage, hash));
+    const out = await confirmed(deps, storage, write);
     if (out.ok) {
       deps.set({ pending: false, error: null, note: done });
       deps.refresh();

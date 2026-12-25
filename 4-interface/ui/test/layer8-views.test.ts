@@ -1,21 +1,23 @@
 // The Storage page (os/8-storage/README.md §4, §13.7, §15.4; task U1): the sections from the mock, Delete and "Start an empty store" off
 // the node itself, "Import an export" beside a damaged store, the chat view's notice, the Transit suggestion, `keep.effective`, the consent
-// round trips and the `l8` chunk.
+// round trips and the `l8` chunk. Task U3: Datasets and Credits (§5.4, §7.4-§7.9, §9.7, §12.4, §16.2).
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createElement as h, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMockAdapter, type MockAdapter } from "../src/lib/api/mock";
-import { createStorageMock, type StorageRoutes } from "../src/lib/api/mock/storage";
+import { createStorageMock, MOCK_HOME_HUB, type CatalogueEntry, type StorageRoutes } from "../src/lib/api/mock/storage";
 import type { StorageAdapter } from "../src/lib/api/storage";
 import { apiStore } from "../src/lib/api/store";
-import type { ConsentRequired, StorageStatus } from "../src/lib/api/types";
+import type { ConsentRequired, DatasetsListing, Job, StorageStatus } from "../src/lib/api/types";
 import AgentView from "../src/views/agent";
 import { historyNotice } from "../src/views/agent/banners";
 import { chatSession as session } from "../src/views/agent/instance";
 import { runConsent } from "../src/views/messages/net/consent";
 import { StorageSettings } from "../src/views/settings/l8";
+import { Credits, ODBL_NOTICE } from "../src/views/settings/l8/credits";
+import { accepting, DatasetsView, editing, fetching, refreshDue, refreshQuestion, removeReplaced, replaces, viewOpened, type Refresh } from "../src/views/settings/l8/datasets";
 import { DiskSection } from "../src/views/settings/l8/disk";
 import { ExportSection } from "../src/views/settings/l8/export";
 import { capPlan, parseMb, runStorageWrite, type CallState, type WriteDeps } from "../src/views/settings/l8/model";
@@ -348,5 +350,287 @@ describe("the page is its own lazy chunk `l8`", () => {
       .filter((f) => /\.tsx?$/.test(f) && !f.startsWith("views/settings/l8/"))
       .filter((f) => /^import (?!type )[^;]*?["'][^"']*(settings\/|\.\/)l8(\/(index|disk|space|export))?["'];/m.test(readFileSync(join(root, f), "utf8")));
     expect(statics).toEqual([]);
+  });
+});
+
+describe("Datasets and Credits (§15.4, task U3)", () => {
+  const view = (listing: DatasetsListing | null, loopback = true, m = mock()): string =>
+    renderToStaticMarkup(h(DatasetsView, { listing, settings: m.status().settings, loopback, busy: false, onCheck: () => undefined, onFollow: () => undefined }));
+  const wiki = (m: StorageRoutes) => m.datasets().publishers[0]!.entries.find((e) => e.id === "wikipedia-en-simple")!;
+  const signed = (m: StorageRoutes, over: Partial<CatalogueEntry>): CatalogueEntry => {
+    const { state: _s, location: _l, non_commercial: _n, ...e } = wiki(m);
+    return { ...e, ...over };
+  };
+  const writes = (m: StorageRoutes, asked: ConsentRequired[]): WriteDeps => ({
+    attempt: (call) =>
+      runConsent(call, async (c) => {
+        asked.push(c);
+        return true;
+      }),
+    storage: async () =>
+      ({
+        checkDatasets: async () => m.checkDatasets(),
+        fetchDataset: async (...a: Parameters<StorageAdapter["fetchDataset"]>) => m.fetchDataset(...a),
+        resumeDatasetJob: async (...a: Parameters<StorageAdapter["resumeDatasetJob"]>) => m.resumeDatasetJob(...a),
+      }) as StorageAdapter,
+    set: () => undefined,
+    refresh: () => undefined,
+    unauthenticated: () => false,
+    errorText: (e) => (e as Error).message,
+  });
+
+  it("sections: the catalogue with its seq and source, each entry's chips and buttons, the copy", () => {
+    const page = view(mock().datasets());
+    expect(page).toContain("your home hub");
+    expect(page).toMatch(/Newest catalogue seen: seq 3 from /);
+    expect(page).toContain("Simple English Wikipedia");
+    expect(page).toContain(">encyclopedia</span>");
+    expect(page).toContain("non-commercial");
+    expect(button(page, "Remove")).toBeTruthy();
+    expect([...page.matchAll(/>Get</g)]).toHaveLength(2);
+    expect(page).toContain("FAT32 caps a file at 4 GiB");
+    expect(page).toContain("uninstalling Termux removes the datasets");
+    expect(page).toContain("Publisher NodeId to follow");
+    expect(view(mock().datasets(), false)).not.toContain("<input");
+  });
+
+  it("skipped entries are counted, and with no catalogue the empty state offers Check now", () => {
+    const m = mock();
+    m.control.addCatalogue(MOCK_HOME_HUB, [], { skipped: 2 });
+    expect(view(m.datasets())).toContain("2 entries need a newer 111");
+    for (const listing of [null, { schema: 1, publishers: [], holdings: [], jobs: [] }]) {
+      const page = view(listing);
+      expect(page).toContain("No catalogue yet");
+      expect(button(page, "Check now")).toBeTruthy();
+    }
+  });
+
+  it("opening the view asks the sources once, however often the effect runs; Check now asks again", async () => {
+    const m = mock();
+    let posts = 0;
+    const real = m.checkDatasets.bind(m);
+    m.checkDatasets = () => {
+      posts += 1;
+      real();
+    };
+    const check = () => void runStorageWrite(writes(m, []), (s) => s.checkDatasets(), "");
+    const sent = { current: false };
+    viewOpened(sent, check);
+    viewOpened(sent, check);
+    await flush(30);
+    expect(posts).toBe(1);
+    check();
+    await flush(30);
+    expect(posts).toBe(2);
+    const src = readFileSync(join(__dirname, "..", "src", "views", "settings", "l8", "datasets.tsx"), "utf8");
+    expect([...src.matchAll(/viewOpened\(sent, \(\) =>/g)]).toHaveLength(1);
+    expect([...src.matchAll(/checkDatasets\(\)/g)]).toHaveLength(1);
+    expect(src).toContain("onCheck={check}");
+  });
+
+  it("publisher strings are text: no element, no link, no Markdown, no override character, bounded", () => {
+    const m = mock();
+    const evil = '<img src=x onerror=alert(1)> **bold** [x](http://evil.example)\u202e';
+    m.control.addCatalogue(MOCK_HOME_HUB, [signed(m, { name: evil, attribution: evil + "a".repeat(3000), licence: evil, source_url: "javascript:alert(1)" })], { source: evil });
+    const listing = m.datasets();
+    for (const page of [view(listing), renderToStaticMarkup(h(Credits, { listing }))]) {
+      expect(page).toContain("&lt;img src=x onerror=alert(1)&gt; **bold** [x](http://evil.example)");
+      expect(page).not.toMatch(/<(img|a|strong)[\s>]/);
+      expect(page).not.toContain("\u202e");
+      expect(page).not.toContain("a".repeat(1100));
+    }
+  });
+
+  it("Refresh: offered on the newer version only, asks with the bytes it frees, and removes the old once the new is held", async () => {
+    const m = mock();
+    const old = wiki(m);
+    m.control.addCatalogue(MOCK_HOME_HUB, [signed(m, {}), signed(m, { version: "2026-12", seq: 9, size: 8_000_000_000, sha256: "a".repeat(64) })]);
+    m.control.setFree(100e9);
+    const listing = m.datasets();
+    const home = listing.publishers[0]!;
+    const next = home.entries.find((e) => e.version === "2026-12")!;
+    const replaced = replaces(listing, home, next);
+    expect(replaced.map((x) => x.version)).toEqual([old.version]);
+    expect(replaces(listing, home, home.entries.find((e) => e.version === old.version)!)).toEqual([]);
+    expect(button(view(listing), "Refresh")).toBeTruthy();
+    expect(refreshQuestion(next, replaced)).toBe("Fetch 2026-12 (8.0 GB). Once it is held, remove 2026-10, freeing up to 7.4 GB");
+
+    const ref = { publisher: MOCK_HOME_HUB, id: next.id, version: next.version };
+    const asked: ConsentRequired[] = [];
+    let job = null as Job | null;
+    expect(
+      await runStorageWrite(
+        writes(m, asked),
+        accepting(async (_, a) => {
+          job = m.fetchDataset(ref, a);
+        }),
+        "",
+      ),
+    ).toBe(true);
+    expect(asked.map((c) => c.action)).toEqual(["dataset_fetch"]);
+    const pending = new Map<string, Refresh>([[job!.id, { next: ref, old: replaced.map(({ publisher, id, version }) => ({ publisher, id, version })) }]]);
+    expect(refreshDue(m.datasets(), pending)).toEqual([]);
+    expect(pending.size).toBe(1);
+    m.control.advanceJob(job!.id, next.size);
+    expect(refreshDue(m.datasets(), pending)).toEqual([{ publisher: MOCK_HOME_HUB, id: old.id, version: old.version }]);
+    expect(pending.size).toBe(0);
+
+    const gone = new Map<string, Refresh>([["job-x", { next: { ...ref, version: "none" }, old: [ref] }]]);
+    expect(refreshDue({ ...m.datasets(), jobs: [{ ...job!, id: "job-x", state: "cancelled" }] }, gone)).toEqual([]);
+    expect(gone.size).toBe(0); // the old version stays
+  });
+
+  it("Refresh: the accepted fetch is remembered and its own `done` removes the old version on the node; a job gone from the list removes nothing", async () => {
+    const m = mock();
+    const old = wiki(m);
+    m.control.addCatalogue(MOCK_HOME_HUB, [signed(m, {}), signed(m, { version: "2026-12", seq: 9, size: 8_000_000_000, sha256: "a".repeat(64) })]);
+    m.control.setFree(100e9);
+    const listing = m.datasets();
+    const home = listing.publishers[0]!;
+    const next = home.entries.find((e) => e.version === "2026-12")!;
+    const ref = { publisher: MOCK_HOME_HUB, id: next.id, version: next.version };
+    const deps = writes(m, []);
+    const storage = { ...(await deps.storage()), removeDataset: async (r: Parameters<StorageAdapter["removeDataset"]>[0]) => m.removeDataset(r) } as StorageAdapter;
+    deps.storage = async () => storage;
+    const pending = new Map<string, Refresh>();
+    expect(await runStorageWrite(deps, fetching(ref, replaces(listing, home, next), pending), "")).toBe(true);
+    const [job] = m.datasets().jobs.slice(-1) as [Job];
+    expect([...pending.keys()]).toEqual([job.id]);
+    expect(removeReplaced(m.datasets(), pending)).toBeNull();
+    m.control.advanceJob(job.id, next.size);
+    const held = () => m.datasets().holdings.map((x) => x.version);
+    expect(held()).toContain(old.version);
+
+    // The job has left the listing (only the last few ended stay) and the version came another way: nothing is removed.
+    const stale = new Map(pending);
+    expect(removeReplaced({ ...m.datasets(), jobs: [] }, stale)).toBeNull();
+
+    expect(await runStorageWrite(deps, removeReplaced(m.datasets(), pending)!, "")).toBe(true);
+    expect(held()).toEqual([next.version]);
+    const src = readFileSync(join(__dirname, "..", "src", "views", "settings", "l8", "datasets.tsx"), "utf8");
+    expect(src).toContain("call.run(fetching(ref, old, refreshes)");
+    expect(src).toContain("removeReplaced(listing, refreshes)");
+    expect(src).toContain("old.run(write,");
+  });
+
+  it("follow and sources replace the value: built on the settings read at the write, refused without them", async () => {
+    const m = mock();
+    const [a, b] = ["a".repeat(64), "b".repeat(64)];
+    m.patchSettings({ follow: [a] });
+    const storage = { status: async () => m.status(), patchSettings: async (...x: Parameters<StorageAdapter["patchSettings"]>) => m.patchSettings(...x) } as StorageAdapter;
+    await editing((now) => ({ follow: [...now.follow, b] }))(storage, undefined);
+    expect(m.status().settings!.follow).toEqual([a, b]);
+    const unread = { ...storage, status: async () => ({ ...m.status(), settings: undefined }) } as StorageAdapter;
+    await expect(editing(() => ({ follow: [b] }))(unread, undefined)).rejects.toThrow("nothing was changed");
+    expect(m.status().settings!.follow).toEqual([a, b]);
+
+    const without = renderToStaticMarkup(h(DatasetsView, { listing: m.datasets(), settings: undefined, loopback: true, busy: false, onCheck: () => undefined, onFollow: () => undefined }));
+    expect(without).not.toContain("<input");
+    expect(without).toContain("until the node&#x27;s settings have been read");
+    const src = readFileSync(join(__dirname, "..", "src", "views", "settings", "l8", "datasets.tsx"), "utf8");
+    expect([...src.matchAll(/editing\(\(now\)/g)]).toHaveLength(1);
+    expect([...src.matchAll(/save\(\(now\)/g)]).toHaveLength(2);
+    expect(src).not.toMatch(/settings\??\.(follow|sources)(?!\.includes)/);
+  });
+
+  it("jobs: progress, source and every state as a state; Resume on a pause, Cancel until it ended", () => {
+    const m = mock();
+    m.control.setMetered({ match: { iface: "wwan0" }, cap: 1_000_000_000 });
+    const med = m.datasets().publishers[0]!.entries.find((e) => e.id === "field-medicine")!;
+    const base = m.datasets();
+    const job: Job = { id: "job-1", publisher: MOCK_HOME_HUB, entry: med.id, version: med.version, state: "running", done_bytes: 525_000_000, total_bytes: 2_100_000_000, source: "http://hub.example/", metered: { match: { iface: "wwan0" }, cap: 1_000_000_000, days: 3 }, override_bytes: 5_000_000 };
+    for (const state of ["queued", "running", "paused (offline)", "paused (metered cap)", "paused (metered link)", "paused (disk low)", "paused (source busy)", "done", "failed (name mismatch)", "cancelled"] as const) {
+      const page = view({ ...base, jobs: [{ ...job, state }] });
+      expect(page).toContain(`${state} · 525.0 MB of 2.1 GB (25%)`);
+      expect(page).toContain("From http://hub.example/");
+      expect(page).toContain("Metered link wwan0, daily cap 1.0 GB, about 3 days");
+      expect(page).toContain("5.0 MB fetched past the cap");
+      expect(page).not.toContain('role="alert">Problem');
+      const ended = state === "done" || state === "cancelled" || state.startsWith("failed");
+      expect(page.includes(">Cancel job<"), state).toBe(!ended);
+      expect(page.includes(">Resume<"), state).toBe(state.startsWith("paused"));
+    }
+  });
+
+  it("Resume past a cap takes the override consent, with its facts, and keeps each hash under its name", async () => {
+    const m = mock();
+    m.control.setMetered({ match: { iface: "wwan0" }, cap: 1_000_000_000 });
+    m.control.setFree(100e9);
+    const med = m.datasets().publishers[0]!.entries.find((e) => e.id === "field-medicine")!;
+    const ref = { publisher: MOCK_HOME_HUB, id: med.id, version: med.version };
+    m.control.setMeteredCapReached(true);
+    const asked: ConsentRequired[] = [];
+    let id = "";
+    await runStorageWrite(
+      writes(m, asked),
+      accepting(async (_, a) => {
+        id = m.fetchDataset(ref, a).id;
+      }),
+      "",
+    );
+    expect(asked.map((c) => c.action)).toEqual(["dataset_fetch", "dataset_override"]);
+    m.control.pauseJob(id, "metered cap");
+    expect(await runStorageWrite(writes(m, asked), accepting(async (_, a) => m.resumeDatasetJob(id, a)), "")).toBe(true);
+    expect(asked[2]!.action).toBe("dataset_override");
+    expect(asked[2]!.facts?.remaining).toBe(med.size);
+  });
+
+  it("the override after a fetch's consent is a new question, not the first text changed", async () => {
+    const m = mock();
+    m.control.setMetered({ match: { iface: "wwan0" }, cap: 1_000_000_000 });
+    m.control.setMeteredCapReached(true);
+    m.control.setFree(100e9);
+    const med = m.datasets().publishers[0]!.entries.find((e) => e.id === "field-medicine")!;
+    const ref = { publisher: MOCK_HOME_HUB, id: med.id, version: med.version };
+    const asked: [string, boolean][] = [];
+    const deps = writes(m, []);
+    deps.attempt = (call) =>
+      runConsent(call, async (c, changed) => {
+        asked.push([c.action, changed]);
+        return true;
+      });
+    expect(await runStorageWrite(deps, fetching(ref, [], new Map()), "")).toBe(true);
+    expect(asked).toEqual([
+      ["dataset_fetch", false],
+      ["dataset_override", false],
+    ]);
+    expect(m.datasets().jobs.some((j) => j.entry === med.id)).toBe(true);
+  });
+
+  it("credits: licence and attribution verbatim, the ODbL sentence for a map, no single licence for a ZIM, -NC- tagged", () => {
+    const listing = mock().datasets();
+    const map = listing.publishers[0]!.entries.find((e) => e.kind === "pmtiles")!;
+    const med = listing.publishers[0]!.entries.find((e) => e.id === "field-medicine")!;
+    const held = [map, med].map((e) => ({ publisher: MOCK_HOME_HUB, id: e.id, version: e.version, sha256: e.sha256, bytes: e.size, location: "origin" as const, state: "present" as const, used_by: e.used_by ?? [] }));
+    const page = renderToStaticMarkup(h(Credits, { listing: { ...listing, holdings: held } }));
+    expect(page).toContain("Licence: ODbL-1.0");
+    expect(page).toContain("Handbook text, CC BY-NC 4.0.");
+    expect(page.split(ODBL_NOTICE).length - 1).toBe(2); // the map's own attribution, and the notice the page adds
+    expect(page).toContain("may carry other licences");
+    expect([...page.matchAll(/>non-commercial</g)]).toHaveLength(1);
+    expect(renderToStaticMarkup(h(Credits, { listing: { ...listing, holdings: [] } }))).toContain("No datasets are held.");
+    const lost = renderToStaticMarkup(h(Credits, { listing: { ...listing, publishers: [], holdings: held } }));
+    expect(lost).toContain("its licence is not shown here");
+    expect(lost.split(ODBL_NOTICE).length - 1).toBe(1); // the held map still gets the notice
+  });
+
+  it("`#credits` is scrolled to again once the listing has arrived", () => {
+    const src = readFileSync(join(__dirname, "..", "src", "views", "settings", "l8", "credits.tsx"), "utf8");
+    expect(src).toContain("const loaded = listing !== null;");
+    expect(src).toContain("}, [loaded]);");
+  });
+
+  it("the page carries both sections, Credits at its anchor", async () => {
+    const a = createMockAdapter({ scenario: "healthy", clock: new FakeClock(Date.parse("2026-11-11T09:00:00Z")), tokenDelayMs: 0 });
+    made.push(a);
+    apiStore.attach(a);
+    apiStore.attachStorage(async () => a.mock.storage);
+    await flush(30);
+    await apiStore.refreshStorage();
+    await apiStore.refreshDatasets();
+    const page = renderToStaticMarkup(h(StorageSettings));
+    expect(page).toContain('id="credits"');
+    expect(page.indexOf(">datasets<")).toBeLessThan(page.indexOf(">export<"));
+    expect(page.indexOf(">export<")).toBeLessThan(page.indexOf('id="credits"'));
   });
 });

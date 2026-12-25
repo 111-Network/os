@@ -9,7 +9,6 @@ import { Panel } from "../../../components/panel";
 import { apiStore, getStorage } from "../../../lib/api";
 import { formatBytes } from "../../../lib/api/bridge";
 import { cleanPeerText } from "../../../lib/api/messages";
-import type { StorageAdapter } from "../../../lib/api/storage";
 import type { StorageSettingsPatch, StorageStatus } from "../../../lib/api/types";
 import { useConsentFlow } from "../../messages/net/consent";
 import { LOOPBACK_ONLY_TEXT, problemText } from "../model";
@@ -35,13 +34,14 @@ import {
   transitSuggestion,
   unreadableFiles,
   type SetAside,
+  type StorageWrite,
 } from "./model";
 
 /** One control's writes: the consent panel while the node asks, the node's words when it refuses, a note after it went through. */
-function useStorageCall() {
+export function useStorageCall() {
   const { dialog, attempt, pending } = useConsentFlow();
   const [state, set] = useState(IDLE);
-  const run = (write: (storage: StorageAdapter, hash: string | undefined) => Promise<unknown>, done: string) =>
+  const run = (write: StorageWrite, done: string) =>
     runStorageWrite({ attempt, storage: getStorage, set, refresh: () => void apiStore.refreshStorage(), unauthenticated: redirectIfUnauthenticated, errorText: problemText }, write, done);
   const busy = state.pending || pending;
   const out = (problem: string | null = null) => (
@@ -54,8 +54,8 @@ function useStorageCall() {
   return { run, busy, out };
 }
 
-const Note = ({ children }: { children: ReactNode }) => <p className={`max-w-prose text-muted-foreground ${FEEDBACK}`}>{children}</p>;
-const OffNode = () => <Note>Changing this is {LOOPBACK_ONLY_TEXT}.</Note>;
+export const Note = ({ children }: { children: ReactNode }) => <p className={`max-w-prose text-muted-foreground ${FEEDBACK}`}>{children}</p>;
+export const OffNode = () => <Note>Changing this is {LOOPBACK_ONLY_TEXT}.</Note>;
 
 interface CapProps {
   id: string;
