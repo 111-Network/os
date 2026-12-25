@@ -1,0 +1,2031 @@
+diff --git a/3-intelligence/Cargo.lock b/3-intelligence/Cargo.lock
+index 3d1e684..47d7724 100644
+--- a/3-intelligence/Cargo.lock
++++ b/3-intelligence/Cargo.lock
+@@ -8,6 +8,7 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "axum",
++ "diffy",
+  "serde",
+  "serde_json",
+  "tempfile",
+@@ -140,6 +141,15 @@ version = "0.5.8"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
+ 
++[[package]]
++name = "diffy"
++version = "0.5.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49"
++dependencies = [
++ "hashbrown",
++]
++
+ [[package]]
+ name = "displaydoc"
+ version = "0.2.7"
+@@ -182,6 +192,12 @@ version = "2.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+ 
++[[package]]
++name = "foldhash"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
++
+ [[package]]
+ name = "form_urlencoded"
+ version = "1.2.2"
+@@ -237,6 +253,9 @@ name = "hashbrown"
+ version = "0.17.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
++dependencies = [
++ "foldhash",
++]
+ 
+ [[package]]
+ name = "http"
+diff --git a/3-intelligence/crates/agent111/Cargo.toml b/3-intelligence/crates/agent111/Cargo.toml
+index b02bef1..ca7c99e 100644
+--- a/3-intelligence/crates/agent111/Cargo.toml
++++ b/3-intelligence/crates/agent111/Cargo.toml
+@@ -16,6 +16,7 @@ path = "src/lib.rs"
+ [dependencies]
+ anyhow = "1"
+ axum = "0.8"
++diffy = { version = "0.5.2", default-features = false } # "applies cleanly" (Layer 9 §8.4)
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+ time = { version = "0.3", features = ["formatting"] }
+diff --git a/3-intelligence/crates/agent111/src/lib.rs b/3-intelligence/crates/agent111/src/lib.rs
+index 8a573b8..23b4634 100644
+--- a/3-intelligence/crates/agent111/src/lib.rs
++++ b/3-intelligence/crates/agent111/src/lib.rs
+@@ -18,6 +18,7 @@ pub mod health;
+ pub mod http;
+ pub mod kb;
+ pub mod model;
++pub mod patch;
+ pub mod status;
+ mod stderr;
+ pub mod store;
+diff --git a/3-intelligence/crates/agent111/src/patch.rs b/3-intelligence/crates/agent111/src/patch.rs
+new file mode 100644
+index 0000000..5afe097
+--- /dev/null
++++ b/3-intelligence/crates/agent111/src/patch.rs
+@@ -0,0 +1,1357 @@
++//! "Applies cleanly" (Layer 9 §8.4): whether the unified diff a `patch` task
++//! drafted applies to the pinned source tree (§8.3), found in memory with
++//! `diffy`. No git, no `patch`, no process, no write.
++//!
++//! The diff is a model's text, so it is read as hostile: [`sections`] takes
++//! the one shape a draft may have, and checks its size, files, hunks, lines
++//! and paths, before `diffy` sees a byte. A line it cannot place refuses the
++//! diff: `diffy`, like git, would pass over it, and the draft would read
++//! "applies cleanly" with a part of it lost. An accepted draft leaves the hub
++//! as a `git am` mail (§9 item 1), so what git would refuse is refused here
++//! too, whatever `diffy` makes of it ([`place`]).
++
++use std::borrow::Cow;
++use std::fs::{self, File};
++use std::io::{self, ErrorKind, Read};
++use std::path::Path;
++
++use diffy::{Hunk, Line, Patch};
++
++/// The diff's bounds. Its bytes are what a `patch` task collects at most.
++const MAX_DIFF: usize = 256 * 1024;
++const MAX_FILES: usize = 64;
++const MAX_HUNKS: usize = 512;
++/// Lines of all hunks together.
++const MAX_LINES: usize = 10_000;
++const MAX_PATH: usize = 255;
++/// Digits of a line number or a count in a hunk's header.
++const MAX_DIGITS: usize = 7;
++/// A file of the tree. `diffy` may look for a hunk at every line of it, so
++/// its lines are bounded too.
++const MAX_FILE: usize = 2 * 1024 * 1024;
++const MAX_FILE_LINES: usize = 50_000;
++
++const NO_NEWLINE: &str = "\\ No newline at end of file";
++
++/// What a drafted diff comes to (§8.4). It says nothing of a build.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Verdict {
++    AppliesCleanly,
++    DoesNotApply(Refusal),
++}
++
++impl Verdict {
++    /// The proposal's words for it, normative in §8.4.
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Verdict::AppliesCleanly => "drafted and applies cleanly, not built",
++            Verdict::DoesNotApply(_) => "drafted, does not apply",
++        }
++    }
++}
++
++impl std::fmt::Display for Verdict {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(self.as_str())
++    }
++}
++
++/// Why a diff does not apply, and the line of the diff it was found at (from
++/// 1). It never repeats that line: it is a model's text.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Refusal {
++    pub line: usize,
++    pub why: Why,
++}
++
++impl std::fmt::Display for Refusal {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "line {} of the diff: {}", self.line, self.why)
++    }
++}
++
++impl std::error::Error for Refusal {}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Why {
++    /// The diff, or a file it changes, is past a bound.
++    TooLarge,
++    /// A line that belongs to no file of a unified diff, or no diff at all.
++    NotADiff,
++    /// The text ends inside a file's part.
++    Cut,
++    /// A path that is absolute, climbs, enters `.git`, lacks git's `a/` or
++    /// `b/`, or is not printable ASCII without a space, as the tree's are.
++    Path,
++    /// Two parts for one path, or for a file and a path below it.
++    Twice,
++    /// A mode change, or a mode that is not a plain file's: a symlink, a
++    /// submodule.
++    Mode,
++    Rename,
++    Binary,
++    /// A file's header lines that contradict each other.
++    Header,
++    /// A hunk whose header does not count the lines that follow it.
++    Hunk,
++    /// A hunk without an added or a deleted line.
++    NoChange,
++    /// The tree has no such file.
++    Missing,
++    /// A new file the tree has already.
++    Exists,
++    /// A symlink, a directory or another thing on the path in the tree, or a
++    /// file that is not text.
++    NotAFile,
++    /// The tree's file does not hold the lines the diff changes.
++    Conflict,
++    /// It holds them more than once, and not where the hunk's header says.
++    Ambiguous,
++}
++
++impl std::fmt::Display for Why {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(match self {
++            Why::TooLarge => "the diff or a file it changes is too large to check",
++            Why::NotADiff => "not a line of a unified diff",
++            Why::Cut => "it ends before a hunk",
++            Why::Path => "not a path of the source tree",
++            Why::Twice => "a path the diff names already",
++            Why::Mode => "a mode change, a symlink or a submodule",
++            Why::Rename => "a rename or a copy",
++            Why::Binary => "a binary patch",
++            Why::Header => "a file header that contradicts itself",
++            Why::Hunk => "a hunk that does not count its own lines",
++            Why::NoChange => "a hunk that changes nothing",
++            Why::Missing => "the source tree has no such file",
++            Why::Exists => "a new file the source tree has already",
++            Why::NotAFile => "not a text file in the source tree",
++            Why::Conflict => "the source tree does not hold the lines this changes",
++            Why::Ambiguous => "the source tree holds the lines this changes more than once",
++        })
++    }
++}
++
++/// Whether `diff` applies to the source tree unpacked at `tree`, and the text
++/// this is true of. That text is the draft to keep and export: git refuses a
++/// trimmed one, and a collected one is trimmed ([`whole`]). An error means the
++/// tree could not be read: the task failed and there is no verdict. It blocks on
++/// the files it reads, one at a time.
++pub fn judge<'a>(diff: &'a str, tree: &Path) -> io::Result<(Verdict, Cow<'a, str>)> {
++    if !fs::symlink_metadata(tree)?.is_dir() {
++        return Err(io::Error::new(
++            ErrorKind::NotADirectory,
++            "the source tree is not a directory",
++        ));
++    }
++    let text = whole(diff);
++    match check(&text, tree) {
++        Ok(()) => Ok((Verdict::AppliesCleanly, text)),
++        Err(Stop::Refused(refusal)) => Ok((Verdict::DoesNotApply(refusal), text)),
++        Err(Stop::Tree(e)) => Err(e),
++    }
++}
++
++enum Stop {
++    Refused(Refusal),
++    Tree(io::Error),
++}
++
++impl From<Refusal> for Stop {
++    fn from(refusal: Refusal) -> Self {
++        Stop::Refused(refusal)
++    }
++}
++
++impl From<io::Error> for Stop {
++    fn from(e: io::Error) -> Self {
++        Stop::Tree(e)
++    }
++}
++
++/// `text` is a [`whole`] one.
++fn check(text: &str, tree: &Path) -> Result<(), Stop> {
++    if text.len() > MAX_DIFF {
++        return Err(at(1, Why::TooLarge).into());
++    }
++    if let Some(nul) = text.find('\0') {
++        let line = 1 + text[..nul].matches('\n').count();
++        return Err(at(line, Why::Binary).into());
++    }
++    // Each path comes once, so the files are independent: one is in memory at
++    // a time.
++    for section in sections(text)? {
++        let base = match (section.op, base(tree, section.path)?) {
++            (Op::Create, Base::Absent) => String::new(),
++            (Op::Create, _) => return Err(at(section.line, Why::Exists).into()),
++            (_, Base::Text(text)) => text,
++            (_, Base::Absent) => return Err(at(section.line, Why::Missing).into()),
++            (_, Base::Not(why)) => return Err(at(section.line, why).into()),
++        };
++        section.apply(&base).map_err(|why| at(section.line, why))?;
++    }
++    Ok(())
++}
++
++fn at(line: usize, why: Why) -> Refusal {
++    Refusal { line, why }
++}
++
++// ------------------------------------------------------------------ the diff
++
++/// The diff with the end a trim took from it. A last line without its newline
++/// is a trimmed text, not a file without one: that is what the marker says.
++/// The lines a trim takes whole are blank context, so those its last hunk
++/// still counts are put back, and the tree says whether it holds them.
++fn whole(diff: &str) -> Cow<'_, str> {
++    let mut text = Cow::Borrowed(diff);
++    if diff.len() <= MAX_DIFF && !diff.ends_with('\n') {
++        let text = text.to_mut();
++        text.push('\n');
++        for _ in 0..short(text).unwrap_or(0) {
++            text.push_str(" \n");
++        }
++    }
++    text
++}
++
++/// How many context lines the last hunk lacks, if it lacks nothing else.
++fn short(text: &str) -> Option<usize> {
++    let (_, hunk) = text.rsplit_once("\n@@ ")?;
++    let (header, body) = hunk.split_once('\n')?;
++    let (mut old, mut new) = hunk_counts(header)?;
++    for line in body.split_terminator('\n') {
++        let (o, n) = line_counts(line)?;
++        (old, new) = (old.checked_sub(o)?, new.checked_sub(n)?);
++    }
++    (old == new && old <= MAX_LINES).then_some(old)
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Op {
++    Create,
++    Modify,
++    Delete,
++}
++
++/// One file's part of the diff.
++struct Section<'a> {
++    op: Op,
++    /// In the tree, without git's `a/` or `b/`.
++    path: &'a str,
++    /// Its `--- ` line, by number.
++    line: usize,
++    /// From that line to the end of its last hunk: all that `diffy` parses.
++    text: &'a str,
++}
++
++/// The diff's lines, without their newlines.
++struct Lines<'a> {
++    text: &'a str,
++    /// The byte the next line starts at, and its number.
++    at: usize,
++    no: usize,
++}
++
++impl<'a> Lines<'a> {
++    fn peek(&self) -> Option<&'a str> {
++        let rest = &self.text[self.at..];
++        rest.split_once('\n').map(|(line, _)| line)
++    }
++
++    fn skip(&mut self) {
++        if let Some(line) = self.peek() {
++            self.at += line.len() + 1;
++            self.no += 1;
++        }
++    }
++
++    fn refuse<T>(&self, why: Why) -> Result<T, Refusal> {
++        Err(at(self.no, why))
++    }
++
++    /// The next line has no place where it stands: says what it is.
++    fn misplaced<T>(&self) -> Result<T, Refusal> {
++        let Some(line) = self.peek() else {
++            return Err(at(self.no - 1, Why::Cut));
++        };
++        let is = |heads: &[&str]| heads.iter().any(|h| line.starts_with(h));
++        self.refuse(if is(&["old mode ", "new mode "]) {
++            Why::Mode
++        } else if is(&["rename ", "copy ", "similarity ", "dissimilarity "]) {
++            Why::Rename
++        } else if is(&["Binary files ", "GIT binary patch"]) {
++            Why::Binary
++        } else {
++            Why::NotADiff
++        })
++    }
++}
++
++/// The diff's files, each part checked and complete. Blank lines may stand
++/// between two parts, and nothing else.
++fn sections(text: &str) -> Result<Vec<Section<'_>>, Refusal> {
++    let mut lines = Lines { text, at: 0, no: 1 };
++    let mut found: Vec<Section<'_>> = Vec::new();
++    let (mut hunks, mut body) = (0, 0);
++    loop {
++        while lines.peek() == Some("") {
++            lines.skip();
++        }
++        if lines.peek().is_none() {
++            break;
++        }
++        if found.len() == MAX_FILES {
++            return lines.refuse(Why::TooLarge);
++        }
++        let section = section(&mut lines, &mut hunks, &mut body)?;
++        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
++        if found.iter().any(|s| {
++            s.path == section.path || below(s.path, section.path) || below(section.path, s.path)
++        }) {
++            return Err(at(section.line, Why::Twice));
++        }
++        found.push(section);
++    }
++    if found.is_empty() {
++        return Err(at(1, Why::NotADiff));
++    }
++    Ok(found)
++}
++
++/// One file: git's header lines or none, `--- `, `+++ ` and the hunks.
++fn section<'a>(
++    lines: &mut Lines<'a>,
++    hunks: &mut usize,
++    body: &mut usize,
++) -> Result<Section<'a>, Refusal> {
++    let git = git_header(lines)?;
++    let (line, start) = (lines.no, lines.at);
++    let old = file_name(lines, "--- ", "a/")?;
++    let new = file_name(lines, "+++ ", "b/")?;
++    let (op, path) = match (old, new) {
++        (None, Some(path)) => (Op::Create, path),
++        (Some(path), None) => (Op::Delete, path),
++        (Some(old), Some(new)) if old == new => (Op::Modify, new),
++        (Some(_), Some(_)) => return Err(at(line, Why::Rename)),
++        (None, None) => return Err(at(line, Why::Path)),
++    };
++    if let Some(git) = git {
++        // git takes a file for new or deleted from its mode line alone.
++        if git.op != op
++            || git.names.split_once(' ') != Some((&format!("a/{path}"), &format!("b/{path}")))
++        {
++            return Err(at(line, Why::Header));
++        }
++    }
++
++    let (first, mut old_lines, mut new_lines) = (*hunks, 0, 0);
++    while let Some(header) = lines.peek().and_then(|l| l.strip_prefix("@@ ")) {
++        if *hunks == MAX_HUNKS {
++            return lines.refuse(Why::TooLarge);
++        }
++        *hunks += 1;
++        let Some((old, new)) = hunk_counts(header) else {
++            return lines.refuse(Why::Hunk);
++        };
++        hunk_body(lines, old, new, body)?;
++        old_lines += old;
++        new_lines += new;
++    }
++    // A new file has no old lines and a deleted one none left: one hunk each.
++    let whole = match op {
++        Op::Modify => true,
++        Op::Create => old_lines == 0 && *hunks == first + 1,
++        Op::Delete => new_lines == 0 && *hunks == first + 1,
++    };
++    if *hunks == first {
++        return lines.misplaced();
++    }
++    if !whole {
++        return Err(at(line, Why::Header));
++    }
++    Ok(Section {
++        op,
++        path,
++        line,
++        text: &lines.text[start..lines.at],
++    })
++}
++
++struct GitHeader<'a> {
++    /// What follows `diff --git `.
++    names: &'a str,
++    op: Op,
++}
++
++/// `diff --git` and the lines git writes under it for a plain text file.
++fn git_header<'a>(lines: &mut Lines<'a>) -> Result<Option<GitHeader<'a>>, Refusal> {
++    let Some(names) = lines.peek().and_then(|l| l.strip_prefix("diff --git ")) else {
++        return Ok(None);
++    };
++    lines.skip();
++    let mut op = Op::Modify;
++    while let Some(line) = lines.peek() {
++        let (says, mode) = if let Some(mode) = line.strip_prefix("new file mode ") {
++            (Op::Create, Some(mode))
++        } else if let Some(mode) = line.strip_prefix("deleted file mode ") {
++            (Op::Delete, Some(mode))
++        } else if let Some(index) = line.strip_prefix("index ") {
++            (op, index.split_once(' ').map(|(_, mode)| mode))
++        } else {
++            break;
++        };
++        if mode.is_some_and(|m| m != "100644" && m != "100755") {
++            return lines.refuse(Why::Mode);
++        }
++        if op != Op::Modify && op != says {
++            return lines.refuse(Why::Header);
++        }
++        op = says;
++        lines.skip();
++    }
++    Ok(Some(GitHeader { names, op }))
++}
++
++/// The path of a `--- ` or `+++ ` line, or `None` for `/dev/null`. What
++/// follows a tab is a time, and git reads the epoch as `/dev/null`.
++fn file_name<'a>(
++    lines: &mut Lines<'a>,
++    head: &str,
++    side: &str,
++) -> Result<Option<&'a str>, Refusal> {
++    let Some(rest) = lines.peek().and_then(|l| l.strip_prefix(head)) else {
++        return lines.misplaced();
++    };
++    let (name, time) = rest.split_once('\t').unwrap_or((rest, ""));
++    let path = match name {
++        "/dev/null" => None,
++        _ if time.contains("1970-01-01") || time.contains("1969-12-31") => {
++            return lines.refuse(Why::Header)
++        }
++        _ => match name.strip_prefix(side).filter(|p| path_ok(p)) {
++            Some(path) => Some(path),
++            None => return lines.refuse(Why::Path),
++        },
++    };
++    lines.skip();
++    Ok(path)
++}
++
++/// A path that stays in the tree: relative, no `.` or `..`, nothing in a
++/// `.git` (`git~1` and `.git.` are one on Windows, and git refuses them
++/// everywhere), and no byte that reads differently to a human, `diffy` and git.
++fn path_ok(path: &str) -> bool {
++    path.len() <= MAX_PATH
++        && path
++            .bytes()
++            .all(|b| b.is_ascii_graphic() && !b"\"\\~:".contains(&b))
++        && path
++            .split('/')
++            .all(|c| !c.is_empty() && !c.ends_with('.') && !c.eq_ignore_ascii_case(".git"))
++}
++
++/// The two counts of `-start[,count] +start[,count] @@`, what follows a hunk's
++/// `@@ `.
++fn hunk_counts(header: &str) -> Option<(usize, usize)> {
++    let (ranges, _) = header.strip_prefix('-')?.split_once(" @@")?;
++    let (old, new) = ranges.split_once(" +")?;
++    let number = |s: &str| {
++        let plain = s.len() <= MAX_DIGITS && s.bytes().all(|b| b.is_ascii_digit());
++        plain.then(|| s.parse().ok()).flatten()
++    };
++    let count = |range: &str| match range.split_once(',') {
++        Some((start, count)) => number(start).and(number(count)),
++        None => number(range).map(|_: usize| 1),
++    };
++    Some((count(old)?, count(new)?))
++}
++
++/// What a line of a hunk counts for in the old file and in the new one.
++fn line_counts(line: &str) -> Option<(usize, usize)> {
++    match line.as_bytes().first() {
++        // git writes an empty context line with its space or without it.
++        None | Some(b' ') => Some((1, 1)),
++        Some(b'-') => Some((1, 0)),
++        Some(b'+') => Some((0, 1)),
++        _ => (line == NO_NEWLINE).then_some((0, 0)),
++    }
++}
++
++/// A hunk's header and exactly the lines it counts.
++fn hunk_body(
++    lines: &mut Lines<'_>,
++    mut old: usize,
++    mut new: usize,
++    body: &mut usize,
++) -> Result<(), Refusal> {
++    let header = lines.no;
++    lines.skip();
++    let mut changed = false;
++    while old > 0 || new > 0 {
++        let Some((o, n)) = lines.peek().and_then(line_counts) else {
++            return Err(at(header, Why::Hunk));
++        };
++        if o > old || n > new {
++            return Err(at(header, Why::Hunk));
++        }
++        (old, new) = (old - o, new - n);
++        changed |= o != n;
++        *body += 1;
++        if *body > MAX_LINES {
++            return lines.refuse(Why::TooLarge);
++        }
++        lines.skip();
++    }
++    if lines.peek() == Some(NO_NEWLINE) {
++        lines.skip();
++    }
++    if !changed {
++        return Err(at(header, Why::NoChange));
++    }
++    Ok(())
++}
++
++// ------------------------------------------------------------------ the tree
++
++/// What the tree holds at a path.
++enum Base {
++    Text(String),
++    Absent,
++    Not(Why),
++}
++
++/// The file at `path` in memory. No symlink is followed on the way, and its
++/// size is checked before it is read.
++fn base(tree: &Path, path: &str) -> io::Result<Base> {
++    let mut file = tree.to_path_buf();
++    let mut parts = path.split('/').peekable();
++    while let Some(part) = parts.next() {
++        file.push(part);
++        let meta = match fs::symlink_metadata(&file) {
++            Ok(meta) => meta,
++            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Base::Absent),
++            Err(e) => return Err(e),
++        };
++        let plain = match parts.peek() {
++            Some(_) => meta.is_dir(),
++            None => meta.is_file(),
++        };
++        if !plain {
++            return Ok(Base::Not(Why::NotAFile));
++        }
++    }
++    let mut bytes = Vec::new();
++    File::open(&file)?
++        .take(MAX_FILE as u64 + 1)
++        .read_to_end(&mut bytes)?;
++    if bytes.len() > MAX_FILE || bytes.iter().filter(|b| **b == b'\n').count() >= MAX_FILE_LINES {
++        return Ok(Base::Not(Why::TooLarge));
++    }
++    Ok(match String::from_utf8(bytes) {
++        Ok(text) if !text.contains('\0') => Base::Text(text),
++        _ => Base::Not(Why::NotAFile),
++    })
++}
++
++impl Section<'_> {
++    /// Applies this part to a copy of its file, `base`, and drops the result.
++    fn apply(&self, base: &str) -> Result<(), Why> {
++        let patch = Patch::from_str(self.text).map_err(|_| Why::Hunk)?;
++        let lines: Vec<&str> = base.split_inclusive('\n').collect();
++        let (mut free, mut shift) = (0, 0);
++        let mut placed = String::with_capacity(base.len() + self.text.len());
++        for hunk in patch.hunks() {
++            let (old, new) = (hunk.old_range().len(), hunk.new_range().len());
++            let at = place(hunk, &lines, free, shift)?;
++            placed.extend(lines[free..at].iter().copied());
++            placed.extend(hunk.lines().iter().filter_map(|line| match line {
++                Line::Context(text) | Line::Insert(text) => Some(*text),
++                Line::Delete(_) => None,
++            }));
++            free = at + old;
++            shift += new as isize - old as isize;
++        }
++        placed.extend(lines[free..].iter().copied());
++        let after = diffy::apply(base, &patch).map_err(|_| Why::Conflict)?;
++        // Of two places, `diffy` took the one git does not.
++        if after != placed {
++            return Err(Why::Ambiguous);
++        }
++        // A deleted file's hunk holds all of it.
++        if self.op == Op::Delete && !after.is_empty() {
++            return Err(Why::Conflict);
++        }
++        Ok(())
++    }
++}
++
++/// The line of the file, from 0, that git puts the hunk at, if it takes it.
++/// `free` is the first line past the hunk before it, and `shift` what the hunks
++/// before it add. `diffy` looks for a hunk's lines anywhere, and puts one
++/// without old lines at any place. git (`apply.c`) wants a hunk of line 1 at
++/// the top of the file and one that ends in a change at its end, and moves one
++/// without old lines to the end unasked. Both look for any other hunk around
++/// the line its header says, each in its own order: so it is at that line, or
++/// at the only place that holds it. Neither looks in what an earlier hunk wrote.
++fn place(hunk: &Hunk<'_, str>, file: &[&str], free: usize, shift: isize) -> Result<usize, Why> {
++    let old: Vec<&str> = hunk
++        .lines()
++        .iter()
++        .filter_map(|line| match line {
++            Line::Context(text) | Line::Delete(text) => Some(*text),
++            Line::Insert(_) => None,
++        })
++        .collect();
++    if old.is_empty() {
++        return if file.is_empty() {
++            Ok(0)
++        } else {
++            Err(Why::Conflict)
++        };
++    }
++    let last = file.len().checked_sub(old.len()).ok_or(Why::Conflict)?;
++    let holds = |at: usize| at <= last && file[at..].starts_with(&old);
++
++    let (start, new_start) = (hunk.old_range().start(), hunk.new_range().start());
++    let ends = !matches!(hunk.lines().last(), Some(Line::Context(_)));
++    let at = if start <= 1 {
++        0
++    } else if ends {
++        last
++    } else if start as isize + shift == new_start as isize && holds(start - 1) {
++        start - 1
++    } else {
++        let mut places = (0..=last).filter(|&at| holds(at));
++        match (places.next(), places.next()) {
++            (Some(_), Some(_)) => return Err(Why::Ambiguous),
++            (at, _) => at.ok_or(Why::Conflict)?,
++        }
++    };
++    if at < free || !holds(at) || (ends && at != last) {
++        return Err(Why::Conflict);
++    }
++    Ok(at)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const LIB: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
++    const MAIN: &str = "fn main() {\n    run();\n}\n\n// the end, without a newline";
++
++    /// A pinned tree of a few files.
++    fn tree() -> tempfile::TempDir {
++        let dir = tempfile::tempdir().unwrap();
++        let root = dir.path();
++        fs::create_dir_all(root.join("src/deep")).unwrap();
++        fs::write(root.join("src/lib.rs"), LIB).unwrap();
++        fs::write(root.join("src/main.rs"), MAIN).unwrap();
++        fs::write(root.join("src/deep/old.rs"), "gone\nsoon\n").unwrap();
++        fs::write(root.join("empty"), "").unwrap();
++        fs::write(root.join("blob"), [0xff, 0xfe, b'\n']).unwrap();
++        dir
++    }
++
++    /// Every path of the tree with its bytes.
++    fn listing(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
++        let mut all = Vec::new();
++        for entry in fs::read_dir(dir).unwrap() {
++            let path = entry.unwrap().path();
++            if path.is_dir() {
++                all.push((path.clone(), Vec::new()));
++                all.extend(listing(&path));
++            } else {
++                let bytes = fs::read(&path).unwrap();
++                all.push((path, bytes));
++            }
++        }
++        all.sort();
++        all
++    }
++
++    fn verdict_of(diff: &str, tree: &Path) -> Verdict {
++        judge(diff, tree).unwrap().0
++    }
++
++    fn refused(diff: &str, tree: &Path) -> Refusal {
++        match verdict_of(diff, tree) {
++            Verdict::DoesNotApply(refusal) => refusal,
++            Verdict::AppliesCleanly => panic!("applies:\n{diff}"),
++        }
++    }
++
++    /// `diff --git`, the lines of `extra`, `--- ` and `+++ ` for one path.
++    fn head(path: &str, extra: &str) -> String {
++        format!("diff --git a/{path} b/{path}\n{extra}--- a/{path}\n+++ b/{path}\n")
++    }
++
++    /// A change of line 4 of `src/lib.rs`, three lines around it.
++    const HUNK: &str = "@@ -1,7 +1,7 @@\n one\n two\n three\n-four\n+FOUR\n five\n six\n seven\n";
++
++    /// As git writes it: a change moved by two lines, a new file, a deleted
++    /// one, and a last line without its newline.
++    fn clean() -> String {
++        [
++            head("src/lib.rs", "index 1111111..2222222 100644\n").as_str(),
++            "@@ -1,3 +1,4 @@ fn first()\n one\n+one and a half\n two\n three\n",
++            "@@ -5,4 +6,3 @@\n seven\n-eight\n nine\n ten\n",
++            "diff --git a/src/new.sh b/src/new.sh\nnew file mode 100755\nindex 0000000..3333333\n",
++            "--- /dev/null\n+++ b/src/new.sh\n@@ -0,0 +1,2 @@\n+#!/bin/sh\n+true\n",
++            "diff --git a/src/deep/old.rs b/src/deep/old.rs\ndeleted file mode 100644\n",
++            "--- a/src/deep/old.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-gone\n-soon\n",
++            "--- a/src/main.rs\t2026-01-01 00:00:00\n+++ b/src/main.rs\n@@ -3,3 +3,3 @@\n }\n\n",
++            "-// the end, without a newline\n\\ No newline at end of file\n+// the end\n",
++        ]
++        .concat()
++    }
++
++    /// G24 (3): the two verdicts, in §8.4's words, and nothing of the tree
++    /// touched by either.
++    #[test]
++    fn a_clean_diff_applies_and_a_conflicting_one_does_not() {
++        let dir = tree();
++        let before = listing(dir.path());
++
++        let verdict = verdict_of(&clean(), dir.path());
++        assert_eq!(verdict, Verdict::AppliesCleanly);
++        assert_eq!(
++            verdict.to_string(),
++            "drafted and applies cleanly, not built"
++        );
++
++        let conflicting = clean().replace("-eight\n", "-another eight\n");
++        let verdict = verdict_of(&conflicting, dir.path());
++        assert_eq!(verdict.to_string(), "drafted, does not apply");
++        assert_eq!(
++            verdict,
++            Verdict::DoesNotApply(Refusal {
++                line: 3,
++                why: Why::Conflict
++            })
++        );
++
++        assert_eq!(listing(dir.path()), before);
++    }
++
++    #[test]
++    fn a_trimmed_text_is_the_same_diff() {
++        let dir = tree();
++        let gap = "fn a() {\n    run();\n}\n\n\nfn b() {}\n";
++        fs::write(dir.path().join("gap"), gap).unwrap();
++        let lib = head("src/lib.rs", "") + HUNK;
++        let gap = |ranges: &str, blank: &str| {
++            head("gap", "") + &format!("@@ {ranges} @@\n-    run();\n+    go();\n }}\n{blank}")
++        };
++        let blank = gap("-2,4 +2,4", " \n \n");
++        for diff in [
++            &lib,
++            &gap("-2,3 +2,3", " \n"),
++            &blank,
++            &(lib.clone() + &blank),
++        ] {
++            // What is kept is what was judged, and git takes no other.
++            for text in [diff, diff.trim_end()] {
++                let judged = judge(text, dir.path()).unwrap();
++                assert_eq!(judged, (Verdict::AppliesCleanly, diff.into()), "{text}");
++            }
++        }
++        let spaced = format!("\n{lib}\n\n");
++        assert_eq!(verdict_of(&spaced, dir.path()), Verdict::AppliesCleanly);
++
++        // A trim takes the last newline first: this one lacks its lines.
++        let cut = gap("-2,4 +2,4", "");
++        assert_eq!(refused(&cut, dir.path()), at(4, Why::Hunk));
++        // Lines that were not blank, and a count that is no trim's.
++        let other = gap("-2,5 +2,5", "");
++        assert_eq!(refused(other.trim_end(), dir.path()), at(2, Why::Conflict));
++        for (ranges, line, why) in [
++            ("-2,4 +2,3", 4, Why::Hunk),
++            ("-2,1 +2,1", 7, Why::NotADiff),
++            ("-2,9999999 +2,9999999", 4, Why::Hunk),
++        ] {
++            let diff = gap(ranges, "");
++            let judged = judge(diff.trim_end(), dir.path()).unwrap();
++            let refused = Verdict::DoesNotApply(at(line, why));
++            assert_eq!(judged, (refused, diff.as_str().into()), "{ranges}");
++        }
++    }
++
++    /// No hostile form is passed over: each is refused by its own reason, at
++    /// its own line, before the tree is asked for the path.
++    #[test]
++    fn a_diff_of_another_form_is_refused() {
++        let dir = tree();
++        let lib = head("src/lib.rs", "");
++        let git = "diff --git a/src/lib.rs b/src/lib.rs\n";
++        let names = "--- a/src/lib.rs\n+++ b/src/lib.rs\n";
++        let new = "@@ -0,0 +1 @@\n+x\n";
++        let cases: Vec<(String, usize, Why)> = vec![
++            (String::new(), 1, Why::NotADiff),
++            ("I could not find it.".into(), 1, Why::NotADiff),
++            (format!("Here is the fix:\n{lib}{HUNK}"), 1, Why::NotADiff),
++            (format!("```diff\n{lib}{HUNK}```\n"), 1, Why::NotADiff),
++            // A part of it would be lost.
++            (format!("{lib}{HUNK}And also:\n"), 13, Why::NotADiff),
++            (format!("{lib}{HUNK}+more\n"), 13, Why::NotADiff),
++            (format!("{lib}{HUNK}\n{HUNK}"), 14, Why::NotADiff),
++            (lib.clone(), 3, Why::Cut),
++            (git.into(), 1, Why::Cut),
++            (HUNK.into(), 1, Why::NotADiff),
++            // Another thing than a text file's lines.
++            (format!("{lib}{HUNK}\0"), 13, Why::Binary),
++            (
++                format!("{git}Binary files a/src/lib.rs and b/src/lib.rs differ\n"),
++                2,
++                Why::Binary,
++            ),
++            (
++                format!("{git}GIT binary patch\nliteral 1\nIcmZPo000\n"),
++                2,
++                Why::Binary,
++            ),
++            (
++                format!("{git}old mode 100644\nnew mode 100755\n"),
++                2,
++                Why::Mode,
++            ),
++            (
++                format!("{git}new mode 100755\n{names}{HUNK}"),
++                2,
++                Why::Mode,
++            ),
++            (
++                format!("{git}index 1..2 120000\n{names}{HUNK}"),
++                2,
++                Why::Mode,
++            ),
++            (
++                format!("diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n{new}"),
++                2,
++                Why::Mode,
++            ),
++            (
++                format!("diff --git a/l b/l\nnew file mode 160000\n--- /dev/null\n+++ b/l\n{new}"),
++                2,
++                Why::Mode,
++            ),
++            (
++                "diff --git a/src/lib.rs b/src/l.rs\nsimilarity index 100%\nrename from src/lib.rs\nrename to src/l.rs\n".into(),
++                2,
++                Why::Rename,
++            ),
++            (
++                format!("--- a/src/lib.rs\n+++ b/src/main.rs\n{HUNK}"),
++                1,
++                Why::Rename,
++            ),
++            // Headers that say two things.
++            (
++                format!("diff --git a/src/main.rs b/src/main.rs\n{names}{HUNK}"),
++                2,
++                Why::Header,
++            ),
++            (
++                format!("{git}new file mode 100644\n{names}{HUNK}"),
++                3,
++                Why::Header,
++            ),
++            (
++                format!("diff --git a/n b/n\n--- /dev/null\n+++ b/n\n{new}"),
++                2,
++                Why::Header,
++            ),
++            (
++                "--- /dev/null\n+++ b/n\n@@ -1 +1,2 @@\n one\n+x\n".into(),
++                1,
++                Why::Header,
++            ),
++            (
++                format!("--- /dev/null\n+++ b/n\n{new}@@ -0,0 +2 @@\n+y\n"),
++                1,
++                Why::Header,
++            ),
++            (
++                "--- a/src/deep/old.rs\n+++ /dev/null\n@@ -1,2 +1 @@\n-gone\n soon\n".into(),
++                1,
++                Why::Header,
++            ),
++            (
++                "diff --git a/src/deep/old.rs b/src/deep/old.rs\nnew file mode 100644\ndeleted file mode 100644\n--- a/src/deep/old.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-gone\n-soon\n".into(),
++                3,
++                Why::Header,
++            ),
++            // To git the epoch is no file.
++            (
++                format!("--- a/src/lib.rs\t1970-01-01 00:00:00 +0000\n+++ b/src/lib.rs\n{HUNK}"),
++                1,
++                Why::Header,
++            ),
++            (
++                format!("--- a/src/lib.rs\n+++ b/src/lib.rs\t1969-12-31 19:00:00 -0500\n{HUNK}"),
++                2,
++                Why::Header,
++            ),
++            // One path, one part.
++            (format!("{lib}{HUNK}{lib}{HUNK}"), 14, Why::Twice),
++            (
++                format!("--- /dev/null\n+++ b/n\n{new}--- /dev/null\n+++ b/n/x\n{new}"),
++                5,
++                Why::Twice,
++            ),
++            // What the tree holds.
++            (
++                format!("--- a/src/none.rs\n+++ b/src/none.rs\n{HUNK}"),
++                1,
++                Why::Missing,
++            ),
++            (
++                format!("--- /dev/null\n+++ b/src/lib.rs\n{new}"),
++                1,
++                Why::Exists,
++            ),
++            (format!("--- /dev/null\n+++ b/src\n{new}"), 1, Why::Exists),
++            (
++                format!("--- /dev/null\n+++ b/src/lib.rs/x\n{new}"),
++                1,
++                Why::Exists,
++            ),
++            (format!("--- a/src\n+++ b/src\n{HUNK}"), 1, Why::NotAFile),
++            (format!("--- a/blob\n+++ b/blob\n{HUNK}"), 1, Why::NotAFile),
++            (
++                "--- a/src/deep/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n".into(),
++                1,
++                Why::Conflict,
++            ),
++        ];
++        for (diff, line, why) in cases {
++            assert_eq!(refused(&diff, dir.path()), Refusal { line, why }, "{diff}");
++        }
++    }
++
++    #[test]
++    fn a_hunk_holds_exactly_the_lines_it_counts() {
++        let dir = tree();
++        let bad = |hunk: &str, line: usize, why: Why| {
++            let diff = head("src/lib.rs", "") + hunk;
++            assert_eq!(refused(&diff, dir.path()), Refusal { line, why }, "{hunk}");
++        };
++        for header in [
++            "@@ -1,8 +1,7 @@",
++            "@@ -1,7 +1,8 @@",
++            "@@ -1,9 +1,9 @@",
++            "@@ -1,7 +1,6 @@",
++            "@@ -1,99999999 +1,7 @@",
++            "@@ -18446744073709551615,7 +1,7 @@",
++            "@@ -1,7 +18446744073709551616,7 @@",
++            "@@ -+1,7 +1,7 @@",
++            "@@ --1,7 +1,7 @@",
++            "@@ -1,-7 +1,7 @@",
++            "@@ -,7 +1,7 @@",
++            "@@ -1,7 1,7 @@",
++            "@@ -1,7 +1,7",
++            "@@ @@",
++            "@@ ",
++        ] {
++            bad(&HUNK.replace("@@ -1,7 +1,7 @@", header), 4, Why::Hunk);
++        }
++        bad(
++            "@@ -1,2 +1,2 @@\n one\n@@ -2 +2 @@\n-two\n+TWO\n",
++            4,
++            Why::Hunk,
++        );
++        bad("@@ -1,2 +1,2 @@\n one\n\ttwo\n", 4, Why::Hunk);
++        bad("@@ -1,2 +1,2 @@\n one\n two\n", 4, Why::NoChange);
++        bad("@@ -1,0 +1,0 @@\n", 4, Why::NoChange);
++        // The marker follows a line, once.
++        bad(
++            "@@ -1 +1 @@\n\\ No newline at end of file\n-one\n+ONE\n",
++            2,
++            Why::Hunk,
++        );
++        bad(
++            "@@ -10 +10 @@\n-ten\n+TEN\n\\ No newline at end of file\n\\ No newline at end of file\n",
++            8,
++            Why::NotADiff,
++        );
++    }
++
++    /// §8.3: a path is the tree's or it is refused, whatever the tree holds.
++    #[test]
++    fn a_path_stays_in_the_tree() {
++        let dir = tree();
++        let outside = dir.path().parent().unwrap().join("111-agent-patch-outside");
++        assert!(!outside.exists());
++        let long = "x".repeat(MAX_PATH + 1);
++        for path in [
++            "../111-agent-patch-outside",
++            "src/../../x",
++            "src/..",
++            "./src/lib.rs",
++            "src//lib.rs",
++            "/etc/passwd",
++            "src/",
++            "",
++            ".git/config",
++            "src/.GIT/hooks/pre-commit",
++            "src/.git./config",
++            "GIT~1/config",
++            ".git:x/config",
++            "src\\lib.rs",
++            "src/a b",
++            "src/lib.rs\r",
++            "src/l\u{202e}sr.bil",
++            "src/\u{1b}[2J",
++            "\"src/lib.rs\"",
++            &long,
++        ] {
++            for diff in [
++                format!("--- a/{path}\n+++ b/{path}\n{HUNK}"),
++                format!("--- a/{path}\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"),
++            ] {
++                assert_eq!(refused(&diff, dir.path()), at(1, Why::Path), "{path:?}");
++            }
++            let diff = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n");
++            assert_eq!(refused(&diff, dir.path()), at(2, Why::Path), "{path:?}");
++        }
++        for name in ["src/lib.rs", "/etc/passwd", "/dev/nul", "b/src/lib.rs"] {
++            let diff = format!("--- {name}\n+++ {name}\n{HUNK}");
++            assert_eq!(refused(&diff, dir.path()), at(1, Why::Path), "{name}");
++        }
++        let nothing = "--- /dev/null\n+++ /dev/null\n@@ -0,0 +1 @@\n+x\n";
++        assert_eq!(refused(nothing, dir.path()), at(1, Why::Path));
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn a_symlink_in_the_tree_is_not_followed() {
++        let dir = tree();
++        let other = tree();
++        let link = |to: &Path, name: &str| {
++            std::os::unix::fs::symlink(to, dir.path().join(name)).unwrap();
++        };
++        link(&other.path().join("src/lib.rs"), "file");
++        link(&other.path().join("src"), "folder");
++        link(Path::new("nowhere"), "dangling");
++        for path in ["file", "folder/lib.rs", "dangling"] {
++            let diff = head(path, "") + HUNK;
++            assert_eq!(refused(&diff, dir.path()), at(2, Why::NotAFile), "{path}");
++        }
++        for path in ["folder/new.rs", "dangling", "dangling/new.rs"] {
++            let diff = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n");
++            assert_eq!(refused(&diff, dir.path()), at(1, Why::Exists), "{path}");
++        }
++        // The tree itself: no verdict on another one.
++        let linked = other.path().join("linked");
++        std::os::unix::fs::symlink(dir.path(), &linked).unwrap();
++        let diff = head("src/lib.rs", "") + HUNK;
++        for gone in [linked.as_path(), Path::new("/nonexistent/111-agent")] {
++            assert!(judge(&diff, gone).is_err(), "{}", gone.display());
++        }
++    }
++
++    /// Where git and `diffy` differ, `git am` decides (§9 item 1): each of
++    /// these `diffy` alone would apply.
++    #[test]
++    fn a_hunk_git_would_refuse_or_move_does_not_apply() {
++        let dir = tree();
++        for hunk in [
++            // Line 1, found further down.
++            "@@ -1,3 +1,3 @@\n three\n-four\n+FOUR\n five\n",
++            // Nothing after the change, in the middle of the file.
++            "@@ -3,2 +3,2 @@\n three\n-four\n+FOUR\n",
++            // No line of the file: git moves it to the end.
++            "@@ -4,0 +5 @@\n+x\n",
++            "@@ -400,0 +401 @@\n+x\n",
++            "@@ -0,0 +1 @@\n+x\n",
++        ] {
++            let diff = head("src/lib.rs", "") + hunk;
++            let patch = Patch::from_str(&diff).unwrap();
++            assert!(diffy::apply(LIB, &patch).is_ok(), "{hunk}");
++            assert_eq!(refused(&diff, dir.path()), at(2, Why::Conflict), "{hunk}");
++        }
++        for (path, hunk) in [
++            ("src/lib.rs", "@@ -9,2 +9,2 @@\n nine\n-ten\n+TEN\n"),
++            ("src/lib.rs", "@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n"),
++            ("src/deep/old.rs", "@@ -1,2 +1 @@\n-gone\n-soon\n+here\n"),
++            ("empty", "@@ -0,0 +1 @@\n+x\n"),
++        ] {
++            let diff = head(path, "") + hunk;
++            let verdict = verdict_of(&diff, dir.path());
++            assert_eq!(verdict, Verdict::AppliesCleanly, "{hunk}");
++        }
++    }
++
++    /// A header that counts its lines wrong is common in a model's diff: the
++    /// hunk is taken from the only place that holds it, and from no other.
++    #[test]
++    fn a_hunk_is_at_its_line_or_at_the_only_place_that_holds_it() {
++        let dir = tree();
++        let twice = "fn a() {\n    run();\n}\nfn b() {\n    run();\n}\nfn c() {\n    stop();\n}\n";
++        fs::write(dir.path().join("twice"), twice).unwrap();
++        let run = |ranges: &str| format!("@@ {ranges} @@\n     run();\n+    more();\n }}\n");
++        let stop =
++            |ranges: &str| format!("@@ {ranges} @@\n fn c() {{\n-    stop();\n+    go();\n }}\n");
++        for hunks in [
++            run("-2,2 +2,3"),
++            run("-5,2 +5,3"),
++            run("-2,2 +2,3") + &run("-5,2 +6,3"),
++            stop("-4,3 +4,3"),
++            stop("-90,3 +9,3"),
++            // What a hunk wrote is no place for the next, to git as to `diffy`.
++            "@@ -1,2 +1,4 @@\n fn a() {\n+    stop();\n+}\n     run();\n".to_string()
++                + "@@ -3,2 +5,3 @@\n     stop();\n+    go();\n }\n",
++        ] {
++            let verdict = verdict_of(&(head("twice", "") + &hunks), dir.path());
++            assert_eq!(verdict, Verdict::AppliesCleanly, "{hunks}");
++        }
++        for (hunks, why) in [
++            (run("-4,2 +4,3"), Why::Ambiguous),
++            (run("-90,2 +90,3"), Why::Ambiguous),
++            // One line more than the hunk before it adds.
++            (run("-2,2 +2,3") + &run("-5,2 +7,3"), Why::Ambiguous),
++            // The second is above the first.
++            (stop("-2,3 +2,3") + &run("-5,2 +5,3"), Why::Conflict),
++        ] {
++            let diff = head("twice", "") + &hunks;
++            let patch = Patch::from_str(&diff).unwrap();
++            assert!(diffy::apply(twice, &patch).is_ok(), "{hunks}");
++            assert_eq!(refused(&diff, dir.path()), at(2, why), "{hunks}");
++        }
++
++        // git goes by the first number for the top and the end of the file,
++        // and `diffy` by the second one.
++        let again = "x\ny\nz\nx\ny\nz\n";
++        fs::write(dir.path().join("again"), again).unwrap();
++        for (hunk, diffys, gits) in [
++            ("@@ -1,2 +4,3 @@\n x\n+n\n y\n", 4, 1),
++            ("@@ -5,2 +2,2 @@\n y\n-z\n+n\n", 2, 5),
++        ] {
++            let diff = head("again", "") + hunk;
++            let after = diffy::apply(again, &Patch::from_str(&diff).unwrap()).unwrap();
++            assert_eq!(after.lines().position(|l| l == "n"), Some(diffys), "{hunk}");
++            assert_eq!(refused(&diff, dir.path()), at(2, Why::Ambiguous), "{hunk}");
++            let agreed = diff.replace(&format!("+{diffys},"), &format!("+{gits},"));
++            assert_eq!(verdict_of(&agreed, dir.path()), Verdict::AppliesCleanly);
++        }
++    }
++
++    /// Each bound at its last value and one past it.
++    #[test]
++    fn the_bounds_are_checked_before_the_tree_is_read() {
++        let dir = tree();
++        let new = |n: usize| format!("--- /dev/null\n+++ b/new/{n}\n@@ -0,0 +1 @@\n+x\n");
++        let files = |n: usize| (0..n).map(new).collect::<String>();
++        let lines = |n: usize| {
++            let head = format!("--- /dev/null\n+++ b/new\n@@ -0,0 +1,{n} @@\n");
++            head + &"+\n".repeat(n)
++        };
++        let bytes = |n: usize| {
++            let head = "--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+";
++            format!("{head}{}\n", "x".repeat(n - head.len() - 1))
++        };
++        let far = (0..=MAX_HUNKS).map(|n| format!("line {n}\n\n\n"));
++        fs::write(dir.path().join("far"), far.collect::<String>()).unwrap();
++        let hunks = |n: usize| {
++            let hunk = |i: usize| {
++                let at = 3 * i + 1;
++                format!("@@ -{at},2 +{at},2 @@\n-line {i}\n+LINE {i}\n\n")
++            };
++            head("far", "") + &(0..n).map(hunk).collect::<String>()
++        };
++        for (name, last, past, line) in [
++            ("files", files(MAX_FILES), files(MAX_FILES + 1), 257),
++            ("lines", lines(MAX_LINES), lines(MAX_LINES + 1), 10_004),
++            ("bytes", bytes(MAX_DIFF), bytes(MAX_DIFF + 1), 1),
++            ("hunks", hunks(MAX_HUNKS), hunks(MAX_HUNKS + 1), 2052),
++        ] {
++            let verdict = verdict_of(&last, dir.path());
++            assert_eq!(verdict, Verdict::AppliesCleanly, "{name}");
++            assert_eq!(
++                refused(&past, dir.path()),
++                at(line, Why::TooLarge),
++                "{name}"
++            );
++        }
++
++        let diff = head("big", "") + "@@ -1,2 +1,2 @@\n-\n+x\n\n";
++        let mut big = "\n".repeat(MAX_FILE_LINES - 1);
++        fs::write(dir.path().join("big"), &big).unwrap();
++        assert_eq!(verdict_of(&diff, dir.path()), Verdict::AppliesCleanly);
++        big.push('\n');
++        fs::write(dir.path().join("big"), &big).unwrap();
++        assert_eq!(refused(&diff, dir.path()), at(2, Why::TooLarge));
++        let mut big = "\n\n".to_string() + &"x".repeat(MAX_FILE - 2);
++        fs::write(dir.path().join("big"), &big).unwrap();
++        assert_eq!(verdict_of(&diff, dir.path()), Verdict::AppliesCleanly);
++        big.push('x');
++        fs::write(dir.path().join("big"), &big).unwrap();
++        assert_eq!(refused(&diff, dir.path()), at(2, Why::TooLarge));
++    }
++
++    /// A refusal says where and why, and nothing of the model's text.
++    #[test]
++    fn a_refusal_repeats_nothing_of_the_diff() {
++        let dir = tree();
++        let refusal = refused("--- a/../secret\n+++ b/../secret\n", dir.path());
++        assert_eq!(
++            refusal.to_string(),
++            "line 1 of the diff: not a path of the source tree"
++        );
++    }
++
++    /// xorshift64: the same diffs at every run.
++    struct Rng(u64);
++
++    impl Rng {
++        fn below(&mut self, n: usize) -> usize {
++            self.0 ^= self.0 << 13;
++            self.0 ^= self.0 >> 7;
++            self.0 ^= self.0 << 17;
++            (self.0 % n.max(1) as u64) as usize
++        }
++
++        fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
++            of[self.below(of.len())]
++        }
++    }
++
++    /// One wound to a diff: a number, a line, a character or the tail.
++    fn mutate(diff: &str, rng: &mut Rng) -> String {
++        const NUMBERS: [&str; 9] = [
++            "0",
++            "1",
++            "2",
++            "7",
++            "-1",
++            "9999999",
++            "18446744073709551615",
++            "18446744073709551616",
++            "",
++        ];
++        const LINES: [&str; 14] = [
++            "\\ No newline at end of file\n",
++            "@@ -0,0 +0,0 @@\n",
++            "@@ -1 +1 @@\n",
++            "@@ -18446744073709551615,0 +18446744073709551615,0 @@\n",
++            "--- /dev/null\n",
++            "+++ /dev/null\n",
++            "--- \"a/\\377\"\n",
++            "diff --git a/src/lib.rs b/src/lib.rs\n",
++            "GIT binary patch\nliteral 9\nIcmZPo000\n\n",
++            "rename from src/lib.rs\nrename to \n",
++            "\n",
++            " \n",
++            "-\n",
++            "+\u{fc}\n",
++        ];
++        let mut lines: Vec<String> = diff.split_inclusive('\n').map(String::from).collect();
++        if lines.is_empty() {
++            return String::new();
++        }
++        let n = rng.below(lines.len());
++        let char_at = |s: &str, mut i: usize| {
++            while !s.is_char_boundary(i) {
++                i -= 1;
++            }
++            i
++        };
++        match rng.below(9) {
++            0 => {
++                lines.remove(n);
++            }
++            1 => lines.insert(n, lines[n].clone()),
++            2 => {
++                let other = rng.below(lines.len());
++                lines.swap(n, other);
++            }
++            3 | 4 => {
++                // A number of a hunk's header.
++                let headers: Vec<usize> = (0..lines.len())
++                    .filter(|i| lines[*i].starts_with("@@ "))
++                    .collect();
++                if let Some(&h) = headers.get(rng.below(headers.len())) {
++                    let digits: Vec<usize> = lines[h]
++                        .char_indices()
++                        .filter(|(_, c)| c.is_ascii_digit())
++                        .map(|(i, _)| i)
++                        .collect();
++                    if let Some(&d) = digits.get(rng.below(digits.len())) {
++                        lines[h].replace_range(d..=d, rng.pick(&NUMBERS));
++                    }
++                }
++            }
++            5 => lines.insert(n, rng.pick(&LINES).to_string()),
++            6 => {
++                let i = char_at(&lines[n], rng.below(lines[n].len()));
++                let first = [" ", "-", "+", "@", "\\", "\r", "\t", "\u{1f512}", "\n", ""];
++                lines[n].insert_str(i, rng.pick(&first));
++            }
++            7 => {
++                let i = char_at(&lines[n], rng.below(lines[n].len()));
++                let end = i + lines[n][i..].chars().next().map_or(0, char::len_utf8);
++                lines[n].replace_range(i..end, "");
++            }
++            _ => {
++                let i = char_at(&lines[n], rng.below(lines[n].len()));
++                lines[n].truncate(i);
++                lines.truncate(n + 1);
++            }
++        }
++        lines.concat()
++    }
++
++    /// A few thousand broken diffs: neither this module nor `diffy`, asked
++    /// without the checks above, panics on one, and a diff that is said to
++    /// apply does so in `diffy` as a whole.
++    #[test]
++    fn no_malformed_diff_panics() {
++        let dir = tree();
++        let before = listing(dir.path());
++        let seeds = [clean(), head("src/lib.rs", "") + HUNK];
++        let mut rng = Rng(0x0111_0111_0111_0111);
++        let (mut applied, mut reasons) = (0, std::collections::BTreeSet::new());
++        let (mut parsed, mut placed) = (0, 0);
++        for case in 0..6000 {
++            let mut diff = seeds[case % seeds.len()].clone();
++            for _ in 0..=rng.below(3) {
++                diff = mutate(&diff, &mut rng);
++            }
++            let run = std::panic::catch_unwind(|| {
++                let verdict = verdict_of(&diff, dir.path());
++                let mut alone = (0, 0);
++                // Every place a file's part may start at, right or wrong.
++                for (i, _) in diff.match_indices("--- ") {
++                    if let Ok(patch) = Patch::from_str(&diff[i..]) {
++                        let on = |base: &str| diffy::apply(base, &patch).is_ok();
++                        let placed = [LIB, MAIN, ""].into_iter().filter(|b| on(b)).count();
++                        alone = (alone.0 + 1, alone.1 + placed);
++                    }
++                }
++                (verdict, alone)
++            });
++            let Ok((verdict, alone)) = run else {
++                panic!("case {case} panicked:\n{diff}");
++            };
++            parsed += alone.0;
++            placed += alone.1;
++            match verdict {
++                Verdict::AppliesCleanly => applied += 1,
++                Verdict::DoesNotApply(refusal) => {
++                    assert!(refusal.line >= 1 && refusal.line <= diff.lines().count().max(1));
++                    reasons.insert(refusal.why.to_string());
++                }
++            }
++        }
++        assert_eq!(listing(dir.path()), before);
++        // The wounds reach every depth: some heal, most do not, and `diffy`
++        // itself parsed and placed thousands.
++        assert!(applied > 100, "{applied} applied");
++        assert!(reasons.len() >= 9, "{reasons:?}");
++        assert!(
++            parsed > 1000 && placed > 500,
++            "{parsed} parsed, {placed} placed"
++        );
++    }
++}
+diff --git a/3-intelligence/crates/agent111/src/tools.rs b/3-intelligence/crates/agent111/src/tools.rs
+index c81b50c..074c8b3 100644
+--- a/3-intelligence/crates/agent111/src/tools.rs
++++ b/3-intelligence/crates/agent111/src/tools.rs
+@@ -55,6 +55,9 @@
+ //! children only). Their text comes from logs, so it sits inside a labelled
+ //! untrusted block, each line through [`fence_line`]. Neither reads a received
+ //! fix, and there is no repair tool: a repair is a playbook's (§7.3).
++//! `device.propose` gains the three bridge actions of §7.2 (§13 item 5, §24
++//! D19): `bridge.edge.pause`, `bridge.edge.set` and `bridge.order.set`, each a
++//! `device` proposal a human accepts. None resumes, enables or removes an edge.
+ 
+ use std::sync::Arc;
+ use std::time::Duration;
+@@ -300,7 +303,7 @@ pub fn schemas() -> Vec<serde_json::Value> {
+             "type": "function",
+             "function": {
+                 "name": "device.propose",
+-                "description": "Propose changes to the radio and transport set-up (1 to 8 actions). This never changes anything: it writes a proposal the user reviews; 111d applies it only if they accept, verifies it, and reverts it on failure. Actions: rns.interface.upsert {device_id, type, params}, rns.interface.remove {name}, rns.posture.set {share_instance?, enable_transport?}, radio.region.set {region}, identify {device_id}, service.restart {service_id}. Nothing else is available.",
++                "description": "Propose changes to the radio, transport and bridge set-up (1 to 8 actions). This never changes anything: it writes a proposal the user reviews; 111d applies it only if they accept, verifies it, and reverts it on failure. Actions: rns.interface.upsert {device_id, type, params}, rns.interface.remove {name}, rns.posture.set {share_instance?, enable_transport?}, radio.region.set {region}, identify {device_id}, service.restart {service_id}, bridge.edge.pause {edge_id} (stop one relay edge; only a person resumes it), bridge.edge.set {edge_id, oversize?, honour_ok_to_mqtt?}, bridge.order.set {order}. Nothing else is available.",
+                 "parameters": {
+                     "type": "object",
+                     "properties": {
+@@ -320,7 +323,11 @@ pub fn schemas() -> Vec<serde_json::Value> {
+                                     "share_instance": { "type": "boolean" },
+                                     "enable_transport": { "type": "boolean" },
+                                     "region": { "type": "string", "description": "radio.region.set: a region id, only one the user confirmed." },
+-                                    "service_id": { "type": "string" }
++                                    "service_id": { "type": "string" },
++                                    "edge_id": { "type": "string", "pattern": "^be-[0-9]{1,19}$", "description": "bridge.edge.*: a relay edge id (be-…) from the edges bridge.read lists." },
++                                    "oversize": { "type": "string", "enum": EDGE_OVERSIZE, "description": "bridge.edge.set: refuse a message too long for the other network, or split it." },
++                                    "honour_ok_to_mqtt": { "type": "boolean", "description": "bridge.edge.set: true relays a Meshtastic message off the mesh only if its sender allowed that." },
++                                    "order": { "type": "array", "minItems": 1, "maxItems": ORDER_NETWORKS.len(), "uniqueItems": true, "items": { "type": "string", "enum": ORDER_NETWORKS }, "description": "bridge.order.set: the whole preferred network order, first preferred (it turns no network off); transport.read shows the present one." }
+                                 },
+                                 "required": ["action"]
+                             }
+@@ -699,16 +706,25 @@ pub const DEVICE_PROPOSAL_KIND: &str = "device";
+ /// The foreign networks the agent can name (transport §3, §10): a closed
+ /// set. `111` is not one of them: its threads are the `messages.*` tools.
+ pub const BRIDGE_NETWORKS: [&str; 4] = ["meshtastic", "lxmf", "app:deltachat", "app:simplex"];
++/// The networks a preferred order may name (transport §11 `[order]`): `111`
++/// itself and the [`BRIDGE_NETWORKS`].
++pub const ORDER_NETWORKS: [&str; 5] = ["111", "meshtastic", "lxmf", "app:deltachat", "app:simplex"];
++/// An edge's `oversize` (the contract's `BridgeEdgePatch.oversize`).
++const EDGE_OVERSIZE: [&str; 2] = ["refuse", "split"];
+ /// The actions the agent may put in a `device` proposal (transport §12,
+-/// devices brief §3): the four applied ones and the two one-shots. The rest
+-/// of the vocabulary is refused here, as `111d` would refuse it.
+-pub const DEVICE_ACTIONS: [&str; 6] = [
++/// devices brief §3): the four applied ones, the two one-shots, and Layer 9's
++/// three bridge actions (evolution §7.2, §13 item 5). The rest of the
++/// vocabulary is refused here, as `111d` would refuse it.
++pub const DEVICE_ACTIONS: [&str; 9] = [
+     "rns.interface.upsert",
+     "rns.interface.remove",
+     "rns.posture.set",
+     "radio.region.set",
+     "identify",
+     "service.restart",
++    "bridge.edge.pause",
++    "bridge.edge.set",
++    "bridge.order.set",
+ ];
+ /// Vocabulary entries `111d` answers `unsupported_action` (never filed).
+ const REFUSED_DEVICE_ACTIONS: [&str; 4] =
+@@ -1342,6 +1358,19 @@ fn conv_arg(raw: &str, key: &str) -> Result<String, String> {
+     }
+ }
+ 
++/// A relay edge id argument: `be-` and 1 to 19 digits.
++fn edge_id_arg(raw: &str, key: &str) -> Result<String, String> {
++    let t = raw.trim();
++    match t.strip_prefix("be-") {
++        Some(d) if (1..=19).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()) => {
++            Ok(t.to_string())
++        }
++        _ => Err(format!(
++            "'{key}' must be a relay edge id like be-3, as bridge.read lists it"
++        )),
++    }
++}
++
+ /// A device id argument (the contract's `deviceId`: 4 to 64 of `A-Za-z0-9_-`).
+ fn device_id_arg(raw: &str, key: &str) -> Result<String, String> {
+     let t = raw.trim();
+@@ -2084,6 +2113,21 @@ async fn get_device(ctx: &ToolCtx, id: &str, what: &str) -> Result<Value, String
+     }
+ }
+ 
++/// That `111d` has this relay edge (`GET /bridge/edges/{id}`): 404 ⇒ the
++/// reason, an edge that is not the one asked for ⇒ an error.
++async fn check_edge(ctx: &ToolCtx, id: &str, what: &str) -> Result<(), String> {
++    match daemon_get(ctx, format!("/bridge/edges/{id}")).await {
++        Ok(e) if e.get("id").and_then(Value::as_str) == Some(id) => Ok(()),
++        Ok(_) => Err(format!(
++            "111d answered with a different relay edge than {id}, so the agent cannot {what}"
++        )),
++        Err(e) if e.is_not_found() => Err(format!(
++            "there is no relay edge {id} on this node (111d answered 404), so the agent cannot {what}. Read bridge.read for the real ids."
++        )),
++        Err(e) => Err(e.explain(what)),
++    }
++}
++
+ /// `devices.read {id?}` (transport §13, devices brief §3): the registry
+ /// (`GET /devices`) or one record (`GET /devices/{id}`), raw facts bounded.
+ async fn devices_read(args: &Value, ctx: &ToolCtx) -> Result<Value, String> {
+@@ -2162,11 +2206,13 @@ async fn transport_read(ctx: &ToolCtx) -> Result<Value, String> {
+ 
+ // ---- device proposals
+ 
+-/// One validated action: its compact JSON and the device it names, if any.
++/// One validated action: its compact JSON and the device or the relay edge
++/// it names, if any.
+ #[derive(Debug)]
+ struct ParsedAction {
+     json: String,
+     device_id: Option<String>,
++    edge_id: Option<String>,
+ }
+ 
+ /// `{"action":name,<args in the given order>}`, compact, values canonical.
+@@ -2244,10 +2290,79 @@ fn check_params(v: &Value) -> Result<Value, String> {
+     Ok(out)
+ }
+ 
++/// `bridge.order.set`'s `order`: 1 to 5 of [`ORDER_NETWORKS`], none twice.
++fn order_arg(v: &Value) -> Result<Value, String> {
++    let list = v
++        .as_array()
++        .ok_or_else(|| "'order' must be a list of network ids".to_string())?;
++    if list.is_empty() || list.len() > ORDER_NETWORKS.len() {
++        return Err(format!(
++            "'order' must hold 1 to {} network ids, not {}",
++            ORDER_NETWORKS.len(),
++            list.len()
++        ));
++    }
++    let mut out: Vec<&str> = Vec::with_capacity(list.len());
++    for n in list {
++        let id = n
++            .as_str()
++            .and_then(|s| ORDER_NETWORKS.into_iter().find(|k| *k == s))
++            .ok_or_else(|| {
++                format!(
++                    "each entry of 'order' must be one of {}",
++                    ORDER_NETWORKS.join(", ")
++                )
++            })?;
++        if out.contains(&id) {
++            return Err(format!("'order' names {id} twice"));
++        }
++        out.push(id);
++    }
++    Ok(json!(out))
++}
++
++/// The arguments of one of the three bridge actions, with exactly the fields
++/// of evolution §7.2, and the relay edge it names. `bridge.edge.set` takes
++/// one setting at least. Nothing here can say "resume" or carry a consent:
++/// both are a person's.
++fn bridge_action<'a>(
++    name: &str,
++    get: impl Fn(&str) -> Option<&'a Value>,
++) -> Result<(Vec<(&'static str, Value)>, Option<String>), String> {
++    if name == "bridge.order.set" {
++        let order = order_arg(get("order").ok_or("bridge.order.set needs an 'order'")?)?;
++        return Ok((vec![("order", order)], None));
++    }
++    let edge = edge_id_arg(
++        get("edge_id")
++            .and_then(Value::as_str)
++            .ok_or_else(|| format!("{name} needs a string 'edge_id'"))?,
++        "edge_id",
++    )?;
++    let mut args: Vec<(&'static str, Value)> = vec![("edge_id", edge.clone().into())];
++    if name == "bridge.edge.set" {
++        if let Some(v) = get("oversize") {
++            let mode = v
++                .as_str()
++                .filter(|m| EDGE_OVERSIZE.contains(m))
++                .ok_or_else(|| format!("'oversize' must be {}", EDGE_OVERSIZE.join(" or ")))?;
++            args.push(("oversize", mode.into()));
++        }
++        if let Some(v) = get("honour_ok_to_mqtt") {
++            let on = v.as_bool().ok_or("'honour_ok_to_mqtt' must be a boolean")?;
++            args.push(("honour_ok_to_mqtt", on.into()));
++        }
++        if args.len() == 1 {
++            return Err("bridge.edge.set needs oversize and/or honour_ok_to_mqtt".to_string());
++        }
++    }
++    Ok((args, Some(edge)))
++}
++
+ /// Validates one action against the closed vocabulary (devices brief §3,
+-/// transport §12) and renders it. `focus` is the proposal's `id`, which
+-/// fills a missing `device_id` and must match a given one. `null` fields
+-/// count as absent.
++/// transport §12, evolution §7.2) and renders it. `focus` is the proposal's
++/// `id`, which fills a missing `device_id` and must match a given one. `null`
++/// fields count as absent.
+ fn parse_action(raw: &Value, focus: Option<&str>) -> Result<ParsedAction, String> {
+     let obj = raw
+         .as_object()
+@@ -2269,6 +2384,9 @@ fn parse_action(raw: &Value, focus: Option<&str>) -> Result<ParsedAction, String
+         "radio.region.set" => &["region"],
+         "identify" => &["device_id"],
+         "service.restart" => &["service_id"],
++        "bridge.edge.pause" => &["edge_id"],
++        "bridge.edge.set" => &["edge_id", "oversize", "honour_ok_to_mqtt"],
++        "bridge.order.set" => &["order"],
+         _ => {
+             return Err(format!(
+                 "unsupported_action: {:?} is not an action. The agent may propose only: {}.",
+@@ -2306,7 +2424,13 @@ fn parse_action(raw: &Value, focus: Option<&str>) -> Result<ParsedAction, String
+             }),
+         }
+     };
++    let mut edge_id = None;
+     let (args, dev): (Vec<(&str, Value)>, Option<String>) = match name {
++        "bridge.edge.pause" | "bridge.edge.set" | "bridge.order.set" => {
++            let (args, edge) = bridge_action(name, get)?;
++            edge_id = edge;
++            (args, None)
++        }
+         "rns.interface.upsert" => {
+             let id = device_id()?;
+             let ty = plain_string(
+@@ -2385,6 +2509,7 @@ fn parse_action(raw: &Value, focus: Option<&str>) -> Result<ParsedAction, String
+     Ok(ParsedAction {
+         json: action_json(name, &args),
+         device_id: dev,
++        edge_id,
+     })
+ }
+ 
+@@ -2424,10 +2549,10 @@ async fn device_identify(args: &Value, ctx: &ToolCtx) -> Result<Value, String> {
+ }
+ 
+ /// `device.propose {id?, actions, why}` (transport §12, §13): validates every
+-/// action against the closed vocabulary, checks the devices it names exist,
+-/// and writes a `device` proposal whose body is one compact JSON object
+-/// `{"why":…,"actions":[…]}`. `111d` validates again, applies, verifies and
+-/// reverts on accept.
++/// action against the closed vocabulary, checks the devices and the relay
++/// edges it names exist, and writes a `device` proposal whose body is one
++/// compact JSON object `{"why":…,"actions":[…]}`. `111d` validates again,
++/// applies, verifies and reverts on accept.
+ async fn device_propose(args: &Value, ctx: &ToolCtx) -> Result<Value, String> {
+     let focus = opt_str_arg(args, "id")?
+         .map(|s| device_id_arg(s, "id"))
+@@ -2460,6 +2585,12 @@ async fn device_propose(args: &Value, ctx: &ToolCtx) -> Result<Value, String> {
+     for d in &devices {
+         get_device(ctx, d, "check the device, so no proposal was written").await?;
+     }
++    let mut edges: Vec<&str> = parsed.iter().filter_map(|a| a.edge_id.as_deref()).collect();
++    edges.sort_unstable();
++    edges.dedup();
++    for e in edges {
++        check_edge(ctx, e, "check the relay edge, so no proposal was written").await?;
++    }
+ 
+     let names: Vec<&str> = list
+         .iter()
+@@ -4192,10 +4323,14 @@ mod layer6_tests {
+         assert!(parse_action(&json!({"action": "shell"}), None)
+             .unwrap_err()
+             .starts_with("unsupported_action"));
+-        // Every action the schema offers is parseable, and nothing else is.
++        // Every action the schema offers is parseable, and nothing else is:
++        // with no arguments, each asks for its own.
+         for name in DEVICE_ACTIONS {
+             assert!(!REFUSED_DEVICE_ACTIONS.contains(&name));
++            let e = parse_action(&json!({"action": name}), None).unwrap_err();
++            assert!(!e.starts_with("unsupported_action"), "{name}: {e}");
+         }
++        assert_eq!(ORDER_NETWORKS[1..], BRIDGE_NETWORKS);
+     }
+ 
+     #[test]
+diff --git a/3-intelligence/crates/agent111/tests/layer6_tools.rs b/3-intelligence/crates/agent111/tests/layer6_tools.rs
+index 43fc75d..6cd1fe6 100644
+--- a/3-intelligence/crates/agent111/tests/layer6_tools.rs
++++ b/3-intelligence/crates/agent111/tests/layer6_tools.rs
+@@ -216,6 +216,11 @@ fn stub_daemon() -> Daemon {
+                     "counters": {"a": {"b": {"c": {"d": {"e": {"f": "deep-leaf"}}}}}, "relayed": 9},
+                 }]}),
+             ),
++            // Layer 9 row A8: one edge by id; `be-8` answers as another edge.
++            "/bridge/edges/be-1" | "/bridge/edges/be-2" => {
++                ok(stream, json!({"id": &rest["/bridge/edges/".len()..]}))
++            }
++            "/bridge/edges/be-8" => ok(stream, json!({"id": "be-1"})),
+             "/transport" => ok(
+                 stream,
+                 json!({"schema": 1,
+@@ -429,9 +434,12 @@ fn schemas_are_the_seven_new_tools_in_section_13_order() {
+             "rns.posture.set",
+             "radio.region.set",
+             "identify",
+-            "service.restart"
++            "service.restart",
++            "bridge.edge.pause",
++            "bridge.edge.set",
++            "bridge.order.set"
+         ]),
+-        "the closed vocabulary the agent may file"
++        "the closed vocabulary the agent may file (the last three: evolution §7.2, §13 item 5)"
+     );
+     assert_eq!(
+         by_name("service.restart")["function"]["parameters"]["required"],
+@@ -1410,6 +1418,168 @@ async fn device_propose_refuses_outside_the_closed_vocabulary_before_any_write()
+     assert!(h.proposals().is_empty());
+ }
+ 
++/// Layer 9 (`os/9-evolution/README.md` §7.2, §13 item 5; row A8): each of the
++/// three bridge actions becomes a `device` proposal with §7.2's fields and
++/// nothing else, after the edge it names was read.
++#[tokio::test]
++async fn device_propose_files_each_of_the_three_bridge_actions() {
++    let (d, h) = setup();
++    for (actions, body, paths) in [
++        (
++            json!([{"action": "bridge.edge.pause", "edge_id": " be-1 "}]),
++            r#"[{"action":"bridge.edge.pause","edge_id":"be-1"}]"#,
++            vec!["/api/v1/bridge/edges/be-1"],
++        ),
++        (
++            // One edge named twice is read once; `null` is an absent field.
++            json!([
++                {"action": "bridge.edge.set", "honour_ok_to_mqtt": true, "oversize": "split", "edge_id": "be-2"},
++                {"action": "bridge.edge.set", "edge_id": "be-1", "oversize": "refuse", "honour_ok_to_mqtt": null},
++                {"action": "bridge.edge.set", "edge_id": "be-2", "honour_ok_to_mqtt": false},
++            ]),
++            concat!(
++                r#"[{"action":"bridge.edge.set","edge_id":"be-2","oversize":"split","honour_ok_to_mqtt":true},"#,
++                r#"{"action":"bridge.edge.set","edge_id":"be-1","oversize":"refuse"},"#,
++                r#"{"action":"bridge.edge.set","edge_id":"be-2","honour_ok_to_mqtt":false}]"#
++            ),
++            vec!["/api/v1/bridge/edges/be-1", "/api/v1/bridge/edges/be-2"],
++        ),
++        (
++            json!([{"action": "bridge.order.set", "order": ["lxmf", "111", "app:deltachat"]}]),
++            r#"[{"action":"bridge.order.set","order":["lxmf","111","app:deltachat"]}]"#,
++            vec![],
++        ),
++    ] {
++        h.clear_proposals();
++        d.seen.lock().unwrap().clear();
++        let names: Vec<Value> = actions
++            .as_array()
++            .unwrap()
++            .iter()
++            .map(|a| a["action"].clone())
++            .collect();
++        let out = h
++            .call(
++                "device.propose",
++                json!({"why": "The radio is full.", "actions": actions}),
++            )
++            .await
++            .unwrap();
++        assert_eq!(out["applied"], false);
++        assert_eq!(out["actions"], json!(names));
++        let p = h.only_proposal();
++        assert_eq!(p["kind"], DEVICE_PROPOSAL_KIND);
++        assert_eq!(
++            p["body"],
++            format!(r#"{{"why":"The radio is full.","actions":{body}}}"#)
++        );
++        assert!(p["decision"].is_null(), "a person decides: {p}");
++        assert_eq!(d.paths(), paths);
++        assert!(
++            d.seen().iter().all(|s| s.method == "GET"),
++            "nothing written"
++        );
++    }
++}
++
++/// The three keep to §7.2's fields: nothing that resumes, enables or removes
++/// an edge, or carries a consent, is an action or a field.
++#[tokio::test]
++async fn device_propose_refuses_a_bridge_action_outside_its_fields() {
++    let (d, h) = setup();
++    let act = |a: Value| json!({"why": "w", "actions": [a]});
++    let edge = |id: Value| json!({"action": "bridge.edge.pause", "edge_id": id});
++    let set = |k: &str, v: Value| json!({"action": "bridge.edge.set", "edge_id": "be-1", k: v});
++    let order = |o: Value| json!({"action": "bridge.order.set", "order": o});
++    for (action, needle) in [
++        (
++            json!({"action": "bridge.edge.resume", "edge_id": "be-1"}),
++            "unsupported_action",
++        ),
++        (
++            json!({"action": "bridge.edge.enable", "edge_id": "be-1"}),
++            "unsupported_action",
++        ),
++        (
++            json!({"action": "bridge.edge.remove", "edge_id": "be-1"}),
++            "unsupported_action",
++        ),
++        (
++            json!({"action": "settings.set", "key": "fabric.hub_role", "value": true}),
++            "unsupported_action",
++        ),
++        (
++            json!({"action": "Bridge.Edge.Pause", "edge_id": "be-1"}),
++            "unsupported_action",
++        ),
++        (
++            json!({"action": "bridge.edge.pause"}),
++            "needs a string 'edge_id'",
++        ),
++        (edge(json!(1)), "needs a string 'edge_id'"),
++        (edge(json!("")), "relay edge id"),
++        (edge(json!("be-")), "relay edge id"),
++        (edge(json!("fc-11")), "relay edge id"),
++        (edge(json!("be-12345678901234567890")), "relay edge id"),
++        (edge(json!("be-1/../../settings")), "relay edge id"),
++        (edge(json!("@subject")), "relay edge id"),
++        (
++            json!({"action": "bridge.edge.pause", "edge_id": "be-1", "paused": false}),
++            "no field",
++        ),
++        (
++            json!({"action": "bridge.edge.set", "edge_id": "be-1"}),
++            "oversize and/or honour_ok_to_mqtt",
++        ),
++        (set("oversize", json!("drop")), "refuse or split"),
++        (set("oversize", json!({"split": {}})), "refuse or split"),
++        (set("honour_ok_to_mqtt", json!("yes")), "boolean"),
++        (set("paused", json!(false)), "no field"),
++        (set("accept_warning", json!("0".repeat(64))), "no field"),
++        (json!({"action": "bridge.order.set"}), "needs an 'order'"),
++        (order(json!("lxmf")), "list of network ids"),
++        (order(json!([])), "1 to 5"),
++        (
++            order(json!([
++                "111",
++                "lxmf",
++                "meshtastic",
++                "app:deltachat",
++                "app:simplex",
++                "111"
++            ])),
++            "1 to 5",
++        ),
++        (order(json!(["lxmf", "lxmf"])), "twice"),
++        (order(json!(["lxmf", "wifi"])), "must be one of"),
++        (order(json!(["lxmf", 111])), "must be one of"),
++        (
++            json!({"action": "bridge.order.set", "order": ["lxmf"], "edge_id": "be-1"}),
++            "no field",
++        ),
++    ] {
++        let err = h
++            .call("device.propose", act(action.clone()))
++            .await
++            .unwrap_err();
++        assert!(err.contains(needle), "{action}: {err}");
++    }
++    assert!(d.seen().is_empty(), "vocabulary refusals never reach 111d");
++
++    // An edge 111d does not have, or answers as another one: read, refused.
++    for (id, needle) in [
++        ("be-9", "no relay edge be-9"),
++        ("be-8", "different relay edge"),
++    ] {
++        let err = h
++            .call("device.propose", act(edge(json!(id))))
++            .await
++            .unwrap_err();
++        assert!(err.contains(needle) && err.contains("no proposal"), "{err}");
++    }
++    assert!(h.proposals().is_empty());
++}
++
+ #[tokio::test]
+ async fn service_restart_files_a_proposal_and_calls_nothing() {
+     let d = stub_daemon();
+diff --git a/LICENSING.md b/LICENSING.md
+index 536197d..8370123 100644
+--- a/LICENSING.md
++++ b/LICENSING.md
+@@ -102,19 +102,20 @@ The count includes compile-time proc-macro crates. The full `Cargo.lock` graph,
+ 
+ | License family | `111` (bootstrap, includes `id111`) | `111-agent` |
+ |---|---|---|
+-| `MIT OR Apache-2.0` (all spellings) | 146 | 39 |
++| `MIT OR Apache-2.0` (all spellings) | 146 | 41 |
+ | MIT only | 45 | 19 |
+ | Apache-2.0 only (`ciborium` and its two helper crates, `prost`, `prost-derive`, `sync_wrapper`) | 6 | 1 |
+ | Multi-license with another permissive option (Unlicense, Zlib, 0BSD, BSD-2-Clause, BSD-3-Clause, ISC, BSL-1.0, CC0-1.0, MIT-0, LLVM-exception) | 18 | 2 |
+ | Multi-license with a copyleft option (`self_cell`: `Apache-2.0 OR GPL-2.0-only`; we take Apache-2.0) | 1 | 0 |
+-| Single BSD-3-Clause / ISC / CC0-1.0 / Zlib | 10 | 0 |
++| Single BSD-3-Clause / ISC / CC0-1.0 / Zlib | 10 | 1 |
+ | Conjunctive, all terms apply: `ring` (Apache-2.0 AND ISC), `matchit` (MIT AND BSD-3-Clause), `unicode-ident` ((MIT OR Apache-2.0) AND Unicode-3.0) | 3 | 2 |
+ | CDLA-Permissive-2.0 data: `webpki-roots` | 1 | 0 |
+ | GPL-3.0, copyleft: `meshtastic` (Layer 6, table below) | 1 | 0 |
+-| **Total** | **231** | **63** |
++| **Total** | **231** | **66** |
+ 
+-233 distinct crate versions across both binaries. Full lock graphs (all platforms, dev and build; third-party entries of each `Cargo.lock`): bootstrap 317, identity 64, intelligence 108.
++234 distinct crate versions across both binaries. Full lock graphs (all platforms, dev and build; third-party entries of each `Cargo.lock`): bootstrap 317, identity 64, intelligence 110.
+ *Re-counted 2026-11-12 (Layer 7 K4) from `1-bootstrap/Cargo.lock` as it stands with D5 (`cargo tree -e normal` for both musl targets, the method above; the table dated 2026-10-14 had not been re-counted when Layers 5 and 6 landed).* The `111-agent` column and the intelligence graph are unchanged: `3-intelligence/Cargo.lock` is byte-identical to the one the previous notices recorded, and its closure is read from `THIRD-PARTY-NOTICES.md`, because this box's cargo registry lacks 31 `agent111`-only crates and cannot resolve that workspace offline.
++*Re-counted 2026-12-25 for `111-agent` only (Layer 9 row A4, `diffy`), same method, both musl targets alike: 63 → 66 crates, its lock graph 108 → 110.*
+ 
+ - **Copyleft:** one crate is linked: `meshtastic` (GPL-3.0, linked into `111` since Layer 6 task B3; section 7 records what that means for the
+   binary). Two crates offer a copyleft licence only as an alternative, and we take the permissive option: `self_cell 1.3.0` (`Apache-2.0 OR
+@@ -193,6 +194,16 @@ None is copyleft and none is new, so the section 7 rule still holds for Layer 8'
+ 
+ It is not copyleft and not new, so the section 7 rule still holds for Layer 9's direct edge.
+ 
++**Layer 9 additions in `111-agent` (linked; `9-evolution/README.md` §8.4, §1 rule 5; D35, D39).** One crate new to the tree, which brings `hashbrown` and `foldhash` into `111-agent` at the pins `111` already links. Both licence files of the pinned crate read on 2026-12-25 from the crates.io package (sha256 `3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49`, the checksum in the lock).
++
++| Component | Version in `3-intelligence/Cargo.lock` | License | Notes |
++|---|---|---|---|
++| `diffy` | 0.5.2 | `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`) | Parses a code draft's unified diff and applies it to an in-memory copy of the pinned source tree: the "applies cleanly" verdict. `default-features = false`; its `binary` (`zlib-rs`), `color` (`anstyle`) and `std` features stay off; no build script. Its `LICENSE-MIT` names no copyright holder, so the notices show the crate's author. Build-time weight only |
++| `hashbrown` (new to `111-agent`) | 0.17.1 | `MIT OR Apache-2.0` | `diffy`'s only dependency, feature `default-hasher` |
++| `foldhash` (new to `111-agent`) | 0.2.0 | Zlib | Through `hashbrown` |
++
++None is copyleft, so the section 7 rule still holds for `111-agent`.
++
+ **Fonts** (`4-interface/FONTS.md`, self-hosted woff2, byte-for-byte copies; four files): Geist Mono and Geist Pixel Line (SIL OFL 1.1, Copyright 2023 Vercel with
+ basement.studio) and Silkscreen 400 and 700 (SIL OFL 1.1, Copyright 2001 The Silkscreen Project Authors). OFL texts ship next to the files and in `dist/fonts/`.
+ 
+diff --git a/THIRD-PARTY-NOTICES.md b/THIRD-PARTY-NOTICES.md
+index ffb2569..1abc1f0 100644
+--- a/THIRD-PARTY-NOTICES.md
++++ b/THIRD-PARTY-NOTICES.md
+@@ -36,7 +36,7 @@ Inputs at generation time (SHA-256):
+ 
+ ```
+ ecc041b2f735a1b5c824b1b6df1ecccda8b8b0da707ed9ad81b36d05803a8127  1-bootstrap/Cargo.lock
+-9f779bdf23242c905a0106412a0cc6aa7b1b90ad985547d18674f6639e0b1d47  3-intelligence/Cargo.lock
++03e97226a2d7160f662fd72777b999c4d328134d11a89e300e44aa540c540ca6  3-intelligence/Cargo.lock
+ f95c9ce03d5f37906809b66ec6e9c3508b53e36d17593cd8816c68f2f82d64d1  4-interface/ui/pnpm-lock.yaml
+ cf48326b784772c17f4528dc6739cf2678503e094f1b3aff09e4cbf91530eaaa  1-bootstrap/scripts/meshmud-build.sh#pins
+ 400cb0b51eeea71a1a14af6103fe79a87fc4aa0783a917aa28a694bb614e5c82  1-bootstrap/scripts/meshtastic-web-build.sh#pins
+@@ -60,7 +60,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
+ 
+ | Group | Components |
+ |---|---|
+-| Rust crates | 233 |
++| Rust crates | 234 |
+ | JavaScript packages | 25 |
+ | Go modules (meshmud closure, CI-built binary) | 14 + meshmud + the Go standard library |
+ | Python packages (presence venv) | 16 |
+@@ -71,7 +71,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
+ 
+ ## Rust crates
+ 
+-233 crates, grouped by the license expression in their `Cargo.toml`. The last field says which binary links the crate:
++234 crates, grouped by the license expression in their `Cargo.toml`. The last field says which binary links the crate:
+ `111`, `111-agent` or `both`.
+ 
+ 
+@@ -128,7 +128,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
+ 
+ - `rustls` 0.23.45 — https://github.com/rustls/rustls — Copyright (c) 2016, Joseph Birr-Pixton; Copyright (c) 2016 Joseph Birr-Pixton — 111
+ 
+-### Apache-2.0 OR MIT (146)
++### Apache-2.0 OR MIT (147)
+ 
+ - `aead` 0.6.1 — https://github.com/RustCrypto/traits — Copyright (c) 2019-2026 The RustCrypto Project Developers; Copyright (c) 2019 MobileCoin, LLC — 111
+ - `anyhow` 1.0.104 — https://github.com/dtolnay/anyhow — authors: David Tolnay — both
+@@ -158,6 +158,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
+ - `ctutils` 0.4.3 — https://github.com/RustCrypto/utils — Copyright (c) 2025-2026 The RustCrypto Project Developers — 111
+ - `curve25519-dalek-derive` 0.1.1 — https://github.com/dalek-cryptography/curve25519-dalek — no copyright line in package; see repository — 111
+ - `deranged` 0.5.8 — https://github.com/jhpratt/deranged — Copyright 2024 Jacob Pratt et al; Copyright (c) 2024 Jacob Pratt et al — both
++- `diffy` 0.5.2 — https://github.com/bmwill/diffy — authors: Brandon Williams — 111-agent
+ - `digest` 0.10.7 — https://github.com/RustCrypto/traits — Copyright (c) 2017 Artyom Pavlov — 111
+ - `digest` 0.11.3 — https://github.com/RustCrypto/traits — Copyright (c) 2017-2025 RustCrypto Developers; Copyright (c) 2017 Artyom Pavlov — 111
+ - `ed25519` 2.2.3 — https://github.com/RustCrypto/signatures/tree/master/ed25519 — Copyright 2018-2022 RustCrypto Developers; Copyright (c) 2018-2023 RustCrypto Developers — 111
+@@ -187,7 +188,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
+ - `getrandom` 0.3.4 — https://github.com/rust-random/getrandom — Copyright (c) 2018-2025 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers — 111
+ - `getrandom` 0.4.3 — https://github.com/rust-random/getrandom — Copyright (c) 2018-2026 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers — 111
+ - `half` 2.7.1 — https://github.com/VoidStarKat/half-rs — authors: Kathryn Long — 111
+-- `hashbrown` 0.17.1 — https://github.com/rust-lang/hashbrown — Copyright (c) 2016 Amanieu d'Antras — 111
++- `hashbrown` 0.17.1 — https://github.com/rust-lang/hashbrown — Copyright (c) 2016 Amanieu d'Antras — both
+ - `hashlink` 0.12.2 — https://github.com/djc/hashlink — no copyright line in package; see repository — 111
+ - `hmac` 0.13.0 — https://github.com/RustCrypto/MACs — Copyright (c) 2017 Artyom Pavlov — 111
+ - `http` 1.5.0 — https://github.com/hyperium/http — Copyright 2017 http-rs authors; Copyright (c) 2017 http-rs authors — both
+@@ -375,7 +376,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
+ 
+ ### Zlib (1)
+ 
+-- `foldhash` 0.2.0 — https://github.com/orlp/foldhash — Copyright (c) 2024 Orson Peters — 111
++- `foldhash` 0.2.0 — https://github.com/orlp/foldhash — Copyright (c) 2024 Orson Peters — both
+ 
+ Notes:
+ 

@@ -1,0 +1,2178 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/components/manifest.rs b/1-bootstrap/crates/node111/src/daemon/components/manifest.rs
+index 6784708..c42ea3b 100644
+--- a/1-bootstrap/crates/node111/src/daemon/components/manifest.rs
++++ b/1-bootstrap/crates/node111/src/daemon/components/manifest.rs
+@@ -60,10 +60,11 @@
+ //! - `[run] health`: `ready` (the first stdout line must be a JSON object with
+ //!   `"type": "ready"`, within `health_timeout_secs`, default 20), `listen`
+ //!   (Layer 8 §9.2, additive: the first of `ports` accepts a loopback
+-//!   connection within `health_timeout_secs`; [`Run::listen`]) or `none`.
++//!   connection within `health_timeout_secs`) or `none`.
+ //! - `[run] start` (Layer 8 §9.2, §9.3, additive): `always` (default: the
+ //!   child runs from enable on) or `on_demand` (enable stops after the
+-//!   install; the first use starts it).
++//!   install; the first use starts it), for a server component only: an
++//!   adapter attaches to its child at enable.
+ //! - `[license] notice` is the exact text the user acknowledges; its hash
+ //!   ([`Component::notice_hash`]) is what `POST …/enable` must echo.
+ //! - `[install] prefetch` (C5, additive; default `true`): whether `111 install`
+@@ -345,18 +346,13 @@ pub struct Requires {
+ pub enum Health {
+     /// The first stdout line is a JSON object with `"type": "ready"`.
+     Ready { timeout: Duration },
+-    /// Healthy once it runs (and, with [`Run::listen`], once its port answers).
++    /// `port`, the first declared one, accepts a loopback connection
++    /// (Layer 8 §9.2).
++    Listen { port: u16, timeout: Duration },
++    /// Healthy once it runs.
+     None,
+ }
+ 
+-/// `[run] health = "listen"` (Layer 8 §9.2): healthy once `port`, the first
+-/// declared one, accepts a loopback connection within `timeout`.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub struct Listen {
+-    pub port: u16,
+-    pub timeout: Duration,
+-}
+-
+ /// `[run] start` (Layer 8 §9.2, §9.3); serialised as the contract's
+ /// `Component.start`.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+@@ -380,9 +376,6 @@ pub struct Run {
+     /// Extra environment (placeholders unexpanded; `HOME` is always set).
+     pub env: Vec<(String, String)>,
+     pub health: Health,
+-    /// `Some` for `health = "listen"`; [`Run::health`] is then
+-    /// [`Health::None`] (no stdout line is awaited).
+-    pub listen: Option<Listen>,
+     pub start: Start,
+ }
+ 
+@@ -1031,13 +1024,13 @@ pub fn parse_for<'a>(
+         Some(s) if (1..=300).contains(&s) => Duration::from_secs(s),
+         Some(_) => return Err(invalid("run.health_timeout_secs", "1 to 300")),
+     };
+-    let (health, listen) = match r.health.as_str() {
+-        "ready" => (Health::Ready { timeout }, None),
++    let health = match r.health.as_str() {
++        "ready" => Health::Ready { timeout },
+         "listen" => {
+             let port = *ports
+                 .first()
+                 .ok_or_else(|| invalid("run.health", "listen needs a port in run.ports"))?;
+-            (Health::None, Some(Listen { port, timeout }))
++            Health::Listen { port, timeout }
+         }
+         "none" => {
+             if r.health_timeout_secs.is_some() {
+@@ -1046,7 +1039,7 @@ pub fn parse_for<'a>(
+                     "only with health = \"ready\" or \"listen\"",
+                 ));
+             }
+-            (Health::None, None)
++            Health::None
+         }
+         other => {
+             return Err(invalid(
+@@ -1057,7 +1050,13 @@ pub fn parse_for<'a>(
+     };
+     let start = match r.start.as_deref() {
+         None | Some("always") => Start::Always,
+-        Some("on_demand") => Start::OnDemand,
++        Some("on_demand") if server => Start::OnDemand,
++        Some("on_demand") => {
++            return Err(invalid(
++                "run.start",
++                "on_demand is for a component without an adapter",
++            ))
++        }
+         Some(other) => {
+             return Err(invalid(
+                 "run.start",
+@@ -1086,7 +1085,6 @@ pub fn parse_for<'a>(
+             ports,
+             env,
+             health,
+-            listen,
+             start,
+         },
+         weight: Weight {
+@@ -1531,14 +1529,11 @@ notice = "This installs the library server. You install it."
+         let c = parse_server(&t, "x86_64-linux").unwrap();
+         assert_eq!(c.network(), None);
+         assert_eq!(c.run.start, Start::OnDemand);
+-        assert_eq!(c.run.health, Health::None);
+-        let listen = |timeout| {
+-            Some(Listen {
+-                port: 11250,
+-                timeout,
+-            })
++        let listen = |timeout| Health::Listen {
++            port: 11250,
++            timeout,
+         };
+-        assert_eq!(c.run.listen, listen(DEFAULT_HEALTH_TIMEOUT));
++        assert_eq!(c.run.health, listen(DEFAULT_HEALTH_TIMEOUT));
+         // the contract's Component: `adapter` null, `start` a string
+         assert_eq!(
+             serde_json::json!({ "adapter": c.network(), "start": c.run.start }),
+@@ -1555,7 +1550,7 @@ notice = "This installs the library server. You install it."
+ 
+         let timed = t.replace("\"listen\"", "\"listen\"\nhealth_timeout_secs = 45");
+         assert_eq!(
+-            parse_server(&timed, "x86_64-linux").unwrap().run.listen,
++            parse_server(&timed, "x86_64-linux").unwrap().run.health,
+             listen(Duration::from_secs(45))
+         );
+         for always in ["start = \"always\"\n", ""] {
+@@ -1669,7 +1664,7 @@ notice = "This installs the library server. You install it."
+         let env = t.replace("[run]\n", "[run]\nenv = { LIBRARY_DIR = \"{bridge}/x\" }\n");
+         for b in [arg, env] {
+             assert_eq!(refused(&b), "run.args");
+-            let named = format!("adapter = \"app:x\"\n{b}");
++            let named = format!("adapter = \"app:x\"\n{b}").replace("on_demand", "always");
+             assert!(parse_server(&named, "x86_64-linux").is_ok());
+         }
+     }
+@@ -1695,7 +1690,11 @@ notice = "This installs the library server. You install it."
+                 "{a:?}"
+             );
+         }
+-        let named = parse_server(&format!("adapter = \"app:x\"\n{t}"), "x86_64-linux").unwrap();
++        // an adapter attaches at enable, so its component cannot wait for a first use
++        let named = format!("adapter = \"app:x\"\n{t}");
++        assert_eq!(refused(&named), "run.start");
++        let named = named.replace("start = \"on_demand\"\n", "");
++        let named = parse_server(&named, "x86_64-linux").unwrap();
+         assert_eq!((named.network(), named.adapter_dir()), (Some("app:x"), "x"));
+         // `state/<id>/` is never a directory the base tree keeps there
+         for id in RESERVED_STATE_DIRS {
+@@ -1706,6 +1705,7 @@ notice = "This installs the library server. You install it."
+                 matches!(parse(&b), Err(ManifestError::Invalid { field: "id", .. })),
+                 "{id}"
+             );
++            let b = b.replace("on_demand", "always");
+             assert!(parse(&format!("adapter = \"app:x\"\n{b}")).is_ok(), "{id}");
+         }
+         let long = "on_demand".repeat(100);
+@@ -1777,7 +1777,7 @@ notice = "This installs the library server. You install it."
+                 assert_eq!((c.network(), c.adapter_dir()), (Some(network), dir));
+                 assert_eq!(c.adapter, network);
+                 assert_eq!(c.run.program, program, "{id} on {target}");
+-                assert_eq!((c.run.start, c.run.listen), (Start::Always, None), "{id}");
++                assert_eq!(c.run.start, Start::Always, "{id}");
+                 let ready = Health::Ready {
+                     timeout: Duration::from_secs(30),
+                 };
+diff --git a/1-bootstrap/crates/node111/src/daemon/components/mod.rs b/1-bootstrap/crates/node111/src/daemon/components/mod.rs
+index 749f830..19a4b63 100644
+--- a/1-bootstrap/crates/node111/src/daemon/components/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/components/mod.rs
+@@ -40,10 +40,36 @@
+ //!
+ //! **Preflight (FC2, as built):** [`Components::preflight`] runs the checks of
+ //! enable's steps 1–3 that change nothing (the notice, without recording it;
+-//! `[requires]`; the payload; the cache against the pin) with the same
+-//! [`EnableError`] and copy, so an adapter that writes files before enable
++//! `[requires]`; the payload; the cache against the pin; the room) with the
++//! same [`EnableError`] and copy, so an adapter that writes files before enable
+ //! (Delta Chat's relay configuration) asks first and a refused enable leaves
+ //! nothing on disk.
++//!
++//! **On demand (Layer 8 §9.3, additive).** With `[run] start = "on_demand"`
++//! enable stops after the install: the switch is on, nothing is claimed,
++//! bound or started, and [`Components::resume_enabled`] skips the component.
++//! [`Components::start_on_demand`], its first use, runs enable's checks again
++//! (a notice that changed asks first; a new pin installs), claims and
++//! pre-binds the ports, starts the child and answers once its health holds;
++//! [`Components::stop`] ends the child and keeps the files and the switch; a
++//! stop or a disable also ends a first use that still waits for its health.
++//! Before the first start and after a stop the component has no runner, so no
++//! process, listener, claim, timer or open file, and a start that fails
++//! leaves none. A start and a stop run to their end when their caller goes
++//! away. A **server component** (Layer 8 §9.2) names no adapter: its state and
++//! its log are in `state/<id>/`, which "remove files" deletes.
++//!
++//! **The room (Layer 8 §4.6).** An install that writes asks the storage
++//! budget's fit first ([`EnableError::NoSpace`], `409 insufficient_space`);
++//! a tree already built from the pin writes nothing and asks nothing.
++//!
++//! **The stub child (Layer 8 §18 G16).** A debug build reads
++//! `NODE111_STUB_CHILD=<component id>=<absolute path>` when the daemon starts:
++//! that component needs no payload, and its child is the program at that path
++//! with the declaration's own arguments, environment, ports and health (the
++//! licence notice and `[requires]` still hold). A release build has no reader
++//! of the variable (`cfg(debug_assertions)`, the `NODE111_BRIDGE_STUBS`
++//! gating).
+ 
+ pub mod consent;
+ pub mod manifest;
+@@ -53,17 +79,20 @@ pub mod runner;
+ use crate::daemon::dashboard::api_v1::Problem;
+ use crate::daemon::ports::{Owner, PortBusy, PortTable};
+ use crate::daemon::services::ServiceId;
++use crate::daemon::state;
++use crate::daemon::storage::budget::{self, NoFit, Takes};
+ use crate::daemon::storage::walk::component_changed;
+ use crate::daemon::supervise::{BackoffPolicy, ChildControl, ChildSpec, PipedIo};
+ use crate::util::run::Runner;
+ use axum::http::StatusCode;
+ use consent::{ConsentCheck, ConsentRequired, ProblemWith};
+-use manifest::{Component, Health, Payload};
++use manifest::{Component, Health, Payload, Start};
+ use registry::{ComponentState, Paths, VerifyError};
+ use runner::{ComponentRunner, Gate, RunnerConfig, RunnerStatus};
+ use serde::Serialize;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::Arc;
+ use std::time::Duration;
+ use tokio::sync::watch;
+@@ -108,6 +137,10 @@ pub struct ComponentsConfig {
+     /// The release tree a pip component's script is read from (`current/`).
+     pub release: PathBuf,
+     pub runner: RunnerConfig,
++    /// The stub child (module doc): the component and the program run in
++    /// place of its own. Debug builds only.
++    #[cfg(debug_assertions)]
++    pub stub: Option<(String, PathBuf)>,
+ }
+ 
+ impl ComponentsConfig {
+@@ -116,10 +149,29 @@ impl ComponentsConfig {
+             root: root.to_path_buf(),
+             release: root.join("current"),
+             runner: RunnerConfig::default(),
++            #[cfg(debug_assertions)]
++            stub: std::env::var(STUB_CHILD).ok().and_then(|v| stub_child(&v)),
+         }
+     }
+ }
+ 
++/// The variable naming the stub child (module doc).
++#[cfg(debug_assertions)]
++pub const STUB_CHILD: &str = "NODE111_STUB_CHILD";
++
++/// `<component id>=<absolute path>`; anything else is said and ignored.
++#[cfg(debug_assertions)]
++fn stub_child(value: &str) -> Option<(String, PathBuf)> {
++    let stub = value
++        .split_once('=')
++        .filter(|(id, path)| manifest::is_component_id(id) && path.starts_with('/'))
++        .map(|(id, path)| (id.to_string(), PathBuf::from(path)));
++    if stub.is_none() {
++        eprintln!("111 components: {STUB_CHILD} is not <component id>=<absolute path>; ignored");
++    }
++    stub
++}
++
+ /// What [`Components`] runs things with.
+ #[derive(Clone)]
+ pub struct Wiring {
+@@ -135,7 +187,11 @@ pub struct Wiring {
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+ pub struct Status {
+     pub id: String,
++    /// The network it carries; empty for a server component (Layer 8 §9.2),
++    /// null in the contract's JSON.
++    #[serde(serialize_with = "network_or_null")]
+     pub adapter: String,
++    pub start: Start,
+     pub title: String,
+     pub state: ComponentState,
+     pub cached_bytes: Option<u64>,
+@@ -149,6 +205,10 @@ pub struct Status {
+     pub reason: Option<String>,
+ }
+ 
++fn network_or_null<S: serde::Serializer>(network: &str, s: S) -> Result<S::Ok, S::Error> {
++    (!network.is_empty()).then_some(network).serialize(s)
++}
++
+ /// The contract's `ComponentLicense`.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+ pub struct StatusLicense {
+@@ -180,6 +240,11 @@ pub enum EnableError {
+     NotCached(String),
+     /// A cached file is not the pinned one (`pin_mismatch`); nothing installed.
+     HashMismatch(String),
++    /// Its files do not fit beside what the node keeps (Layer 8 §4.6;
++    /// `409 insufficient_space`); nothing installed.
++    NoSpace(NoFit),
++    /// Asked to start while its switch is off ([`Components::start_on_demand`]).
++    NotEnabled,
+     /// The install from the cache failed; the tree in place is untouched.
+     InstallFailed(String),
+     /// A port it listens on is held (`409 port_busy`).
+@@ -197,6 +262,8 @@ impl EnableError {
+             EnableError::RequiresUnmet(_) => "requires_unmet",
+             EnableError::NotCached(_) => "payload_missing",
+             EnableError::HashMismatch(_) => "pin_mismatch",
++            EnableError::NoSpace(_) => "insufficient_space",
++            EnableError::NotEnabled => "not_enabled",
+             EnableError::InstallFailed(_) => "install_failed",
+             EnableError::PortBusy(_) => "port_busy",
+             EnableError::StartFailed(_) => "health_failed",
+@@ -205,17 +272,19 @@ impl EnableError {
+ 
+     /// The API answer (problem+json; `consent` member on `consent_required`).
+     pub fn problem(&self, c: Option<&Component>) -> ProblemWith {
+-        let unavailable = |detail: &str| {
++        let refused = |code: &'static str, title: &str, detail: &str| {
+             ProblemWith::new(
+-                Problem::new(
+-                    StatusCode::CONFLICT,
+-                    "component_unavailable",
+-                    "This component cannot be enabled.",
+-                )
+-                .detail(detail.to_string()),
++                Problem::new(StatusCode::CONFLICT, code, title).detail(detail.to_string()),
+             )
+             .with("reason_code", serde_json::Value::from(self.reason_code()))
+         };
++        let unavailable = |detail: &str| {
++            refused(
++                "component_unavailable",
++                "This component cannot be enabled.",
++                detail,
++            )
++        };
+         match self {
+             EnableError::Unknown => ProblemWith::new(Problem::new(
+                 StatusCode::NOT_FOUND,
+@@ -234,6 +303,16 @@ impl EnableError {
+                 .problem(),
+             },
+             EnableError::PortBusy(b) => ProblemWith::new(b.problem()),
++            EnableError::NoSpace(_) => refused(
++                "insufficient_space",
++                "This component cannot be enabled.",
++                &self.to_string(),
++            ),
++            EnableError::NotEnabled => refused(
++                "component_unavailable",
++                "This component is off.",
++                "Turn it on first.",
++            ),
+             EnableError::RequiresUnmet(d)
+             | EnableError::NotCached(d)
+             | EnableError::HashMismatch(d)
+@@ -255,6 +334,8 @@ impl std::fmt::Display for EnableError {
+             | EnableError::HashMismatch(d)
+             | EnableError::InstallFailed(d)
+             | EnableError::StartFailed(d) => write!(f, "{d}"),
++            EnableError::NoSpace(n) => write!(f, "{n}"),
++            EnableError::NotEnabled => write!(f, "it is off"),
+             EnableError::PortBusy(b) => write!(f, "{b}"),
+         }
+     }
+@@ -268,6 +349,10 @@ pub enum RemoveError {
+     Unknown,
+     /// Disable it first (`409 bad_request`).
+     Running,
++    /// An `on_demand` component that is on and not running (Layer 8 §9.3):
++    /// its next use would install the files again. Disable it first
++    /// (`409 bad_request`).
++    Enabled,
+     Io(String),
+ }
+ 
+@@ -283,6 +368,10 @@ impl RemoveError {
+                 "This component is running.",
+             )
+             .detail("Disable it first, then remove its files."),
++            RemoveError::Enabled => {
++                Problem::new(StatusCode::CONFLICT, "bad_request", "This component is on.")
++                    .detail("Disable it first, then remove its files.")
++            }
+             RemoveError::Io(e) => Problem::new(
+                 StatusCode::INTERNAL_SERVER_ERROR,
+                 "internal",
+@@ -293,15 +382,43 @@ impl RemoveError {
+     }
+ }
+ 
++/// Why [`Components::stop`] refused (Layer 8 §16.1's stop row).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum StopError {
++    /// No such component (`404 not_found`).
++    Unknown,
++    /// It runs from enable on, so only disable stops it (`400 bad_request`).
++    NotOnDemand,
++}
++
++impl StopError {
++    pub fn problem(&self) -> Problem {
++        match self {
++            StopError::Unknown => {
++                Problem::new(StatusCode::NOT_FOUND, "not_found", "No such component.")
++            }
++            StopError::NotOnDemand => Problem::new(
++                StatusCode::BAD_REQUEST,
++                "bad_request",
++                "This component does not start on demand.",
++            )
++            .detail("It runs while it is on: disable it to stop it."),
++        }
++    }
++}
++
+ /// Longest an extra argument from an adapter may be.
+ const EXTRA_ARG_MAX: usize = 256;
++/// How often `health = "listen"` asks the port of a child that just started.
++const LISTEN_POLL: Duration = Duration::from_millis(50);
+ 
+ struct Inner {
+     cfg: ComponentsConfig,
+     list: Vec<Component>,
+     wiring: Wiring,
+-    /// The enabled components' runners; the lock also serialises every
+-    /// enable/disable/remove.
++    /// The enabled components' runners (an `on_demand` one's from its start to
++    /// its stop); the lock also serialises every enable, disable, start, stop
++    /// and removal.
+     runners: tokio::sync::Mutex<HashMap<String, ComponentRunner>>,
+     /// The last failure per id, for the status' reason.
+     last_error: std::sync::Mutex<HashMap<String, (&'static str, String)>>,
+@@ -311,6 +428,31 @@ struct Inner {
+     /// enable order. Changed only while `runners` is held and read without
+     /// it, so a reader never waits behind an enable.
+     attached: std::sync::Mutex<Vec<Slot>>,
++    /// Turned off in this run while the write failed: the file still says on
++    /// ([`Components::turn_off`]), and an `on_demand` one must not start again.
++    unsaved_off: std::sync::Mutex<HashSet<String>>,
++    /// The ids whose stop or disable waits for `runners`, one entry each
++    /// ([`Components::lock_to_stop`]).
++    called_off: watch::Sender<Vec<String>>,
++    /// [`Components::shutdown`] has begun: nothing starts any more.
++    closing: AtomicBool,
++}
++
++/// One entry of [`Inner::called_off`], taken back when this is dropped (a
++/// caller that goes away while it waits leaves none).
++struct CalledOff<'a> {
++    ids: &'a watch::Sender<Vec<String>>,
++    id: &'a str,
++}
++
++impl Drop for CalledOff<'_> {
++    fn drop(&mut self) {
++        self.ids.send_modify(|ids| {
++            if let Some(at) = ids.iter().position(|i| i == self.id) {
++                ids.swap_remove(at);
++            }
++        });
++    }
+ }
+ 
+ /// A component on the control list: its id and its runner's child watch.
+@@ -345,6 +487,9 @@ impl Components {
+                 last_error: std::sync::Mutex::new(HashMap::new()),
+                 generation: watch::Sender::default(),
+                 attached: std::sync::Mutex::new(Vec::new()),
++                unsaved_off: std::sync::Mutex::new(HashSet::new()),
++                called_off: watch::Sender::default(),
++                closing: AtomicBool::new(false),
+             }),
+         }
+     }
+@@ -405,6 +550,60 @@ impl Components {
+         &self.inner.cfg.root
+     }
+ 
++    /// The program run in place of `c`'s own (module doc, "The stub child").
++    #[cfg(debug_assertions)]
++    fn stub(&self, c: &Component) -> Option<&Path> {
++        let (id, program) = self.inner.cfg.stub.as_ref()?;
++        (*id == c.id).then_some(program.as_path())
++    }
++
++    /// A release build has no stub child.
++    #[cfg(not(debug_assertions))]
++    fn stub(&self, _: &Component) -> Option<&Path> {
++        None
++    }
++
++    fn unsaved_off(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
++        self.inner
++            .unsaved_off
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++    }
++
++    /// Whether `id`'s switch is on in this run (Layer 8 §9.1 (5): what a
++    /// `child` panel follows), running or not. Reads `state/bridge.json`.
++    pub fn enabled(&self, id: &str) -> bool {
++        self.get(id).is_some() && self.switch_on(&consent::load(self.root()), id)
++    }
++
++    fn switch_on(&self, file: &consent::BridgeFile, id: &str) -> bool {
++        file.record(id).enabled && !self.unsaved_off().contains(id)
++    }
++
++    /// `id` is on: it has a runner, or it is an enabled `on_demand` component.
++    fn is_on(&self, id: &str, runners: &HashMap<String, ComponentRunner>) -> bool {
++        let idle = |c: &Component| c.run.start == Start::OnDemand && self.enabled(id);
++        runners.contains_key(id) || self.get(id).is_some_and(idle)
++    }
++
++    /// `runners` for a stop or a disable of `id`. An `on_demand` start of it
++    /// asked for earlier is called off while this waits ([`Self::health`]), so
++    /// neither waits out its health timeout; the entry is gone before the lock
++    /// passes on, so a later start is not called off.
++    async fn lock_to_stop(
++        &self,
++        id: &str,
++    ) -> tokio::sync::MutexGuard<'_, HashMap<String, ComponentRunner>> {
++        let ids = &self.inner.called_off;
++        ids.send_modify(|ids| ids.push(id.to_string()));
++        let _waiting = CalledOff { ids, id };
++        self.inner.runners.lock().await
++    }
++
++    fn closing(&self) -> bool {
++        self.inner.closing.load(Ordering::SeqCst)
++    }
++
+     fn remember(&self, id: &str, e: &EnableError) {
+         let mut m = self
+             .inner
+@@ -412,7 +611,9 @@ impl Components {
+             .lock()
+             .unwrap_or_else(|p| p.into_inner());
+         match e {
+-            EnableError::ConsentRequired { .. } | EnableError::Unknown => {}
++            EnableError::ConsentRequired { .. }
++            | EnableError::Unknown
++            | EnableError::NotEnabled => {}
+             other => {
+                 m.insert(id.to_string(), (other.reason_code(), other.to_string()));
+             }
+@@ -432,7 +633,11 @@ impl Components {
+         let file = consent::load(self.root());
+         let rec = file.record(&c.id);
+         let running = runner.is_some_and(ComponentRunner::is_running);
+-        let state = registry::state_of(&facts, rec.enabled && runner.is_some(), running);
++        let on = match c.run.start {
++            Start::Always => rec.enabled && runner.is_some(),
++            Start::OnDemand => self.switch_on(&file, &c.id),
++        };
++        let state = registry::state_of(&facts, on, running);
+         let (reason_code, reason) = match runner.map(ComponentRunner::status) {
+             Some(RunnerStatus::Waiting { reason }) => (
+                 Some(reason),
+@@ -467,6 +672,7 @@ impl Components {
+         Status {
+             id: c.id.clone(),
+             adapter: c.adapter.clone(),
++            start: c.run.start,
+             title: c.title.clone(),
+             state,
+             cached_bytes: facts.cached_bytes,
+@@ -574,7 +780,7 @@ impl Components {
+     /// The checks [`Self::enable`] runs before it changes anything, in its order and with
+     /// its errors and copy (module doc, "Preflight"): the licence notice (checked, never
+     /// recorded), then — unless `id` is enabled already (idempotent) — `[requires]`, the
+-    /// payload and the cache against the pin. Writes, installs and starts nothing; a
++    /// payload, the cache against the pin and the room. Writes, installs and starts nothing; a
+     /// refusal is kept for the status' reason as enable's is. `ack` as for enable.
+     pub async fn preflight(&self, id: &str, ack: Option<&str>) -> Result<(), EnableError> {
+         self.preflight_after(id, ack, None).await
+@@ -620,8 +826,11 @@ impl Components {
+         if runners.contains_key(&c.id) {
+             return Ok(());
+         }
+-        // 2. [requires], 3. the cache against the pin (no install)
++        // 2. [requires], 3. the cache against the pin and the room (no install)
+         self.check_requires(c, runners, first).await?;
++        if self.stub(c).is_some() {
++            return Ok(());
++        }
+         if let Payload::Unavailable { reason } = &c.payload {
+             return Err(EnableError::RequiresUnmet(reason.clone()));
+         }
+@@ -661,25 +870,83 @@ impl Components {
+                 _ => None,
+             });
+         }
++        let on_demand = c.run.start == Start::OnDemand;
+         if extra_args.len() > 8
++            // nothing would keep them until its first use
++            || (on_demand && !extra_args.is_empty())
+             || extra_args
+                 .iter()
+                 .any(|a| a.len() > EXTRA_ARG_MAX || a.chars().any(char::is_control))
+         {
+             return Err(EnableError::StartFailed("invalid adapter arguments".into()));
+         }
+-        // 2. [requires]
++        // 2. [requires], 3. the cache against the pin, 4. install from it
++        self.install(c, runners).await?;
++        if on_demand {
++            // Layer 8 §9.3 (1): nothing claimed, bound or started
++            return self.record_on(c).map(|()| None);
++        }
++        // 5. ports: claimed, and pre-bound to catch a holder outside 111
++        let spec = self.claim(c, &extra_args)?;
++        if let Err(e) = self.record_on(c) {
++            self.release_ports(c);
++            return Err(e);
++        }
++        // 6. start, ordered after its dependency, 7. health
++        match self.launch(c, spec).await {
++            Ok((runner, waiting)) => {
++                // the runner joins the control list (Layer 9 §3.1 rule 4)
++                self.attach(&c.id, &runner);
++                runners.insert(c.id.clone(), runner);
++                Ok(waiting)
++            }
++            Err(e) => {
++                // a start the daemon's own stop cut short says nothing about it
++                if !self.closing() {
++                    let _ = self.record_off(c);
++                }
++                Err(e)
++            }
++        }
++    }
++
++    /// Enable's switch: on in `state/bridge.json` and in this run.
++    fn record_on(&self, c: &Component) -> Result<(), EnableError> {
++        consent::update(self.root(), &c.id, |r| r.enabled = true).map_err(|e| {
++            EnableError::InstallFailed(format!("the enable switch could not be recorded: {e:#}"))
++        })?;
++        self.unsaved_off().remove(&c.id);
++        Ok(())
++    }
++
++    /// The switch off in this run, and in the file when it can be written.
++    fn record_off(&self, c: &Component) -> anyhow::Result<()> {
++        consent::switch_off(self.root(), &c.id).inspect_err(|_| {
++            self.unsaved_off().insert(c.id.clone());
++        })
++    }
++
++    /// Enable's steps 2 to 4: `[requires]`, the cache against the pin and the
++    /// room, the install from the cache (nothing runs when the tree in place
++    /// is the pin's).
++    async fn install(
++        &self,
++        c: &Component,
++        runners: &HashMap<String, ComponentRunner>,
++    ) -> Result<(), EnableError> {
+         self.check_requires(c, runners, None).await?;
++        #[cfg(debug_assertions)]
++        if self.stub(c).is_some() {
++            return registry::stand_in(self.root(), c).map_err(|e| EnableError::InstallFailed(e.0));
++        }
+         if let Payload::Unavailable { reason } = &c.payload {
+             return Err(EnableError::RequiresUnmet(reason.clone()));
+         }
+-        // 3. the cache against the pin, 4. install from it (blocking work)
+         let cmd = Arc::clone(&self.inner.wiring.cmd);
+-        let comp = c.clone();
+-        let root_b = root.clone();
++        let (root, comp) = (self.root().to_path_buf(), c.clone());
+         tokio::task::spawn_blocking(move || -> Result<(), EnableError> {
+-            verify_pin(&root_b, &comp)?;
+-            registry::install(&root_b, &comp, cmd.as_ref())
++            verify_pin(&root, &comp)?;
++            registry::install(&root, &comp, cmd.as_ref())
+                 .map(|_| ())
+                 .map_err(|e| EnableError::InstallFailed(e.0))
+         })
+@@ -687,29 +954,35 @@ impl Components {
+         .map_err(|e| EnableError::InstallFailed(format!("the install task failed: {e}")))??;
+         if let Payload::Binary { .. } = c.payload {
+             // the program the declaration names is part of the installed tree
+-            if !Paths::of(&root, c).install.join(&c.run.program).is_file() {
++            let program = Paths::of(self.root(), c).install.join(&c.run.program);
++            if !program.is_file() {
+                 return Err(EnableError::InstallFailed(format!(
+                     "the installed payload carries no {}",
+                     c.run.program
+                 )));
+             }
+         }
+-        // 5. ports: claimed, and pre-bound to catch a holder outside 111
+-        self.claim_ports(c)?;
+-        // 6. start, ordered after its dependency
+-        let spec = match self.child_spec(c, &extra_args) {
+-            Ok(s) => s,
+-            Err(e) => {
+-                self.release_ports(c);
+-                return Err(e);
+-            }
+-        };
+-        if let Err(e) = consent::update(&root, &c.id, |r| r.enabled = true) {
+-            self.release_ports(c);
+-            return Err(EnableError::InstallFailed(format!(
+-                "the enable switch could not be recorded: {e:#}"
+-            )));
++        Ok(())
++    }
++
++    /// Enable's step 5: the ports claimed and pre-bound, and the child they
++    /// are for; nothing stays claimed when either fails.
++    fn claim(&self, c: &Component, extra: &[String]) -> Result<ChildSpec, EnableError> {
++        if self.closing() {
++            return Err(daemon_stopping());
+         }
++        self.claim_ports(c)?;
++        self.child_spec(c, extra)
++            .inspect_err(|_| self.release_ports(c))
++    }
++
++    /// Enable's steps 6 and 7: the child started after its dependency, and its
++    /// health; a child that fails it is stopped again and its ports released.
++    async fn launch(
++        &self,
++        c: &Component,
++        spec: ChildSpec,
++    ) -> Result<(ComponentRunner, Option<&'static str>), EnableError> {
+         let gate = c.requires.service.map(|service| {
+             let deps = Arc::clone(&self.inner.wiring.deps);
+             let deps2 = Arc::clone(&self.inner.wiring.deps);
+@@ -719,23 +992,112 @@ impl Components {
+             }
+         });
+         let runner = ComponentRunner::start(spec, gate, self.inner.cfg.runner.clone());
+-        // 7. health
+         match self.health(c, &runner).await {
+-            Ok(waiting) => {
+-                // the runner joins the control list (Layer 9 §3.1 rule 4)
+-                self.attach(&c.id, &runner);
+-                runners.insert(c.id.clone(), runner);
+-                Ok(waiting)
+-            }
++            Ok(waiting) => Ok((runner, waiting)),
+             Err(e) => {
+                 runner.shutdown().await;
+                 self.release_ports(c);
+-                let _ = consent::switch_off(&root, &c.id);
+                 Err(e)
+             }
+         }
+     }
+ 
++    /// Start an enabled `on_demand` component on its first use (Layer 8 §9.3
++    /// (2)) and answer once it is healthy, at once when it runs already. A
++    /// failure leaves no child, no claim and the switch as it was; it is kept
++    /// for the status' reason as enable's is. Runs to its end when the caller
++    /// goes away (a closed request leaves no half-started child).
++    pub async fn start_on_demand(&self, id: &str) -> Result<(), EnableError> {
++        let c = self.get(id).cloned().ok_or(EnableError::Unknown)?;
++        let this = self.clone();
++        let task = tokio::spawn(async move {
++            let mut runners = this.inner.runners.lock().await;
++            let started = this.start_locked(&c, &mut runners).await;
++            match &started {
++                Ok(()) => this.forget(&c.id),
++                Err(e) => this.remember(&c.id, e),
++            }
++            started
++        });
++        task.await
++            .unwrap_or_else(|e| Err(start_failed(format!("the start task failed: {e}"))))
++    }
++
++    async fn start_locked(
++        &self,
++        c: &Component,
++        runners: &mut HashMap<String, ComponentRunner>,
++    ) -> Result<(), EnableError> {
++        if c.run.start != Start::OnDemand {
++            return Err(start_failed(format!("{} runs from enable on", c.title)));
++        }
++        if !self.enabled(&c.id) {
++            return Err(EnableError::NotEnabled);
++        }
++        if let Some(r) = runners.get(&c.id) {
++            let healthy = self.health(c, r).await;
++            if !matches!(healthy, Ok(None)) {
++                self.take_down(c, runners).await;
++            }
++            return healthy.and_then(|waiting| never_waits(c, waiting));
++        }
++        // the switch was set for the notice acknowledged then: a changed one asks again
++        if !consent::load(self.root()).acknowledged(c) {
++            let req = ConsentRequired::for_component(c);
++            return Err(EnableError::ConsentRequired {
++                text: req.warning_text,
++                hash: req.hash,
++            });
++        }
++        let installed = self.install(c, runners).await;
++        component_changed(self.root());
++        installed?;
++        if self.inner.called_off.borrow().contains(&c.id) {
++            return Err(stopped_first(c));
++        }
++        let spec = self.claim(c, &[])?;
++        let (runner, waiting) = self.launch(c, spec).await?;
++        if waiting.is_none() {
++            self.attach(&c.id, &runner);
++            runners.insert(c.id.clone(), runner);
++        } else {
++            runner.shutdown().await;
++            self.release_ports(c);
++        }
++        never_waits(c, waiting)
++    }
++
++    /// Stop an `on_demand` component (Layer 8 §9.3 (3)): its child gone, its
++    /// ports released; its files and its switch stay, and its next use starts
++    /// it again. Idempotent. A start that still waits for its health ends
++    /// first, one that still installs once the install is done. Runs to its end
++    /// when the caller goes away.
++    pub async fn stop(&self, id: &str) -> Result<(), StopError> {
++        let c = self.get(id).cloned().ok_or(StopError::Unknown)?;
++        if c.run.start != Start::OnDemand {
++            return Err(StopError::NotOnDemand);
++        }
++        let this = self.clone();
++        let task = tokio::spawn(async move {
++            let mut runners = this.lock_to_stop(&c.id).await;
++            this.take_down(&c, &mut runners).await;
++            this.forget(&c.id);
++        });
++        if let Err(e) = task.await {
++            eprintln!("111 components: {id}: the stop task failed: {e}");
++        }
++        Ok(())
++    }
++
++    /// `c`'s runner off the control list and shut down, its ports released.
++    async fn take_down(&self, c: &Component, runners: &mut HashMap<String, ComponentRunner>) {
++        if let Some(r) = runners.remove(&c.id) {
++            self.detach(&c.id, &r);
++            r.shutdown().await;
++        }
++        self.release_ports(c);
++    }
++
+     /// `[requires]` (enable's step 2); `first` is a component counted as enabled
+     /// ([`Self::preflight_after`]).
+     async fn check_requires(
+@@ -754,7 +1116,7 @@ impl Components {
+             }
+         }
+         if let Some(dep) = &c.requires.component {
+-            if !runners.contains_key(dep) && first != Some(dep.as_str()) {
++            if !self.is_on(dep, runners) && first != Some(dep.as_str()) {
+                 let title = self.get(dep).map_or(dep.as_str(), |d| d.title.as_str());
+                 return Err(EnableError::RequiresUnmet(format!(
+                     "it needs {title} enabled first"
+@@ -853,7 +1215,8 @@ impl Components {
+ 
+     /// The child: `venvs/<id>/bin/python -I <release>/<program> <args>` or
+     /// `components/<id>/<program> <args>`, placeholders expanded,
+-    /// `HOME=<root>`, stderr to `bridge/<adapter dir>/<id>.log`.
++    /// `HOME=<root>`, stderr to `<id>.log` in its state directory
++    /// ([`Paths::bridge`]), which the log ring caps (Layer 8 §13.8).
+     fn child_spec(&self, c: &Component, extra: &[String]) -> Result<ChildSpec, EnableError> {
+         let root = self.root();
+         let p = Paths::of(root, c);
+@@ -870,11 +1233,12 @@ impl Components {
+                 .replace("{release}", &self.inner.cfg.release.to_string_lossy())
+         };
+         let mut args: Vec<String> = Vec::new();
+-        let program = match &c.payload {
+-            Payload::Unavailable { reason } => {
++        let program = match (self.stub(c), &c.payload) {
++            (Some(stub), _) => stub.to_path_buf(),
++            (_, Payload::Unavailable { reason }) => {
+                 return Err(EnableError::RequiresUnmet(reason.clone()));
+             }
+-            Payload::Pip { .. } => {
++            (_, Payload::Pip { .. }) => {
+                 args.push("-I".into());
+                 args.push(
+                     self.inner
+@@ -886,7 +1250,7 @@ impl Components {
+                 );
+                 p.venv.join("bin/python")
+             }
+-            Payload::Binary { .. } => p.install.join(&c.run.program),
++            (_, Payload::Binary { .. }) => p.install.join(&c.run.program),
+         };
+         args.extend(c.run.args.iter().map(|a| expand(a)));
+         args.extend(extra.iter().cloned());
+@@ -902,16 +1266,35 @@ impl Components {
+         })
+     }
+ 
+-    /// The health step: `ready` waits for the first line of a spawn (not
+-    /// consumed: the adapter still reads it) within the timeout; a child
+-    /// still waiting for its dependency at the deadline is enabled and
+-    /// waiting.
++    /// The health step ([`Self::healthy`]), which a stop or a disable of an
++    /// `on_demand` component ends at once ([`Self::lock_to_stop`]).
+     async fn health(
+         &self,
+         c: &Component,
+         runner: &ComponentRunner,
++    ) -> Result<Option<&'static str>, EnableError> {
++        let mut called_off = self.inner.called_off.subscribe();
++        tokio::select! {
++            biased;
++            _ = called_off.wait_for(|ids| ids.contains(&c.id)),
++                if c.run.start == Start::OnDemand => Err(stopped_first(c)),
++            healthy = self.healthy(c, runner) => healthy,
++        }
++    }
++
++    /// `ready` waits for the first line of a spawn (not consumed: the adapter
++    /// still reads it) within the timeout, `listen` for the port
++    /// ([`Self::listens`]); a child still waiting for its dependency at the
++    /// deadline is enabled and waiting.
++    async fn healthy(
++        &self,
++        c: &Component,
++        runner: &ComponentRunner,
+     ) -> Result<Option<&'static str>, EnableError> {
+         let timeout = match c.run.health {
++            Health::Listen { port, timeout } => {
++                return self.listens(c, runner, port, timeout).await
++            }
+             Health::Ready { timeout } => timeout,
+             Health::None => Duration::from_millis(500),
+         };
+@@ -961,6 +1344,43 @@ impl Components {
+         }
+     }
+ 
++    /// `health = "listen"` (Layer 8 §9.2): the port accepts a connection while
++    /// the child runs, within the timeout. The supervisor's back-off respawns
++    /// a child that exits meanwhile.
++    async fn listens(
++        &self,
++        c: &Component,
++        runner: &ComponentRunner,
++        port: u16,
++        timeout: Duration,
++    ) -> Result<Option<&'static str>, EnableError> {
++        let deadline = tokio::time::Instant::now() + timeout;
++        loop {
++            if self.closing() {
++                return Err(daemon_stopping());
++            }
++            // a port that answers while the child is down is not the child's
++            if runner.is_running() && accepts(port, deadline).await && runner.is_running() {
++                return Ok(None);
++            }
++            if tokio::time::Instant::now() >= deadline {
++                return match runner.status() {
++                    RunnerStatus::Waiting { reason } | RunnerStatus::AdapterDown { reason }
++                        if c.requires.service.is_some() =>
++                    {
++                        Ok(Some(reason))
++                    }
++                    _ => Err(start_failed(format!(
++                        "{} started, but nothing answered on 127.0.0.1:{port} within {}s",
++                        c.title,
++                        timeout.as_secs()
++                    ))),
++                };
++            }
++            tokio::time::sleep(LISTEN_POLL).await;
++        }
++    }
++
+     /// Disable `id` (§2.1 rule 5): stop the child, release its claims, clear
+     /// the switch. Idempotent; installed files and the cache stay.
+     pub async fn disable(&self, id: &str) -> Option<Status> {
+@@ -973,13 +1393,9 @@ impl Components {
+     /// next start runs it again unless [`Self::write_owed`] writes it first.
+     pub async fn turn_off(&self, id: &str) -> Option<(Status, anyhow::Result<()>)> {
+         let c = self.get(id)?.clone();
+-        let mut runners = self.inner.runners.lock().await;
+-        if let Some(r) = runners.remove(&c.id) {
+-            self.detach(&c.id, &r);
+-            r.shutdown().await;
+-        }
+-        self.release_ports(&c);
+-        let saved = consent::switch_off(self.root(), &c.id);
++        let mut runners = self.lock_to_stop(&c.id).await;
++        self.take_down(&c, &mut runners).await;
++        let saved = self.record_off(&c);
+         if let Err(e) = &saved {
+             eprintln!(
+                 "111 components: {}: the switch was not recorded: {e:#}",
+@@ -998,13 +1414,26 @@ impl Components {
+         consent::write_owed(self.root());
+     }
+ 
+-    /// Delete the installed tree and the adapter's state (never the cache).
+-    pub async fn remove_files(&self, id: &str) -> Result<Status, RemoveError> {
+-        let c = self.get(id).cloned().ok_or(RemoveError::Unknown)?;
+-        let runners = self.inner.runners.lock().await;
++    /// Only a component that is off has its files removed.
++    fn removable(
++        &self,
++        c: &Component,
++        runners: &HashMap<String, ComponentRunner>,
++    ) -> Result<(), RemoveError> {
+         if runners.contains_key(&c.id) {
+             return Err(RemoveError::Running);
+         }
++        if self.is_on(&c.id, runners) {
++            return Err(RemoveError::Enabled);
++        }
++        Ok(())
++    }
++
++    /// Delete the installed tree and the component's state (never the cache).
++    pub async fn remove_files(&self, id: &str) -> Result<Status, RemoveError> {
++        let c = self.get(id).cloned().ok_or(RemoveError::Unknown)?;
++        let runners = self.inner.runners.lock().await;
++        self.removable(&c, &runners)?;
+         let root = self.root().to_path_buf();
+         let comp = c.clone();
+         let removed =
+@@ -1020,9 +1449,7 @@ impl Components {
+     pub async fn remove_cache(&self, id: &str) -> Result<Status, RemoveError> {
+         let c = self.get(id).cloned().ok_or(RemoveError::Unknown)?;
+         let runners = self.inner.runners.lock().await;
+-        if runners.contains_key(&c.id) {
+-            return Err(RemoveError::Running);
+-        }
++        self.removable(&c, &runners)?;
+         let removed = registry::remove_cache(self.root(), &c);
+         component_changed(self.root());
+         removed.map_err(|e| {
+@@ -1036,7 +1463,8 @@ impl Components {
+     }
+ 
+     /// Daemon start: enable again every component whose switch is on (the
+-    /// recorded acknowledgement must still match its notice). Failures are
++    /// recorded acknowledgement must still match its notice), an `on_demand`
++    /// one excepted: its first use starts it (Layer 8 §9.3 (1)). Failures are
+     /// logged and leave it off.
+     pub async fn resume_enabled(&self) {
+         self.resume_enabled_with(|id| async move { self.enable(&id, None).await })
+@@ -1046,7 +1474,8 @@ impl Components {
+     /// [`Self::resume_enabled`] with the per-component enable supplied (W3: the daemon's
+     /// `Layer6::resume` passes `api_v1::bridge::enable_component`, so a prepare hook runs
+     /// before the child starts, and the ordering lives here only): `enable(id)` is called
+-    /// for every component whose switch is on, a dependency (`[requires] component`)
++    /// for every component whose switch is on (never an `on_demand` one, Layer 8 §9.3
++    /// (1)), a dependency (`[requires] component`)
+     /// before its dependants, declaration order otherwise; an error is logged and leaves
+     /// that component off, and the loop goes on. Answers every declared id in that order
+     /// (the caller attaches adapters in it).
+@@ -1060,7 +1489,7 @@ impl Components {
+         let mut order: Vec<&Component> = self.inner.list.iter().collect();
+         order.sort_by_key(|c| c.requires.component.is_some());
+         for c in &order {
+-            if !file.record(&c.id).enabled {
++            if !file.record(&c.id).enabled || c.run.start == Start::OnDemand {
+                 continue;
+             }
+             if let Err(e) = enable(c.id.clone()).await {
+@@ -1070,8 +1499,10 @@ impl Components {
+         order.into_iter().map(|c| c.id.clone()).collect()
+     }
+ 
+-    /// Daemon stop: every runner off the control list and shut down.
++    /// Daemon stop: nothing starts any more, every runner off the control
++    /// list and shut down.
+     pub async fn shutdown(&self) {
++        self.inner.closing.store(true, Ordering::SeqCst);
+         let mut runners = self.inner.runners.lock().await;
+         for (id, r) in runners.drain() {
+             self.detach(&id, &r);
+@@ -1168,9 +1599,55 @@ fn parse_python_version(text: &str) -> Option<(u32, u32)> {
+     Some((major, minor))
+ }
+ 
+-/// Enable's step 3: an install not from the pin needs a cache that verifies against it.
+-/// Nothing downloads at runtime (§2.1 rule 3): a missing payload names the command that
+-/// fills the cache (`[install] prefetch`). Blocking; reads only.
++fn start_failed(why: String) -> EnableError {
++    EnableError::StartFailed(why)
++}
++
++fn daemon_stopping() -> EnableError {
++    start_failed("the daemon is stopping".into())
++}
++
++fn stopped_first(c: &Component) -> EnableError {
++    start_failed(format!("{} was stopped before it answered", c.title))
++}
++
++/// A first use answers only once the component is healthy: one still waiting
++/// for its dependency did not start.
++fn never_waits(c: &Component, waiting: Option<&'static str>) -> Result<(), EnableError> {
++    match waiting {
++        None => Ok(()),
++        Some(reason) => Err(start_failed(format!(
++            "{} did not start: what it needs does not serve ({reason})",
++            c.title
++        ))),
++    }
++}
++
++/// Something accepts a connection on `127.0.0.1:<port>` before `deadline`.
++async fn accepts(port: u16, deadline: tokio::time::Instant) -> bool {
++    let to = tokio::net::TcpStream::connect(("127.0.0.1", port));
++    match tokio::time::timeout_at(deadline, to).await {
++        // a connection to a free port of the ephemeral range can meet itself
++        Ok(Ok(s)) => s.local_addr().ok() != s.peer_addr().ok(),
++        _ => false,
++    }
++}
++
++/// Layer 8 §4.6 for the `size` bytes an install writes under `root`: the daemon's budget
++/// when it is this node's, the disk's floor alone without one (a tool, a test). Blocking.
++fn fit(root: &Path, size: u64) -> Result<(), NoFit> {
++    let here = state::current().is_some_and(|s| s.path().starts_with(root));
++    match budget::current().filter(|_| here) {
++        Some(b) => b.fit(Takes::ComponentCache, size, 0),
++        None => budget::fit_in(root, Takes::ComponentCache, (0, 0), size, 0),
++    }
++    .map(|_| ())
++}
++
++/// Enable's step 3: an install not from the pin needs a cache that verifies against it,
++/// and room for what it writes ([`fit`]: the declared installed size, never less than the
++/// payload's). Nothing downloads at runtime (§2.1 rule 3): a missing payload names the
++/// command that fills the cache (`[install] prefetch`). Blocking; reads only.
+ fn verify_pin(root: &Path, c: &Component) -> Result<(), EnableError> {
+     if registry::installed_from_pin(root, c) {
+         return Ok(());
+@@ -1182,7 +1659,9 @@ fn verify_pin(root: &Path, c: &Component) -> Result<(), EnableError> {
+             c.id
+         )),
+         VerifyError::Mismatch(d) => EnableError::HashMismatch(d),
+-    })
++    })?;
++    let payload = registry::tree_bytes(&Paths::of(root, c).cache).unwrap_or(0);
++    fit(root, payload.max(c.weight.installed_bytes)).map_err(EnableError::NoSpace)
+ }
+ 
+ /// A health line: a JSON object whose `type` is `ready` (§6 `ready {dest,
+@@ -1290,6 +1769,40 @@ mod tests {
+         assert_eq!(b["detail"], "x.whl is not pinned by the lock");
+         assert_eq!(EnableError::Unknown.problem(None).body()["status"], 404);
+         assert_eq!(RemoveError::Running.problem().status, 409);
++        let b = EnableError::NoSpace(NoFit::Space {
++            needed: 2_000_000,
++            free: 1_000_000,
++        })
++        .problem(Some(&c))
++        .body();
++        assert_eq!(
++            (&b["status"], &b["code"]),
++            (&409.into(), &"insufficient_space".into())
++        );
++        let b = EnableError::NotEnabled.problem(Some(&c)).body();
++        assert_eq!(
++            (&b["status"], &b["code"]),
++            (&409.into(), &"component_unavailable".into())
++        );
++    }
++
++    /// Layer 8 §18: the variable names a component and an absolute path, or nothing.
++    #[cfg(debug_assertions)]
++    #[test]
++    fn the_stub_child_names_a_component_and_an_absolute_path() {
++        let stub = Some(("kiwix".to_string(), PathBuf::from("/tmp/a=b")));
++        assert_eq!(stub_child("kiwix=/tmp/a=b"), stub);
++        for bad in [
++            "",
++            "/tmp/a",
++            "kiwix",
++            "kiwix=",
++            "kiwix=a",
++            "../x=/tmp/a",
++            "=/tmp/a",
++        ] {
++            assert_eq!(stub_child(bad), None, "{bad:?}");
++        }
+     }
+ 
+     /// FC2: preflight answers enable's refusals in enable's order and writes nothing — no
+diff --git a/1-bootstrap/crates/node111/src/daemon/components/registry.rs b/1-bootstrap/crates/node111/src/daemon/components/registry.rs
+index 378cd7d..3b5343f 100644
+--- a/1-bootstrap/crates/node111/src/daemon/components/registry.rs
++++ b/1-bootstrap/crates/node111/src/daemon/components/registry.rs
+@@ -9,7 +9,9 @@
+ //!   tmp link + `rename`, then prune older builds; a failed build never
+ //!   touches the venv in place).
+ //! - `components/<id>/` — an installed binary payload (0755 program).
+-//! - `bridge/<adapter dir>/` — the adapter's state (0700).
++//! - `bridge/<adapter dir>/` — the adapter's state (0700). A **server
++//!   component** (no adapter; Layer 8 §9.2, additive) keeps its state and its
++//!   log in `state/<id>/` instead.
+ //!
+ //! **State from disk facts** ([`state_of`]): `running` (the runner says so),
+ //! else installed files and the user's switch (`enabled` ⇒ `installed`,
+@@ -45,6 +47,8 @@ pub struct Paths {
+     pub install: PathBuf,
+     pub venv: PathBuf,
+     pub builds: PathBuf,
++    /// The component's state and log directory: `bridge/<adapter dir>/`, or a
++    /// server component's `state/<id>/` (Layer 8 §9.2).
+     pub bridge: PathBuf,
+ }
+ 
+@@ -55,7 +59,10 @@ impl Paths {
+             install: root.join("components").join(&c.id),
+             venv: root.join("venvs").join(&c.id),
+             builds: root.join("venvs").join(format!("{}.d", c.id)),
+-            bridge: root.join("bridge").join(c.adapter_dir()),
++            bridge: match c.network() {
++                Some(_) => root.join("bridge").join(c.adapter_dir()),
++                None => root.join("state").join(&c.id),
++            },
+         }
+     }
+ }
+@@ -68,7 +75,7 @@ pub enum ComponentState {
+     /// Payload in `cache/packages/<id>/` (its size), nothing installed.
+     Cached { bytes: u64 },
+     /// Files installed and enabled, the child not running (waiting for its
+-    /// dependency, backing off).
++    /// dependency, backing off, or an `on_demand` one nothing uses now).
+     Installed,
+     /// The supervised child is up.
+     Running,
+@@ -364,6 +371,15 @@ pub fn install(root: &Path, c: &Component, cmd: &dyn Runner) -> Result<Installed
+     }
+ }
+ 
++/// The installed tree of a component whose program the debug override names
++/// (Layer 8 §18 G16): `components/<id>/`, empty and with no marker, so a later
++/// enable without the override installs from the pin. Debug builds only.
++#[cfg(debug_assertions)]
++pub(super) fn stand_in(root: &Path, c: &Component) -> Result<(), InstallError> {
++    real_dir(&root.join("components"))?;
++    real_dir(&Paths::of(root, c).install)
++}
++
+ /// `root/<rel>` as a real directory: created when missing, refused when it
+ /// is a link or another kind of file (never followed).
+ fn real_dir(path: &Path) -> Result<(), InstallError> {
+@@ -665,7 +681,8 @@ pub fn remove_path(p: &Path) -> std::io::Result<()> {
+ 
+ /// "Remove files" (§2.1 rule 5): the installed tree (`components/<id>/`,
+ /// `venvs/<id>` and `venvs/<id>.d/`) and the adapter's state
+-/// (`bridge/<adapter dir>/`). The cache stays ([`remove_cache`]). An empty
++/// (`bridge/<adapter dir>/`; a server component's `state/<id>/`, Layer 8
++/// §9.2). The cache stays ([`remove_cache`]). An empty
+ /// `components/` or `bridge/` goes too, so a node with every component
+ /// removed looks like one that never had any (G7). Returns what existed and
+ /// was removed.
+diff --git a/1-bootstrap/crates/node111/src/daemon/components/runner.rs b/1-bootstrap/crates/node111/src/daemon/components/runner.rs
+index 1a814ab..91f76e1 100644
+--- a/1-bootstrap/crates/node111/src/daemon/components/runner.rs
++++ b/1-bootstrap/crates/node111/src/daemon/components/runner.rs
+@@ -26,8 +26,9 @@
+ //! child's [`PipedIo`], forwarded only after the post-spawn check passed and
+ //! re-published on every respawn; `None` while nothing runs.
+ //!
+-//! Weight: a runner exists only while its component is enabled (§2.1 rule 2);
+-//! its retry timer and probe run only then. No wall clock is read.
++//! Weight: a runner exists only while its component is enabled (§2.1 rule 2),
++//! an `on_demand` one's only from its start to its stop (Layer 8 §9.3 (4)); its
++//! retry timer and probe run only then. No wall clock is read.
+ //!
+ //! **The generation** (Layer 9 §3.1 rule 4; row D2): once
+ //! [`super::Components`] puts a runner on its control list
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/bridge.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/bridge.rs
+index 531f1f5..2c99ac6 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/bridge.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/bridge.rs
+@@ -1,7 +1,8 @@
+ //! `/api/v1/bridge/*` (Layer 6 `os/6-transport/README.md` §8, §2.1, §10; contract
+ //! `listBridgeEdges`, `createBridgeEdge`, `getBridgeEdge`, `patchBridgeEdge`,
+ //! `deleteBridgeEdge`, `getBridgeSettings`, `patchBridgeSettings`, `listBridgeComponents`,
+-//! `enableBridgeComponent`, `disableBridgeComponent`, `removeBridgeComponentFiles`).
++//! `enableBridgeComponent`, `disableBridgeComponent`, `removeBridgeComponentFiles`,
++//! `stopBridgeComponent`).
+ //!
+ //! - **Edges** (§8): `POST /bridge/edges {src, dst, honour_ok_to_mqtt?, oversize?,
+ //!   accept_warning?}` — without the hash of the warning as it reads now the answer is
+@@ -34,6 +35,8 @@
+ //!   stops the component also when its switch cannot be written (`500`); `remove-files
+ //!   {cache?}` deletes the installed tree and `bridge/<adapter>/` (and with `cache: true`
+ //!   the cached payload — root-owned, so the daemon user's `EACCES` is a clear `500`).
++//!   `stop` (Layer 8 §9.3 (3), §16.1) ends a running `on_demand` component and keeps its
++//!   files and its switch: `204`, also when it does not run; `400` for any other component.
+ //!
+ //! Every write here is a human act: the global write gate refuses the agent's bearer
+ //! (`401`, `auth::require_session`, §13); CSRF/JSON rules apply.
+@@ -78,6 +81,7 @@ pub fn router() -> ApiRouter {
+             "/api/v1/bridge/components/{id}/remove-files",
+             post(remove_files),
+         )
++        .route("/api/v1/bridge/components/{id}/stop", post(stop))
+ }
+ 
+ // ---------------------------------------------------------------- shared helpers
+@@ -319,6 +323,11 @@ pub async fn enable_component(
+     res
+ }
+ 
++/// The network `component` carries; `None` for a server component (Layer 8 §9.2).
++fn network_of(components: &Components, component: &str) -> Option<String> {
++    Some(components.get(component)?.network()?.to_string())
++}
++
+ /// After an enable: build and enable the component's adapter in the bridge core, when a
+ /// factory is registered and its network is not enabled yet; the factory runs its whole
+ /// health check ([`BoundedFactory`], `None`). `Err` when the factory or `Bridge::enable`
+@@ -350,7 +359,7 @@ pub async fn attach_adapter_within(
+     let Some(f) = reg.get(component) else {
+         return Ok(());
+     };
+-    let Some(network) = components.get(component).map(|c| c.adapter.clone()) else {
++    let Some(network) = network_of(components, component) else {
+         return Ok(());
+     };
+     if bridge.enabled().contains(&network) {
+@@ -396,7 +405,7 @@ pub async fn detach_adapter(api: &ApiState, components: &Components, component:
+     let Some(bridge) = api.ext::<Arc<Bridge>>() else {
+         return;
+     };
+-    if let Some(network) = components.get(component).map(|c| c.adapter.clone()) {
++    if let Some(network) = network_of(components, component) {
+         bridge.disable(&network).await;
+         // its Nearby source goes with it (W1: a stopped helper hears nothing)
+         if let Some(nearby) = api.ext::<Arc<super::nearby::BridgeNearby>>() {
+@@ -773,6 +782,32 @@ async fn disable(
+     }
+ }
+ 
++/// `stopBridgeComponent` (Layer 8 §16.1).
++async fn stop(
++    State(api): State<Arc<ApiState>>,
++    id: Result<Path<String>, PathRejection>,
++    bytes: Bytes,
++) -> Response {
++    let id = match component_id(id) {
++        Ok(i) => i,
++        Err(p) => return p.into_response(),
++    };
++    if let Err(p) = body::<Value>(&bytes) {
++        return p.into_response();
++    }
++    let c = match components_of(&api) {
++        Ok(c) => c,
++        Err(p) => return p.into_response(),
++    };
++    if let Err(e) = c.stop(&id).await {
++        return e.problem().into_response();
++    }
++    if let Some(b) = api.ext::<Arc<Bridge>>() {
++        b.publish_snapshot().await;
++    }
++    StatusCode::NO_CONTENT.into_response()
++}
++
+ async fn remove_files(
+     State(api): State<Arc<ApiState>>,
+     id: Result<Path<String>, PathRejection>,
+diff --git a/1-bootstrap/crates/node111/tests/components.rs b/1-bootstrap/crates/node111/tests/components.rs
+index 2733016..396af6d 100644
+--- a/1-bootstrap/crates/node111/tests/components.rs
++++ b/1-bootstrap/crates/node111/tests/components.rs
+@@ -4,9 +4,13 @@
+ //! check, the offline install (a fake `python3`/pip for a pip closure, a shell
+ //! script for a binary), disable releasing claims, "remove files" and
+ //! "remove cache", ordering after a dependency, and the install-time intake
+-//! printing and recording every notice before any download. Hermetic: temp
+-//! roots; every child is stopped on the way out (and dies with the test
+-//! process through the parent-death signal otherwise).
++//! printing and recording every notice before any download. Layer 8 §9: an
++//! `on_demand` server component (a Python program) installed and not started,
++//! started by its first use, stopped (a start in progress too), what a failed
++//! start leaves, the room an install needs, the stop route and the debug
++//! build's stub child. Hermetic: temp roots; every child is stopped on the way
++//! out (and dies with the test process through the parent-death signal
++//! otherwise).
+ 
+ mod fake_python;
+ 
+@@ -15,13 +19,19 @@ use node111::daemon::components::manifest::{self, Component};
+ use node111::daemon::components::registry::ComponentState;
+ use node111::daemon::components::runner::RunnerConfig;
+ use node111::daemon::components::{
+-    consent, Components, ComponentsConfig, Dependencies, EnableError, RemoveError, Wiring,
++    consent, Components, ComponentsConfig, Dependencies, EnableError, RemoveError, StopError,
++    Wiring,
+ };
++use node111::daemon::dashboard::{routes, serve_listener, ApiConfig, ApiState, DashboardState};
++use node111::daemon::fabric::{self, FabricConfig};
+ use node111::daemon::ports::PortTable;
+ use node111::daemon::services::ServiceId;
++use node111::daemon::storage::budget::{self, NoFit};
++use node111::daemon::storage::logs;
+ use node111::daemon::supervise::{
+     spawn_child, BackoffPolicy, ChildControl, ChildHandle, ChildSpec,
+ };
++use node111::daemon::{state, DaemonLayout};
+ use node111::testkit::{MapEnv, MockRunner};
+ use node111::util::hash::sha256_bytes;
+ use node111::util::run::{Output, Runner};
+@@ -923,3 +933,710 @@ notice = "Nope. You install it."
+     assert!(format!("{err:#}").contains("sha256"), "{err:#}");
+     assert!(!n2.exists("cache/packages/big/big-bin"));
+ }
++
++/// The payload of `library`, a server component: it notes its pid in its state
++/// directory, then after a moment answers on its port (`serve`), never does
++/// (`silent`) or ends (`exits`).
++const SERVER: &str = r#"#!/usr/bin/env python3
++import os, socket, sys, time
++port, mode, state = int(sys.argv[1]), sys.argv[2], sys.argv[3]
++with open(os.path.join(state, "pids"), "a") as f:
++    f.write(f"{os.getpid()}\n")
++print("started", file=sys.stderr, flush=True)
++if mode == "exits":
++    sys.exit(1)
++time.sleep(0.3 if mode == "serve" else 60)
++s = socket.socket()
++s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++s.bind(("127.0.0.1", port))
++s.listen()
++while True:
++    s.accept()[0].close()
++"#;
++
++const LIB: &str = "library";
++
++/// `library`'s declaration: no adapter, started by its first use.
++fn server_toml(port: u16, mode: &str, extra: &str) -> String {
++    format!(
++        r#"id = "library"
++title = "Library server"
++[payload]
++kind = "binary"
++url = "https://example.invalid/dl/library-serve"
++sha256 = "{sha}"
++size = {size}
++[run]
++program = "library-serve"
++args = ["{port}", "{mode}", "{{root}}/state/library"]
++ports = [{port}]
++health = "listen"
++start = "on_demand"
++{extra}
++[license]
++spdx = "GPL-3.0-or-later"
++read_at = "https://example.invalid/COPYING"
++notice = "This installs the library server. You install it."
++"#,
++        sha = sha256_bytes(SERVER.as_bytes()),
++        size = SERVER.len(),
++    )
++}
++
++fn server(port: u16, mode: &str, extra: &str) -> Component {
++    component(vec![(
++        "library.toml".into(),
++        server_toml(port, mode, extra).into_bytes(),
++    )])
++}
++
++fn free_port() -> u16 {
++    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    l.local_addr().unwrap().port()
++}
++
++fn answers(port: u16) -> bool {
++    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
++}
++
++fn alive(pid: &str) -> bool {
++    Path::new("/proc").join(pid).exists()
++}
++
++/// Every file this process holds open below `root`.
++fn open_files(root: &Path) -> Vec<PathBuf> {
++    let fds = std::fs::read_dir("/proc/self/fd").unwrap();
++    fds.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
++        .filter(|p| p.starts_with(root))
++        .collect()
++}
++
++/// The alive tasks of this test's runtime, once `want` of them are left (at most 5 s).
++async fn tasks_left(want: usize) -> usize {
++    let metrics = tokio::runtime::Handle::current().metrics();
++    let deadline = std::time::Instant::now() + Duration::from_secs(5);
++    while metrics.num_alive_tasks() != want && std::time::Instant::now() < deadline {
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    metrics.num_alive_tasks()
++}
++
++impl Node {
++    /// `library` installed from its payload and on.
++    async fn library(&self, c: &Component) -> Components {
++        self.cache(LIB, "library-serve", SERVER.as_bytes());
++        let comps = self.components(vec![c.clone()], no_commands());
++        comps.enable(LIB, Some(&c.notice_hash())).await.unwrap();
++        comps
++    }
++
++    /// Every pid `library` ever ran as, in order.
++    fn pids(&self) -> Vec<String> {
++        let all = std::fs::read_to_string(self.root.join("state/library/pids"));
++        all.unwrap_or_default()
++            .lines()
++            .map(str::to_string)
++            .collect()
++    }
++
++    fn switched_on(&self) -> bool {
++        consent::load(&self.root).record(LIB).enabled
++    }
++
++    /// Nothing of `library` weighs anything: no runner, task (so no timer),
++    /// process, claim, listener or open file.
++    async fn assert_idle(&self, comps: &Components, port: u16, when: &str) {
++        assert!(comps.stdio(LIB).await.is_none(), "a runner {when}");
++        assert!(comps.controls().is_empty(), "a child listed {when}");
++        assert_eq!(tasks_left(0).await, 0, "tasks {when}");
++        let held = self.ports.is_held(&format!("127.0.0.1:{port}"));
++        assert_eq!(held, None, "a claim {when}");
++        let bound = std::net::TcpListener::bind(("127.0.0.1", port));
++        assert!(bound.is_ok(), "a listener {when}: {bound:?}");
++        assert_eq!(open_files(&self.root), Vec::<PathBuf>::new(), "{when}");
++        let left: Vec<_> = self.pids().into_iter().filter(|p| alive(p)).collect();
++        assert!(left.is_empty(), "processes {when}: {left:?}");
++    }
++}
++
++/// Layer 8 §9.3 (1)-(4), §9.2: the whole life of an `on_demand` component.
++#[tokio::test]
++async fn an_on_demand_component_runs_from_its_first_use_to_its_stop() {
++    let n = Node::new();
++    let port = free_port();
++    let c = server(port, "serve", "");
++    let comps = n.library(&c).await;
++
++    // enable stops after the install
++    let st = comps.status(LIB).await.unwrap();
++    assert_eq!(st.state, ComponentState::Installed);
++    let json = serde_json::to_value(&st).unwrap();
++    assert_eq!(json["adapter"], serde_json::Value::Null);
++    assert_eq!(json["start"], "on_demand");
++    assert!(n.exists("components/library/library-serve"));
++    assert!(n.switched_on() && comps.enabled(LIB));
++    n.assert_idle(&comps, port, "after enable").await;
++    // a restart starts nothing either, and names it to nobody
++    let comps = n.components(vec![c.clone()], no_commands());
++    let resumed = comps
++        .resume_enabled_with(|id| async move { panic!("{id} resumed") })
++        .await;
++    assert_eq!(resumed, [LIB]);
++    comps.resume_enabled().await;
++    n.assert_idle(&comps, port, "after a restart").await;
++    for rel in ["state/library", "bridge"] {
++        assert!(!n.exists(rel), "{rel} before the first use");
++    }
++
++    // two first uses at once: one child, and both answer once its port does
++    let (a, b) = tokio::join!(comps.start_on_demand(LIB), comps.start_on_demand(LIB));
++    assert!(answers(port), "it answers when the call returns");
++    assert_eq!((a, b), (Ok(()), Ok(())));
++    assert_eq!(
++        comps.status(LIB).await.unwrap().state,
++        ComponentState::Running
++    );
++    let held = n.ports.is_held(&format!("127.0.0.1:{port}"));
++    assert_eq!(held.unwrap().task, "component:library");
++    let first = n.pids();
++    assert!(first.len() == 1 && alive(&first[0]), "{first:?}");
++    assert_eq!(comps.controls().len(), 1);
++    // its state and its log are its own, the log in the ring that caps it
++    let log = n.root.join("state/library/library.log");
++    assert!(std::fs::read_to_string(&log).unwrap().contains("started"));
++    assert!(logs::capped().contains(&log));
++    assert!(!n.exists("bridge"));
++
++    // supervised: a child that dies comes back, and a use meanwhile waits for it
++    let pid: i32 = first[0].parse().unwrap();
++    // SAFETY: a signal to the child this test's daemon side runs.
++    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
++    tokio::time::timeout(LIMIT, async {
++        while alive(&first[0]) {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .unwrap();
++    assert_eq!(comps.start_on_demand(LIB).await, Ok(()));
++    assert!(answers(port));
++    assert_eq!(n.pids().len(), 2, "one more child");
++
++    // stop: nothing of it runs, its files and its switch stay
++    assert_eq!(comps.stop(LIB).await, Ok(()));
++    n.assert_idle(&comps, port, "after a stop").await;
++    let st = comps.status(LIB).await.unwrap();
++    assert_eq!(
++        (st.state, st.reason_code),
++        (ComponentState::Installed, None)
++    );
++    assert!(n.switched_on());
++    for rel in [
++        "components/library/library-serve",
++        "state/library/library.log",
++    ] {
++        assert!(n.exists(rel), "{rel} after a stop");
++    }
++    assert_eq!(comps.stop(LIB).await, Ok(()), "idempotent");
++    assert_eq!(comps.start_on_demand(LIB).await, Ok(()), "and used again");
++    assert_eq!(comps.remove_files(LIB).await, Err(RemoveError::Running));
++
++    // disabled it starts no more, and only then its files go
++    assert_eq!(comps.stop(LIB).await, Ok(()));
++    let on = comps.remove_files(LIB).await.unwrap_err();
++    assert_eq!((&on, on.problem().status), (&RemoveError::Enabled, 409));
++    assert_eq!(comps.remove_cache(LIB).await, Err(RemoveError::Enabled));
++    let st = comps.disable(LIB).await.unwrap();
++    assert_eq!(st.state, ComponentState::Disabled);
++    let off = comps.start_on_demand(LIB).await.unwrap_err();
++    assert_eq!(off, EnableError::NotEnabled);
++    assert_eq!(off.problem(Some(&c)).body()["reason_code"], "not_enabled");
++    assert_eq!(n.pids().len(), 3);
++    comps.remove_files(LIB).await.unwrap();
++    for (rel, left) in [
++        ("state/library", false),
++        ("components", false),
++        ("state/bridge.json", true),
++        ("cache/packages/library/library-serve", true),
++    ] {
++        assert_eq!(n.exists(rel), left, "{rel} after remove files");
++    }
++}
++
++/// Layer 8 §9.3 (2): a first use that cannot start it leaves nothing behind and the switch on.
++#[tokio::test]
++async fn a_first_use_that_fails_leaves_nothing_running() {
++    for mode in ["silent", "exits"] {
++        let n = Node::new();
++        let port = free_port();
++        let comps = n
++            .library(&server(port, mode, "health_timeout_secs = 1"))
++            .await;
++        let err = comps.start_on_demand(LIB).await.unwrap_err();
++        assert!(matches!(err, EnableError::StartFailed(_)), "{err:?}");
++        assert!(err.to_string().contains(&port.to_string()), "{err}");
++        assert!(!n.pids().is_empty(), "{mode}: it did run");
++        n.assert_idle(&comps, port, mode).await;
++        assert!(n.switched_on());
++        let st = comps.status(LIB).await.unwrap();
++        assert_eq!(st.state, ComponentState::Installed);
++        assert_eq!(st.reason_code, Some("health_failed"));
++    }
++
++    // another program on the port: the child is not started, and the port is not mistaken for it
++    let n = Node::new();
++    let port = free_port();
++    let c = server(port, "serve", "");
++    let comps = n.library(&c).await;
++    let holder = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
++    let err = comps.start_on_demand(LIB).await.unwrap_err();
++    assert!(matches!(err, EnableError::PortBusy(_)), "{err:?}");
++    assert_eq!(n.pids(), Vec::<String>::new());
++    drop(holder);
++    n.assert_idle(&comps, port, "after a busy port").await;
++    // a caller that goes away does not leave half a start
++    let left = tokio::time::timeout(Duration::from_millis(50), comps.start_on_demand(LIB)).await;
++    assert!(left.is_err(), "it takes longer than that");
++    assert!(comps.stdio(LIB).await.is_some(), "it went on");
++    assert!(answers(port));
++    comps.stop(LIB).await.unwrap();
++
++    // a notice that changed asks again before anything runs
++    let new = server_toml(port, "serve", "").replace("You install it.", "Mind the new terms.");
++    let new = component(vec![("library.toml".into(), new.into_bytes())]);
++    let ran = n.pids().len();
++    let asks = n.components(vec![new], no_commands());
++    let err = asks.start_on_demand(LIB).await.unwrap_err();
++    assert!(
++        matches!(err, EnableError::ConsentRequired { .. }),
++        "{err:?}"
++    );
++    // a new pin installs first
++    let v2 = format!("{SERVER}# v2\n");
++    let toml = server_toml(port, "serve", "")
++        .replace(
++            &sha256_bytes(SERVER.as_bytes()),
++            &sha256_bytes(v2.as_bytes()),
++        )
++        .replace(
++            &format!("size = {}", SERVER.len()),
++            &format!("size = {}", v2.len()),
++        );
++    let updated = n.components(
++        vec![component(vec![("library.toml".into(), toml.into_bytes())])],
++        no_commands(),
++    );
++    let err = updated.start_on_demand(LIB).await.unwrap_err();
++    assert!(matches!(err, EnableError::HashMismatch(_)), "{err:?}");
++    assert_eq!(n.pids().len(), ran, "nothing ran");
++    n.cache(LIB, "library-serve", v2.as_bytes());
++    assert_eq!(updated.start_on_demand(LIB).await, Ok(()));
++    let installed = std::fs::read(n.root.join("components/library/library-serve")).unwrap();
++    assert_eq!(installed, v2.as_bytes());
++    updated.shutdown().await;
++
++    // the daemon's stop ends a start in progress, and nothing starts after it
++    n.cache(LIB, "library-serve", SERVER.as_bytes());
++    let slow = n.components(vec![server(port, "silent", "")], no_commands());
++    let starting = {
++        let slow = slow.clone();
++        tokio::spawn(async move { slow.start_on_demand(LIB).await })
++    };
++    let ran = n.pids().len();
++    tokio::time::timeout(LIMIT, async {
++        while n.pids().len() == ran {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .unwrap();
++    tokio::time::timeout(LIMIT, slow.shutdown()).await.unwrap();
++    assert!(starting.await.unwrap().is_err());
++    assert!(slow.start_on_demand(LIB).await.is_err());
++    assert_eq!(n.pids().len(), ran + 1);
++    n.assert_idle(&slow, port, "after the daemon's stop").await;
++    assert!(n.switched_on(), "on again after a restart");
++}
++
++/// Runs a command once the test lets it.
++struct HeldBack(Mutex<std::sync::mpsc::Receiver<()>>);
++
++impl Runner for HeldBack {
++    fn run(&self, _: &str, _: &[&str]) -> anyhow::Result<Output> {
++        self.0.lock().unwrap().recv()?;
++        Ok(Output {
++            status: 0,
++            stdout: "Python 3.12.0\n".into(),
++            stderr: String::new(),
++        })
++    }
++    fn run_as(&self, _: &str, program: &str, _: &[&str]) -> anyhow::Result<Output> {
++        anyhow::bail!("{program} as another user")
++    }
++}
++
++/// Layer 8 §9.3 (3): a stop or a disable does not wait out the health timeout of a first use it
++/// finds in progress, whichever health it waits for; it ends that use, and only that one.
++#[tokio::test]
++async fn a_stop_or_a_disable_ends_a_first_use_in_progress() {
++    // well below the 300 s the starts below would wait
++    const SOON: Duration = Duration::from_secs(20);
++    let first_use = |comps: &Components| {
++        let comps = comps.clone();
++        tokio::spawn(async move { comps.start_on_demand(LIB).await })
++    };
++    let cut = |r: Result<(), EnableError>| {
++        assert!(
++            matches!(&r, Err(EnableError::StartFailed(why)) if why.contains("was stopped")),
++            "{r:?}"
++        );
++    };
++    for health in ["listen", "ready"] {
++        let n = Node::new();
++        let port = free_port();
++        let toml = server_toml(port, "silent", "health_timeout_secs = 300")
++            .replace("\"listen\"", &format!("{health:?}"));
++        let c = component(vec![("library.toml".into(), toml.into_bytes())]);
++        let comps = n.library(&c).await;
++        for (ran, end) in [(1, "stop"), (2, "disable")] {
++            // the second one is queued behind the first when the end comes
++            let (a, b) = (first_use(&comps), first_use(&comps));
++            tokio::time::timeout(SOON, async {
++                while n.pids().len() < ran {
++                    tokio::time::sleep(Duration::from_millis(10)).await;
++                }
++            })
++            .await
++            .unwrap_or_else(|_| panic!("{health}: no child before the {end}"));
++            let ended = async {
++                match end {
++                    "stop" => comps.stop(LIB).await.unwrap(),
++                    _ => drop(comps.disable(LIB).await.unwrap()),
++                }
++            };
++            let ended = tokio::time::timeout(SOON, ended).await;
++            assert!(ended.is_ok(), "{health}: the {end} waited for the start");
++            cut(a.await.unwrap());
++            cut(b.await.unwrap());
++            n.assert_idle(&comps, port, end).await;
++            assert_eq!(n.pids().len(), ran, "{health}: one child before the {end}");
++            assert_eq!(n.switched_on(), end == "stop");
++            let st = comps.status(LIB).await.unwrap();
++            assert_eq!(st.reason_code, None, "asked for, so no failure");
++        }
++    }
++
++    // a stop that comes while it still checks and installs: nothing is claimed or started
++    let n = Node::new();
++    let port = free_port();
++    let toml = server_toml(port, "serve", "[requires]\npython = \"3.7\"");
++    let c = component(vec![("library.toml".into(), toml.into_bytes())]);
++    let (go, held) = std::sync::mpsc::channel();
++    n.cache(LIB, "library-serve", SERVER.as_bytes());
++    let comps = n.components(vec![c.clone()], Arc::new(HeldBack(Mutex::new(held))));
++    go.send(()).unwrap();
++    comps.enable(LIB, Some(&c.notice_hash())).await.unwrap();
++    let (starting, stopping) = (first_use(&comps), {
++        let comps = comps.clone();
++        tokio::spawn(async move { comps.stop(LIB).await })
++    });
++    // both run up to their wait before this one's timer fires
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    go.send(()).unwrap();
++    cut(starting.await.unwrap());
++    assert_eq!(stopping.await.unwrap(), Ok(()));
++    assert!(!n.exists("state/library"), "it did not get to its child");
++    // a caller that gives up while it waits for its turn calls no later use off
++    let starting = first_use(&comps);
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    let gone = tokio::time::timeout(Duration::from_millis(50), comps.disable(LIB)).await;
++    assert!(gone.is_err(), "the disable waits for the checks");
++    go.send(()).unwrap();
++    assert_eq!(starting.await.unwrap(), Ok(()));
++    assert!(answers(port));
++    comps.shutdown().await;
++}
++
++/// A component that needs an `on_demand` one needs it on, not running.
++#[tokio::test]
++async fn an_idle_on_demand_component_is_a_met_dependency() {
++    let n = Node::new();
++    let port = free_port();
++    let front = binary_toml("front", BIN, &[], "[requires]\ncomponent = \"library\"");
++    let list = manifest::load(&[
++        ("front.toml".to_string(), front.into_bytes()),
++        (
++            "library.toml".to_string(),
++            server_toml(port, "serve", "").into_bytes(),
++        ),
++    ]);
++    n.cache("front", "front-bin", BIN);
++    n.cache(LIB, "library-serve", SERVER.as_bytes());
++    let comps = n.components(list, no_commands());
++    let notice = |id: &str| comps.get(id).unwrap().notice_hash();
++    let err = comps.enable("front", Some(&notice("front"))).await;
++    assert!(matches!(err, Err(EnableError::RequiresUnmet(_))), "{err:?}");
++    comps.enable(LIB, Some(&notice(LIB))).await.unwrap();
++    let st = comps.enable("front", None).await.unwrap();
++    assert_eq!(st.status.state, ComponentState::Running);
++    comps.disable("front").await.unwrap();
++    n.assert_idle(&comps, port, "beside a dependant").await;
++}
++
++/// Layer 8 §4.6: an install that would write more than fits is refused before it writes.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_install_that_does_not_fit_is_refused() {
++    const HUGE: u64 = 1 << 60;
++    let n = Node::new();
++    let port = free_port();
++    let huge = server(
++        port,
++        "serve",
++        &format!("[weight]\ninstalled_bytes = {HUGE}"),
++    );
++    n.cache(LIB, "library-serve", SERVER.as_bytes());
++    let comps = n.components(vec![huge.clone()], no_commands());
++    let ack = huge.notice_hash();
++    let refused = || async {
++        let asked = comps.preflight(LIB, Some(&ack)).await.unwrap_err();
++        let err = comps.enable(LIB, Some(&ack)).await.unwrap_err();
++        let (
++            EnableError::NoSpace(NoFit::Space { needed: a, .. }),
++            EnableError::NoSpace(NoFit::Space { needed: b, .. }),
++        ) = (&asked, &err)
++        else {
++            panic!("{asked:?} {err:?}")
++        };
++        assert_eq!(a, b);
++        assert!(!n.exists("components"), "nothing installed");
++        assert!(!n.switched_on());
++        let body = err.problem(Some(&huge)).body();
++        assert_eq!(
++            (&body["status"], &body["code"]),
++            (&409.into(), &"insufficient_space".into())
++        );
++        *a
++    };
++    let floor = refused().await - HUGE;
++    let st = comps.status(LIB).await.unwrap();
++    assert_eq!(st.reason_code, Some("insufficient_space"));
++
++    // the daemon's budget adds the share its own data has not used yet (§4.2)
++    let layout = DaemonLayout {
++        root: n.root.clone(),
++        etc: n.root.join("etc"),
++    };
++    let dash = Arc::new(std::sync::RwLock::new(DashboardState::new("2026.12.24")));
++    let api = ApiState::new(dash, ApiConfig::new(layout.clone(), false));
++    let store = state::start(&layout, None);
++    let down = fabric::start(FabricConfig::production(&layout, None), None, &api).await;
++    budget::start(&layout, store.store(), None, &down);
++    assert!(refused().await - HUGE > floor, "the budget's own share");
++    drop(store);
++
++    // one that is installed writes nothing, so it asks for no room
++    n.library(&server(port, "serve", "")).await;
++    comps.enable(LIB, Some(&ack)).await.unwrap();
++}
++
++/// `method path` from this machine: the status and the JSON body.
++async fn send(port: u16, method: &'static str, path: &str, body: &str) -> (u16, serde_json::Value) {
++    use std::io::{Read, Write};
++    let head = format!(
++        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
++         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
++        body.len()
++    );
++    let raw = tokio::task::spawn_blocking(move || {
++        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
++        s.write_all(head.as_bytes()).unwrap();
++        let mut raw = String::new();
++        s.read_to_string(&mut raw).unwrap();
++        raw
++    })
++    .await
++    .unwrap();
++    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
++    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
++    (status, serde_json::from_str(body).unwrap_or_default())
++}
++
++/// Layer 8 §16.1: `stopBridgeComponent`, and what the list says of a server component.
++#[tokio::test]
++async fn the_stop_route_stops_only_an_on_demand_component() {
++    let n = Node::new();
++    let port = free_port();
++    let list = manifest::load(&[
++        (
++            "demo.toml".to_string(),
++            binary_toml("demo", BIN, &[], "").into_bytes(),
++        ),
++        (
++            "library.toml".to_string(),
++            server_toml(port, "serve", "").into_bytes(),
++        ),
++    ]);
++    n.cache("demo", "demo-bin", BIN);
++    n.cache(LIB, "library-serve", SERVER.as_bytes());
++    let comps = n.components(list, no_commands());
++    let layout = DaemonLayout {
++        root: n.root.clone(),
++        etc: n.root.join("etc"),
++    };
++    let dash = Arc::new(std::sync::RwLock::new(DashboardState::new("2026.12.24")));
++    let api = ApiState::new(dash, ApiConfig::new(layout, false));
++    api.insert_ext(comps.clone());
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let http = listener.local_addr().unwrap().port();
++    let serving = tokio::spawn(serve_listener(listener, routes::app(Arc::clone(&api))));
++
++    for id in ["demo", LIB] {
++        let ack = serde_json::json!({ "accept_notice_hash": comps.get(id).unwrap().notice_hash() });
++        let path = format!("/api/v1/bridge/components/{id}/enable");
++        let (status, body) = send(http, "POST", &path, &ack.to_string()).await;
++        assert_eq!(status, 200, "{body}");
++    }
++    let listed = |state: &'static str| async move {
++        let (status, body) = send(http, "GET", "/api/v1/bridge/components", "").await;
++        assert_eq!(status, 200);
++        let all = body["components"].as_array().unwrap().clone();
++        let lib = all.iter().find(|c| c["id"] == LIB).unwrap();
++        assert_eq!(lib["adapter"], serde_json::Value::Null, "{lib}");
++        assert!(lib.as_object().unwrap().contains_key("adapter"));
++        assert_eq!(
++            (&lib["start"], &lib["state"]),
++            (&"on_demand".into(), &state.into())
++        );
++        let demo = all.iter().find(|c| c["id"] == "demo").unwrap();
++        assert_eq!(
++            (&demo["adapter"], &demo["start"]),
++            (&"app:demo".into(), &"always".into())
++        );
++    };
++    let stop = |id: &str| {
++        let path = format!("/api/v1/bridge/components/{id}/stop");
++        async move { send(http, "POST", &path, "").await }
++    };
++    listed("installed").await;
++    assert_eq!(stop(LIB).await.0, 204, "one that does not run");
++    comps.start_on_demand(LIB).await.unwrap();
++    listed("running").await;
++    assert_eq!(stop(LIB).await.0, 204);
++    assert!(!alive(&n.pids()[0]));
++    listed("installed").await;
++
++    let (status, body) = stop("demo").await;
++    assert_eq!(
++        (status, &body["code"]),
++        (400, &"bad_request".into()),
++        "{body}"
++    );
++    assert_eq!(comps.stop("demo").await, Err(StopError::NotOnDemand));
++    assert!(comps.stdio("demo").await.is_some(), "it runs on");
++    for id in ["nope", "No%2FPe"] {
++        let (status, body) = stop(id).await;
++        assert_eq!(
++            (status, &body["code"]),
++            (404, &"not_found".into()),
++            "{id}: {body}"
++        );
++    }
++    serving.abort();
++    comps.shutdown().await;
++}
++
++/// Runs the test named `test` again in a process of its own with `var` set to `value` and says so;
++/// `false` in that process.
++fn ran_alone(test: &str, var: &str, value: &std::ffi::OsStr) -> bool {
++    if std::env::var_os(var).is_some() {
++        return false;
++    }
++    let out = std::process::Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", test, "--nocapture"])
++        .env(var, value)
++        .output()
++        .unwrap();
++    let said = String::from_utf8_lossy(&out.stdout);
++    assert!(
++        out.status.success() && said.contains("1 passed"),
++        "{said}{}",
++        String::from_utf8_lossy(&out.stderr)
++    );
++    true
++}
++
++/// Layer 8 §18: `NODE111_STUB_CHILD` names the program a debug build runs in place of the
++/// component's. A release build has no code that reads it, so there the pinned payload is needed
++/// as ever and the stub never runs.
++#[tokio::test]
++async fn the_stub_child_runs_in_a_debug_build_only() {
++    const VAR: &str = "NODE111_STUB_CHILD";
++    let dir = tempfile::tempdir().unwrap();
++    let stub = dir.path().join("stub");
++    std::fs::write(&stub, SERVER).unwrap();
++    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
++    let value = format!("library={}", stub.display());
++    let this = "the_stub_child_runs_in_a_debug_build_only";
++    if ran_alone(this, VAR, value.as_ref()) {
++        return;
++    }
++    let n = Node::new();
++    let port = free_port();
++    let c = server(port, "serve", "");
++    let comps = n.components(vec![c.clone()], no_commands());
++    let enabled = comps.enable(LIB, Some(&c.notice_hash())).await;
++    if cfg!(debug_assertions) {
++        assert_eq!(enabled.unwrap().status.state, ComponentState::Installed);
++        n.assert_idle(&comps, port, "after enable").await;
++        assert_eq!(comps.start_on_demand(LIB).await, Ok(()));
++        assert!(answers(port));
++        comps.stop(LIB).await.unwrap();
++        // its own payload is never taken for installed
++        let own = n.components(vec![server(port, "serve", "")], no_commands());
++        assert!(!n.exists("components/library/library-serve"));
++        drop(own);
++    } else {
++        assert!(
++            matches!(enabled, Err(EnableError::NotCached(_))),
++            "{enabled:?}"
++        );
++    }
++}
++
++/// Layer 6 §2.1 rule 5 on a full disk: a component turned off stays off in this run although the
++/// file still says on, so nothing uses it into life again.
++#[tokio::test]
++async fn a_disable_that_could_not_be_saved_still_holds() {
++    if ran_alone(
++        "a_disable_that_could_not_be_saved_still_holds",
++        "NODE111_TEST_ALONE",
++        "1".as_ref(),
++    ) {
++        return;
++    }
++    let n = Node::new();
++    let port = free_port();
++    let comps = n.library(&server(port, "serve", "")).await;
++    let limit = |bytes: libc::rlim_t| {
++        // SAFETY: signal, getrlimit and setrlimit read and write only `l`.
++        unsafe {
++            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
++            let mut l: libc::rlimit = std::mem::zeroed();
++            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut l), 0);
++            l.rlim_cur = bytes.min(l.rlim_max);
++            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &l), 0);
++        }
++    };
++    limit(0);
++    let (st, saved) = comps.turn_off(LIB).await.unwrap();
++    limit(libc::RLIM_INFINITY);
++    assert!(saved.is_err() && n.switched_on(), "the file says on");
++    assert_eq!(st.state, ComponentState::Disabled);
++    assert!(!comps.enabled(LIB));
++    assert_eq!(
++        comps.start_on_demand(LIB).await,
++        Err(EnableError::NotEnabled)
++    );
++    comps.enable(LIB, None).await.unwrap();
++    assert!(comps.enabled(LIB));
++}
+diff --git a/1-bootstrap/crates/node111/tests/dashboard_auth.rs b/1-bootstrap/crates/node111/tests/dashboard_auth.rs
+index 1e91e77..3a0148e 100644
+--- a/1-bootstrap/crates/node111/tests/dashboard_auth.rs
++++ b/1-bootstrap/crates/node111/tests/dashboard_auth.rs
+@@ -1414,7 +1414,7 @@ const UNROUTED: &[&str] = &[
+     "acceptUpdateWithoutCopy",
+     "deleteStorageSetAside",
+     "startEmptyStore",
+-    // Layer 8, part 2 (`8-storage/TASKS.md` C2 before the D-rows): the dataset writes and the component stop
++    // Layer 8, part 2 (`8-storage/TASKS.md` C2 before the D-rows): the dataset writes
+     "checkDatasets",
+     "fetchDataset",
+     "removeDataset",
+@@ -1423,7 +1423,6 @@ const UNROUTED: &[&str] = &[
+     "createDatasetDraft",
+     "publishDatasets",
+     "adoptDatasets",
+-    "stopBridgeComponent",
+     // Layer 9 (`9-evolution/TASKS.md` C1 before D22): the incident dismissal; the row that routes it removes it. The reads need no entry: the walk holds writes only.
+     "dismissRepairIncident",
+     // Layer 9, part 2 (C2 before D24): the incident task; the playbooks read needs no entry
+diff --git a/6-transport/verify/bridge.sh b/6-transport/verify/bridge.sh
+index 2bbbff7..b62002e 100755
+--- a/6-transport/verify/bridge.sh
++++ b/6-transport/verify/bridge.sh
+@@ -516,7 +516,7 @@ inner() {
+     "POST /api/v1/devices/0000000000000000/identify {}"
+     "POST /api/v1/services/transport/restart {}"
+   )
+-  local w m p b bad=0 badlist="" UNBUILT="POST /api/v1/bridge/components/lxmf/stop"
++  local w m p b bad=0 badlist=""
+   for w in "${WRITES[@]}"; do
+     m=${w%% *}
+     p=${w#* }
+@@ -524,11 +524,6 @@ inner() {
+     p=${p%% *}
+     if [ "$b" = - ]; then bearer A "$m" "$p"; else bearer A "$m" "$p" "$b"; fi
+     if ! problem_is 401 unauthenticated; then
+-      # the one route the contract declares ahead of its code; its component exists, so a person's 404 means no route
+-      if [ "$m $p" = "$UNBUILT" ] && [ "$ST" = 404 ] && { jsend A "$m" "$p" "$b"; [ "$ST" = 404 ]; }; then
+-        note "not built yet, 404 to a person as well: $m $p (Layer 8 row D40)"
+-        continue
+-      fi
+       bad=$((bad + 1))
+       badlist="$badlist $m $p→$ST"
+     fi

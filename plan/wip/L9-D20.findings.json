@@ -1,0 +1,26 @@
+[
+ {
+  "severity": "medium",
+  "verdict": "CONFIRMED",
+  "where": "1-bootstrap/crates/node111/src/daemon/heal/engine.rs:365-374 (free), :236-258 (settle); heal/undo.rs:169 is the only reader of J2File::Undo outside state/heal.rs; no Folder is registered (grep: no `impl Folder for`, no `register` caller)",
+  "defect": "Until D21 (and D32's dismiss) land, nothing in this tree ever ends a record that is left standing, so the guard turns into a permanent `409 busy` on every posture PATCH and every `device` accept. The message says \"the next start of the node finishes it\", but no start reads the file: witness::start (daemon/mod.rs:835) only rewrites the run marker, and the J2 fold hands the undo file to nobody. Before this row the same events left only a pending decision and the node stayed changeable.",
+  "scenario": "A human PATCHes the posture and the daemon is stopped during the probe window (up to 30 s): SIGTERM, `systemctl restart`, an update restart, a power cut. Or the change ends but `decide()` fails (store unavailable at finish, engine.rs:252-255), or the last `undo.clear()` fails. `state/heal/undo` stays in `armed`/`keeping`/`restored`. After any number of restarts, `PATCH /api/v1/transport/posture` (rest-only parts included, transport.rs:414-420) and every `device` accept answer 409 busy. The only way out is deleting the file by hand.",
+  "fix": "Do not let D20 reach main or a release without D21's start-time half, and D32's dismiss for `blocked`/unreadable. If it must land alone, have the start remove or fold a record this build cannot reconcile, or keep the guard's file half off until D21. Either way stop promising a finish that the next start does not do."
+ },
+ {
+  "severity": "low",
+  "verdict": "CONFIRMED",
+  "where": "heal/engine.rs:195-229 (attempt), :236-258 (settle); devices/applier.rs:891-894, :944-953; the author's \"What D21 finds\" table",
+  "defect": "The hand-off to D21 leaves out states this code can put on the disk. (a) In the three `decided` rows the decision is already complete, so \u00a77.5's \"fold through decision_complete\" answers `NotPending` (state/service.rs:1057-1068); D21 must treat that as done and only remove the file. (b) An `armed` record can stand over a change that is NOT half-done: a kept change whose `keeping` mark and removal both failed (settle returns at :246, after the caller was told `applied: true`); a restored change whose `restoring` and `restored` marks failed on a full disk (:215-225), where a cold restore would be a second restore; and a not-applied action whose clear failed (:204-209), where `armed` can even sit beside a completed decision. (c) The record is per action and carries no index or earlier results: a cut while action 2 of a proposal is `armed` makes D21 restore only action 2 and fold `reverted (daemon restart)` while action 1 stays in effect, with nothing on disk saying so.",
+  "scenario": "Three-action device proposal: region kept, record cleared, cut during the posture action's probe. Start restores the posture snapshot and records the proposal as reverted, but the region change is still in effect and no record shows it. Separately: full disk, probe fails, `restoring` cannot be written, the live restore succeeds, cut before `decide`. Start finds `armed` for the same run and restores cold a second time.",
+  "fix": "Add these rows to D21's brief: tolerate `NotPending`; for an `armed` record compare the target with the snapshot before restoring; say in the folded reason that earlier actions of the proposal may be kept. Consider removing the record, rather than leaving it `armed`, when the `restoring` mark fails after a successful live restore."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "heal/undo.rs:238-242 (UndoFile::marker) against heal/witness.rs:161-166 (RunMarker::parse) and witness.rs:336-342 (StartFacts::read)",
+  "defect": "The module doc says `release` and `starts` are read from the marker \"as the next start will read it\", but `marker()` uses a looser reader (serde plus `schema == 1`) than the start's `RunMarker::parse`, which also requires a valid boot id and a canonical release word. A marker the start rejects is still bound into the record with no warning line.",
+  "scenario": "`state/heal/run` holds a marker whose `release` or `boot_id` fails the witness's check (damaged, or written by another release). `arm` binds the record to its `release`/`starts` and prints nothing. The next start reads no marker, so \u00a77.5's comparison finds \"another release or starts\" and the change goes to `revert_failed` with no restore, instead of the warned \"bound to no run\" path.",
+  "fix": "Make `RunMarker::parse` `pub(super)` and call it from `UndoFile::marker`, so both sides share one reader."
+ }
+]

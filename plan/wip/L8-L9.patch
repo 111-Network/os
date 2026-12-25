@@ -1,0 +1,1137 @@
+diff --git a/1-bootstrap/crates/node111/src/install/packages.rs b/1-bootstrap/crates/node111/src/install/packages.rs
+index 2d685bc..0f51293 100644
+--- a/1-bootstrap/crates/node111/src/install/packages.rs
++++ b/1-bootstrap/crates/node111/src/install/packages.rs
+@@ -29,11 +29,30 @@
+ //! install here (`Payload::Unavailable`: no build for this machine, or not in
+ //! this release, e.g. SimpleX) is skipped quietly, notice included: nothing is
+ //! downloaded for it.
++//!
++//! **Where a binary comes from (Layer 8 §11.3).** The origins of a pin are, in
++//! order, the home hub's origin and the pinned upstream URL
++//! ([`PayloadFetcher::fetch_pin`]), each asked at most once. No daemon has to
++//! run: the hub is the one `fabric/settings` names ([`home_hub_origin`]), and a
++//! node with no home hub asks the upstream alone. What a hub sends counts only
++//! by the size and SHA-256 this signed binary pins, so it can delay an install,
++//! for a bounded time ([`hub_bound`]), and never change one. The notice names
++//! the origins before the download; the receipt's keeps the one the bytes came
++//! from. Enabling a component stays offline: there is no runtime fetch.
+ 
+ use super::context::InstallContext;
+ use super::receipt::{InstallNotice, Receipt};
+ use crate::daemon::components::manifest::{url_file_name, Component, Payload};
++use crate::daemon::fabric::{settings, FABRIC_DIR};
++use crate::daemon::updater::fetch::Origin;
++use crate::util::fs::{fd_path, open_dir_nofollow, read_regular};
++use crate::util::http::{Fetcher, HttpException};
++use anyhow::Context;
++use std::cell::Cell;
++use std::io::ErrorKind;
++use std::net::{SocketAddr, TcpStream};
+ use std::path::{Path, PathBuf};
++use std::time::Duration;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Family {
+@@ -250,18 +269,196 @@ pub fn record_cache_hashes(cache_root: &Path, receipt: &mut Receipt) -> anyhow::
+ 
+ /// Where the installer gets a pinned binary payload (the HTTPS [`Fetcher`];
+ /// tests pass a fake).
+-///
+-/// [`Fetcher`]: crate::util::http::Fetcher
+ pub trait PayloadFetcher {
+     fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>>;
++
++    /// One file of the home hub's origin, at most `size` bytes of it, within
++    /// [`hub_bound`].
++    fn fetch_hub(&self, url: &str, size: u64) -> anyhow::Result<Vec<u8>> {
++        // a hub that is away costs HUB_CONNECT, not the bound of a whole body
++        let hub = url
++            .strip_prefix("http://")
++            .and_then(|u| u.split('/').next());
++        let hub = hub.and_then(|h| h.parse::<SocketAddr>().ok());
++        let hub = hub.with_context(|| format!("no hub address in {url}"))?;
++        TcpStream::connect_timeout(&hub, HUB_CONNECT).with_context(|| format!("connect {hub}"))?;
++        Fetcher::new(hub_bound(size), size)?
++            .allowing_http(HttpException::HomeHubOrigin)
++            .get(url)
++    }
++
++    /// The bytes a pin names, size and SHA-256 proven, from the first of its
++    /// origins that has them (Layer 8 §11.3): here the upstream URL alone, the
++    /// home hub's before it in the list [`cache_components`] and
++    /// [`fetch_components`] ask through.
++    fn fetch_pin(&self, sha256: &str, size: u64, upstream_url: &str) -> anyhow::Result<Fetched> {
++        let bytes = self.fetch(upstream_url)?;
++        Ok(Fetched {
++            bytes: pinned(bytes, sha256, size).with_context(|| upstream_url.to_string())?,
++            source: upstream_url.to_string(),
++            passed_over: None,
++        })
++    }
+ }
+ 
+-impl PayloadFetcher for crate::util::http::Fetcher {
++impl PayloadFetcher for Fetcher {
+     fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+         self.get(url)
+     }
+ }
+ 
++/// The bytes of a pin and where they came from.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Fetched {
++    pub bytes: Vec<u8>,
++    /// The origin, as the notice and the receipt name it.
++    pub source: String,
++    /// Why the home hub, asked first, is not that origin.
++    pub passed_over: Option<String>,
++}
++
++/// `bytes` if they are the ones a pin names.
++fn pinned(bytes: Vec<u8>, sha256: &str, size: u64) -> anyhow::Result<Vec<u8>> {
++    let len = bytes.len();
++    anyhow::ensure!(len as u64 == size, "{len} bytes, the pin says {size}");
++    anyhow::ensure!(
++        crate::util::hash::sha256_bytes(&bytes) == sha256,
++        "sha256 does not match its pin"
++    );
++    Ok(bytes)
++}
++
++/// The longest wait for the home hub to take a connection.
++const HUB_CONNECT: Duration = Duration::from_secs(3);
++
++/// What a request to the home hub may take whatever the payload's size.
++const HUB_ANSWER: Duration = Duration::from_secs(10);
++
++/// The slowest home hub worth waiting for, bytes per second.
++const HUB_FLOOR_RATE: u64 = 512 * 1024;
++
++/// The longest one request for `size` bytes may hold up the upstream URL: 61 s
++/// for the 26.8 MB Delta Chat core.
++pub fn hub_bound(size: u64) -> Duration {
++    HUB_ANSWER + Duration::from_secs(size / HUB_FLOOR_RATE)
++}
++
++/// The home hub's `origin_base` (Layer 7 §9.1 S4), `http://<hub
++/// host>:11180/origin/v1/`, as `fabric/settings` under the node root names it;
++/// `None` with no home hub, or one without an address.
++///
++/// The installer is root and that file is node111's to write: it is read
++/// bounded, through no link, and all that is taken from it is an IP address the
++/// daemon itself would dial as its hub. An error repeats nothing of the text.
++pub fn home_hub_origin(root: &Path) -> anyhow::Result<Option<String>> {
++    #[derive(serde::Deserialize)]
++    struct Settings {
++        schema: u32,
++        #[serde(default)]
++        home_hub: Option<HomeHub>,
++    }
++    #[derive(serde::Deserialize)]
++    struct HomeHub {
++        #[serde(default)]
++        address: Option<String>,
++    }
++    let read = open_dir_nofollow(&root.join(FABRIC_DIR)).and_then(|dir| {
++        read_regular(
++            &fd_path(&dir).join(settings::SETTINGS_FILE),
++            settings::MAX_FILE,
++        )
++    });
++    let bytes = match read {
++        Ok((bytes, _)) => bytes,
++        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
++        Err(e) => return Err(e).context("fabric/settings cannot be read"),
++    };
++    let text = serde_json::from_slice::<Settings>(&bytes).ok();
++    let text = text.filter(|s| s.schema == 1);
++    let text = text.context("fabric/settings is not a settings file")?;
++    let Some(address) = text.home_hub.and_then(|h| h.address) else {
++        return Ok(None);
++    };
++    let hub = address.parse::<SocketAddr>().ok();
++    hub.filter(|a| settings::dial_refusal(a, true).is_none())
++        .and_then(|a| Origin::home_hub(&a.ip().to_string()))
++        .map(|o| Some(o.label()))
++        .context("the home hub's address in fabric/settings is not one a hub can have")
++}
++
++/// The origins of a pin, in order (Layer 8 §11.3): the home hub's, then the
++/// pinned upstream URL. Each is asked once per pin, and a hub that gave no
++/// answer in its time is not asked again in this run.
++struct OriginList<'a> {
++    hub: Option<String>,
++    hub_away: Cell<bool>,
++    upstream: &'a dyn PayloadFetcher,
++}
++
++impl OriginList<'_> {
++    fn hub_source(base: &str) -> String {
++        format!("your home hub ({base})")
++    }
++
++    /// What a download will ask, as its notice says before it starts.
++    fn plan(&self, upstream_url: &str) -> String {
++        match &self.hub {
++            Some(base) => format!("{}, or else {upstream_url}", Self::hub_source(base)),
++            None => upstream_url.to_string(),
++        }
++    }
++}
++
++impl PayloadFetcher for OriginList<'_> {
++    fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
++        self.upstream.fetch(url)
++    }
++
++    fn fetch_pin(&self, sha256: &str, size: u64, upstream_url: &str) -> anyhow::Result<Fetched> {
++        let Some(base) = &self.hub else {
++            return self.upstream.fetch_pin(sha256, size, upstream_url);
++        };
++        let missed = if self.hub_away.get() {
++            "your home hub gave no answer before".to_string()
++        } else {
++            let got = self
++                .upstream
++                .fetch_hub(&format!("{base}blob/{sha256}"), size);
++            match got.and_then(|b| pinned(b, sha256, size)) {
++                Ok(bytes) => {
++                    return Ok(Fetched {
++                        bytes,
++                        source: Self::hub_source(base),
++                        passed_over: None,
++                    })
++                }
++                Err(e) => {
++                    self.hub_away.set(no_answer(&e));
++                    format!("your home hub did not serve it: {e:#}")
++                }
++            }
++        };
++        match self.upstream.fetch_pin(sha256, size, upstream_url) {
++            Ok(f) => Ok(Fetched {
++                passed_over: Some(missed),
++                ..f
++            }),
++            Err(e) => Err(e.context(missed)),
++        }
++    }
++}
++
++/// Whether `err` (from [`PayloadFetcher::fetch_hub`]) says the hub was not
++/// there or not in time, rather than that it answered with something else than
++/// the payload.
++fn no_answer(err: &anyhow::Error) -> bool {
++    err.chain().any(|e| match e.downcast_ref::<ureq::Error>() {
++        Some(ureq::Error::StatusCode(_) | ureq::Error::BodyExceedsLimit(_)) => false,
++        Some(_) => true,
++        None => e.is::<std::io::Error>(),
++    })
++}
++
+ /// One third-party notice line: the program, its licence, where to read it,
+ /// and the exact text (whose SHA-256 the receipt records).
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -270,6 +467,9 @@ pub struct Notice {
+     pub license: String,
+     pub url: String,
+     pub text: String,
++    /// Where the payload comes from, when this run downloads one: not part of
++    /// the text a human acknowledges at enable, nor of its hash.
++    pub source: Option<String>,
+ }
+ 
+ impl Notice {
+@@ -280,25 +480,43 @@ impl Notice {
+             license: c.license.spdx.clone(),
+             url: c.license.read_at.clone(),
+             text: c.license.notice.clone(),
++            source: None,
+         }
+     }
+ 
+     /// The one line the installer prints.
+     pub fn line(&self) -> String {
++        let source = self.source.as_ref();
++        let source = source.map_or(String::new(), |s| format!(" This download comes from {s}"));
+         format!(
+-            "111 install: notice: {} ({}; read it at {}): {}",
++            "111 install: notice: {} ({}; read it at {}): {}{source}",
+             self.program, self.license, self.url, self.text
+         )
+     }
+ 
++    /// The receipt's record; the program's name carries the source, if any
++    /// (`<program>, from <source>`).
+     pub fn record(&self) -> InstallNotice {
+         InstallNotice {
+-            program: self.program.clone(),
++            program: match &self.source {
++                Some(s) => format!("{}, from {s}", self.program),
++                None => self.program.clone(),
++            },
+             license: self.license.clone(),
+             url: self.url.clone(),
+             hash: crate::util::hash::sha256_bytes(self.text.as_bytes()),
+         }
+     }
++
++    /// Whether `r` records this notice. With no download to name a source for,
++    /// one that names a source does.
++    fn recorded_by(&self, r: &InstallNotice) -> bool {
++        let mut rec = self.record();
++        if self.source.is_none() && r.program.starts_with(&format!("{}, from ", self.program)) {
++            rec.program = r.program.clone();
++        }
++        rec == *r
++    }
+ }
+ 
+ /// The rns closure's notice (the Layer 1 venv gets the same one line, D26 #5).
+@@ -313,18 +531,37 @@ pub fn rns_notice() -> Notice {
+                from PyPI, unmodified, and runs as its own program. You install it: 111 is not \
+                affiliated with the Reticulum project and is not its distributor."
+             .into(),
++        source: None,
+     }
+ }
+ 
+ /// Print `n`'s one line to `out` and record it in the receipt — before the
+ /// download it announces. A notice already recorded is not repeated.
+ pub fn announce(n: &Notice, receipt: &mut Receipt, out: &mut dyn std::io::Write) {
+-    let rec = n.record();
+-    if receipt.notices.contains(&rec) {
++    if receipt.notices.iter().any(|r| n.recorded_by(r)) {
+         return;
+     }
+     let _ = writeln!(out, "{}", n.line());
+-    receipt.notices.push(rec);
++    receipt.notices.push(n.record());
++}
++
++/// Record that the download `n` announced came from `source`: the record made
++/// before it named every origin it would ask.
++fn settle(n: &Notice, source: String, receipt: &mut Receipt) {
++    let announced = n.record();
++    let source = Some(source);
++    let came = Notice {
++        source,
++        ..n.clone()
++    }
++    .record();
++    if came == announced {
++        return;
++    }
++    receipt.notices.retain(|r| *r != came);
++    if let Some(r) = receipt.notices.iter_mut().find(|r| **r == announced) {
++        *r = came;
++    }
+ }
+ 
+ /// The throwaway venv whose pip downloads component closures
+@@ -415,11 +652,30 @@ fn cache_now(
+     receipt: &mut Receipt,
+     out: &mut dyn std::io::Write,
+ ) {
++    let binaries: Vec<Binary> = components
++        .iter()
++        .filter_map(|c| Binary::to_fetch(ctx, c))
++        .collect();
++    let origins = OriginList {
++        // asked for only when there is something to download
++        hub: if binaries.is_empty() {
++            None
++        } else {
++            home_hub_origin(&ctx.layout.root).unwrap_or_else(|e| {
++                let _ = writeln!(out, "111 install: your home hub is not asked: {e:#}");
++                None
++            })
++        },
++        hub_away: Cell::new(false),
++        upstream: fetcher,
++    };
+     for c in components {
+         if matches!(c.payload, Payload::Unavailable { .. }) {
+             continue;
+         }
+-        announce(&Notice::of(c), receipt, out);
++        let binary = binaries.iter().find(|b| b.component.id == c.id);
++        let notice = binary.map_or_else(|| Notice::of(c), |b| b.notice(&origins));
++        announce(&notice, receipt, out);
+     }
+     let pip: Vec<(&Component, &[u8])> = components
+         .iter()
+@@ -434,14 +690,24 @@ fn cache_now(
+     if !pip.is_empty() {
+         cache_pip_closures(ctx, &pip, receipt);
+     }
+-    for c in components {
+-        if let Payload::Binary { url, sha256, size } = &c.payload {
+-            if let Err(e) = cache_binary(ctx, c, fetcher, url, sha256, *size) {
+-                receipt.degrade_branches.push(format!(
+-                    "component {}: payload not cached ({e:#}); enabling it needs the file in cache/packages/{}/",
+-                    c.id, c.id
+-                ));
++    for b in &binaries {
++        let id = &b.component.id;
++        match b.fetch(&origins) {
++            Ok(got) => {
++                let notice = b.notice(&origins);
++                if origins.hub.is_some() {
++                    let why = got.passed_over.map_or(String::new(), |w| format!(" ({w})"));
++                    let _ = writeln!(
++                        out,
++                        "111 install: {}: downloaded from {}{why}",
++                        notice.program, got.source
++                    );
++                }
++                settle(&notice, got.source, receipt);
+             }
++            Err(e) => receipt.degrade_branches.push(format!(
++                "component {id}: payload not cached ({e:#}); enabling it needs the file in cache/packages/{id}/"
++            )),
+         }
+     }
+ }
+@@ -492,37 +758,56 @@ fn cache_pip_closures(ctx: &InstallContext, pip: &[(&Component, &[u8])], receipt
+     }
+ }
+ 
+-/// Fetch one pinned file into `cache/packages/<id>/<name>`: the size and the
+-/// SHA-256 must match before it lands (atomic write); an already cached
+-/// matching file is kept without a download.
+-fn cache_binary(
+-    ctx: &InstallContext,
+-    c: &Component,
+-    fetcher: &dyn PayloadFetcher,
+-    url: &str,
+-    sha256: &str,
++/// A pinned file that `cache/packages/<id>/<name>` does not hold yet.
++struct Binary<'a> {
++    component: &'a Component,
++    url: &'a str,
++    sha256: &'a str,
+     size: u64,
+-) -> anyhow::Result<()> {
+-    let name = url_file_name(url).ok_or_else(|| anyhow::anyhow!("no file name in {url}"))?;
+-    let dest_dir = ctx.layout.root.join("cache/packages").join(&c.id);
+-    let dest = dest_dir.join(&name);
+-    if std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == size)
+-        && crate::util::hash::sha256_file(&dest).ok().as_deref() == Some(sha256)
+-    {
+-        return Ok(());
++    dir: PathBuf,
++}
++
++impl<'a> Binary<'a> {
++    /// `c`'s payload, if it is a binary and not cached: a matching file is kept
++    /// without a download.
++    fn to_fetch(ctx: &InstallContext, c: &'a Component) -> Option<Self> {
++        let Payload::Binary { url, sha256, size } = &c.payload else {
++            return None;
++        };
++        let dir = ctx.layout.root.join("cache/packages").join(&c.id);
++        let cached = url_file_name(url).is_some_and(|name| {
++            let file = dir.join(name);
++            std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() == *size)
++                && crate::util::hash::sha256_file(&file).ok().as_ref() == Some(sha256)
++        });
++        (!cached).then_some(Binary {
++            component: c,
++            url,
++            sha256,
++            size: *size,
++            dir,
++        })
++    }
++
++    /// The component's notice, naming the origins this download asks.
++    fn notice(&self, origins: &OriginList) -> Notice {
++        Notice {
++            source: Some(origins.plan(self.url)),
++            ..Notice::of(self.component)
++        }
++    }
++
++    /// Fetch it into its place: the size and the SHA-256 match before it lands
++    /// (atomic write). What is returned holds no bytes any more.
++    fn fetch(&self, origins: &OriginList) -> anyhow::Result<Fetched> {
++        let name = url_file_name(self.url);
++        let name = name.with_context(|| format!("no file name in {}", self.url))?;
++        let mut got = origins.fetch_pin(self.sha256, self.size, self.url)?;
++        std::fs::create_dir_all(&self.dir)?;
++        let bytes = std::mem::take(&mut got.bytes);
++        crate::util::fs::atomic_write(&self.dir.join(name), &bytes, 0o644)?;
++        Ok(got)
+     }
+-    let bytes = fetcher.fetch(url)?;
+-    anyhow::ensure!(
+-        bytes.len() as u64 == size,
+-        "{name}: {} bytes, the pin says {size}",
+-        bytes.len()
+-    );
+-    anyhow::ensure!(
+-        crate::util::hash::sha256_bytes(&bytes) == sha256,
+-        "{name}: sha256 does not match its pin"
+-    );
+-    std::fs::create_dir_all(&dest_dir)?;
+-    crate::util::fs::atomic_write(&dest, &bytes, 0o644)
+ }
+ 
+ #[cfg(test)]
+diff --git a/1-bootstrap/crates/node111/tests/install_origin.rs b/1-bootstrap/crates/node111/tests/install_origin.rs
+new file mode 100644
+index 0000000..9896974
+--- /dev/null
++++ b/1-bootstrap/crates/node111/tests/install_origin.rs
+@@ -0,0 +1,617 @@
++//! Layer 8 row L9 (`os/8-storage/README.md` §11.3; §18.2 G18, the install half): where the installer
++//! gets a pinned payload.
++//!
++//! - a member with no internet route installs a component from its home hub: the real dashboard app
++//!   serving the origin, in process, asked at `http://<hub host>:11180/origin/v1/blob/<sha256>`;
++//! - whatever else a hub answers (a 404, a wrong size, a wrong hash, an error, a redirect, a cut
++//!   body, none at all) falls through to the pinned upstream URL, one request per pin and origin;
++//! - a hub that takes the request and never answers costs its bound once, not once per pin;
++//! - no home hub in `fabric/settings`: the upstream alone;
++//! - the notice printed before a download names the origins it will ask, and the receipt the one the
++//!   bytes came from;
++//! - `fabric/settings` is node111's and the installer is root: what it reads there is an address the
++//!   daemon would dial, or nothing.
++//!
++//! The hub's address is a TEST-NET one, so nothing here can reach a real host: the fetcher of the
++//! tests ([`Net`]) sends the production request ([`PayloadFetcher::fetch_hub`]) to a loopback socket
++//! instead and logs what the installer asked for.
++
++use node111::daemon::components::manifest::{self, Component};
++use node111::daemon::dashboard::{routes, serve_listener, ApiConfig, ApiState, DashboardState};
++use node111::daemon::fabric::{self, FabricConfig};
++use node111::daemon::origin::{Origin, MANIFEST_NAME, SIGNATURE_NAME};
++use node111::daemon::relay::settings::{ConsentKind, RelaySettings};
++use node111::daemon::updater::fetch::TARGET_TRIPLE;
++use node111::daemon::DaemonLayout;
++use node111::install::context::InstallContext;
++use node111::install::fetch_components_with;
++use node111::install::packages::{home_hub_origin, hub_bound, PayloadFetcher};
++use node111::install::receipt::Receipt;
++use node111::testkit::{MapEnv, MockRunner};
++use node111::util::hash::sha256_bytes;
++use node111::util::http::{Fetcher, UrlRefused};
++use node111::util::run::Output;
++use std::io::{Read, Write};
++use std::net::{SocketAddr, TcpListener, TcpStream};
++use std::os::unix::fs::symlink;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex, RwLock};
++use std::time::{Duration, Instant};
++
++const HUB: &str = "http://192.0.2.7:11180/origin/v1/";
++const HUB_NAME: &str = "your home hub (http://192.0.2.7:11180/origin/v1/)";
++const PAYLOAD: &[u8] = b"\x7fELF the pinned bytes of a component";
++
++// ---------------------------------------------------------------- the member
++
++/// A component whose payload is `bytes`, never pre-downloaded.
++fn component(id: &str, bytes: &[u8]) -> Component {
++    let toml = format!(
++        r#"id = "{id}"
++adapter = "app:{id}"
++title = "Demo {id}"
++[install]
++prefetch = false
++[payload]
++kind = "binary"
++url = "{}"
++sha256 = "{}"
++size = {}
++[run]
++program = "{id}-bin"
++health = "none"
++[license]
++spdx = "MPL-2.0"
++read_at = "https://example.invalid/LICENSE"
++notice = "Demo {id} (MPL-2.0). You install it."
++"#,
++        upstream(id),
++        sha256_bytes(bytes),
++        bytes.len()
++    );
++    let mut all = manifest::load(&[(format!("{id}.toml"), toml.into_bytes())]);
++    all.pop().expect("the declaration registers")
++}
++
++fn upstream(id: &str) -> String {
++    format!("https://example.invalid/dl/{id}-bin")
++}
++
++fn blob(bytes: &[u8]) -> String {
++    format!("{HUB}blob/{}", sha256_bytes(bytes))
++}
++
++struct Member {
++    root: PathBuf,
++    _dir: tempfile::TempDir,
++}
++
++impl Member {
++    fn new() -> Member {
++        let dir = tempfile::tempdir().unwrap();
++        let root = dir.path().join("111");
++        std::fs::create_dir_all(&root).unwrap();
++        let receipt = Receipt::new("2026.10.23");
++        receipt.write(&root.join("receipt.json")).unwrap();
++        Member { root, _dir: dir }
++    }
++
++    /// A member enrolled at the test hub, its settings written as the daemon writes them.
++    fn enrolled() -> Member {
++        let m = Member::new();
++        m.settings(&with_address(r#""192.0.2.7:11190""#));
++        m
++    }
++
++    fn settings(&self, text: &str) {
++        std::fs::create_dir_all(self.root.join("fabric")).unwrap();
++        std::fs::write(self.root.join("fabric/settings"), text).unwrap();
++    }
++
++    /// `111 install --components` for `components`: what the caller was told, with all that was
++    /// printed and asked for, in order.
++    fn install(&self, components: &[Component], net: &Net) -> (Result<(), String>, Vec<String>) {
++        let runner = MockRunner::new(Vec::<(String, Output)>::new());
++        let env = MapEnv::new();
++        let ctx = InstallContext {
++            layout: DaemonLayout {
++                root: self.root.clone(),
++                etc: self.root.join("etc"),
++            },
++            fs_root: self.root.clone(),
++            runner: &runner,
++            env: &env,
++            allow_degraded: false,
++            min_installer_version: "2026.10.01".parse().unwrap(),
++            manifest_base: String::new(),
++            manifest_fallback: None,
++            health_base: String::new(),
++            probe_204: Vec::new(),
++            node_ids: || None,
++            check_root: false,
++        };
++        let ids: Vec<String> = components.iter().map(|c| c.id.clone()).collect();
++        let done = fetch_components_with(&ctx, net, components, &ids, &mut net.log.clone());
++        let done = done.map(|_| ()).map_err(|e| format!("{e:#}"));
++        (done, net.log.take())
++    }
++
++    fn cached(&self, id: &str) -> Option<Vec<u8>> {
++        std::fs::read(self.root.join(format!("cache/packages/{id}/{id}-bin"))).ok()
++    }
++
++    /// The programs of the receipt's notices, as it stands on disk.
++    fn receipt(&self) -> Vec<String> {
++        let read = Receipt::read(&self.root.join("receipt.json"));
++        let notices = read.unwrap().unwrap().notices;
++        notices.into_iter().map(|n| n.program).collect()
++    }
++}
++
++/// A settings file whose home hub has `address` (JSON).
++fn with_address(address: &str) -> String {
++    let node_id = "5a".repeat(32);
++    format!(
++        r#"{{"schema":1,"hub_role":false,"listen_lan":true,"custody_opt_in":false,
++"home_hub":{{"node_id":"{node_id}","address":{address}}},"peers":[]}}"#
++    )
++}
++
++// ---------------------------------------------------------------- the network
++
++/// What was printed, and what was asked of whom, in order; then the line being printed.
++#[derive(Clone, Default)]
++struct Log(Arc<Mutex<(Vec<String>, String)>>);
++
++impl Log {
++    fn push(&self, line: String) {
++        self.0.lock().unwrap().0.push(line);
++    }
++
++    fn take(&self) -> Vec<String> {
++        std::mem::take(&mut self.0.lock().unwrap().0)
++    }
++}
++
++impl Write for Log {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        let (lines, begun) = &mut *self.0.lock().unwrap();
++        for part in String::from_utf8_lossy(buf).split_inclusive('\n') {
++            begun.push_str(part);
++            if let Some(line) = begun.strip_suffix('\n') {
++                lines.push(format!("print {line}"));
++                begun.clear();
++            }
++        }
++        Ok(buf.len())
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
++/// The member's network: `upstream` is every internet URL that answers, `hub` the socket the home
++/// hub's address leads to.
++struct Net {
++    log: Log,
++    hub: Option<SocketAddr>,
++    upstream: Vec<(String, Vec<u8>)>,
++}
++
++impl Net {
++    fn new(hub: Option<SocketAddr>, upstream: &[(&str, &[u8])]) -> Net {
++        let files = upstream.iter();
++        Net {
++            log: Log::default(),
++            hub,
++            upstream: files
++                .map(|(id, b)| (self::upstream(id), b.to_vec()))
++                .collect(),
++        }
++    }
++}
++
++impl PayloadFetcher for Net {
++    fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
++        self.log.push(format!("ask {url}"));
++        let held = self.upstream.iter().find(|(u, _)| u == url);
++        held.map(|(_, b)| b.clone())
++            .ok_or_else(|| anyhow::anyhow!("no route to {url}"))
++    }
++
++    fn fetch_hub(&self, url: &str, size: u64) -> anyhow::Result<Vec<u8>> {
++        self.log.push(format!("ask {url}"));
++        let path = url
++            .strip_prefix("http://192.0.2.7:11180/")
++            .expect("the hub's own address and the origin's port");
++        let at = self.hub.expect("a hub is asked only where there is one");
++        Fetcher::new(Duration::from_secs(1), 1)?.fetch_hub(&format!("http://{at}/{path}"), size)
++    }
++}
++
++/// A hub that answers every request with `answer`, then closes; it keeps count.
++fn hub_that_sends(answer: Vec<u8>) -> (SocketAddr, Arc<Mutex<usize>>) {
++    hub_with(move |conn| {
++        let _ = conn.write_all(&answer);
++    })
++}
++
++fn hub_with(
++    answer: impl Fn(&mut TcpStream) + Send + Sync + 'static,
++) -> (SocketAddr, Arc<Mutex<usize>>) {
++    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++    let at = listener.local_addr().unwrap();
++    let asked = Arc::new(Mutex::new(0));
++    let (count, answer) = (Arc::clone(&asked), Arc::new(answer));
++    std::thread::spawn(move || {
++        for conn in listener.incoming() {
++            let (count, answer) = (Arc::clone(&count), Arc::clone(&answer));
++            std::thread::spawn(move || {
++                let (mut conn, mut head, mut byte) = (conn.unwrap(), Vec::new(), [0u8]);
++                while !head.ends_with(b"\r\n\r\n") {
++                    // a connection that asks nothing is not a request
++                    if conn.read(&mut byte).unwrap_or(0) == 0 {
++                        return;
++                    }
++                    head.push(byte[0]);
++                }
++                assert!(head.starts_with(b"GET /origin/v1/blob/"));
++                *count.lock().unwrap() += 1;
++                answer(&mut conn);
++            });
++        }
++    });
++    (at, asked)
++}
++
++fn http(status: &str, body: &[u8]) -> Vec<u8> {
++    let head = format!(
++        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++        body.len()
++    );
++    [head.as_bytes(), body].concat()
++}
++
++/// The lines of `log` that start with `what`.
++fn of<'a>(log: &'a [String], what: &str) -> Vec<&'a str> {
++    log.iter().filter_map(|l| l.strip_prefix(what)).collect()
++}
++
++// ---------------------------------------------------------------- the hub is the source
++
++/// The dashboard app of a hub that serves the origin, holding the `l7-D7` fixture release.
++async fn real_hub(dir: &Path, payload: &Path) -> SocketAddr {
++    let layout = DaemonLayout {
++        root: dir.to_path_buf(),
++        etc: dir.join("etc"),
++    };
++    std::fs::create_dir_all(layout.state_dir()).unwrap();
++    let mut cfg = ApiConfig::new(layout.clone(), true);
++    cfg.persist_auth = false;
++    let state = Arc::new(RwLock::new(DashboardState::new("2026.10.14")));
++    let api = ApiState::new(state, cfg);
++    let hub = fabric::start(FabricConfig::production(&layout, Some("Hub4")), None, &api).await;
++    let mut relay = RelaySettings::default();
++    relay.set_origin_serve(true);
++    let hash = node111::daemon::relay::consent::origin_serve().hash;
++    let consent = relay.set_consent_hash(ConsentKind::OriginServe, Some(&hash));
++    consent.unwrap();
++    hub.set_relay_settings(&relay).await.unwrap();
++    api.insert_ext(hub);
++    let release = fixture("2026.10.12");
++    let manifest = std::fs::read(release.join(MANIFEST_NAME)).unwrap();
++    let signature = std::fs::read_to_string(release.join(SIGNATURE_NAME)).unwrap();
++    let origin = Origin::shared(&api);
++    origin.admit(&manifest, &signature, &[payload]).unwrap();
++    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await;
++    let listener = listener.unwrap();
++    let at = listener.local_addr().unwrap();
++    tokio::spawn(serve_listener(listener, routes::app(api)));
++    at
++}
++
++fn fixture(name: &str) -> PathBuf {
++    let dir = env!("CARGO_MANIFEST_DIR");
++    PathBuf::from(format!("{dir}/tests/fixtures/l7-D7/{name}"))
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_member_with_no_internet_route_installs_from_its_hub() {
++    let arch = TARGET_TRIPLE.split('-').next().unwrap();
++    let payload = fixture(&format!("payload/2026.10.12-{arch}.bin"));
++    let hub_dir = tempfile::tempdir().unwrap();
++    let hub = real_hub(hub_dir.path(), &payload).await;
++    let bytes = std::fs::read(&payload).unwrap();
++    let (demo, member) = (component("demo", &bytes), Member::enrolled());
++    let net = Net::new(Some(hub), &[]);
++
++    let (done, log) = member.install(std::slice::from_ref(&demo), &net);
++    assert_eq!(done, Ok(()));
++    assert_eq!(member.cached("demo"), Some(bytes.clone()));
++    // one request, to the hub's origin; none left for the internet
++    assert_eq!(of(&log, "ask "), [blob(&bytes)]);
++    // the notice comes first and says where from; what follows says where it did come from
++    assert_eq!(log.len(), 3, "{log:?}");
++    let both = format!("comes from {HUB_NAME}, or else {}", upstream("demo"));
++    assert!(log[0].starts_with("print 111 install: notice: Demo demo (MPL-2.0;"));
++    assert!(log[0].ends_with(&both), "{log:?}");
++    let after = format!("print 111 install: Demo demo: downloaded from {HUB_NAME}");
++    assert_eq!(log[2], after);
++    // the receipt on disk names the source, and the notice's hash is the one enable asks for
++    assert_eq!(member.receipt(), [format!("Demo demo, from {HUB_NAME}")]);
++    let receipt = Receipt::read(&member.root.join("receipt.json")).unwrap();
++    assert_eq!(receipt.unwrap().notices[0].hash, demo.notice_hash());
++    // nothing is installed: that waits for a human, and stays offline
++    assert!(!member.root.join("components").exists());
++
++    // a cached payload is not asked for again, and its source stays on record
++    let (done, log) = member.install(&[demo], &net);
++    assert_eq!((done, log), (Ok(()), vec![]));
++    assert_eq!(member.receipt(), [format!("Demo demo, from {HUB_NAME}")]);
++}
++
++// ---------------------------------------------------------------- the hub is passed over
++
++#[test]
++fn what_the_hub_does_not_serve_comes_from_the_upstream() {
++    let mut flipped = PAYLOAD.to_vec();
++    flipped[7] ^= 1;
++    let longer = [PAYLOAD, b"!"].concat();
++    let whole = http("200 OK", PAYLOAD);
++    let elsewhere = hub_that_sends(whole.clone()).0;
++    let redirect = format!(
++        "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/origin/v1/blob/x\r\nContent-Length: 0\r\n\r\n"
++    );
++    let sends = |body: &[u8]| http("200 OK", body);
++    // (what the hub is said to have done, what it sends, whether it is asked for the next pin)
++    let cases = [
++        ("status: 404", http("404 Not Found", b"no"), true),
++        ("status: 503", http("503 Service Unavailable", b""), true),
++        ("sha256 does not match", sends(&flipped), true),
++        ("35 bytes, the pin says 36", sends(&PAYLOAD[1..]), true),
++        ("larger than request limit", sends(&longer), true),
++        ("refusing to follow", redirect.into_bytes(), true),
++        ("reading body", whole[..whole.len() - 5].to_vec(), false),
++        ("protocol", b"hello\r\n\r\n".to_vec(), false),
++    ];
++    for (case, answer, asked_again) in cases {
++        let (hub, count) = hub_that_sends(answer);
++        let net = Net::new(Some(hub), &[("one", PAYLOAD), ("two", PAYLOAD)]);
++        let member = Member::enrolled();
++        let demos = [component("one", PAYLOAD), component("two", PAYLOAD)];
++        let (done, log) = member.install(&demos, &net);
++        assert_eq!(done, Ok(()), "{case}");
++        let mut asks = vec![blob(PAYLOAD), upstream("one")];
++        asks.extend(asked_again.then(|| blob(PAYLOAD)));
++        asks.push(upstream("two"));
++        assert_eq!(of(&log, "ask "), asks, "{case}: once per pin and origin");
++        assert_eq!(
++            *count.lock().unwrap(),
++            asks.len() - 2,
++            "{case}: on the wire"
++        );
++        assert_eq!(member.receipt().len(), 2, "{case}");
++        for id in ["one", "two"] {
++            assert_eq!(member.cached(id).as_deref(), Some(PAYLOAD), "{case}");
++            let from = format!("Demo {id}, from {}", upstream(id));
++            assert!(member.receipt().contains(&from), "{case}");
++            let after = format!(
++                "print 111 install: Demo {id}: downloaded from {} (",
++                upstream(id)
++            );
++            assert!(log.iter().any(|l| l.starts_with(&after)), "{case}: {log:?}");
++        }
++        let said = log.iter().find(|l| l.contains("did not serve it: "));
++        assert!(said.is_some_and(|l| l.contains(case)), "{case}: {said:?}");
++    }
++}
++
++#[test]
++fn a_hub_that_is_away_or_stalls_costs_its_bound_once() {
++    let demos = [component("one", PAYLOAD), component("two", PAYLOAD)];
++    let upstreams = [("one", PAYLOAD), ("two", PAYLOAD)];
++    // nobody there: the connection is refused
++    let away = SocketAddr::from(([127, 0, 0, 1], 1));
++    // takes the request, sends all but the last byte, then nothing
++    let (stalls, count) = hub_with(|conn| {
++        let answer = http("200 OK", PAYLOAD);
++        let _ = conn.write_all(&answer[..answer.len() - 1]);
++        let _ = conn.read(&mut [0]);
++    });
++    let bound = hub_bound(PAYLOAD.len() as u64);
++    for (hub, most) in [(away, bound / 2), (stalls, bound + bound / 2)] {
++        let (member, net) = (Member::enrolled(), Net::new(Some(hub), &upstreams));
++        let began = Instant::now();
++        let (done, log) = member.install(&demos, &net);
++        assert_eq!(done, Ok(()));
++        assert!(began.elapsed() < most, "{:?}", began.elapsed());
++        let asks = [blob(PAYLOAD), upstream("one"), upstream("two")];
++        assert_eq!(of(&log, "ask "), asks);
++        assert!(
++            log.last().unwrap().contains("gave no answer before"),
++            "{log:?}"
++        );
++        assert_eq!(member.cached("two").as_deref(), Some(PAYLOAD));
++    }
++    assert_eq!(*count.lock().unwrap(), 1);
++}
++
++/// The hub's LAN address is plain http to a host that is not loopback, which passes the fetcher only
++/// as the typed exception (Layer 7 §9.5 T6). `0.0.0.0` is such a host to it, and leads to the hub
++/// here; where the environment names a proxy the request fails there, but is not refused.
++#[test]
++fn the_hub_is_asked_under_the_typed_exception() {
++    let (hub, _) = hub_that_sends(http("200 OK", PAYLOAD));
++    let url = format!("http://0.0.0.0:{}/origin/v1/blob/x", hub.port());
++    let fetcher = Fetcher::new(Duration::from_secs(1), 1).unwrap();
++    let size = PAYLOAD.len() as u64;
++    match fetcher.fetch_hub(&url, size) {
++        Ok(bytes) => assert_eq!(bytes, PAYLOAD),
++        Err(e) => assert!(e.downcast_ref::<UrlRefused>().is_none(), "{e:#}"),
++    }
++    // the same URL is no upstream
++    let err = fetcher.fetch(&url).unwrap_err();
++    assert!(err.downcast_ref::<UrlRefused>().is_some(), "{err:#}");
++}
++
++#[test]
++fn the_bound_grows_with_the_payload_and_stays_a_bound() {
++    assert_eq!(hub_bound(1), Duration::from_secs(10));
++    // the Delta Chat core and the largest payload a declaration can pin
++    assert_eq!(hub_bound(26_811_824), Duration::from_secs(61));
++    assert_eq!(hub_bound(512 << 20), Duration::from_secs(1034));
++}
++
++#[test]
++fn a_payload_no_origin_serves_is_an_error_that_names_both() {
++    let (hub, _) = hub_that_sends(http("404 Not Found", b""));
++    let (member, net) = (Member::enrolled(), Net::new(Some(hub), &[]));
++    let (done, _) = member.install(&[component("demo", PAYLOAD)], &net);
++    let err = done.unwrap_err();
++    assert!(err.contains("404") && err.contains("no route to"), "{err}");
++    assert_eq!(member.cached("demo"), None);
++    // what was announced stays recorded, as announced
++    let announced = format!("Demo demo, from {HUB_NAME}, or else {}", upstream("demo"));
++    assert_eq!(member.receipt(), [announced]);
++
++    // the hub has it by now: the record is the source's, not a second one; nor does the same
++    // download make one later, with the cache gone
++    let (hub, _) = hub_that_sends(http("200 OK", PAYLOAD));
++    let net = Net::new(Some(hub), &[]);
++    for _ in 0..2 {
++        let (done, _) = member.install(&[component("demo", PAYLOAD)], &net);
++        assert_eq!(done, Ok(()));
++        assert_eq!(member.receipt(), [format!("Demo demo, from {HUB_NAME}")]);
++        std::fs::remove_dir_all(member.root.join("cache")).unwrap();
++    }
++}
++
++// ---------------------------------------------------------------- no hub
++
++#[test]
++fn without_a_home_hub_the_upstream_alone_is_asked() {
++    let none = r#"{"schema":1,"hub_role":true,"listen_lan":true,"custody_opt_in":false,"home_hub":null,"peers":[]}"#;
++    for settings in [None, Some(none.to_string()), Some(with_address("null"))] {
++        let member = Member::new();
++        if let Some(text) = &settings {
++            member.settings(text);
++        }
++        let net = Net::new(None, &[("demo", PAYLOAD)]);
++        let (done, log) = member.install(&[component("demo", PAYLOAD)], &net);
++        assert_eq!(done, Ok(()));
++        // the one notice line, naming the one source, then the one request
++        assert_eq!(log.len(), 2, "{log:?}");
++        let source = format!("comes from {}", upstream("demo"));
++        assert!(log[0].starts_with("print 111 install: notice: Demo demo"));
++        assert!(log[0].ends_with(&source), "{log:?}");
++        assert_eq!(log[1], format!("ask {}", upstream("demo")));
++        let from = format!("Demo demo, from {}", upstream("demo"));
++        assert_eq!(member.receipt(), [from]);
++    }
++}
++
++// ---------------------------------------------------------------- what node111 can write
++
++#[test]
++fn only_an_address_a_hub_can_have_is_taken_from_the_settings() {
++    let member = Member::new();
++    let origin = |address: &str| {
++        member.settings(&with_address(&serde_json::to_string(address).unwrap()));
++        home_hub_origin(&member.root)
++    };
++    // the fabric's port is dropped: the origin is on the dashboard's
++    for (address, base) in [
++        ("192.0.2.7:11190", HUB),
++        ("192.0.2.7:80", HUB),
++        ("[fd00::7]:11190", "http://[fd00::7]:11180/origin/v1/"),
++    ] {
++        assert_eq!(origin(address).unwrap().as_deref(), Some(base));
++    }
++    for address in [
++        "",
++        "192.0.2.7",
++        "192.0.2.7:0",
++        "192.0.2.7:99999",
++        "192.0.2.7:11190 ",
++        "192.0.2.7:11190\n",
++        "192.0.2.7:11190/../x",
++        "192.0.2.7:11190:80",
++        "http://192.0.2.7:11190",
++        "user@192.0.2.7:11190",
++        "hub.example:11190",
++        "hub.example/x:80",
++        "0.0.0.0:11190",
++        "127.0.0.1:11190",
++        "[::1]:11190",
++        "[::ffff:127.0.0.1]:11190",
++        "224.0.0.1:11190",
++        "255.255.255.255:11190",
++    ] {
++        let err = format!("{:#}", origin(address).unwrap_err());
++        assert_eq!(
++            err, "the home hub's address in fabric/settings is not one a hub can have",
++            "{address:?}"
++        );
++    }
++}
++
++#[test]
++fn a_settings_file_that_is_none_names_no_hub_and_stops_nothing() {
++    let good = with_address(r#""192.0.2.7:11190""#);
++    type Plant<'a> = &'a dyn Fn(&Path);
++    let cases: [(&str, Plant); 9] = [
++        ("a link to a good file", &|fabric| {
++            std::fs::write(fabric.join("other"), &good).unwrap();
++            symlink("other", fabric.join("settings")).unwrap();
++        }),
++        ("a link to a file of root's", &|fabric| {
++            symlink("/etc/shadow", fabric.join("settings")).unwrap();
++        }),
++        ("a FIFO", &|fabric| {
++            let path = std::ffi::CString::new(fabric.join("settings").to_str().unwrap());
++            // SAFETY: a NUL-terminated path.
++            assert_eq!(unsafe { libc::mkfifo(path.unwrap().as_ptr(), 0o600) }, 0);
++        }),
++        ("a directory", &|fabric| {
++            std::fs::create_dir(fabric.join("settings")).unwrap();
++        }),
++        ("more than any settings file", &|fabric| {
++            let padded = format!("{good}{}", " ".repeat(64 * 1024));
++            std::fs::write(fabric.join("settings"), padded).unwrap();
++        }),
++        ("no JSON", &|fabric| {
++            std::fs::write(fabric.join("settings"), "secret \u{1b}[2J").unwrap();
++        }),
++        ("nesting without end", &|fabric| {
++            let deep = format!(r#"{{"schema":1,"home_hub":{}"#, "[".repeat(60_000));
++            std::fs::write(fabric.join("settings"), deep).unwrap();
++        }),
++        ("another schema", &|fabric| {
++            let other = good.replace(r#""schema":1"#, r#""schema":2"#);
++            std::fs::write(fabric.join("settings"), other).unwrap();
++        }),
++        ("`fabric` itself a link", &|fabric| {
++            let aside = fabric.with_file_name("aside");
++            std::fs::rename(fabric, &aside).unwrap();
++            std::fs::write(aside.join("settings"), &good).unwrap();
++            symlink(&aside, fabric).unwrap();
++        }),
++    ];
++    for (case, plant) in cases {
++        let member = Member::new();
++        let fabric = member.root.join("fabric");
++        std::fs::create_dir(&fabric).unwrap();
++        plant(&fabric);
++        let err = format!("{:#}", home_hub_origin(&member.root).unwrap_err());
++        assert!(err.starts_with("fabric/settings "), "{case}: {err}");
++        assert!(!err.contains("secret") && !err.contains('\u{1b}'), "{case}");
++        // the install goes on, from the upstream
++        let net = Net::new(None, &[("demo", PAYLOAD)]);
++        let (done, log) = member.install(&[component("demo", PAYLOAD)], &net);
++        assert_eq!(done, Ok(()), "{case}");
++        let said = format!("print 111 install: your home hub is not asked: {err}");
++        assert_eq!(log[0], said, "{case}");
++        assert_eq!(of(&log, "ask "), [upstream("demo")], "{case}");
++    }
++}
+diff --git a/verify/checks.toml b/verify/checks.toml
+index 26f2061..7e1cf57 100644
+--- a/verify/checks.toml
++++ b/verify/checks.toml
+@@ -1059,6 +1059,27 @@ covered_by = "l1.gate"
+ strength = "F"
+ needs = ["cargo"]
+ 
++# Layer 8 row L9, the installer's origin list (8-storage/README.md §11.3; G18's install half): a member with no internet
++# route installs a component from its home hub (the real dashboard app serving the origin, in process); a 404, a wrong size, a
++# wrong hash and every other answer fall through to the pinned upstream URL, one request per pin and origin; no home hub, the
++# upstream alone; the notice and the receipt name the source; fabric/settings read as hostile text. The hubs that misbehave
++# are hand-written, so the record reads the installer: strength F.
++[[check]]
++id = "l1.node111.install_origin"
++kind = "unit"
++cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "install_origin"]
++tier = "slow"
++layers = [1, 7, 8]
++seams = ["L1-L8:updates-backup", "L1-L7:origin"]
++adapter = "libtest"
++cargo = true
++timeout_s = 1800
++rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test install_origin -- --exact {test}"
++rerun_cost = "slow, ~20 s warm"
++covered_by = "l1.gate"
++strength = "F"
++needs = ["cargo"]
++
+ # Row D6 (landed ffc1419; its review, row D6b, is open): pairing through the real dashboard app and the CLI, two hubs with
+ # the real identity handle and fabric on loopback: the bundle round trip, the complement matrix (409 pair_role_mismatch),
+ # needs_hub, loopback only, the pair_plain warning, a lan pair running plain, two hubs paired end to end inside TLS 1.3,

@@ -1,0 +1,2131 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/transport.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/transport.rs
+index 50a9188..6aa8bf0 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/transport.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/transport.rs
+@@ -23,9 +23,12 @@
+ //!   `reason`, and one whose file or config cannot be written is `500` with
+ //!   `interfaces.toml` put back (`detail` names what the applier kept before it, and what
+ //!   holds when the file could not be put back). The PATCH is no proposal: it goes through
+-//!   [`Applier::apply_unrecorded`] (the same one-at-a-time lock, no decision record;
+-//!   FB1). Without an applier in ext (a node without the device registry, tests) the
+-//!   whole merge goes through `Spine::change` and `reverted` is `false`.
++//!   [`Applier::apply_held`] (the same loop, no decision record; FB1), and holds the node
++//!   from before that to the end of the rest: while another change holds it, or the undo
++//!   record of one stands, the whole PATCH is `409 busy` at once, nothing written
++//!   (`os/9-evolution/README.md` §7.4 step 2, §16 row 18). Without an applier in ext (a
++//!   node without the device registry, tests) the whole merge goes through
++//!   `Spine::change` and `reverted` is `false`.
+ //!   **A client that goes away does not cancel the change (V5-1):** everything past
+ //!   the validation runs in a task of its own that the handler awaits, so the apply,
+ //!   the probe (≤ 30 s) and the revert — or the `Spine::change` steps — run to the end
+@@ -397,9 +400,10 @@ fn backbone_port_held(
+ }
+ 
+ /// Everything a PATCH does past its validation (module doc): the applier's parts
+-/// through [`Applier::apply_unrecorded`] when an applier is in ext (only a kept change
+-/// lets the rest follow), then the rest through `Spine::change`. Owns what it needs: it
+-/// runs in a task of its own (V5-1).
++/// through [`Applier::apply_held`] when an applier is in ext (only a kept change
++/// lets the rest follow), then the rest through `Spine::change`, the node held for both:
++/// a revert puts the whole file back, so nothing else writes it meanwhile. Owns what it
++/// needs: it runs in a task of its own (V5-1).
+ async fn apply_patch(
+     t: Arc<TransportApi>,
+     applier: Option<Arc<Applier>>,
+@@ -407,10 +411,17 @@ async fn apply_patch(
+ ) -> Response {
+     let actions = p.applier_actions();
+     let mut kept = Vec::new();
+-    let rest = match applier {
+-        Some(ap) if !actions.is_empty() => {
++    let held = match &applier {
++        None => None,
++        Some(ap) => match ap.take() {
++            Ok(held) => Some((ap, held)),
++            Err(e) => return e.problem().into_response(),
++        },
++    };
++    let rest = match &held {
++        Some((ap, held)) if !actions.is_empty() => {
+             kept.extend(actions.iter().map(Action::summary));
+-            match ap.apply_unrecorded(actions).await {
++            match ap.apply_held(held, actions).await {
+                 Ok(report) if report.applied => {}
+                 Ok(report) => return Json(report_json(&report, &t)).into_response(),
+                 Err(e) => return e.problem().into_response(),
+diff --git a/1-bootstrap/crates/node111/src/daemon/devices/applier.rs b/1-bootstrap/crates/node111/src/daemon/devices/applier.rs
+index 233ddfc..8d2934b 100644
+--- a/1-bootstrap/crates/node111/src/daemon/devices/applier.rs
++++ b/1-bootstrap/crates/node111/src/daemon/devices/applier.rs
+@@ -27,19 +27,24 @@
+ //! proposal stays open. Then the decision record is written **pending**
+ //! (`applied: {pending: true}`, the Layer 5 §15 pattern; in the node-state store,
+ //! `os/8-storage/README.md` §2.4 rule 5) before the first effect, and per action: **snapshot** (`interfaces.toml` and
+-//! `rns/config` bytes plus the parsed file) → **apply** → **probe** →
++//! `rns/config` bytes plus the parsed file), written to `state/heal/undo`
++//! (`os/9-evolution/README.md` §7.4; `N/heal/undo.rs`) → **apply** → **probe** →
+ //! **keep**, or **revert** (the snapshot restored through the spine — which
+ //! `--detach`es / `--attach`es back or restarts rnsd again — and the TOML
+ //! bytes put back byte-exact). The first action that is not kept stops the
+ //! proposal (later ones are `skipped`); the result `{applied, reverted,
+-//! reason, actions}` replaces the pending record. A crash mid-apply leaves
+-//! the pending record on disk: the proposal reads decided and is **never
+-//! applied a second time** (a retry is `409 already_decided`).
++//! reason, actions}` replaces the pending record, and the undo record goes
++//! last. A crash mid-apply leaves both on disk: the proposal reads decided and
++//! is **never applied a second time** (a retry is `409 already_decided`).
+ //!
+-//! One proposal applies at a time on a node: the lock is Layer 9's node-wide
++//! One change applies at a time on a node: the lock is Layer 9's node-wide
+ //! one ([`NodeLock`], `os/9-evolution/README.md` §7.4), held here from before
+-//! the plan to the finished record. Nothing here runs on a timer: the probe
+-//! polls only inside an accepted apply.
++//! the plan to the finished record ([`Applier::take`]). While it is held, or an
++//! undo record stands, every other change that comes here is `409 busy` at once
++//! (a proposal that is decided stays `409 already_decided`); an accept on the
++//! decision route first waits there for one under way (`MESSAGE_DECIDE`,
++//! `proposals.rs`). Nothing here runs on a timer: the probe polls only inside an
++//! accepted apply.
+ //!
+ //! **Behind Layer 9's trait (its §7.1, row D19).** The four applied actions
+ //! live in `N/heal/actions/device.rs`, with the vocabulary ([`Action`]), the
+@@ -76,10 +81,12 @@ use crate::daemon::dashboard::ApiState;
+ pub use crate::daemon::heal::actions::device::Action;
+ use crate::daemon::heal::actions::device::{DeviceAction, DeviceHost};
+ use crate::daemon::heal::actions::Hosts;
+-use crate::daemon::heal::engine::{self, NodeLock, Outcome};
++use crate::daemon::heal::engine::{self, Busy, Held, NodeLock, Outcome};
++use crate::daemon::heal::incident::AttemptId;
++use crate::daemon::heal::undo::{Undo, UndoFile};
+ use crate::daemon::ports::PortBusy;
+ use crate::daemon::services::ServiceId;
+-use crate::daemon::state::service::{ServiceError, StateService};
++use crate::daemon::state::service::{ServiceError, StateService, DECISIONS_NS};
+ use crate::daemon::state::StateError;
+ use crate::daemon::transport::interfaces;
+ use crate::daemon::transport::posture::{RnsdChild, Spine};
+@@ -354,8 +361,12 @@ pub enum ApplyError {
+     AlreadyDecided,
+     /// Refused before anything was written (the proposal stays open).
+     Refused(Refusal),
+-    /// A one-shot refused before any effect (the proposal stays open).
+-    OneShot(ProblemWith),
++    /// Another change holds the node, or its undo record stands (`409 busy`; the proposal stays
++    /// open).
++    Busy(Busy),
++    /// Its first action never started: a one-shot refused, or an undo that could not be armed (the
++    /// proposal stays open).
++    NotStarted(ProblemWith),
+     /// The decision record could not be written (`500`).
+     Record(String),
+     /// The node-state store that holds the decision records is unavailable, with why: nothing
+@@ -372,7 +383,8 @@ impl ApplyError {
+                 "This proposal was already decided.",
+             )),
+             ApplyError::Refused(r) => r.problem(),
+-            ApplyError::OneShot(p) => p.clone(),
++            ApplyError::Busy(b) => ProblemWith::new(b.problem()),
++            ApplyError::NotStarted(p) => p.clone(),
+             ApplyError::Record(e) => ProblemWith::new(
+                 Problem::new(
+                     StatusCode::INTERNAL_SERVER_ERROR,
+@@ -459,6 +471,8 @@ pub trait DecisionRecord: Send + Sync {
+     fn finish(&self, proposal_id: &str, applied: &Value) -> Result<(), String>;
+     /// Remove the pending record (a refusal before any effect).
+     fn reopen(&self, proposal_id: &str);
++    /// Whether the proposal is known to be decided, a pending record included.
++    fn decided(&self, proposal_id: &str) -> bool;
+ }
+ 
+ /// The decision record in the node-state store (`agent/decisions`; Layer 8 §2.4 rule 5, where this
+@@ -512,6 +526,11 @@ impl DecisionRecord for DecisionFile {
+             proposals::reopen(svc, proposal_id, "its first action was refused");
+         }
+     }
++
++    fn decided(&self, proposal_id: &str) -> bool {
++        let record = self.svc.as_ref().map(|s| s.get(DECISIONS_NS, proposal_id));
++        matches!(record, Some(Ok(Some(_))))
++    }
+ }
+ 
+ /// The production probe: `rnstatus` through the spine, the rnsd child, the
+@@ -677,8 +696,8 @@ impl Default for ApplierConfig {
+ enum Step {
+     Identify(String),
+     Restart(String),
+-    /// Applied, probed, kept or taken back ([`engine::attempt`]).
+-    Typed(Box<dyn engine::Action>),
++    /// Applied to its target, probed, kept or taken back ([`engine::attempt`]).
++    Typed(Box<dyn engine::Action>, String),
+ }
+ 
+ /// The applier (module doc). Shared as `Arc<Applier>` in `ApiState` ext.
+@@ -687,6 +706,7 @@ pub struct Applier {
+     one_shots: Arc<dyn OneShots>,
+     record: Arc<dyn DecisionRecord>,
+     one: Arc<NodeLock>,
++    undo: UndoFile,
+ }
+ 
+ /// C1's call from the device proposal accept arm (module doc).
+@@ -730,6 +750,20 @@ impl Applier {
+         one_shots: Arc<dyn OneShots>,
+         record: Arc<dyn DecisionRecord>,
+         cfg: ApplierConfig,
++    ) -> Arc<Self> {
++        let undo = UndoFile::new(spine.layout());
++        Self::with_undo(spine, probe, devices, one_shots, record, cfg, undo)
++    }
++
++    /// [`Self::new`] over another undo file than the layout's (a test's reads back what it likes).
++    pub fn with_undo(
++        spine: Arc<Spine>,
++        probe: Arc<dyn ApplyProbe>,
++        devices: Arc<dyn DeviceLookup>,
++        one_shots: Arc<dyn OneShots>,
++        record: Arc<dyn DecisionRecord>,
++        cfg: ApplierConfig,
++        undo: UndoFile,
+     ) -> Arc<Self> {
+         Arc::new(Applier {
+             host: Arc::new(DeviceHost {
+@@ -741,6 +775,7 @@ impl Applier {
+             one_shots,
+             record,
+             one: Arc::default(),
++            undo,
+         })
+     }
+ 
+@@ -749,6 +784,19 @@ impl Applier {
+         Arc::clone(&self.one)
+     }
+ 
++    /// Hold the node for one change, or [`ApplyError::Busy`] at once (`os/9-evolution/README.md`
++    /// §7.4 step 2). The attempt it mints is the one another change is told of meanwhile.
++    pub fn take(&self) -> Result<Held<'_>, ApplyError> {
++        let attempt = AttemptId::mint()
++            .map_err(|e| ApplyError::NotStarted(no_undo(format!("its attempt has no id: {e}"))))?;
++        self.one.take(attempt, &self.undo).map_err(ApplyError::Busy)
++    }
++
++    /// Whether a change may start now: the guard of an accept this applier does not run.
++    pub fn free(&self) -> Result<(), ApplyError> {
++        self.one.free(&self.undo).map_err(ApplyError::Busy)
++    }
++
+     /// What the typed actions act through on this node (`N/heal/actions/mod.rs`).
+     pub fn hosts(&self) -> Hosts {
+         Hosts {
+@@ -778,7 +826,13 @@ impl Applier {
+ 
+     /// Apply a device proposal (module doc).
+     pub async fn apply(&self, req: ApplierRequest) -> Result<ApplyReport, ApplyError> {
+-        self.run(Some(&req.proposal_id), &req.actions).await
++        let id = &req.proposal_id;
++        let held = self.take().map_err(|e| match e {
++            // the change in the way may be this proposal's own: trying again would not help
++            ApplyError::Busy(_) if self.record.decided(id) => ApplyError::AlreadyDecided,
++            e => e,
++        })?;
++        self.run(&held, Some(id), &req.actions).await
+     }
+ 
+     /// Apply `actions` that are no proposal (the human's `PATCH /transport/posture`, §10,
+@@ -787,23 +841,39 @@ impl Applier {
+     /// written (there is no proposal to decide, so nothing to read `already_decided`
+     /// later). 1..=[`MAX_ACTIONS`] actions, else refused `400` before anything runs.
+     pub async fn apply_unrecorded(&self, actions: Vec<Action>) -> Result<ApplyReport, ApplyError> {
++        self.apply_held(&self.take()?, actions).await
++    }
++
++    /// [`Self::apply_unrecorded`] for a caller that holds the node (`held`, [`Self::take`]'s) and
++    /// goes on holding it for the rest of its change.
++    pub async fn apply_held(
++        &self,
++        held: &Held<'_>,
++        actions: Vec<Action>,
++    ) -> Result<ApplyReport, ApplyError> {
+         if actions.is_empty() || actions.len() > MAX_ACTIONS {
+             return Err(ApplyError::Refused(Refusal::Bad(format!(
+                 "a change holds 1 to {MAX_ACTIONS} actions"
+             ))));
+         }
+-        self.run(None, &actions).await
++        self.run(held, None, &actions).await
+     }
+ 
+     /// The loop of [`Self::apply`] (`Some(id)`: the decision record of proposal `id` is
+-    /// written pending first and finished last) and [`Self::apply_unrecorded`] (`None`).
+-    async fn run(&self, id: Option<&str>, actions: &[Action]) -> Result<ApplyReport, ApplyError> {
+-        let _one = self.one.hold().await;
++    /// written pending first and finished last) and [`Self::apply_unrecorded`] (`None`), for the
++    /// attempt that holds the node.
++    async fn run(
++        &self,
++        held: &Held<'_>,
++        id: Option<&str>,
++        actions: &[Action],
++    ) -> Result<ApplyReport, ApplyError> {
+         let plan = self.plan(actions).map_err(ApplyError::Refused)?;
+         let label = id.unwrap_or("an unrecorded change");
+         if let Some(id) = id {
+             self.record.begin(id)?;
+         }
++        let mut undo = Undo::new(&self.undo, id, held.attempt());
+         let mut results: Vec<ActionResult> = Vec::new();
+         let mut stopped = false;
+         for (action, step) in actions.iter().zip(plan) {
+@@ -818,7 +888,11 @@ impl Applier {
+                 });
+                 continue;
+             }
+-            let r = match self.run_one(step).await {
++            // the action before this one was kept: nothing of it is taken back any more
++            if let Err(e) = undo.clear() {
++                eprintln!("111 applier: {label}: the undo record of a kept action stays: {e}");
++            }
++            let r = match self.run_one(step, &mut undo).await {
+                 Ok(r) => r,
+                 Err(problem) => {
+                     if results.is_empty() {
+@@ -827,7 +901,7 @@ impl Applier {
+                         if let Some(id) = id {
+                             self.record.reopen(id);
+                         }
+-                        return Err(ApplyError::OneShot(problem));
++                        return Err(ApplyError::NotStarted(problem));
+                     }
+                     ActionResult {
+                         action: action.name().into(),
+@@ -867,16 +941,16 @@ impl Applier {
+             reason: results.iter().find_map(|r| r.reason.clone()),
+             actions: results,
+         };
+-        if let Some(id) = id {
++        engine::settle(&mut undo, report.applied, || {
++            let Some(id) = id else { return Ok(()) };
+             let applied = serde_json::to_value(&report).unwrap_or(Value::Null);
+-            if let Err(e) = self.record.finish(id, &applied) {
+-                // applied once and recorded as accepted: the record keeps saying
+-                // pending, and a retry is still already_decided
+-                eprintln!(
+-                    "111 applier: {id}: applied, but the decision record still reads pending: {e}"
+-                );
+-            }
+-        }
++            // applied once and recorded as accepted: a record that keeps saying
++            // pending is still already_decided for a retry
++            self.record
++                .finish(id, &applied)
++                .map_err(|e| format!("{id} still reads pending: {e}"))
++        })
++        .await;
+         Ok(report)
+     }
+ 
+@@ -894,17 +968,19 @@ impl Applier {
+                     let plan = engine::Action::plan(&mut action, &facts);
+                     plan.preflight?;
+                     facts.follow(plan.diff);
+-                    Step::Typed(Box::new(action))
++                    Step::Typed(Box::new(action), target(a).into())
+                 }
+             });
+         }
+         Ok(out)
+     }
+ 
+-    /// One planned action (`Err`: a one-shot refused before any effect).
+-    async fn run_one(&self, step: Step) -> Result<ActionResult, ProblemWith> {
++    /// One planned action (`Err`: it never started).
++    async fn run_one(&self, step: Step, undo: &mut Undo<'_>) -> Result<ActionResult, ProblemWith> {
+         let (ran, failed) = match step {
+-            Step::Typed(mut action) => return Ok(attempted(engine::attempt(&mut *action).await)),
++            Step::Typed(mut action, target) => {
++                return attempted(engine::attempt(&mut *action, &target, undo).await)
++            }
+             Step::Identify(id) => (self.one_shots.identify(&id).await, "identify_failed"),
+             Step::Restart(id) => (self.one_shots.restart(&id).await, "restart_failed"),
+         };
+@@ -932,13 +1008,36 @@ fn not_kept(reason: Option<String>) -> ActionResult {
+     }
+ }
+ 
+-/// An attempt's outcome in the words of the report.
+-fn attempted(outcome: Outcome) -> ActionResult {
+-    match outcome {
++/// What an action changes, for its undo record; the posture and the region are the node's own.
++fn target(action: &Action) -> &str {
++    match action {
++        Action::InterfaceUpsert { device_id, .. } | Action::Identify { device_id } => device_id,
++        Action::InterfaceRemove { name } => name,
++        Action::ServiceRestart { service_id } => service_id,
++        Action::PostureSet { .. } | Action::RegionSet { .. } => "",
++    }
++}
++
++/// `500`: the change could not start.
++fn no_undo(why: String) -> ProblemWith {
++    ProblemWith::new(
++        Problem::new(
++            StatusCode::INTERNAL_SERVER_ERROR,
++            "internal",
++            "The change was not started: it could not have been taken back.",
++        )
++        .detail(why),
++    )
++}
++
++/// An attempt's outcome in the words of the report (`Err`: it never started).
++fn attempted(outcome: Outcome) -> Result<ActionResult, ProblemWith> {
++    Ok(match outcome {
+         Outcome::Kept => ActionResult {
+             applied: true,
+             ..not_kept(None)
+         },
++        Outcome::NotArmed(why) => return Err(no_undo(format!("its undo is not armed: {why}"))),
+         Outcome::NotApplied(why) => not_kept(Some(why)),
+         Outcome::Reverted { why, note } => ActionResult {
+             reverted: true,
+@@ -950,7 +1049,7 @@ fn attempted(outcome: Outcome) -> ActionResult {
+         Outcome::RevertFailed { why, error } => {
+             not_kept(Some(format!("probe_failed: {why}; revert_failed: {error}")))
+         }
+-    }
++    })
+ }
+ 
+ #[cfg(test)]
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/engine.rs b/1-bootstrap/crates/node111/src/daemon/heal/engine.rs
+index 8a60b5a..86aeace 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/engine.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/engine.rs
+@@ -1,28 +1,53 @@
+ //! Layer 9 (§7.1 the trait; §7.4 the loop; §7.6 the reach class; §7.7 after the keep). Row D19: the
+-//! trait over the Layer 6 applier, one attempt at one action, the node-wide lock. To come: D20 (the
+-//! guard), D21 (`finish_keep`), D26 (the loop behind the decision route), D31 (the reach confirm),
+-//! D32 (restore and dismiss), D33 (Undo and the snapshots), D39 (a fix's `reverted` hook), D52 (an
+-//! attempt with no incident) and D53 (the `heal_remove` text and hash).
++//! trait over the Layer 6 applier, one attempt at one action, the node-wide lock. Row D20: the undo
++//! armed on disk around each attempt, and the guard. To come: D21 (`finish_keep`), D26 (the loop
++//! behind the decision route), D31 (the reach confirm), D32 (restore and dismiss), D33 (Undo and the
++//! snapshots), D39 (a fix's `reverted` hook), D52 (an attempt with no incident) and D53 (the
++//! `heal_remove` text and hash).
+ //!
+ //! **An action** ([`Action`]) is a change `111d` can take back. [`Action::plan`] checks it against a
+ //! copy of what it edits and writes nothing: every action of a proposal is planned before the first
+ //! one applies, each against the facts the earlier ones leave ([`Facts::follow`]). [`attempt`] then
+-//! runs one: snapshot, apply, probe, and keep, or the snapshot restored. The implementations are
+-//! [`super::actions`]'; the first are the four device actions, whose loop, words and files are Layer
+-//! 6's (`N/devices/applier.rs`, DECISIONS D29).
++//! runs one: snapshot, the undo armed, apply, probe, and keep, or the snapshot restored; [`settle`]
++//! ends the change. The implementations are [`super::actions`]'; the first are the four device
++//! actions, whose loop, words and files are Layer 6's (`N/devices/applier.rs`, DECISIONS D29).
+ //!
+-//! **One apply at a time on a node** ([`NodeLock`]): Layer 6's lock, held by whoever applies from
+-//! before the plan to the finished decision record. There is no other one.
++//! **One change at a time on a node** ([`NodeLock`]): Layer 6's lock, held by whoever applies from
++//! before the plan to the finished decision record. There is no other one. Nobody waits for it, nor
++//! for an undo record that still stands ([`super::undo`]): either answers `409 busy` ([`Busy`]).
++//!
++//! **A crash at any point** finds one of these on the disk (§7.5 is what a start makes of it), with
++//! the `NODE111_HEAL_PAUSE_AT` that stops a debug build there:
++//!
++//! | The power goes | `state/heal/undo` | The target |
++//! |---|---|---|
++//! | before the record is armed | none | untouched |
++//! | from there to the verdict (`apply`) | `armed` | either |
++//! | all kept, the decision to complete (`keeping`) | `keeping` | changed |
++//! | not kept, the snapshot going back (`restoring`) | `restoring` | either |
++//! | the snapshot back, the decision to complete (`restored`) | `restored` | as before |
++//! | the decision complete (`decided`) | `keeping`, `restored`; `restoring` if that failed | the same |
++//! | after the change | none | as decided |
++//!
++//! The decision is `pending` from before the first of these rows to `decided`, and complete from
++//! there. Of a proposal's several actions each arms its own record: a kept one's goes before the
++//! next action starts, so between two of them, and during a one-shot, none stands.
+ //!
+ //! **A snapshot is bytes** ([`Bytes`]), so that a restore needs nothing of the process that took it:
+ //! [`Action::restore`] acts through the running daemon, [`Action::restore_cold`] on files alone, at
+ //! the start after a run that died in between.
+ 
++use super::incident::AttemptId;
++use super::undo::{Found, Phase, Undo, UndoFile};
++use crate::daemon::dashboard::api_v1::Problem;
+ use crate::daemon::devices::applier::{BoxFut, DeviceLookup, Refusal};
+ use crate::daemon::transport::interfaces::InterfacesFile;
+ use crate::daemon::DaemonLayout;
+ use crate::install::categorize::Category;
++use axum::http::StatusCode;
++use std::fmt;
+ use std::future::Future;
++use std::sync::{Mutex, MutexGuard, PoisonError};
+ use std::time::Duration;
+ 
+ /// What an action's `snapshot()` took and its restores read: the action's own form, bounded and
+@@ -155,6 +180,8 @@ pub trait Action: Send + Sync {
+ pub enum Outcome {
+     /// Applied, and the probe passed.
+     Kept,
++    /// Its undo could not be armed: it was not started.
++    NotArmed(String),
+     /// Refused or failed before anything was written.
+     NotApplied(String),
+     /// Not in effect (`why`), and the snapshot is back.
+@@ -163,24 +190,93 @@ pub enum Outcome {
+     RevertFailed { why: String, error: String },
+ }
+ 
+-/// One planned action (§7.4 steps 3 to 5, as Layer 6 runs them): snapshot, apply, probe, and keep,
+-/// or restore.
+-pub async fn attempt(action: &mut dyn Action) -> Outcome {
++/// One planned action (§7.4 steps 2 to 5): its undo armed, apply, probe, and keep, or restore. The
++/// record it armed stands when it returns, unless nothing was written: [`settle`] ends it.
++pub async fn attempt(action: &mut dyn Action, target: &str, undo: &mut Undo<'_>) -> Outcome {
+     let snapshot = action.snapshot().await;
++    if let Err(why) = undo.arm(action.name(), target, snapshot) {
++        return Outcome::NotArmed(why);
++    }
+     let verdict = match action.apply().await {
+-        Ok(()) => action.probe().await,
++        Ok(()) => {
++            pause_at("apply").await;
++            action.probe().await
++        }
+         Err(NotApplied { why, wrote: true }) => Err(why),
+-        Err(NotApplied { why, wrote: false }) => return Outcome::NotApplied(why),
++        Err(NotApplied { why, wrote: false }) => {
++            said(
++                undo.clear(),
++                "nothing was applied, but its undo record stays",
++            );
++            return Outcome::NotApplied(why);
++        }
+     };
+     let Err(why) = verdict else {
+         return Outcome::Kept;
+     };
+-    match action.restore(snapshot).await {
+-        Ok(note) => Outcome::Reverted { why, note },
++    // unmarked, the record still reads `armed`: a start that finds it puts the same snapshot back
++    said(
++        undo.mark(Phase::Restoring),
++        "`restoring` is not on the disk",
++    );
++    pause_at("restoring").await;
++    match action.restore(undo.snapshot()).await {
++        Ok(note) => {
++            said(undo.mark(Phase::Restored), "`restored` is not on the disk");
++            pause_at("restored").await;
++            Outcome::Reverted { why, note }
++        }
+         Err(error) => Outcome::RevertFailed { why, error },
+     }
+ }
+ 
++/// The end of a change (§7.4 steps 4 and 5), `kept` when every action of it is in effect: `decide`
++/// completes its decision, and its undo record goes last. A decision that cannot be completed leaves
++/// the record in its phase, for the next start to finish.
++pub async fn settle(undo: &mut Undo<'_>, kept: bool, decide: impl FnOnce() -> Result<(), String>) {
++    if kept && undo.stands() {
++        if let Err(why) = undo.mark(Phase::Keeping) {
++            // an `armed` record would take back at the next start what the decision calls kept: it
++            // goes first, and if it cannot, the decision waits for that start
++            said(Err(why), "`keeping` is not on the disk");
++            if let Err(why) = undo.clear() {
++                said(
++                    Err(why),
++                    "a change in effect is taken back at the next start",
++                );
++                return;
++            }
++        }
++        pause_at("keeping").await;
++    }
++    if let Err(why) = decide() {
++        said(Err(why), "the decision is not complete");
++        return;
++    }
++    pause_at("decided").await;
++    said(undo.clear(), "a finished change's undo record stays");
++}
++
++/// A step on the undo record that failed, on stderr with what follows from it.
++fn said(step: Result<(), String>, so: &str) {
++    if let Err(why) = step {
++        eprintln!("111 heal: state/heal/undo: {so}: {why}");
++    }
++}
++
++/// Stop for good at the point `$NODE111_HEAL_PAUSE_AT` names, for a test to cut the loop there
++/// (§7.4). A release build has no reader of it.
++#[cfg(debug_assertions)]
++async fn pause_at(point: &str) {
++    if std::env::var_os("NODE111_HEAL_PAUSE_AT").is_some_and(|at| at == point) {
++        eprintln!("111 heal: stopped at {point} (NODE111_HEAL_PAUSE_AT)");
++        std::future::pending::<()>().await;
++    }
++}
++
++#[cfg(not(debug_assertions))]
++async fn pause_at(_: &str) {}
++
+ /// Poll `check` every `interval` until it passes or `window` closes (the last reason).
+ pub async fn probe_until<F, Fut>(
+     window: Duration,
+@@ -206,15 +302,323 @@ where
+ 
+ // ---------------------------------------------------------------- the lock
+ 
+-/// The node-wide lock (§7.4): one apply at a time on a node, whoever asks for it. The daemon has one
+-/// applier, whose lock this is ([`crate::daemon::devices::applier::Applier::node_lock`]); an apply
+-/// that is no `device` proposal's takes the same one.
++/// Why no change may start (§7.4 step 2): `409 busy`, whose `detail` names the attempt in the way.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Busy {
++    /// This attempt holds the node.
++    Applying(AttemptId),
++    /// The undo record of this one stands, though nothing holds the node.
++    Unfinished(AttemptId, Phase),
++    /// An undo record stands that does not read, and why.
++    Unreadable(String),
++}
++
++impl fmt::Display for Busy {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Busy::Applying(id) => write!(f, "Attempt {id} is being applied; try again after it."),
++            Busy::Unfinished(id, Phase::Blocked) => write!(
++                f,
++                "Attempt {id} waits for a person to restore it or to leave it as it is."
++            ),
++            Busy::Unfinished(id, _) => write!(
++                f,
++                "Attempt {id} did not come to its end; the next start of the node finishes it."
++            ),
++            Busy::Unreadable(why) => write!(
++                f,
++                "A change did not come to its end and its record, state/heal/undo, does not read: \
++                 {why}."
++            ),
++        }
++    }
++}
++
++impl Busy {
++    /// The contract problem.
++    pub fn problem(&self) -> Problem {
++        Problem::new(
++            StatusCode::CONFLICT,
++            "busy",
++            "Another change holds this node.",
++        )
++        .detail(self.to_string())
++    }
++}
++
++/// The node-wide lock (§7.4): one change at a time on a node, whoever asks for it, and nobody waits.
++/// The daemon has one applier, whose lock this is
++/// ([`crate::daemon::devices::applier::Applier::node_lock`]); an apply that is no `device`
++/// proposal's takes the same one. It holds the attempt that holds the node.
+ #[derive(Debug, Default)]
+-pub struct NodeLock(tokio::sync::Mutex<()>);
++pub struct NodeLock(Mutex<Option<AttemptId>>);
++
++/// The node, held for one attempt until this is dropped.
++#[derive(Debug)]
++pub struct Held<'a> {
++    lock: &'a NodeLock,
++    attempt: AttemptId,
++}
+ 
+ impl NodeLock {
+-    /// Wait for the apply that runs, then hold the lock until the guard is dropped.
+-    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+-        self.0.lock().await
++    /// Hold the node for `attempt`, unless another does or an undo record stands in `undo`.
++    pub fn take(&self, attempt: AttemptId, undo: &UndoFile) -> Result<Held<'_>, Busy> {
++        let mut holder = self.holder();
++        free(&holder, undo)?;
++        *holder = Some(attempt.clone());
++        Ok(Held {
++            lock: self,
++            attempt,
++        })
++    }
++
++    /// Whether a change may start now, without starting one.
++    pub fn free(&self, undo: &UndoFile) -> Result<(), Busy> {
++        free(&self.holder(), undo)
++    }
++
++    fn holder(&self) -> MutexGuard<'_, Option<AttemptId>> {
++        self.0.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++}
++
++/// §7.4 step 2's guard. Only the holder of the node writes the record, so nothing changes between
++/// the two looks.
++fn free(holder: &Option<AttemptId>, undo: &UndoFile) -> Result<(), Busy> {
++    if let Some(id) = holder {
++        return Err(Busy::Applying(id.clone()));
++    }
++    match undo.found() {
++        None => Ok(()),
++        Some(Found::Record(r)) => Err(Busy::Unfinished(r.attempt_id, r.phase)),
++        Some(Found::Unreadable(why)) => Err(Busy::Unreadable(why)),
++    }
++}
++
++impl Held<'_> {
++    pub fn attempt(&self) -> &AttemptId {
++        &self.attempt
++    }
++}
++
++impl Drop for Held<'_> {
++    fn drop(&mut self) {
++        *self.lock.holder() = None;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::daemon::heal::undo::{ReadBack, UndoRecord};
++    use crate::daemon::DaemonLayout;
++    use crate::util::fs::read_regular;
++
++    const SECRET: &[u8] = b"passphrase = hunter2";
++
++    /// An action that says what its undo record reads at each step.
++    struct Fake {
++        file: std::path::PathBuf,
++        seen: Mutex<Vec<(&'static str, Option<Phase>)>>,
++        apply: Result<(), NotApplied>,
++        probe: Result<(), String>,
++        restore: Restored,
++    }
++
++    impl Fake {
++        fn see(&self, step: &'static str) {
++            let record = std::fs::read(&self.file).ok();
++            let phase = record.map(|b| UndoRecord::parse(&b).unwrap().phase);
++            self.seen.lock().unwrap().push((step, phase));
++        }
++    }
++
++    impl Action for Fake {
++        fn name(&self) -> &'static str {
++            "fake"
++        }
++        fn plan(&mut self, _: &Facts) -> Plan {
++            unreachable!("an attempt does not plan")
++        }
++        fn snapshot(&self) -> BoxFut<'_, Bytes> {
++            Box::pin(async { SECRET.to_vec() })
++        }
++        fn apply(&mut self) -> BoxFut<'_, Result<(), NotApplied>> {
++            self.see("apply");
++            Box::pin(async { self.apply.clone() })
++        }
++        fn probe(&self) -> BoxFut<'_, Result<(), String>> {
++            self.see("probe");
++            Box::pin(async { self.probe.clone() })
++        }
++        fn restore(&self, snapshot: Bytes) -> BoxFut<'_, Restored> {
++            assert_eq!(snapshot, SECRET);
++            self.see("restore");
++            Box::pin(async { self.restore.clone() })
++        }
++        fn restore_cold(_: &DaemonLayout, _: &[u8]) -> Restored {
++            unreachable!("nor restore cold")
++        }
++    }
++
++    struct Bench {
++        _dir: tempfile::TempDir,
++        file: UndoFile,
++        fake: Fake,
++        id: AttemptId,
++    }
++
++    fn bench(read_back: ReadBack) -> Bench {
++        let dir = tempfile::tempdir().unwrap();
++        let layout = DaemonLayout {
++            root: dir.path().into(),
++            etc: dir.path().join("etc"),
++        };
++        Bench {
++            fake: Fake {
++                file: dir.path().join("state/heal/undo"),
++                seen: Mutex::default(),
++                apply: Ok(()),
++                probe: Ok(()),
++                restore: Ok(None),
++            },
++            file: UndoFile::read_through(&layout, read_back),
++            _dir: dir,
++            id: AttemptId::mint().unwrap(),
++        }
++    }
++
++    impl Bench {
++        /// One attempt and its end: how it ended, the phase the decision was completed over and
++        /// what it answered, and the phase left standing.
++        async fn run(&mut self, decide: Result<(), String>) -> (Outcome, Option<Phase>, bool) {
++            let mut undo = Undo::new(&self.file, None, &self.id);
++            let outcome = attempt(&mut self.fake, "a", &mut undo).await;
++            settle(&mut undo, outcome == Outcome::Kept, || {
++                self.fake.see("decide");
++                decide
++            })
++            .await;
++            let stands = match self.file.found() {
++                Some(Found::Record(r)) => Some(r.phase),
++                Some(Found::Unreadable(why)) => panic!("{why}"),
++                None => None,
++            };
++            let decided = self.last().0 == "decide";
++            (outcome, stands, decided)
++        }
++
++        fn seen(&self) -> Vec<(&'static str, Option<Phase>)> {
++            self.fake.seen.lock().unwrap().clone()
++        }
++
++        fn last(&self) -> (&'static str, Option<Phase>) {
++            *self.fake.seen.lock().unwrap().last().unwrap()
++        }
++    }
++
++    use Phase::{Armed, Keeping, Restored as Back, Restoring};
++
++    /// §7.4: each phase is on the disk before the step it speaks for, and the record goes last.
++    #[tokio::test]
++    async fn every_phase_stands_before_its_step() {
++        let mut b = bench(read_regular);
++        assert_eq!(b.run(Ok(())).await, (Outcome::Kept, None, true));
++        let kept = [
++            ("apply", Some(Armed)),
++            ("probe", Some(Armed)),
++            ("decide", Some(Keeping)),
++        ];
++        assert_eq!(b.seen(), kept);
++
++        let mut b = bench(read_regular);
++        b.fake.probe = Err("no".into());
++        let (outcome, stands, _) = b.run(Ok(())).await;
++        assert!(matches!(outcome, Outcome::Reverted { .. }));
++        assert_eq!(stands, None);
++        assert_eq!(
++            b.seen()[2..],
++            [("restore", Some(Restoring)), ("decide", Some(Back))]
++        );
++
++        // a failed restore stays `restoring`: it is never tried again by itself
++        let mut b = bench(read_regular);
++        b.fake.probe = Err("no".into());
++        b.fake.restore = Err("nor back".into());
++        let (outcome, stands, _) = b.run(Ok(())).await;
++        assert!(matches!(outcome, Outcome::RevertFailed { .. }));
++        assert_eq!(stands, None);
++        assert_eq!(
++            b.seen()[2..],
++            [("restore", Some(Restoring)), ("decide", Some(Restoring))]
++        );
++
++        // an apply that wrote something is taken back, one that wrote nothing has nothing to
++        for (wrote, last) in [(true, ("decide", Some(Back))), (false, ("decide", None))] {
++            let mut b = bench(read_regular);
++            b.fake.apply = Err(NotApplied {
++                why: "no".into(),
++                wrote,
++            });
++            assert_eq!(b.run(Ok(())).await.1, None);
++            assert_eq!(b.last(), last, "{wrote}");
++        }
++    }
++
++    /// A decision that cannot be completed leaves the record for the next start to finish it by.
++    #[tokio::test]
++    async fn an_unfinished_decision_keeps_its_record() {
++        let mut b = bench(read_regular);
++        let ended = b.run(Err("the store is gone".into())).await;
++        assert_eq!(ended, (Outcome::Kept, Some(Keeping), true));
++        let busy = NodeLock::default().free(&b.file).unwrap_err();
++        assert_eq!(busy, Busy::Unfinished(b.id.clone(), Keeping));
++
++        let mut b = bench(read_regular);
++        b.fake.probe = Err("no".into());
++        assert_eq!(b.run(Err("the store is gone".into())).await.1, Some(Back));
++    }
++
++    /// A phase that does not reach the disk: a change in effect is not left under an `armed` record
++    /// it would be taken back by, and a restore is not held up.
++    #[tokio::test]
++    async fn a_phase_that_does_not_read_back() {
++        let only_armed: ReadBack = |path, max| {
++            let (bytes, meta) = read_regular(path, max)?;
++            let armed = UndoRecord::parse(&bytes).is_some_and(|r| r.phase == Phase::Armed);
++            match armed {
++                true => Ok((bytes, meta)),
++                false => Err(std::io::Error::other("Input/output error")),
++            }
++        };
++        let mut b = bench(only_armed);
++        assert_eq!(b.run(Ok(())).await, (Outcome::Kept, None, true));
++        assert_eq!(b.last(), ("decide", None));
++
++        let mut b = bench(only_armed);
++        b.fake.probe = Err("no".into());
++        let (outcome, stands, decided) = b.run(Ok(())).await;
++        assert!(matches!(outcome, Outcome::Reverted { .. }));
++        assert_eq!((stands, decided), (None, true));
++    }
++
++    /// The node is held by one attempt at a time and let go however it ends, a panic included.
++    #[test]
++    fn the_lock_never_waits_and_is_always_let_go() {
++        let b = bench(read_regular);
++        let lock = NodeLock::default();
++        let other = AttemptId::mint().unwrap();
++        let held = lock.take(b.id.clone(), &b.file).unwrap();
++        assert_eq!(held.attempt(), &b.id);
++        let busy = lock.take(other.clone(), &b.file).unwrap_err();
++        assert_eq!(busy, Busy::Applying(b.id.clone()));
++        assert!(busy.to_string().contains(b.id.as_str()));
++        drop(held);
++        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let _held = lock.take(other, &b.file).unwrap();
++            panic!("mid-apply");
++        }));
++        assert!(died.is_err());
++        assert_eq!(lock.free(&b.file), Ok(()));
+     }
+ }
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/undo.rs b/1-bootstrap/crates/node111/src/daemon/heal/undo.rs
+index 3452bba..c667fb8 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/undo.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/undo.rs
+@@ -1,22 +1,523 @@
+-//! Layer 9 (§7.4 step 2 and the phases; §7.5 "Armed at start = revert"; Layer 8's J2): T0 stub;
+-//! filled by row D20 (the undo file and the guard) and row D21 (the reconciliation at start).
++//! Layer 9 (§7.4 step 2 and the phases of steps 4 to 6; §4's path table; §19 hard rule 3; Layer 8's
++//! J2). Row D20: the undo record on disk. To come: D21 (what the next start makes of each phase,
++//! §7.5) and D32 (`blocked`: the human's restore, and its removal at a dismiss).
+ //!
+-//! `state/heal/undo` = `{schema: 1, phase, proposal_id|null, attempt_id, action, target, snapshot,
+-//! release, starts, armed: {boot_id, mono_ms}}`, atomic 0600 with fsync, written after
+-//! `decision_begin` and before an action's first effect; a record that does not re-read equal
+-//! refuses the action. Its phases are `armed`, `keeping`, `restoring`, `restored` and `blocked`;
+-//! the file is removed last. While it exists, or the node-wide lock is held, every accept and every
+-//! `apply_unrecorded` answers `409 busy`. At start, before serving and with the store closed, the
+-//! file is reconciled by its phase: the previous run's `armed` record is restored cold, at most
+-//! once; a stale one, or `restoring`, reads `revert_failed`; `restored` and `keeping` are finished
+-//! once the store opens; `blocked` stays for the human.
++//! **The file** `state/heal/undo` ([`UndoFile`]) is what puts a node back when the power goes in the
++//! middle of a change: one [`UndoRecord`], the change's target as it was and the run that armed it.
++//! Atomic, 0600 from its creation, the file and its directory synced at each write. It stands from
++//! before an action's first effect to after the change's decision, and while it stands no other
++//! change starts ([`super::engine::NodeLock`]). Only `111d`, holding the node, writes it.
+ //!
+-//! T0: the names only; nothing is read or written.
+-#![allow(dead_code)]
++//! **Armed or refused** ([`Undo::arm`]). The record is read back through the reader a start uses
++//! ([`UndoRecord::parse`]) and must equal what was written; else it is removed and the action does
++//! not start.
++//!
++//! **The phases** ([`Phase`]) each say what a start may still do with the snapshot, so each is on the
++//! disk before the step it speaks for.
++//!
++//! **What it is bound to.** `release` and `starts` are read from the run marker as it stands on the
++//! disk (§3.3), which is what the next start compares them with. Without a marker both are `null`:
++//! bound to no run, never restored by itself.
++//!
++//! **A snapshot can hold secrets** (an interface's passphrase): it is in no log line, no `Debug` and
++//! no problem, and neither is any text of a record that does not read.
++
++use super::engine::Bytes;
++use super::incident::{AttemptId, Mark};
++use super::witness::RunMarker;
++use crate::daemon::carrier::ntfy::{b64url_decode, b64url_encode};
++use crate::daemon::state::heal::{self as j2, prepare_dir, J2File};
++use crate::daemon::DaemonLayout;
++use crate::heal_witness::BootId;
++use crate::util::fs::{atomic_write, fsync_dir, read_regular};
++use serde::{Deserialize, Serialize};
++use std::fmt;
++use std::fs::Metadata;
++use std::io;
++use std::os::unix::ffi::OsStrExt;
++use std::path::{Path, PathBuf};
++
++/// The most of a run marker that is read (it is written with at most 128 B, §3.3 rule 1).
++const MARKER_READ_MAX: u64 = 1024;
++
++/// The names [`atomic_write`] gives a record before its rename.
++const TMP_PREFIX: &[u8] = b".undo.tmp-";
++
++/// The most entries of `state/heal/` one sweep looks at (§4's path table puts a handful there).
++const SWEEP_MAX: usize = 64;
++
++// ---------------------------------------------------------------- the record
++
++/// Where a change is (§7.4), for the start that finds the file (§7.5).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Phase {
++    /// Before the action's first effect, to its probe's verdict.
++    Armed,
++    /// Every action of the change is in effect: only its records are left to write.
++    Keeping,
++    /// Before the snapshot goes back.
++    Restoring,
++    /// The snapshot is back: only the records are left to write.
++    Restored,
++    /// The snapshot needs a consent to go back: it waits for the human.
++    Blocked,
++}
++
++/// When a record was armed: shown, never compared.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct ArmedAt {
++    /// 32 hex digits, or `-` when the kernel's boot id cannot be read.
++    pub boot_id: String,
++    /// `CLOCK_BOOTTIME` in milliseconds.
++    pub mono_ms: u64,
++}
++
++/// `state/heal/undo` (§7.4 step 2).
++#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct UndoRecord {
++    pub schema: u32,
++    pub phase: Phase,
++    /// `None`: a change that is no proposal's.
++    pub proposal_id: Option<String>,
++    pub attempt_id: AttemptId,
++    /// The vocabulary name, which finds the cold restore ([`super::actions::restore_cold`]).
++    pub action: String,
++    /// What the action changes; empty for one that has no target.
++    pub target: String,
++    /// The action's own snapshot ([`super::engine::Action::snapshot`]).
++    #[serde(with = "base64_text")]
++    pub snapshot: Bytes,
++    /// The run marker's `release` and `starts`; `None` when no marker stood (module doc).
++    pub release: Option<String>,
++    pub starts: Option<u32>,
++    pub armed: ArmedAt,
++}
++
++impl UndoRecord {
++    /// The record in the file's bytes, which are not trusted; `None` for anything else.
++    pub fn parse(bytes: &[u8]) -> Option<UndoRecord> {
++        serde_json::from_slice::<UndoRecord>(bytes)
++            .ok()
++            .filter(|r| r.schema == 1)
++    }
++}
++
++impl fmt::Debug for UndoRecord {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(
++            f,
++            "UndoRecord({} {:?} {}, {} B)",
++            self.attempt_id,
++            self.phase,
++            self.action,
++            self.snapshot.len()
++        )
++    }
++}
++
++/// The snapshot as text: base64url without padding, the strict pair the ntfy carrier holds.
++mod base64_text {
++    use super::{b64url_decode, b64url_encode};
++    use serde::de::Error;
++    use serde::{Deserialize, Deserializer, Serializer};
++
++    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
++        s.serialize_str(&b64url_encode(bytes))
++    }
++
++    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
++        let text = String::deserialize(d)?;
++        b64url_decode(&text).ok_or_else(|| D::Error::custom("the snapshot is not base64"))
++    }
++}
++
++// ---------------------------------------------------------------- the file
++
++/// How a file is read whole, up to a bound: [`read_regular`]; a test's own reads back something
++/// else.
++pub type ReadBack = fn(&Path, u64) -> io::Result<(Vec<u8>, Metadata)>;
++
++/// What stands at `state/heal/undo`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Found {
++    Record(Box<UndoRecord>),
++    /// Something that is no record, or cannot be read, and why (none of its text).
++    Unreadable(String),
++}
++
++/// `state/heal/undo` of one node.
++pub struct UndoFile {
++    dir: PathBuf,
++    read_back: ReadBack,
++}
++
++impl UndoFile {
++    pub fn new(layout: &DaemonLayout) -> Self {
++        Self::read_through(layout, read_regular)
++    }
++
++    /// [`Self::new`] with its reads through `read_back`.
++    pub fn read_through(layout: &DaemonLayout, read_back: ReadBack) -> Self {
++        UndoFile {
++            dir: j2::dir(&layout.root),
++            read_back,
++        }
++    }
++
++    fn path(&self) -> PathBuf {
++        self.dir.join(J2File::Undo.name())
++    }
++
++    /// What stands there; `None` only when nothing does: a path that cannot be looked at counts as
++    /// one that stands.
++    pub fn found(&self) -> Option<Found> {
++        let at = self.path();
++        match std::fs::symlink_metadata(&at) {
++            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
++            Err(e) => return Some(Found::Unreadable(e.to_string())),
++            Ok(_) => {}
++        }
++        Some(match (self.read_back)(&at, j2::FILE_MAX) {
++            Ok((bytes, _)) => match UndoRecord::parse(&bytes) {
++                Some(record) => Found::Record(Box::new(record)),
++                None => Found::Unreadable("it holds no undo record".into()),
++            },
++            // it went between the two looks
++            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
++            Err(e) => Found::Unreadable(e.to_string()),
++        })
++    }
++
++    /// `record` on the disk, whole and synced, and read back equal.
++    fn write(&self, record: &UndoRecord) -> Result<(), String> {
++        let json = serde_json::to_vec(record).map_err(|e| e.to_string())?;
++        if json.len() as u64 > j2::FILE_MAX {
++            return Err(format!("it is over {} bytes", j2::FILE_MAX));
++        }
++        let made = !self.dir.exists();
++        prepare_dir(&self.dir).map_err(|e| format!("state/heal/: {e}"))?;
++        if made {
++            // its own entry too, or the record goes with it
++            let parent = self.dir.parent().unwrap_or(&self.dir);
++            fsync_dir(parent).map_err(|e| format!("{e:#}"))?;
++        }
++        atomic_write(&self.path(), &json, 0o600).map_err(|e| format!("{e:#}"))?;
++        match self.found() {
++            Some(Found::Record(back)) if *back == *record => Ok(()),
++            Some(Found::Unreadable(why)) => Err(format!("it does not read back: {why}")),
++            _ => Err("it does not read back as it was written".into()),
++        }
++    }
++
++    /// The file gone, and its going synced.
++    fn remove(&self) -> Result<(), String> {
++        match std::fs::remove_file(self.path()) {
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
++            Err(e) => Err(e.to_string()),
++            Ok(()) => fsync_dir(&self.dir).map_err(|e| format!("{e:#}")),
++        }
++    }
++
++    /// The records a power cut left between their creation and their rename: each holds a snapshot.
++    /// Whoever holds the node calls this, so none of them is being written. Best effort.
++    fn sweep(&self) {
++        let Ok(entries) = std::fs::read_dir(&self.dir) else {
++            return;
++        };
++        for entry in entries.take(SWEEP_MAX).flatten() {
++            if entry.file_name().as_bytes().starts_with(TMP_PREFIX)
++                && entry.file_type().is_ok_and(|t| t.is_file())
++            {
++                let _ = std::fs::remove_file(entry.path());
++            }
++        }
++    }
++
++    /// The run marker as the next start will read it.
++    fn marker(&self) -> Option<RunMarker> {
++        let (bytes, _) = read_regular(&self.dir.join(J2File::Run.name()), MARKER_READ_MAX).ok()?;
++        let marker = serde_json::from_slice::<RunMarker>(&bytes).ok();
++        marker.filter(|m| m.schema == 1)
++    }
++}
++
++// ---------------------------------------------------------------- one change's undo
++
++/// The undo of the change that holds the node, action after action: at most one record, the latest
++/// action's.
++pub struct Undo<'a> {
++    file: &'a UndoFile,
++    proposal_id: Option<String>,
++    attempt_id: AttemptId,
++    /// The record that stands.
++    record: Option<UndoRecord>,
++}
++
++impl<'a> Undo<'a> {
++    pub fn new(file: &'a UndoFile, proposal_id: Option<&str>, attempt_id: &AttemptId) -> Self {
++        Undo {
++            file,
++            proposal_id: proposal_id.map(str::to_string),
++            attempt_id: attempt_id.clone(),
++            record: None,
++        }
++    }
++
++    /// A record of this change stands.
++    pub fn stands(&self) -> bool {
++        self.record.is_some()
++    }
++
++    /// Arm the undo of `action` before its first effect. An error is why it is not armed, and then
++    /// nothing may be done.
++    pub fn arm(&mut self, action: &str, target: &str, snapshot: Bytes) -> Result<(), String> {
++        let marker = self.file.marker();
++        if marker.is_none() {
++            eprintln!(
++                "111 heal: {}: no run marker reads: a restart in the middle of {action} would not \
++                 take it back by itself",
++                self.attempt_id
++            );
++        }
++        let now = Mark::now(0);
++        let (release, starts) = marker.map(|m| (m.release, m.starts)).unzip();
++        let record = UndoRecord {
++            schema: 1,
++            phase: Phase::Armed,
++            proposal_id: self.proposal_id.clone(),
++            attempt_id: self.attempt_id.clone(),
++            action: action.into(),
++            target: target.into(),
++            snapshot,
++            release,
++            starts,
++            armed: ArmedAt {
++                boot_id: now.boot_id().map_or("-", BootId::as_str).into(),
++                mono_ms: now.mono_ms(),
++            },
++        };
++        self.file.sweep();
++        self.record = None;
++        if let Err(why) = self.file.write(&record) {
++            // whatever it left guards nothing
++            if let Err(e) = self.file.remove() {
++                eprintln!("111 heal: {}: state/heal/undo stays: {e}", self.attempt_id);
++            }
++            return Err(why);
++        }
++        self.record = Some(record);
++        Ok(())
++    }
++
++    /// The snapshot of the record that stands; empty with none, which no restore takes.
++    pub fn snapshot(&self) -> Bytes {
++        let record = self.record.as_ref();
++        record.map(|r| r.snapshot.clone()).unwrap_or_default()
++    }
++
++    /// Rewrite the record that stands with `phase`; on an error the disk may hold either phase.
++    pub fn mark(&mut self, phase: Phase) -> Result<(), String> {
++        let Some(record) = &mut self.record else {
++            return Ok(());
++        };
++        let before = std::mem::replace(&mut record.phase, phase);
++        let written = self.file.write(record);
++        if written.is_err() {
++            record.phase = before;
++        }
++        written
++    }
++
++    /// Remove the record that stands: there is nothing left to take back, or to finish.
++    pub fn clear(&mut self) -> Result<(), String> {
++        if self.stands() {
++            self.file.remove()?;
++            self.record = None;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::PermissionsExt;
++
++    fn layout(dir: &tempfile::TempDir) -> DaemonLayout {
++        DaemonLayout {
++            root: dir.path().into(),
++            etc: dir.path().join("etc"),
++        }
++    }
++
++    fn mark_run(file: &UndoFile, text: &str) {
++        prepare_dir(&file.dir).unwrap();
++        std::fs::write(file.dir.join("run"), text).unwrap();
++    }
++
++    const MARKER: &str =
++        r#"{"schema":1,"boot_id":"-","release":"2026.12.25","clean":false,"starts":7}"#;
++
++    /// §7.4 step 2: the record's shape, its mode, and what a reader gets back of any snapshot.
++    #[test]
++    fn a_record_is_whole_private_and_reads_back() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = UndoFile::new(&layout(&dir));
++        mark_run(&file, MARKER);
++        let id = AttemptId::mint().unwrap();
++        for snapshot in [vec![], b"\0\xff\xfe+/=".to_vec(), vec![0xfb; 4096]] {
++            let mut undo = Undo::new(&file, Some("prop-1"), &id);
++            undo.arm("rns.region.set", "t", snapshot.clone()).unwrap();
++            let at = file.path();
++            let mode = std::fs::metadata(&at).unwrap().permissions().mode();
++            assert_eq!(mode & 0o777, 0o600);
++            let v: serde_json::Value =
++                serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
++            let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
++            keys.sort();
++            assert_eq!(
++                keys,
++                [
++                    "action",
++                    "armed",
++                    "attempt_id",
++                    "phase",
++                    "proposal_id",
++                    "release",
++                    "schema",
++                    "snapshot",
++                    "starts",
++                    "target"
++                ]
++            );
++            assert_eq!(
++                (
++                    &v["schema"],
++                    &v["phase"],
++                    &v["proposal_id"],
++                    &v["attempt_id"]
++                ),
++                (
++                    &1.into(),
++                    &"armed".into(),
++                    &"prop-1".into(),
++                    &id.as_str().into()
++                )
++            );
++            assert_eq!(
++                (&v["release"], &v["starts"]),
++                (&"2026.12.25".into(), &7.into())
++            );
++            let Some(Found::Record(r)) = file.found() else {
++                panic!("it does not read")
++            };
++            assert_eq!(r.snapshot, snapshot);
++            assert_eq!(undo.snapshot(), snapshot);
++            undo.mark(Phase::Keeping).unwrap();
++            assert_eq!(undo.record.as_ref().unwrap().phase, Phase::Keeping);
++            undo.clear().unwrap();
++            assert_eq!(file.found(), None);
++        }
++    }
++
++    /// §7.5: a run whose marker does not read arms a record bound to no run.
++    #[test]
++    fn without_a_marker_the_record_is_bound_to_no_run() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = UndoFile::new(&layout(&dir));
++        let id = AttemptId::mint().unwrap();
++        for marker in [
++            None,
++            Some("{"),
++            Some(&*MARKER.replace(r#""schema":1"#, r#""schema":2"#)),
++        ] {
++            if let Some(text) = marker {
++                mark_run(&file, text);
++            }
++            let mut undo = Undo::new(&file, None, &id);
++            undo.arm("a", "", vec![1]).unwrap();
++            let r = undo.record.as_ref().unwrap();
++            assert_eq!((&r.release, r.starts, &r.proposal_id), (&None, None, &None));
++        }
++    }
++
++    /// The bytes are not trusted: anything but a whole record of this schema is none, and nothing a
++    /// path at `state/heal/undo` can be reads as an absent one.
++    #[test]
++    fn what_is_no_record_stands_all_the_same() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = UndoFile::new(&layout(&dir));
++        let id = AttemptId::mint().unwrap();
++        let mut undo = Undo::new(&file, None, &id);
++        undo.arm("a", "", b"hunter2".to_vec()).unwrap();
++        let good = std::fs::read_to_string(file.path()).unwrap();
++        assert!(UndoRecord::parse(good.as_bytes()).is_some());
++        let swap = |a: &str, b: &str| {
++            assert!(good.contains(a), "{a}");
++            good.replacen(a, b, 1)
++        };
++        for bad in [
++            String::new(),
++            "{}".into(),
++            good[..good.len() - 1].into(),
++            format!("{good}x"),
++            swap(r#""schema":1"#, r#""schema":2"#),
++            swap(r#""armed""#, r#""arming""#),
++            swap(id.as_str(), "att-../../x"),
++            swap(&b64url_encode(b"hunter2"), "a+b="),
++            swap(&b64url_encode(b"hunter2"), "a"),
++        ] {
++            std::fs::write(file.path(), &bad).unwrap();
++            let Some(Found::Unreadable(why)) = file.found() else {
++                panic!("{bad} reads")
++            };
++            assert!(!why.contains("hunter2") && !why.contains("schema"), "{why}");
++        }
++        std::fs::write(file.path(), vec![b' '; j2::FILE_MAX as usize + 1]).unwrap();
++        assert!(matches!(file.found(), Some(Found::Unreadable(_))));
++        std::fs::remove_file(file.path()).unwrap();
++        // a link to a record is not one, and a record is not written through it
++        let outside = dir.path().join("outside");
++        std::fs::write(&outside, &good).unwrap();
++        std::os::unix::fs::symlink(&outside, file.path()).unwrap();
++        assert!(matches!(file.found(), Some(Found::Unreadable(_))));
++        Undo::new(&file, None, &id).arm("b", "", vec![]).unwrap();
++        assert_eq!(std::fs::read_to_string(&outside).unwrap(), good);
++        std::fs::remove_file(file.path()).unwrap();
++        std::fs::create_dir(file.path()).unwrap();
++        assert!(matches!(file.found(), Some(Found::Unreadable(_))));
++    }
+ 
+-/// The undo record `state/heal/undo` (§7.4 step 2). T0: the name only.
+-pub struct UndoRecord;
++    /// A snapshot past what a start reads arms nothing, and leaves nothing.
++    #[test]
++    fn a_snapshot_over_the_bound_is_not_armed() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = UndoFile::new(&layout(&dir));
++        let mut undo = Undo::new(&file, None, &AttemptId::mint().unwrap());
++        let why = undo
++            .arm("a", "", vec![7; j2::FILE_MAX as usize])
++            .unwrap_err();
++        assert!(why.contains("over"), "{why}");
++        assert!(!undo.stands());
++        assert_eq!(file.found(), None);
++    }
+ 
+-/// The undo file's phase: `armed`, `keeping`, `restoring`, `restored` or `blocked` (§7.5). T0: the
+-/// name only.
+-pub struct Phase;
++    /// §19 hard rule 3: a snapshot is in no `Debug` text.
++    #[test]
++    fn a_record_s_debug_holds_no_snapshot() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = UndoFile::new(&layout(&dir));
++        let mut undo = Undo::new(&file, None, &AttemptId::mint().unwrap());
++        undo.arm("a", "", b"hunter2".to_vec()).unwrap();
++        let said = format!("{:?}", file.found());
++        for form in [
++            "hunter2".to_string(),
++            b64url_encode(b"hunter2"),
++            "104, 117".into(),
++        ] {
++            assert!(!said.contains(&form), "{said}");
++        }
++        assert!(said.contains("7 B"), "{said}");
++    }
++}
+diff --git a/1-bootstrap/crates/node111/tests/heal_engine.rs b/1-bootstrap/crates/node111/tests/heal_engine.rs
+index d02ad57..8abb424 100644
+--- a/1-bootstrap/crates/node111/tests/heal_engine.rs
++++ b/1-bootstrap/crates/node111/tests/heal_engine.rs
+@@ -9,29 +9,43 @@
+ //! the recorder does. rnsd is a stand-in that lists what `rns/config` holds, with the same edits of
+ //! its reading that force the tape's failures. The same four through the typed dispatch leave the
+ //! same files. Then what the tape cannot show: the dispatch refuses a † action in a repair or a fix
+-//! (§7.2), a plan writes nothing, the cold restore of a run that died, and the node-wide lock.
++//! (§7.2), a plan writes nothing, and the cold restore of a run that died.
++//!
++//! Row D20, the undo record and the guard (§7.4 step 2, §16 rows 15 and 18): a record that does not
++//! read back equal refuses the change before its first effect (G20 (17)); while an apply holds the
++//! node (G20 (5)) or a record stands (G20 (12)) an accept and a posture PATCH are `409 busy` with the
++//! attempt id, nothing armed; and what a power cut leaves at each `NODE111_HEAL_PAUSE_AT`, taken from
++//! a child process killed there.
+ 
+ mod common;
+ 
++use node111::daemon::dashboard::api_v1::transport::TransportApi;
++use node111::daemon::dashboard::api_v1::{ApiConfig, ApiState};
++use node111::daemon::dashboard::{routes, serve_listener, DashboardState};
++
+ use node111::daemon::devices::applier::{
+-    Applier, ApplierConfig, ApplierRequest, ApplyProbe, BoxFut, DecisionFile, DeviceLookup,
+-    OneShotError, OneShots, Refusal, SpineProbe,
++    Applier, ApplierConfig, ApplierRequest, ApplyError, ApplyProbe, BoxFut, DecisionFile,
++    DeviceLookup, OneShotError, OneShots, Refusal, SpineProbe,
+ };
+ use node111::daemon::devices::registry::TargetError;
+ use node111::daemon::heal::action;
+ use node111::daemon::heal::actions::{implementation, restore_cold, Source};
+-use node111::daemon::heal::engine::{attempt, Action, Diff, Outcome, Reach};
++use node111::daemon::heal::engine::{attempt, settle, Action, Busy, Diff, Outcome, Reach};
++use node111::daemon::heal::incident::AttemptId;
++use node111::daemon::heal::undo::{ArmedAt, Phase, ReadBack, Undo, UndoFile, UndoRecord};
+ use node111::daemon::state::service::StateService;
+ use node111::daemon::transport::posture::{RnsdChild, Spine};
+-use node111::daemon::transport::rnstatus::{InterfaceFacts, Rnstatus};
++use node111::daemon::transport::rnstatus::{FactsCache, InterfaceFacts, Rnstatus, TickConfig};
+ use node111::daemon::transport::{config, interfaces};
+ use node111::daemon::DaemonLayout;
++use node111::util::fs::read_regular;
+ use node111::util::hash::sha256_bytes;
+ use node111::util::run::{Output, Runner};
+ use serde_json::{json, Value};
++use std::io::{BufRead, Read, Write};
+ use std::os::unix::fs::PermissionsExt;
+ use std::path::{Path, PathBuf};
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, RwLock};
+ use std::time::Duration;
+ 
+ const TAPES: &str = concat!(
+@@ -78,6 +92,8 @@ enum Reads {
+     /// It keeps listing this one.
+     Keeps(&'static str),
+     RegionPutBack,
++    /// Nothing, as long as [`Node::reading`] is held: an apply stays in its probe.
++    Held,
+ }
+ 
+ fn reads(case: &str) -> Reads {
+@@ -151,6 +167,7 @@ struct Probe {
+     real: SpineProbe,
+     file: PathBuf,
+     reads: Reads,
++    reading: Arc<tokio::sync::Mutex<()>>,
+ }
+ 
+ impl ApplyProbe for Probe {
+@@ -164,6 +181,12 @@ impl ApplyProbe for Probe {
+         self.real.helpers_attached()
+     }
+     fn file_region(&self) -> BoxFut<'_, Result<Option<String>, String>> {
++        if self.reads == Reads::Held {
++            return Box::pin(async {
++                let _read = self.reading.lock().await;
++                self.real.file_region().await
++            });
++        }
+         if self.reads == Reads::RegionPutBack {
+             let text = std::fs::read_to_string(&self.file).unwrap();
+             let back = text.replace(r#"region = "US""#, r#"region = "EU_868""#);
+@@ -184,18 +207,21 @@ impl DeviceLookup for Boards {
+ }
+ 
+ /// The one-shots' handlers: they answer what the tape's daemon answered, and say what they were
+-/// asked.
++/// asked. A one-shot arms no undo, and none of an earlier action stands while it runs.
+ struct Handlers {
+     result: Value,
+     asked: Arc<Mutex<Vec<String>>>,
++    undo: PathBuf,
+ }
+ 
+ impl OneShots for Handlers {
+     fn identify<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Value, OneShotError>> {
++        assert!(!self.undo.exists());
+         self.asked.lock().unwrap().push(format!("identify {id}"));
+         Box::pin(async { Ok(self.result.clone()) })
+     }
+     fn restart<'a>(&'a self, id: &'a str) -> BoxFut<'a, Result<Value, OneShotError>> {
++        assert!(!self.undo.exists());
+         self.asked.lock().unwrap().push(format!("restart {id}"));
+         Box::pin(async { Ok(self.result.clone()) })
+     }
+@@ -209,58 +235,74 @@ fn tape(case: &str) -> Value {
+ /// A node as the tape's cases start: LAN sharing on, no category, the start file, `rns/config`
+ /// rendered.
+ struct Node {
+-    dir: tempfile::TempDir,
++    _dir: Option<tempfile::TempDir>,
+     layout: DaemonLayout,
+     spine: Arc<Spine>,
+     applier: Arc<Applier>,
+     state: StateService,
+     asked: Arc<Mutex<Vec<String>>>,
++    reading: Arc<tokio::sync::Mutex<()>>,
+ }
+ 
+ fn node(reads: Reads, one_shot: Value) -> Node {
+     let dir = tempfile::tempdir().unwrap();
+-    let root = dir.path().to_path_buf();
++    let mut n = node_at(dir.path(), reads, one_shot, read_regular);
++    n._dir = Some(dir);
++    n
++}
++
++/// A node at `root`, its files made unless they stand; its undo records are read through
++/// `read_back`.
++fn node_at(root: &Path, reads: Reads, one_shot: Value, read_back: ReadBack) -> Node {
++    let root = root.to_path_buf();
+     let layout = DaemonLayout {
+         root: root.clone(),
+         etc: root.join("etc"),
+     };
+     let st = layout.state_dir();
+-    std::fs::create_dir_all(&st).unwrap();
+-    std::fs::create_dir_all(&layout.etc).unwrap();
+-    std::fs::write(layout.etc.join("env"), "DASHBOARD_LAN=true\n").unwrap();
+-    std::fs::write(interfaces::path(&st), start_file()).unwrap();
++    if !interfaces::path(&st).exists() {
++        std::fs::create_dir_all(&st).unwrap();
++        std::fs::create_dir_all(&layout.etc).unwrap();
++        std::fs::write(layout.etc.join("env"), "DASHBOARD_LAN=true\n").unwrap();
++        std::fs::write(interfaces::path(&st), start_file()).unwrap();
++    }
+     let spine = spine_at(&layout, reads.clone());
+     spine.set_rnsd(Arc::new(Child));
+     let probe = Probe {
+         real: SpineProbe::new(Arc::clone(&spine), Some(Arc::new(Child)), None),
+         file: interfaces::path(&st),
+         reads: reads.clone(),
++        reading: Arc::default(),
+     };
++    let reading = Arc::clone(&probe.reading);
+     // a forced failure runs its whole window out, a kept change leaves early
+-    let kept = matches!(reads, Reads::Plain | Reads::AllUp);
++    let kept = matches!(reads, Reads::Plain | Reads::AllUp | Reads::Held);
+     let state = common::state_service(&root);
+     let asked = Arc::<Mutex<Vec<String>>>::default();
+-    let applier = Applier::new(
++    let applier = Applier::with_undo(
+         Arc::clone(&spine),
+         Arc::new(probe),
+         Arc::new(Boards),
+         Arc::new(Handlers {
+             result: one_shot,
+             asked: Arc::clone(&asked),
++            undo: root.join(UNDO),
+         }),
+         Arc::new(DecisionFile::new(state.clone())),
+         ApplierConfig {
+             probe_window: Duration::from_millis(if kept { 1_500 } else { 200 }),
+             probe_interval: Duration::from_millis(20),
+         },
++        UndoFile::read_through(&layout, read_back),
+     );
+     Node {
+-        dir,
++        _dir: None,
+         layout,
+         spine,
+         applier,
+         state,
+         asked,
++        reading,
+     }
+ }
+ 
+@@ -292,6 +334,16 @@ fn files(layout: &DaemonLayout) -> Files {
+     WRITTEN.map(|rel| std::fs::read(layout.root.join(rel)).unwrap())
+ }
+ 
++const UNDO: &str = "state/heal/undo";
++
++/// Neither an undo record nor a half-written one stands.
++fn assert_no_undo(layout: &DaemonLayout) {
++    let dir = std::fs::read_dir(layout.root.join("state/heal"));
++    let names = dir.into_iter().flatten().map(|e| e.unwrap().file_name());
++    let left: Vec<_> = names.filter(|n| n != "run").collect();
++    assert!(left.is_empty(), "{left:?}");
++}
++
+ /// The same as a tape's `files` rows: mode and SHA-256, the `rpc_key`'s value normalised.
+ fn rows(layout: &DaemonLayout) -> Vec<Value> {
+     WRITTEN
+@@ -338,6 +390,7 @@ async fn replay(case: &'static str) -> Node {
+     record["at"] = "NORMALISED".into();
+     assert_eq!(record, tape["decision"], "{case}");
+     assert_eq!(rows(&n.layout), taped_rows(&tape), "{case}");
++    assert_no_undo(&n.layout);
+     n
+ }
+ 
+@@ -408,7 +461,11 @@ async fn a_typed_action_is_dispatched_to_the_same_implementation() {
+                 panic!("{case}: no diff")
+             };
+             assert_eq!(*before, n.spine.file());
+-            let outcome = attempt(&mut *a).await;
++            let file = UndoFile::new(&n.layout);
++            let mut undo = Undo::new(&file, None, &AttemptId::mint().unwrap());
++            let outcome = attempt(&mut *a, "", &mut undo).await;
++            settle(&mut undo, kept, || Ok(())).await;
++            assert_no_undo(&n.layout);
+             if kept {
+                 assert_eq!(outcome, Outcome::Kept, "{case}");
+                 assert_eq!(*after, n.spine.file(), "{case}");
+@@ -453,7 +510,11 @@ async fn the_dispatch_and_the_plan_refuse_before_any_write() {
+     assert!(matches!(plan.preflight, Err(Refusal::NotFound(_))));
+     assert_eq!(plan.diff, Diff::Nothing);
+     // and an apply without a plan does nothing
+-    assert!(matches!(attempt(&mut *a).await, Outcome::NotApplied(_)));
++    let file = UndoFile::new(&n.layout);
++    let mut undo = Undo::new(&file, None, &AttemptId::mint().unwrap());
++    let outcome = attempt(&mut *a, "Nope", &mut undo).await;
++    assert!(matches!(outcome, Outcome::NotApplied(_)));
++    assert_no_undo(&n.layout);
+     assert_eq!(files(&n.layout), before);
+     // sharing is on and transport off on this node
+     for (posture, removes) in [
+@@ -571,7 +632,7 @@ async fn a_cold_restore_refuses_what_it_cannot_read() {
+     assert!(restore_cold(&n.layout, action, &snapshot).is_err());
+     assert_eq!(std::fs::read(&file).unwrap(), b"schema = 2\nnew = true\n");
+ 
+-    let outside = n.dir.path().join("outside");
++    let outside = n.layout.root.join("outside");
+     std::fs::write(&outside, "not ours").unwrap();
+     std::fs::remove_file(&file).unwrap();
+     std::os::unix::fs::symlink(&outside, &file).unwrap();
+@@ -594,22 +655,409 @@ async fn a_cold_restore_never_leaves_a_file_that_does_not_load() {
+     assert_eq!(interfaces::read(&file).unwrap(), n.spine.file());
+ }
+ 
+-/// §7.4: the applier's one lock is the engine's. While another apply of the node holds it, a proposal
+-/// writes nothing, not even its pending record.
+-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn one_apply_at_a_time_on_a_node() {
++// ---------------------------------------------------------------- row D20: the undo and the guard
++
++/// What the run that arms has on the disk (§3.3).
++fn mark_run(layout: &DaemonLayout) {
++    let heal = layout.root.join("state/heal");
++    std::fs::create_dir_all(&heal).unwrap();
++    let marker = json!({"schema": 1, "boot_id": "0f".repeat(16), "release": "2026.12.25",
++        "clean": false, "starts": 7});
++    std::fs::write(heal.join("run"), marker.to_string()).unwrap();
++}
++
++fn undo_record(layout: &DaemonLayout) -> UndoRecord {
++    UndoRecord::parse(&std::fs::read(layout.root.join(UNDO)).unwrap()).unwrap()
++}
++
++/// The daemon's routes over `n`, on trusted loopback.
++async fn served(n: &Node) -> u16 {
++    let mut dash = DashboardState::new("2026.12.25");
++    dash.node_id = Some(OWN.into());
++    let config = ApiConfig::new(n.layout.clone(), false);
++    let api = ApiState::new(Arc::new(RwLock::new(dash)), config);
++    api.insert_ext(n.state.clone());
++    api.insert_ext(Arc::clone(&n.applier));
++    api.insert_ext(Arc::new(TransportApi {
++        spine: Arc::clone(&n.spine),
++        facts: FactsCache::new(TickConfig::default()),
++    }));
++    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await;
++    let listener = listener.unwrap();
++    let port = listener.local_addr().unwrap().port();
++    tokio::spawn(serve_listener(listener, routes::app(api)));
++    port
++}
++
++async fn http(port: u16, method: &'static str, path: &str, body: Value) -> (u16, Value) {
++    let head =
++        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
++    tokio::task::spawn_blocking(move || {
++        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
++        c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
++        let body = body.to_string();
++        let len = body.len();
++        let rest = format!("Content-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}");
++        c.write_all((head + &rest).as_bytes()).unwrap();
++        let mut raw = String::new();
++        c.read_to_string(&mut raw).unwrap();
++        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
++        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
++        (status, serde_json::from_str(body).unwrap())
++    })
++    .await
++    .unwrap()
++}
++
++const OWN: &str = "abababababababababababababababababababababababababababababababab";
++
++/// The agent's spool write of `case`'s proposal.
++fn propose(layout: &DaemonLayout, id: &str, case: &str) {
++    let dir = layout.root.join("agent/proposals");
++    std::fs::create_dir_all(&dir).unwrap();
++    let v = json!({"schema": 1, "id": id, "node_id": OWN, "task_id": null,
++        "kind": "device", "title": id, "body": tape(case)["proposal"].to_string(),
++        "created_at": "2026-12-25T09:00:00Z"});
++    std::fs::write(dir.join(format!("{id}.json")), v.to_string()).unwrap();
++}
++
++fn request(id: &str, case: &str) -> ApplierRequest {
++    ApplierRequest::from_body(id, &tape(case)["proposal"].to_string()).unwrap()
++}
++
++/// Every way to start a change on `n` is `409 busy` whose detail says `why`, and leaves the node, the
++/// undo record included, as it was: the applier's own entries, an accept on the route, and a posture
++/// PATCH, whether or not it holds a part the applier applies.
++async fn every_change_is_busy(n: &Node, why: &str) {
++    let undo = || std::fs::read(n.layout.root.join(UNDO)).ok();
++    let before = (files(&n.layout), undo());
++    let refused = |e: ApplyError| {
++        assert!(matches!(e, ApplyError::Busy(_)), "{e:?}");
++        let p = e.problem().problem;
++        assert_eq!((p.status, p.code), (409, "busy"));
++        assert!(p.detail.unwrap().contains(why));
++    };
++    refused(n.applier.free().unwrap_err());
++    refused(
++        n.applier
++            .apply(request("prop-own", "region-kept"))
++            .await
++            .unwrap_err(),
++    );
++    let own = request("prop-own", "region-kept").actions;
++    refused(n.applier.apply_unrecorded(own).await.unwrap_err());
++
++    let port = served(n).await;
++    propose(&n.layout, "prop-route", "region-kept");
++    let (accept, posture) = (
++        "/api/v1/proposals/prop-route/decision",
++        "/api/v1/transport/posture",
++    );
++    for (method, path, body) in [
++        ("POST", accept, json!({"decision": "accepted"})),
++        (
++            "PATCH",
++            posture,
++            json!({"posture": {"share_instance": false}}),
++        ),
++        (
++            "PATCH",
++            posture,
++            json!({"posture": {"lan": {"port": 11241}}}),
++        ),
++    ] {
++        let (status, p) = http(port, method, path, body).await;
++        assert_eq!((status, &p["code"]), (409, &json!("busy")), "{path}: {p}");
++        assert!(p["detail"].as_str().unwrap().contains(why), "{p}");
++    }
++    assert_eq!((files(&n.layout), undo()), before);
++    for id in ["prop-own", "prop-route"] {
++        assert_eq!(common::decision(&n.state, id), None, "{id} stays open");
++    }
++}
++
++/// G20 (5), the lock's half (§16 rows 15 and 18): while a change holds the node every other one is
++/// `409 busy` at once, with the id of the attempt that holds it; then the node is free again.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_held_node_answers_busy() {
+     let n = node(Reads::Plain, Value::Null);
+-    let before = files(&n.layout);
+-    let lock = n.applier.node_lock();
+-    let held = lock.hold().await;
+-    let body = tape("region-kept")["proposal"].to_string();
+-    let req = ApplierRequest::from_body("prop-wait", &body).unwrap();
+-    let applier = Arc::clone(&n.applier);
+-    let waiting = tokio::spawn(async move { applier.apply(req).await });
+-    tokio::time::sleep(Duration::from_millis(200)).await;
+-    assert!(!waiting.is_finished());
+-    assert_eq!(files(&n.layout), before);
+-    assert_eq!(common::decision(&n.state, "prop-wait"), None);
++    let held = n.applier.take().unwrap();
++    let id = held.attempt().clone();
++    assert_eq!(n.applier.take().unwrap_err().problem().problem.code, "busy");
++    every_change_is_busy(&n, id.as_str()).await;
++    assert_no_undo(&n.layout);
+     drop(held);
+-    assert!(waiting.await.unwrap().unwrap().applied);
++    let report = n.applier.apply(request("prop-own", "region-kept")).await;
++    assert!(report.unwrap().applied);
++}
++
++/// The same of a change at work, held in its probe: another is told its attempt, and another try of
++/// the same proposal that it is decided.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_change_at_work_answers_busy() {
++    let n = node(Reads::Held, Value::Null);
++    let port = served(&n).await;
++    let reading = n.reading.lock().await;
++    let applier = Arc::clone(&n.applier);
++    let first =
++        tokio::spawn(async move { applier.apply(request("prop-first", "region-kept")).await });
++    while !n.layout.root.join(UNDO).exists() {
++        assert!(!first.is_finished());
++        tokio::time::sleep(Duration::from_millis(5)).await;
++    }
++    let id = undo_record(&n.layout).attempt_id;
++    let body = json!({"posture": {"enable_transport": true}});
++    let (status, p) = http(port, "PATCH", "/api/v1/transport/posture", body).await;
++    assert_eq!((status, &p["code"]), (409, &json!("busy")), "{p}");
++    assert!(p["detail"].as_str().unwrap().contains(id.as_str()), "{p}");
++    let again = n.applier.apply(request("prop-first", "region-kept")).await;
++    assert!(matches!(again, Err(ApplyError::AlreadyDecided)));
++    drop(reading);
++    assert!(first.await.unwrap().unwrap().applied);
++    assert_no_undo(&n.layout);
++}
++
++/// G20 (12), the file's half: while a record stands, in `blocked` or any other phase, nothing starts,
++/// and nor does it over one that does not read; the record is not touched. Once it is gone the node
++/// is free.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_standing_record_answers_busy() {
++    let n = node(Reads::Plain, Value::Null);
++    let at = n.layout.root.join(UNDO);
++    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
++    let mut record = UndoRecord {
++        schema: 1,
++        phase: Phase::Blocked,
++        proposal_id: Some("prop-blocked".into()),
++        attempt_id: AttemptId::mint().unwrap(),
++        action: "rns.posture.set".into(),
++        target: String::new(),
++        snapshot: b"passphrase = \"hunter2\"".to_vec(),
++        release: Some("2026.12.25".into()),
++        starts: Some(7),
++        armed: ArmedAt {
++            boot_id: "0f".repeat(16),
++            mono_ms: 1,
++        },
++    };
++    use Phase::*;
++    for phase in [Blocked, Armed, Keeping, Restoring, Restored] {
++        record.phase = phase;
++        std::fs::write(&at, serde_json::to_vec(&record).unwrap()).unwrap();
++        let Err(ApplyError::Busy(busy)) = n.applier.free() else {
++            panic!("{phase:?} is not busy")
++        };
++        assert_eq!(busy, Busy::Unfinished(record.attempt_id.clone(), phase));
++        assert!(busy.to_string().contains(record.attempt_id.as_str()));
++    }
++    record.phase = Blocked;
++    std::fs::write(&at, serde_json::to_vec(&record).unwrap()).unwrap();
++    every_change_is_busy(&n, record.attempt_id.as_str()).await;
++
++    std::fs::write(&at, "hunter2 {").unwrap();
++    every_change_is_busy(&n, "does not read: it holds no undo record").await;
++    std::fs::remove_file(&at).unwrap();
++    std::os::unix::fs::symlink("/nowhere", &at).unwrap();
++    assert!(matches!(
++        n.applier.free(),
++        Err(ApplyError::Busy(Busy::Unreadable(_)))
++    ));
++    std::fs::remove_file(&at).unwrap();
++    let report = n.applier.apply(request("prop-own", "region-kept")).await;
++    assert!(report.unwrap().applied);
++}
++
++/// G20 (17), the read-back half: a record that reads back as another one, cut, or not at all refuses
++/// the change before its first effect: the files stand, no record is left, the proposal is open, and
++/// the answer holds nothing of the snapshot.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_record_that_reads_back_unequal_refuses_the_change() {
++    let another: ReadBack = |path, max| {
++        let (bytes, meta) = read_regular(path, max)?;
++        let text = String::from_utf8(bytes).unwrap();
++        Ok((text.replace(r#""starts":7"#, r#""starts":8"#).into(), meta))
++    };
++    let cut: ReadBack = |path, max| {
++        let (mut bytes, meta) = read_regular(path, max)?;
++        bytes.truncate(bytes.len() / 2);
++        Ok((bytes, meta))
++    };
++    let none: ReadBack = |_, _| Err(std::io::Error::other("Input/output error"));
++    for read_back in [another, cut, none] {
++        let dir = tempfile::tempdir().unwrap();
++        let n = node_at(dir.path(), Reads::Plain, Value::Null, read_back);
++        mark_run(&n.layout);
++        let before = files(&n.layout);
++        let own = request("prop-own", "region-kept");
++        let recorded = n.applier.apply(own.clone()).await.unwrap_err();
++        let unrecorded = n.applier.apply_unrecorded(own.actions).await.unwrap_err();
++        for e in [recorded, unrecorded] {
++            assert!(matches!(e, ApplyError::NotStarted(_)), "{e:?}");
++            let p = e.problem().problem;
++            assert_eq!((p.status, p.code), (500, "internal"));
++            let detail = p.detail.unwrap();
++            assert!(detail.contains("read back"), "{detail}");
++            assert!(!detail.contains("snapshot"), "{detail}");
++        }
++        assert_eq!(files(&n.layout), before);
++        assert_no_undo(&n.layout);
++        assert_eq!(common::decision(&n.state, "prop-own"), None);
++    }
++}
++
++/// Of a proposal's several actions each has the undo to itself: a kept one's record is gone before
++/// the next starts (the one-shot's handler looks), and none is left at the end.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_kept_action_s_record_is_gone_before_the_next() {
++    let n = node(Reads::Plain, Value::Null);
++    let first = |case: &str| tape(case)["proposal"]["actions"][0].clone();
++    let body = json!({"why": "x", "actions": [first("region-kept"), first("identify"),
++        first("remove-kept")]});
++    let req = ApplierRequest::from_body("prop-three", &body.to_string()).unwrap();
++    let report = n.applier.apply(req).await.unwrap();
++    assert!(report.applied, "{report:?}");
++    assert_eq!(n.asked.lock().unwrap().len(), 1);
++    assert_no_undo(&n.layout);
++}
++
++/// The child's node, and what it does there (`<id or -> <case>`).
++#[cfg(debug_assertions)]
++const CUT: [&str; 2] = ["NODE111_TEST_HEAL_CUT_ROOT", "NODE111_TEST_HEAL_CUT_DO"];
++
++/// Not a test of its own: the process [`a_cut_at_each_point_leaves_what_a_start_needs`] kills.
++#[cfg(debug_assertions)]
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn the_change_that_is_cut() {
++    let [Ok(root), Ok(what)] = CUT.map(std::env::var) else {
++        return;
++    };
++    let (id, case) = what.split_once(' ').unwrap();
++    let n = node_at(Path::new(&root), reads(case), Value::Null, read_regular);
++    let req = request(id, case);
++    let change = async {
++        match id {
++            "-" => n.applier.apply_unrecorded(req.actions).await,
++            _ => n.applier.apply(req).await,
++        }
++    };
++    // bounded, for a parent that died first
++    let done = tokio::time::timeout(Duration::from_secs(60), change).await;
++    panic!("it was not stopped: {done:?}");
++}
++
++/// Run `what` on `root` in a process of its own, and kill it once it stands at `point`.
++#[cfg(debug_assertions)]
++fn cut(root: &Path, what: &str, point: &str) {
++    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "the_change_that_is_cut", "--nocapture"])
++        .envs([(CUT[0], root.as_os_str()), (CUT[1], what.as_ref())])
++        .env("NODE111_HEAL_PAUSE_AT", point)
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::piped())
++        .spawn()
++        .unwrap();
++    let mut said = Vec::new();
++    for line in std::io::BufReader::new(child.stderr.take().unwrap()).lines() {
++        said.push(line.unwrap());
++        if said
++            .last()
++            .unwrap()
++            .contains(&format!("stopped at {point}"))
++        {
++            break;
++        }
++    }
++    let stands = child.try_wait().unwrap().is_none();
++    child.kill().unwrap();
++    child.wait().unwrap();
++    assert!(stands, "{what} never came to {point}: {said:?}");
++}
++
++/// §7.4, §7.5: a `kill -9` at each point of the loop leaves the phase, the files and the decision a
++/// start needs to end the change, in a record that names the run it was armed in. The next daemon
++/// starts nothing over it.
++#[cfg(debug_assertions)]
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn a_cut_at_each_point_leaves_what_a_start_needs() {
++    let kept = "region-kept";
++    let failed = "posture-probe-failed";
++    // the point, the change, the phase, whether the change is in the files, whether it is decided
++    let cuts = [
++        ("apply", "prop-cut", kept, Phase::Armed, true, false),
++        ("apply", "-", kept, Phase::Armed, true, false),
++        ("keeping", "prop-cut", kept, Phase::Keeping, true, false),
++        ("decided", "prop-cut", kept, Phase::Keeping, true, true),
++        (
++            "restoring",
++            "prop-cut",
++            failed,
++            Phase::Restoring,
++            true,
++            false,
++        ),
++        (
++            "restored",
++            "prop-cut",
++            failed,
++            Phase::Restored,
++            false,
++            false,
++        ),
++        ("restored", "-", failed, Phase::Restored, false, false),
++        ("decided", "prop-cut", failed, Phase::Restored, false, true),
++    ];
++    let cuts = cuts.map(|(point, id, case, phase, changed, decided)| async move {
++        let at = format!("{point} {id} {case}");
++        let dir = tempfile::tempdir().unwrap();
++        let first = node_at(dir.path(), Reads::Plain, Value::Null, read_regular);
++        let (before, layout) = (files(&first.layout), first.layout.clone());
++        drop(first);
++        mark_run(&layout);
++        // what an earlier cut left before its rename: a snapshot nobody would read again
++        let stale = layout.root.join("state/heal/.undo.tmp-1-1");
++        std::fs::write(&stale, "hunter2").unwrap();
++        let (root, what) = (layout.root.clone(), format!("{id} {case}"));
++        tokio::task::spawn_blocking(move || cut(&root, &what, point))
++            .await
++            .unwrap();
++
++        let r = undo_record(&layout);
++        assert_eq!(r.phase, phase, "{at}");
++        assert_eq!(r.proposal_id.as_deref(), (id != "-").then_some(id), "{at}");
++        assert_eq!(r.action, typed(&tape(case)).name(), "{at}");
++        assert_eq!(
++            (r.release.as_deref(), r.starts),
++            (Some("2026.12.25"), Some(7))
++        );
++        assert_eq!(r.armed.boot_id.len(), 32);
++        let mode = std::fs::metadata(layout.root.join(UNDO))
++            .unwrap()
++            .permissions();
++        assert_eq!(mode.mode() & 0o777, 0o600);
++        assert!(!stale.exists(), "{at}");
++        assert_eq!(files(&layout) != before, changed, "{at}");
++
++        let n = node_at(dir.path(), Reads::Plain, Value::Null, read_regular);
++        let decision = common::decision(&n.state, "prop-cut");
++        match (id, decided) {
++            ("-", _) => assert_eq!(decision, None, "{at}"),
++            (_, false) => assert_eq!(
++                decision.unwrap()["applied"],
++                json!({"pending": true}),
++                "{at}"
++            ),
++            (_, true) => {
++                let applied = &decision.unwrap()["applied"];
++                assert_eq!(applied["applied"], changed, "{at}");
++                assert_eq!(applied["reverted"], !changed, "{at}");
++            }
++        }
++        every_change_is_busy(&n, r.attempt_id.as_str()).await;
++        // and the snapshot is what puts it back
++        assert_eq!(restore_cold(&layout, &r.action, &r.snapshot), Ok(None));
++        assert_eq!(files(&layout), before, "{at}");
++    });
++    for done in cuts.map(tokio::spawn) {
++        done.await.unwrap();
++    }
+ }

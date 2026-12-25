@@ -1,0 +1,2457 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/observer.rs b/1-bootstrap/crates/node111/src/daemon/heal/observer.rs
+index d9adb07..9edeeb1 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/observer.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/observer.rs
+@@ -1,15 +1,17 @@
+ //! Layer 9 (§3.1 the first four sources, rules 1 to 4; §3.4 rules 1 to 3, the `child_exit` row and
+ //! the rows of Layers 0, 2, 3, 5, 6 and 7; §3.6; §4.1 rule 2; §5.1 "never on a timer"; §18.2 the
+ //! `incident` frame): the observer. Row D10 fills the children and their exits, row D11 the service
+-//! rows, the health struct and the frame, row D13 the calls into T0 (`diagnose`). To come in this
+-//! file: D16 (the open incidents at start), D18 (Layer 8's sources and the degraded modes), D25 (a
+-//! `repair` withdrawn when its incident closes) and D38 (the stored fixes listed once at an
+-//! incident's open).
++//! rows, the health struct and the frame, row D13 the calls into T0 (`diagnose`), row D16 the store
++//! (`witness`'s [`Kept`]) and the incidents an earlier run left open. To come in this file: D18
++//! (Layer 8's sources and the degraded modes), D25 (a `repair` withdrawn when its incident closes)
++//! and D38 (the stored fixes listed once at an incident's open).
+ //!
+ //! **Where it runs.** One task in `111d` ([`spawn`]), started once the supervisor's children exist
+ //! and ended before anything of the daemon is stopped ([`Observer::stop`], before
+ //! `layer6.shutdown()`). It holds the incidents of row D6's table in memory ([`Table`], in
+-//! `ApiState` ext for the rows that read or fold into it); nothing is written before row D15.
++//! `ApiState` ext for the rows that read or fold into it), and each read ends with what it changed
++//! written, T0's result included, one write an incident; its stop writes what a read it cut short
++//! had changed. A fingerprint the table does not hold is looked up in the store before it opens.
+ //!
+ //! **What wakes it** (§3.1), each a channel another task already feeds:
+ //! - every supervised child's state watch and exit watch (`ChildControl::state_watch`, `exits`);
+@@ -65,6 +67,13 @@
+ //! the list: when the failed child was replaced (a swap, a component enabled again) the first child
+ //! of that subject takes its place; with none on the list it stays open.
+ //!
++//! **An incident an earlier run left open** (§4.1 rule 1) is held as one of this run's: its child's
++//! window is armed at the `Running` read now, its row's or the identity's source closes it when it
++//! reads clear. Two things a start alone knows. A row that is still `starting` has said nothing yet,
++//! neither clear nor failed: only its first other state counts, else every restart would close the
++//! incident of a service that fails again a moment later. And that first state in `error`, under
++//! the incident's own code, is the failure it holds already, not one more.
++//!
+ //! **The daemon's own stop opens nothing** (§3.4 rule 2). A service manager can signal the whole
+ //! control group (systemd's default, a unit without `KillMode=mixed`) and Ctrl-C signals the whole
+ //! process group, so a child can exit before `111d` has set its stop flag, and its facts read
+@@ -84,6 +93,7 @@ use super::incident::{
+     Closing, Fingerprint, Incident, IncidentId, Incidents, Mark, NewEvidence, Observed, Occurrence,
+ };
+ use super::vocab::{self, CHILD_EXIT};
++use super::witness::{start_facts, Kept};
+ use crate::daemon::components::Components;
+ use crate::daemon::dashboard::api_v1::events::{EventBus, Frame};
+ use crate::daemon::dashboard::ApiState;
+@@ -139,14 +149,21 @@ fn recovery_window() -> Duration {
+ #[derive(Debug)]
+ pub struct Observer {
+     task: JoinHandle<()>,
++    api: Weak<ApiState>,
+ }
+ 
+ impl Observer {
+-    /// End the task and wait for it to be gone: nothing opens, bumps or closes after this returns.
+-    /// The daemon calls it before it stops anything (§3.4 rule 2).
++    /// End the task and wait for it to be gone: nothing opens, bumps or closes after this returns,
++    /// and what a read it cut short had changed is written. The daemon calls it before it stops
++    /// anything (§3.4 rule 2).
+     pub async fn stop(mut self) {
+         self.task.abort();
+         let _ = (&mut self.task).await;
++        if let Some(api) = self.api.upgrade() {
++            if let Some(kept) = Kept::of(&api) {
++                kept.write(&api, &[]);
++            }
++        }
+     }
+ }
+ 
+@@ -174,11 +191,23 @@ pub fn spawn_with_window(
+     stopping: impl Future<Output = ()> + Send + 'static,
+     window: Duration,
+ ) -> Observer {
+-    let watch = Watch::new(Table::of(api), tick, window);
++    let mut watch = Watch::new(Table::of(api), tick, window);
++    watch.kept = Kept::of(api);
++    watch.changed = refolded(&watch.table);
+     let lists = Lists::of(api);
+     let bus = api.events.subscribe(None).rx;
+     let task = tokio::spawn(run(Arc::downgrade(api), watch, lists, bus, stopping));
+-    Observer { task }
++    let api = Arc::downgrade(api);
++    Observer { task, api }
++}
++
++/// The start facts' incidents an earlier run evaluated: the fold may have bumped them since, so T0
++/// takes them at the first read beside those it never saw (`T0::of`).
++fn refolded(table: &Table) -> Vec<IncidentId> {
++    let mut ids = start_facts(table);
++    let table = table.lock();
++    ids.retain(|id| table.get(id).is_some_and(|i| i.evidence_hash().is_some()));
++    ids
+ }
+ 
+ /// The task: wait for any source, then one read (module doc).
+@@ -236,7 +265,14 @@ async fn run(
+         watch.read_identity(&health);
+         watch.read();
+         t0.run(&api, &mut watch.changed).await;
++        let filled = watch.write(&api);
+         watch.publish(&api.events);
++        if filled {
++            // the store opened only now: what it held open is read against every source, at once
++            watch.rows = [None; ServiceId::COUNT];
++            watch.changed = refolded(&watch.table);
++            (first, rows_stale) = (true, true);
++        }
+     }
+ }
+ 
+@@ -392,18 +428,23 @@ impl Child {
+         }
+     }
+ 
++    /// Its state now and its last exit's facts. The state first: the supervisor publishes an exit
++    /// before the state it leads to (§3.2), so the exits are never older than the state.
++    fn now(&mut self) -> (ChildState, ExitFacts) {
++        (self.state_now(), *self.exits.borrow_and_update())
++    }
++
+     /// Count the exits not counted yet (§3.4 rule 2); an unrequested newest one opens or bumps the
+     /// child's incident, the one returned. With no id to mint (`incident.rs`) nothing is counted and
+-    /// the next wake tries again. `state` is the child's now, `listed` whether it is still on its
+-    /// control list.
++    /// the next wake tries again. `now` is the child as last read ([`Child::now`]), `listed` whether
++    /// it is still on its control list.
+     fn count_exits(
+         &mut self,
+-        state: ChildState,
++        (state, facts): (ChildState, ExitFacts),
+         listed: bool,
+         table: &mut Incidents,
+         tick: &Tick,
+     ) -> Option<IncidentId> {
+-        let facts = *self.exits.borrow_and_update();
+         if facts.seq <= self.seq {
+             return None;
+         }
+@@ -523,16 +564,25 @@ fn row_of(fp: &Fingerprint) -> Option<ServiceId> {
+         .and_then(|v| v.service_row)
+ }
+ 
++/// The fingerprint `row` opens in `error`; the identity's is [`Watch::read_identity`]'s.
++fn failed(row: &ServiceRecord) -> Option<Fingerprint> {
++    vocab::of_service_row(row.id, row.reason_code)
++        .filter(|v| row.state == ServiceState::Error && v.subject != IDENTITY)
++        .and_then(Fingerprint::of_row)
++}
++
+ /// What is observed and the table it goes to.
+ struct Watch {
+     children: Vec<Child>,
+-    /// Each service's row as last read.
++    /// Each service's row as last read; `None` until it reads other than `starting`.
+     rows: [Option<RowKey>; ServiceId::COUNT],
+     /// The identity's failure as recorded (module doc).
+     identity: Option<&'static str>,
+     /// The incidents changed since the last [`Watch::publish`].
+     changed: Vec<IncidentId>,
+     table: Table,
++    /// The store behind the table; `None` in a daemon without one.
++    kept: Option<Kept>,
+     tick: Tick,
+     window: Duration,
+     #[cfg(test)]
+@@ -549,6 +599,7 @@ impl Watch {
+             identity: None,
+             changed: Vec::new(),
+             table,
++            kept: None,
+             tick,
+             window,
+             #[cfg(test)]
+@@ -574,6 +625,21 @@ impl Watch {
+         }
+     }
+ 
++    /// What changed since the last [`Watch::publish`] into the store; [`Kept::take_filled`].
++    fn write(&self, api: &ApiState) -> bool {
++        self.kept.as_ref().is_some_and(|kept| {
++            kept.write(api, &self.changed);
++            kept.take_filled()
++        })
++    }
++
++    /// The stored records of `fps`, about to occur, into the table; never with it locked.
++    fn look_up(&self, fps: impl IntoIterator<Item = Fingerprint>) {
++        if let Some(kept) = &self.kept {
++            kept.look_up(&self.table, fps);
++        }
++    }
++
+     /// One occurrence of `fp`; `false` with no id to mint (nothing recorded).
+     fn observe(
+         &mut self,
+@@ -620,19 +686,24 @@ impl Watch {
+         #[cfg(test)]
+         self.snapshots
+             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        let key = |row: &ServiceRecord| Some((row.state, row.reason_code, row.can_run_here));
++        let moved: Vec<&ServiceRecord> = rows
++            .iter()
++            .filter(|row| {
++                let before = self.rows[slot(row.id)];
++                before != key(row) && (before.is_some() || row.state != ServiceState::Starting)
++            })
++            .collect();
++        self.look_up(moved.iter().filter_map(|row| failed(row)));
+         let shared = self.table.clone();
+         let mut table = shared.lock();
+         let mut recorded = true;
+-        for row in rows {
+-            let key = Some((row.state, row.reason_code, row.can_run_here));
+-            if self.rows[slot(row.id)] == key {
+-                continue;
+-            }
++        for row in moved {
++            let first = self.rows[slot(row.id)].is_none();
+             if row.state != ServiceState::Error {
+                 self.recover(&mut table, |fp| row_of(fp) == Some(row.id));
+-            } else if let Some(fp) = vocab::of_service_row(row.id, row.reason_code)
+-                .filter(|v| v.subject != IDENTITY)
+-                .and_then(Fingerprint::of_row)
++            } else if let Some(fp) =
++                failed(row).filter(|fp| !(first && open_id(&table, fp).is_some()))
+             {
+                 let mut evidence = vec![NewEvidence::service_record(
+                     row.id,
+@@ -645,7 +716,7 @@ impl Watch {
+                     continue;
+                 }
+             }
+-            self.rows[slot(row.id)] = key;
++            self.rows[slot(row.id)] = key(row);
+         }
+         recorded
+     }
+@@ -661,16 +732,25 @@ impl Watch {
+             .and_then(|code| vocab::of_service_row(ServiceId::Fabric, code))
+             .filter(|v| v.subject == IDENTITY)
+             .map(|v| v.reason);
++        // one an earlier run left open
++        self.identity = self.identity.or_else(|| {
++            let table = self.table.lock();
++            let open = |i: &&Incident| i.is_open() && i.fingerprint().subject() == IDENTITY;
++            let held = table.iter().find(open)?.fingerprint().reason_code();
++            Some(vocab::lookup(IDENTITY, held)?.reason)
++        });
++        let unread = self.rows[slot(ServiceId::Fabric)].is_none();
+         let now = match self.identity {
+             // `health.identity` does not say which: it holds up the one recorded
+             Some(held) if row == Some(held) || !health.identity => return,
+             // a pending restore is the row's alone, and the store's own failure hides it there
+-            Some(held) if held != NO_IDENTITY && code.is_some() => return,
++            Some(held) if held != NO_IDENTITY && (code.is_some() || unread) => return,
+             _ => row.or((!health.identity).then_some(NO_IDENTITY)),
+         };
+         if now == self.identity {
+             return;
+         }
++        self.look_up(now.and_then(|reason| Fingerprint::of(IDENTITY, reason)));
+         let shared = self.table.clone();
+         let mut table = shared.lock();
+         self.recover(&mut table, |fp| fp.subject() == IDENTITY);
+@@ -708,35 +788,43 @@ impl Watch {
+                 None => Child::new(fp, state, control.exits()),
+             });
+         }
++        let now = self.now(&mut before);
+         let mut table = self.table.lock();
+-        for mut left in before {
+-            let state = left.state_now();
++        for (left, now) in before.iter_mut().zip(now) {
+             self.changed
+-                .extend(left.count_exits(state, false, &mut table, &self.tick));
++                .extend(left.count_exits(now, false, &mut table, &self.tick));
+         }
+     }
+ 
++    /// Each of `children` as it is now, the stored incidents of those with a new failure in the
++    /// table.
++    fn now(&self, children: &mut [Child]) -> Vec<(ChildState, ExitFacts)> {
++        let now: Vec<_> = children.iter_mut().map(Child::now).collect();
++        let failed = children
++            .iter()
++            .zip(&now)
++            .filter(|(c, (_, exit))| exit.seq > c.seq && !exit.requested)
++            .map(|(c, _)| c.fp.clone());
++        self.look_up(failed);
++        now
++    }
++
+     /// The one read of the children (module doc). Every child's exits are counted before any
+     /// window is weighed, so a crash of one of two children under a subject is known when the
+     /// other's window ends.
+     fn read(&mut self) {
+         #[cfg(test)]
+         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        let mut children = std::mem::take(&mut self.children);
++        let now = self.now(&mut children);
++        self.children = children;
+         let shared = self.table.clone();
+         let mut table = shared.lock();
+-        // the state before the exits: the supervisor publishes an exit before the state it leads
+-        // to (§3.2), so the exits read here are never older than the state
+-        let states: Vec<ChildState> = self
+-            .children
+-            .iter_mut()
+-            .map(|c| {
+-                let state = c.state_now();
+-                self.changed
+-                    .extend(c.count_exits(state, true, &mut table, &self.tick));
+-                state
+-            })
+-            .collect();
+-        for (i, state) in states.into_iter().enumerate() {
++        for (c, now) in self.children.iter_mut().zip(&now) {
++            self.changed
++                .extend(c.count_exits(*now, true, &mut table, &self.tick));
++        }
++        for (i, (state, _)) in now.into_iter().enumerate() {
+             self.settle(i, state, &mut table);
+         }
+     }
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/witness.rs b/1-bootstrap/crates/node111/src/daemon/heal/witness.rs
+index 9ed8cf4..dceb1cf 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/witness.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/witness.rs
+@@ -1,6 +1,6 @@
+-//! Layer 9 (§3.3 rules 1, 5 and 7; §3.4 the Layer 1 row and rule 3; Layer 8's J2; row D12): the run
+-//! marker and the start facts. To come in this file: D16 (the J2 fold and the open incidents at
+-//! start).
++//! Layer 9 (§3.3 rules 1, 5 and 7; §3.4 the Layer 1 row and rule 3; §4.1 rules 1 and 2; Layer 8's
++//! J2; rows D12 and D16): the run marker, the start facts, their fold into `heal/` and the incidents
++//! an earlier run left open.
+ //!
+ //! **The run marker** `state/heal/run` = `{schema: 1, boot_id, release, clean, starts}`, atomic,
+ //! 0600, at most [`MARKER_MAX`] bytes: written `clean: false` at start, before the daemon serves and
+@@ -11,8 +11,16 @@
+ //! **The start step** ([`start`]), once `node/lock` is held and before the node-state store: the
+ //! marker, the witness inbox and the update tombstone are read, nothing written; then the armed undo
+ //! record is reconciled (the hook row D21 fills, which needs the old marker's `release` and
+-//! `starts`); then the marker is rewritten. A daemon refused `node/lock` (status 75) never gets here
+-//! and leaves all of it as it stood.
++//! `starts`); then what the marker and the tombstone tell is added to the inbox and the marker is
++//! rewritten. A daemon refused `node/lock` (status 75) never gets here and leaves all of it as it
++//! stood.
++//!
++//! **The daemon's own lines.** The rewrite takes the old marker away, so its facts stand in the inbox
++//! first, in rule 4's grammar: `result=` `unclean-exit`, `unclean-boot` or `release-reverted`, `boot`
++//! the old marker's and `code` and `signal` the two bytes of its `starts`; or `update-reverted`, the
++//! two bytes a hash of the tombstone. The bytes name the event: the same line again is the same event.
++//! These are no exits: rule 5's "with inbox lines" looks past them. One that cannot be written is
++//! recorded from memory.
+ //!
+ //! **The files are not trusted**: the previous run, a shell hook or another hand left them, cut,
+ //! empty, huge or not ours. Each is opened with `O_NOFOLLOW` and `O_NONBLOCK`, only a regular file
+@@ -21,13 +29,30 @@
+ //! one line on stderr without its content, and never stops the start.
+ //!
+ //! **The two tables** of §3.3 rule 5 ([`InboxLine::class`], [`StartFacts::facts`]) give the
+-//! occurrences, which [`StartFacts::record`] opens or bumps in the incident table, one `incident`
+-//! frame each. Each inbox line is classified alone; a clean exit (`success`, a code of 0) and a
++//! occurrences. Each inbox line is classified alone; a clean exit (`success`, a code of 0) and a
+ //! refused `node/lock` (75) count nothing. **The witness** is the unit's `ExecStopPost=` line or, on
+ //! Termux, the runit `finish` hook with the bytes this release carries (rule 7). Without it the
+ //! marker alone is classified, with the evidence `witness: absent`, and `witness_absent` opens; both
+ //! files are written by the installer only and never from here.
+ //!
++//! **The fold** ([`StartFacts::folder`], registered before `state::start`; J2). In the one
++//! transaction Layer 8 opens, each line becomes a record of [`EXITS`], and each fault among the
++//! lines it did not hold yet opens or bumps its incident in `heal/incidents`, on the record the store
++//! has of that fingerprint, closed or open. A witness's line is keyed by its batch and its place in
++//! it, the daemon's own by its bytes, so a batch that comes back after a kill, whatever the step it
++//! came at, adds nothing. The newest [`INBOX_LINES`] records stay. The inbox is settled whatever it
++//! holds: junk that stayed would keep every later line behind it. The run marker never is.
++//!
++//! **The open incidents** ([`StartFacts::record`], after `state::start`; §4.1 rule 1). What the store
++//! holds `open` comes into the table by the `seq` cursor, and the observer re-arms or closes each on
++//! what it then reads. [`Kept`] holds the one [`HealStore`] from there on.
++//!
++//! **A store that does not open** (§4.1 rule 2). For good (no key, a newer schema, a damaged file):
++//! the inbox stays, and its facts are in the table for this run alone. For now (an I/O error, a full
++//! disk): the facts stay in the inbox and out of the table, which would write them beside the fold
++//! that counts them later; the first change that finds the store open folds them, writes what the
++//! table held meanwhile and lists the rest.
++//!
+ //! **One revert, one incident.** Nothing clears the update tombstone: it stands, at every later
+ //! start, until the next update. So it opens `update_reverted` only while the release it names may
+ //! have run last: by the marker, or by an exit in the inbox beyond the one of the marker's own run.
+@@ -36,30 +61,34 @@
+ //!
+ //! **What closes** (§3.4 rule 3). The start facts, `self_recovered`, once the daemon has served for
+ //! the supervisor's `crash_loop_window_secs`: one `tokio::time::sleep` armed when it serves
+-//! ([`Opened::serving`]), none when nothing opened. No line can arrive meanwhile (the witness writes
+-//! after an exit), so nothing is read again. `witness_absent` closes at a start that finds the
+-//! witness. Nothing here starts a model task or a delegation.
+-//!
+-//! **Until row D16** both files stay as they are (J2: only a write of the fold clears them), so
+-//! every start classifies the lines still standing, those of earlier starts included; and the facts
+-//! live in this process only. The marker is rewritten before they are kept (rule 5's order): a
+-//! daemon that dies in between leaves its own, and the next start reads `unclean_exit` for an
+-//! `unclean_boot` and nothing for a `release_reverted_at_start`.
++//! ([`Opened::serving`]), none when none is open. No line can arrive meanwhile (the witness writes
++//! after an exit), so nothing is read again. Those of an earlier run that ended inside its window
++//! close with this one's. `witness_absent` closes at a start that finds the witness, and an open one
++//! is not counted again at a start that does not. Nothing here starts a model task or a delegation.
+ 
+-use super::incident::{Closing, Fingerprint, IncidentId, Mark, NewEvidence, Observed, Occurrence};
++use super::incident::{
++    Basis, Closing, Fingerprint, Incident, IncidentId, IncidentState, Incidents, Mark, NewEvidence,
++    Observed, Occurrence, TableError, MAX_OPEN,
++};
+ use super::observer::{publish, Table, Tick};
++use super::store::{HealError, HealStore, Kind, StoredIncident, Write};
+ use crate::calver::Calver;
+ use crate::daemon::dashboard::ApiState;
+-use crate::daemon::state::heal::{prepare_dir, J2File};
++use crate::daemon::state::heal::{self, prepare_dir, Content, Folder, Found, J2File, Settled};
++use crate::daemon::state::service::{Ops, Record, ServiceError, StateService, MAX_LIMIT};
+ use crate::daemon::supervise::BackoffPolicy;
+ use crate::daemon::DaemonLayout;
+-use crate::heal_witness::{BootId, BOOT_ID_PATH, INBOX_LINES, LINE_MAX, RESULT_MAX, TAIL_MAX};
++use crate::heal_witness::{
++    self as exits, BootId, ResultWord, BOOT_ID_PATH, INBOX_LINES, LINE_MAX, RESULT_MAX, TAIL_MAX,
++};
+ use crate::probation::Journal;
+ use serde::{Deserialize, Serialize};
++use serde_json::{json, Map, Value};
+ use std::io::{Read, Seek, SeekFrom};
+ use std::os::unix::fs::OpenOptionsExt;
+ use std::path::{Path, PathBuf};
+-use std::sync::{Arc, Weak};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+ use std::time::Duration;
+ use tokio::task::JoinHandle;
+ 
+@@ -102,6 +131,26 @@ const WITNESS_ABSENT: &str = "witness_absent";
+ const UPDATE_REVERTED: &str = "update_reverted";
+ const RELEASE_REVERTED: &str = "release_reverted_at_start";
+ 
++/// The reasons that close once the daemon has served for the window (rule 5's last paragraph).
++const START_REASONS: [&str; 6] = [
++    UNCLEAN_EXIT,
++    UNCLEAN_BOOT,
++    WATCHDOG_KILL,
++    KILLED_BY_OS,
++    UPDATE_REVERTED,
++    RELEASE_REVERTED,
++];
++
++/// The result words of the daemon's own lines (module doc); no service manager has them.
++const OWN_EXIT: &str = "unclean-exit";
++const OWN_BOOT: &str = "unclean-boot";
++const OWN_REVERTED: &str = "update-reverted";
++const OWN_WENT_BACK: &str = "release-reverted";
++
++/// The folded lines, one record each, `{schema, line, note}` in the state its class names: the
++/// newest [`INBOX_LINES`].
++pub const EXITS: &str = "heal/exits";
++
+ // ---------------------------------------------------------------- where
+ 
+ /// Where the out-of-process witness lives (§3.3 rule 7).
+@@ -229,10 +278,21 @@ pub enum LineClass {
+     Clean,
+     /// A daemon refused `node/lock`: kept with its code and [`HELD_NOTE`], never counted.
+     Held,
+-    /// `(1, 111d, reason)`.
++    /// `(1, 111d, reason)`, or `(1, updater, reason)` for a revert.
+     Fault(&'static str),
+ }
+ 
++impl LineClass {
++    /// The store state of its record in [`EXITS`].
++    fn state(self) -> &'static str {
++        match self {
++            LineClass::Clean => "clean",
++            LineClass::Held => "held",
++            LineClass::Fault(_) => "fault",
++        }
++    }
++}
++
+ impl InboxLine {
+     /// `None` for anything outside the grammar.
+     pub fn parse(raw: &[u8]) -> Option<InboxLine> {
+@@ -270,10 +330,18 @@ impl InboxLine {
+         &self.text
+     }
+ 
+-    /// §3.3 rule 5's first table. `termux`: the line is the runit hook's, where a SIGKILL is
+-    /// Android's own.
++    /// One of the daemon's own (module doc), no witness's.
++    fn is_own(&self) -> bool {
++        [OWN_EXIT, OWN_BOOT, OWN_REVERTED, OWN_WENT_BACK].contains(&self.result.as_str())
++    }
++
++    /// §3.3 rule 5's first table, and what the daemon's own lines carry of its second. `termux`: the
++    /// line is the runit hook's, where a SIGKILL is Android's own.
+     pub fn class(&self, termux: bool) -> LineClass {
+         match (self.result.as_str(), self.code, self.signal) {
++            (OWN_BOOT, ..) => LineClass::Fault(UNCLEAN_BOOT),
++            (OWN_REVERTED, ..) => LineClass::Fault(UPDATE_REVERTED),
++            (OWN_WENT_BACK, ..) => LineClass::Fault(RELEASE_REVERTED),
+             ("success", ..) | ("exit", Some(0), _) => LineClass::Clean,
+             ("exit" | "exit-code", Some(HELD_CODE), _) => LineClass::Held,
+             ("watchdog", ..) => LineClass::Fault(WATCHDOG_KILL),
+@@ -300,6 +368,8 @@ pub struct StartFacts {
+     pub boot_id: String,
+     pub release: String,
+     termux: bool,
++    /// The daemon's own lines the inbox did not take.
++    unwritten: Vec<InboxLine>,
+ }
+ 
+ /// Occurrences of one Layer 1 fingerprint.
+@@ -314,8 +384,9 @@ pub struct Fact {
+ /// The start step (module doc), under `node/lock`. `reconcile` runs between the read of the old
+ /// marker and its rewrite (§3.3 rule 5's order; row D21's place).
+ pub fn start(places: &Places, reconcile: impl FnOnce(&StartFacts)) -> (Run, StartFacts) {
+-    let facts = StartFacts::read(places);
++    let mut facts = StartFacts::read(places);
+     reconcile(&facts);
++    facts.tell(&places.heal());
+     let run = Run {
+         heal: places.heal(),
+         marker: RunMarker {
+@@ -360,56 +431,121 @@ impl StartFacts {
+             boot_id,
+             release: release_word(&release).to_string(),
+             termux: matches!(places.witness, WitnessAt::Hook(_)),
++            unwritten: Vec::new(),
+         }
+     }
+ 
+-    /// The occurrences, by §3.3 rule 5's two tables: the lines oldest first, the marker, the
+-    /// tombstone, then the witness's absence.
+-    pub fn facts(&self) -> Vec<Fact> {
+-        let mut facts = Vec::new();
+-        let lines = self.witnessed();
+-        for line in lines {
+-            if let LineClass::Fault(reason) = line.class(self.termux) {
+-                add(
+-                    &mut facts,
+-                    DAEMON,
+-                    reason,
+-                    NewEvidence::witness_line(&line.text),
+-                );
+-            }
+-        }
+-        let absent = || (!self.witness).then(NewEvidence::witness_absent);
++    /// §3.3 rule 5's second table, as the daemon's own lines (module doc).
++    fn own(&self) -> Vec<exits::Facts> {
++        let line = |word: &str, boot: &str, [signal, code]: [u8; 2]| exits::Facts {
++            boot: BootId::parse(boot.as_bytes()),
++            result: ResultWord::parse(word.as_bytes()),
++            code: Some(code),
++            signal: Some(signal),
++        };
++        let of = |word: &str, m: &RunMarker| {
++            let [.., high, low] = m.starts.to_be_bytes();
++            line(word, &m.boot_id, [high, low])
++        };
++        let mut own = Vec::new();
+         if let Some(marker) = self.marker.as_ref().filter(|m| !m.clean) {
+             let unknown = marker.boot_id == UNKNOWN || self.boot_id == UNKNOWN;
+             if marker.boot_id != self.boot_id && !unknown {
+-                add(&mut facts, DAEMON, UNCLEAN_BOOT, absent());
+-            } else if lines.is_empty() {
++                own.push(of(OWN_BOOT, marker));
++            } else if self.witnessed().next().is_none() {
+                 // the same boot, or no telling: with lines, the lines decide
+-                add(&mut facts, DAEMON, UNCLEAN_EXIT, absent());
++                own.push(of(OWN_EXIT, marker));
+             }
+         }
+-        if let Some(reverted) = self.reverted_update() {
+-            let evidence = Some(NewEvidence::update_tombstone(reverted));
+-            add(&mut facts, UPDATER, UPDATE_REVERTED, evidence);
+-        } else if self.release_went_back() {
+-            add(&mut facts, UPDATER, RELEASE_REVERTED, None);
++        if let Some(j) = self.reverted_update() {
++            own.push(tombstone_line(j));
++        } else if let Some(marker) = self.marker.as_ref().filter(|_| self.release_went_back()) {
++            own.push(of(OWN_WENT_BACK, marker));
+         }
+-        if !self.witness {
+-            add(&mut facts, DAEMON, WITNESS_ABSENT, absent());
++        own
++    }
++
++    /// The daemon's own lines into the inbox, before the marker they come from is rewritten; one that
++    /// stands there already is the same event, told by a start that died before its fold.
++    fn tell(&mut self, heal: &Path) {
++        let own = self.own();
++        if own.is_empty() {
++            return;
+         }
++        // one that cannot be made: each line says so below
++        let _ = prepare_dir(heal);
++        // SAFETY: geteuid has no preconditions and cannot fail.
++        let euid = unsafe { libc::geteuid() };
++        for own in own {
++            let text = own.line();
++            let Some(line) = InboxLine::parse(text.as_bytes()) else {
++                continue;
++            };
++            if self.lines.contains(&line) {
++                continue;
++            }
++            match exits::append(heal, &own, euid) {
++                Ok(_) => {
++                    let over = (self.lines.len() + 1).saturating_sub(INBOX_LINES);
++                    self.lines.drain(..over);
++                    self.lines.push(line);
++                }
++                Err(e) => {
++                    eprintln!("111 heal: a start fact is not in the inbox: {e}");
++                    self.unwritten.push(line);
++                }
++            }
++        }
++    }
++
++    /// The occurrences, by §3.3 rule 5's two tables: the lines oldest first, then the witness's
++    /// absence.
++    pub fn facts(&self) -> Vec<Fact> {
++        let mut facts = Vec::new();
++        let reading = self.reading();
++        for line in self.lines.iter().chain(&self.unwritten) {
++            reading.count(line, &mut facts);
++        }
++        facts.extend(self.absence());
+         facts
+     }
+ 
+-    /// The lines to classify: without the witness those standing are an earlier witness's, and the
+-    /// marker alone counts (rule 7).
+-    fn witnessed(&self) -> &[InboxLine] {
+-        if self.witness {
+-            &self.lines
+-        } else {
+-            &[]
++    /// Rule 7's own fact, no event but how this start finds the node.
++    fn absence(&self) -> Option<Fact> {
++        (!self.witness).then(|| Fact {
++            subject: DAEMON,
++            reason: WITNESS_ABSENT,
++            times: 1,
++            evidence: vec![NewEvidence::witness_absent()],
++        })
++    }
++
++    fn reading(&self) -> Reading {
++        Reading {
++            witness: self.witness,
++            termux: self.termux,
++            tombstone: self.tombstone.as_ref().and_then(|j| {
++                let line = InboxLine::parse(tombstone_line(j).line().as_bytes())?;
++                Some((line, NewEvidence::update_tombstone(j)))
++            }),
+         }
+     }
+ 
++    /// Layer 9's folder for this start's inbox (module doc, "The fold"), for
++    /// `state::heal::register`.
++    pub fn folder(&self, tick: &Tick) -> Arc<dyn Folder> {
++        Arc::new(Fold {
++            reading: self.reading(),
++            tick: Arc::clone(tick),
++        })
++    }
++
++    /// The witness's lines: without it those standing are an earlier witness's, and the marker alone
++    /// counts (rule 7).
++    fn witnessed(&self) -> impl Iterator<Item = &InboxLine> {
++        self.lines.iter().filter(|l| self.witness && !l.is_own())
++    }
++
+     /// The tombstone of an update that was taken back: over, never confirmed, not what runs, and
+     /// not told of by an earlier start (nothing ever clears it).
+     fn reverted_update(&self) -> Option<&Journal> {
+@@ -424,11 +560,11 @@ impl StartFacts {
+ 
+     /// `version` may have run after the last start that told its facts: the marker is its own or
+     /// names no release, or more exits stand in the inbox than the marker's own run left, so a
+-    /// daemon died since, before its marker or before the fold that keeps what it told (J2).
++    /// daemon died since before its marker. One told already is the same line again.
+     fn may_have_run_last(&self, version: &str) -> bool {
+         let Some(m) = &self.marker else { return true };
+         let exited = |l: &&InboxLine| l.class(self.termux) != LineClass::Held;
+-        let exits = self.witnessed().iter().filter(exited).count();
++        let exits = self.witnessed().filter(exited).count();
+         m.release == version || m.release == UNKNOWN || exits > 1
+     }
+ 
+@@ -442,50 +578,320 @@ impl StartFacts {
+             .is_some_and(|(was, now)| was > now)
+     }
+ 
+-    /// Opens or bumps the facts' incidents in `api`'s table, a frame each, and closes
+-    /// `witness_absent` when the witness is there again.
++    /// Once `state::start` is through (module doc, "The open incidents"): the incidents the daemon's
++    /// store holds open come into `api`'s table, the start facts' with a frame each, and
++    /// `witness_absent` opens, or closes when the witness is there again. Without a store the facts
++    /// themselves open or bump theirs, in the table alone.
+     pub fn record(self, api: &ApiState, tick: &Tick) -> Opened {
++        let service = StateService::current();
++        self.record_in(service, api, tick)
++    }
++
++    /// [`StartFacts::record`] over `service` (tests).
++    pub fn record_in(self, service: Option<StateService>, api: &ApiState, tick: &Tick) -> Opened {
++        match service {
++            Some(state) => {
++                let kept = Kept::new(state, self, api, tick);
++                kept.catch_up(api, true);
++                kept.take_filled();
++                api.insert_ext(kept);
++            }
++            None => return Opened(self.open(self.facts(), api, tick, None)),
++        }
++        Opened(start_facts(&Table::of(api)))
++    }
++
++    /// Opens or bumps the incidents of `facts` in `api`'s table, on the records `kept` has of them, a
++    /// frame each; `witness_absent` as it stands now. The start facts' are returned.
++    fn open(
++        &self,
++        facts: Vec<Fact>,
++        api: &ApiState,
++        tick: &Tick,
++        kept: Option<&Kept>,
++    ) -> Vec<IncidentId> {
++        let mut recovering = Vec::new();
+         let shared = Table::of(api);
++        let of = |fact: &Fact| Fingerprint::of(fact.subject, fact.reason);
++        if let Some(kept) = kept {
++            kept.look_up(&shared, facts.iter().filter_map(of));
++        }
+         let mut table = shared.lock();
+-        let mut recovering = Vec::new();
+-        if self.witness {
+-            let absent = Fingerprint::of(DAEMON, WITNESS_ABSENT)
+-                .and_then(|fp| Some(table.find(&fp)?.id().clone()));
+-            if let Some(id) = absent {
+-                recovered(&mut table, &id, api, tick);
+-            }
++        let absent = Fingerprint::of(DAEMON, WITNESS_ABSENT)
++            .and_then(|fp| table.find(&fp))
++            .filter(|i| i.is_open())
++            .map(|i| i.id().clone());
++        if let Some(id) = absent.as_ref().filter(|_| self.witness) {
++            recovered(&mut table, id, api, tick);
+         }
+-        for fact in self.facts() {
+-            let Some(fp) = Fingerprint::of(fact.subject, fact.reason) else {
++        for fact in facts {
++            let Some(fp) = of(&fact) else {
+                 continue;
+             };
+-            let occurrence = Occurrence {
+-                at: Mark::now(tick()),
+-                times: fact.times,
+-                evidence: fact.evidence,
++            // found so at an earlier start: nothing happened since
++            if fact.reason == WITNESS_ABSENT && absent.is_some() {
++                continue;
++            }
++            if let Some(incident) = observe(&mut table, fp, &fact, tick) {
++                publish(&api.events, incident);
++                if fact.reason != WITNESS_ABSENT {
++                    recovering.push(incident.id().clone());
++                }
++            }
++        }
++        recovering
++    }
++}
++
++/// The fact's occurrences on its incident, the one returned; none past the open cap, and, said on
++/// stderr, none with no id to mint.
++fn observe<'t>(
++    table: &'t mut Incidents,
++    fp: Fingerprint,
++    fact: &Fact,
++    tick: &Tick,
++) -> Option<&'t Incident> {
++    let occurrence = Occurrence {
++        at: Mark::now(tick()),
++        times: fact.times,
++        evidence: fact.evidence.clone(),
++    };
++    match table.observe(fp, occurrence) {
++        Ok(
++            Observed::Opened(id)
++            | Observed::Bumped(id)
++            | Observed::Reopened(id)
++            | Observed::Dismissed(id),
++        ) => table.get(&id),
++        Ok(Observed::Overflow) => None,
++        Err(e) => {
++            eprintln!("111 heal: {} not recorded: {e}", fact.reason);
++            None
++        }
++    }
++}
++
++/// The tombstone's own line (module doc): its two bytes are the update's, whenever it is read.
++fn tombstone_line(j: &Journal) -> exits::Facts {
++    let of = format!("{}\n{}\n{}", j.version, j.previous, j.deadline_epoch);
++    let [code, signal, ..] = *blake3::hash(of.as_bytes()).as_bytes();
++    exits::Facts {
++        boot: None,
++        result: ResultWord::parse(OWN_REVERTED.as_bytes()),
++        code: Some(code),
++        signal: Some(signal),
++    }
++}
++
++// ---------------------------------------------------------------- the fold (J2)
++
++/// How this start reads a line of the inbox.
++struct Reading {
++    witness: bool,
++    termux: bool,
++    /// The tombstone that stands, as its line and as evidence.
++    tombstone: Option<(InboxLine, NewEvidence)>,
++}
++
++impl Reading {
++    /// One occurrence of what `line` says, if it says a fault.
++    fn count(&self, line: &InboxLine, facts: &mut Vec<Fact>) {
++        let LineClass::Fault(reason) = line.class(self.termux) else {
++            return;
++        };
++        let evidence = match reason {
++            // an earlier witness's: the marker alone counts (rule 7)
++            _ if !line.is_own() && !self.witness => return,
++            _ if !line.is_own() => NewEvidence::witness_line(&line.text),
++            UPDATE_REVERTED => {
++                let stands = self.tombstone.as_ref().filter(|(of, _)| of == line);
++                stands.map(|(_, evidence)| evidence.clone())
++            }
++            RELEASE_REVERTED => None,
++            _ => (!self.witness).then(NewEvidence::witness_absent),
++        };
++        let subject = match reason {
++            UPDATE_REVERTED | RELEASE_REVERTED => UPDATER,
++            _ => DAEMON,
++        };
++        add(facts, subject, reason, evidence);
++    }
++}
++
++/// Layer 9's folder (module doc, "The fold").
++struct Fold {
++    reading: Reading,
++    tick: Tick,
++}
++
++impl Folder for Fold {
++    fn wants(&self, standing: &[J2File]) -> bool {
++        standing.contains(&J2File::Inbox)
++    }
++
++    fn fold(&self, found: &Found, ops: &Ops<'_>) -> Result<Settled, ServiceError> {
++        let lines = match found.get(J2File::Inbox) {
++            None => return Ok(Settled::NONE),
++            Some(Content::Bytes(bytes)) => numbered(bytes),
++            Some(other) => {
++                eprintln!("111 heal: the inbox is not read, and removed: {other:?}");
++                Vec::new()
++            }
++        };
++        let mut facts = Vec::new();
++        let mut ids = Vec::new();
++        for (n, line) in &lines {
++            let id = match found.batch() {
++                _ if line.is_own() => own_id(line),
++                Some(batch) => format!("{batch}-{n}"),
++                None => continue,
+             };
+-            let id = match table.observe(fp, occurrence) {
+-                Ok(Observed::Overflow) => continue,
+-                Ok(
+-                    Observed::Opened(id)
+-                    | Observed::Bumped(id)
+-                    | Observed::Reopened(id)
+-                    | Observed::Dismissed(id),
+-                ) => id,
+-                Err(e) => {
+-                    eprintln!("111 heal: {} not recorded: {e}", fact.reason);
++            let class = line.class(self.reading.termux);
++            let note = (class == LineClass::Held).then_some(HELD_NOTE);
++            let body = json!({ "schema": 1, "line": line.text, "note": note }).to_string();
++            let new = ops.ingest(EXITS, &id, class.state(), body.as_bytes())?;
++            if new.is_some() {
++                self.reading.count(line, &mut facts);
++            }
++            ids.push(id);
++        }
++        if !ids.is_empty() {
++            keep_newest(ops, &ids)?;
++        }
++        if !facts.is_empty() {
++            self.incidents(&facts, ops)?;
++        }
++        Ok(Settled::NONE.with(J2File::Inbox))
++    }
++}
++
++impl Fold {
++    /// The facts' incidents, each on the record the store has of its fingerprint: the open one, else
++    /// the last written (§3.4).
++    fn incidents(&self, facts: &[Fact], ops: &Ops<'_>) -> Result<(), ServiceError> {
++        let ns = Kind::Incident.ns();
++        let of: Vec<(Fingerprint, &Fact)> = facts
++            .iter()
++            .filter_map(|f| Some((Fingerprint::of(f.subject, f.reason)?, f)))
++            .collect();
++        let mut stored: Vec<(Incident, Option<Basis>, Vec<u8>)> = Vec::new();
++        let (mut open, mut after) = (0, None);
++        loop {
++            let page = ops.list(ns, None, after, MAX_LIMIT)?;
++            for record in page.items {
++                open += usize::from(record.state == "open");
++                let Some((incident, basis)) = read_back(&record) else {
++                    continue;
++                };
++                let fp = incident.fingerprint();
++                if of.iter().all(|(of, _)| of != fp) {
+                     continue;
+                 }
++                match stored.iter().position(|(i, ..)| i.fingerprint() == fp) {
++                    Some(i) if stored[i].0.is_open() && !incident.is_open() => {}
++                    Some(i) => stored[i] = (incident, basis, record.body),
++                    None => stored.push((incident, basis, record.body)),
++                }
++            }
++            after = page.next_after_seq;
++            if after.is_none() {
++                break;
++            }
++        }
++        let mut table = Incidents::new();
++        let mut old = Vec::new();
++        for (incident, basis, body) in stored {
++            let id = incident.id().clone();
++            if table.adopt(incident.clone(), basis).is_ok() || table.adopt(incident, None).is_ok() {
++                old.push((id, body));
++            }
++        }
++        for (fp, fact) in of {
++            let held = table.find(&fp);
++            // the table's own bound (§3.4), over what the store holds
++            if open >= MAX_OPEN && !held.is_some_and(Incident::is_open) {
++                eprintln!("111 heal: {} opens nothing: {open} are open", fact.reason);
++                continue;
++            }
++            let stood = held.is_some_and(Incident::is_open);
++            let Some(incident) = observe(&mut table, fp, fact, &self.tick) else {
++                // no id to mint: the inbox stays
++                return Err(ServiceError::Invalid(
++                    "no random source for an incident's id",
++                ));
+             };
+-            if let Some(incident) = table.get(&id) {
+-                publish(&api.events, incident);
++            open += usize::from(incident.is_open() && !stood);
++            let written = written(incident).map(|w| {
++                let old = old.iter().find(|(id, _)| id == incident.id());
++                old.iter().fold(w, |w, (_, body)| w.keeping(body))
++            });
++            match written {
++                Ok(w) => {
++                    w.over(ops)?;
++                }
++                Err(e) => eprintln!("111 heal: {} not recorded: {e}", fact.reason),
+             }
+-            if fact.reason != WITNESS_ABSENT {
+-                recovering.push(id);
++        }
++        Ok(())
++    }
++}
++
++/// The record's key in [`EXITS`] for one of the daemon's own lines, its bytes: no start's place in
++/// a batch, so the same event told by two starts is one.
++fn own_id(line: &InboxLine) -> String {
++    let word = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
++    line.text.chars().map(word).collect()
++}
++
++/// [`EXITS`] cut to [`INBOX_LINES`], the oldest first, never one of `batch`: a replay of it looks
++/// for them.
++fn keep_newest(ops: &Ops<'_>, batch: &[String]) -> Result<(), ServiceError> {
++    let mut older = Vec::new();
++    let (mut held, mut after) = (0, None);
++    loop {
++        let page = ops.list(EXITS, None, after, MAX_LIMIT)?;
++        held += page.items.len();
++        let of = page.items.into_iter().map(|r| r.id);
++        older.extend(of.filter(|id| !batch.contains(id)));
++        after = page.next_after_seq;
++        if after.is_none() {
++            break;
++        }
++    }
++    let over = held.saturating_sub(INBOX_LINES);
++    for id in older.iter().take(over) {
++        ops.delete(EXITS, id)?;
++    }
++    Ok(())
++}
++
++/// The incident a `heal/incidents` record holds and the basis beside it, as `store` reads them; a
++/// mark still at 0 is the record's own `seq`.
++fn read_back(record: &Record) -> Option<(Incident, Option<Basis>)> {
++    let mut body: Map<String, Value> = serde_json::from_slice(&record.body).ok()?;
++    let basis = body.remove("basis");
++    for mark in ["opened", "last", "closed"] {
++        if let Some(seq) = body.get_mut(mark).and_then(|m| m.get_mut("seq")) {
++            if *seq == 0 {
++                *seq = record.seq.into();
+             }
+         }
+-        Opened(recovering)
+     }
++    let incident: Incident = serde_json::from_value(Value::Object(body)).ok()?;
++    let basis = basis.and_then(|b| serde_json::from_value(b).ok());
++    (incident.id().as_str() == record.id).then_some((incident, basis))
++}
++
++/// The incident with its basis, as `store` writes it.
++fn written(incident: &Incident) -> Result<Write, HealError> {
++    let mut body = serde_json::to_value(incident).map_err(|_| HealError::Invalid("body"))?;
++    body["basis"] =
++        serde_json::to_value(incident.basis()).map_err(|_| HealError::Invalid("basis"))?;
++    let state = match incident.state() {
++        IncidentState::Open => "open",
++        IncidentState::Closed => "closed",
++    };
++    Write::new(Kind::Incident, incident.id().as_str(), state, &body)
+ }
+ 
+ /// One more occurrence of a fact, its evidence the newest.
+@@ -510,12 +916,229 @@ fn add(
+     }
+ }
+ 
++// ---------------------------------------------------------------- the store behind the table
++
++/// The `heal/` store behind the incident table (§4.1 rules 1 and 2): one per daemon, in `ApiState`
++/// ext from [`StartFacts::record`] on, cloned freely.
++#[derive(Clone)]
++pub struct Kept(Arc<Inner>);
++
++struct Inner {
++    store: HealStore,
++    state: StateService,
++    /// `state/heal/`.
++    heal: PathBuf,
++    tick: Tick,
++    behind: Mutex<Option<Behind>>,
++    /// The table took what the store holds, later than the start step.
++    filled: AtomicBool,
++    /// The daemon has served for the window.
++    served: AtomicBool,
++}
++
++/// What this start still owes the store, which did not open yet (module doc).
++struct Behind {
++    start: StartFacts,
++    /// The last try found the store unavailable, and not merely the fold refused.
++    unopened: bool,
++}
++
++impl Kept {
++    fn new(state: StateService, start: StartFacts, api: &ApiState, tick: &Tick) -> Kept {
++        Kept(Arc::new(Inner {
++            store: HealStore::of(Some(state.clone()), &api.layout.root),
++            state,
++            heal: heal::dir(&api.layout.root),
++            tick: Arc::clone(tick),
++            behind: Mutex::new(Some(Behind {
++                start,
++                unopened: false,
++            })),
++            filled: AtomicBool::new(false),
++            served: AtomicBool::new(false),
++        }))
++    }
++
++    /// The daemon's; `None` before its start step is through, or without a node-state store.
++    pub fn of(api: &ApiState) -> Option<Kept> {
++        api.ext()
++    }
++
++    /// The `heal/` records.
++    pub fn store(&self) -> &HealStore {
++        &self.0.store
++    }
++
++    fn behind(&self) -> MutexGuard<'_, Option<Behind>> {
++        self.0.behind.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// The incidents named in `changed`, and what an earlier call owed, written (§4.1 rule 2);
++    /// after each change of the table, never with it locked.
++    pub fn write(&self, api: &ApiState, changed: &[IncidentId]) {
++        self.catch_up(api, !changed.is_empty());
++        if self.behind().is_none() {
++            self.0.store.record(&Table::of(api), changed);
++        }
++    }
++
++    /// Once, `true` when the store opened after the start step and the table took what it holds: the
++    /// sources are then read against it anew.
++    pub fn take_filled(&self) -> bool {
++        self.0.filled.swap(false, Ordering::SeqCst)
++    }
++
++    /// The stored record of each of `fps` the table does not hold, into the table, so an occurrence
++    /// goes on it (§3.4; `incident`'s module doc, "The store holds what the table does not"). Never
++    /// with the table locked.
++    pub fn look_up(&self, table: &Table, fps: impl IntoIterator<Item = Fingerprint>) {
++        for fp in fps {
++            if table.lock().find(&fp).is_some() {
++                continue;
++            }
++            match self.0.store.incident_of(&fp) {
++                Ok(Some(stored)) => {
++                    // full: the occurrence is then refused too
++                    let _ = stored.adopt(&mut table.lock());
++                }
++                Ok(None) => {}
++                Err(e) if e.is_held() => {}
++                Err(e) => eprintln!("111 heal: {} not looked up: {e}", fp.subject()),
++            }
++        }
++    }
++
++    /// What the start owes, once the store opens: the fold (nothing when `state::start` made it),
++    /// the in-memory incidents written, those it holds open listed.
++    /// `fresh`: a change makes this a use of the store; else only one another use opened is tried.
++    /// A store closed for good is owed nothing: what the inbox tells is then in the table alone.
++    fn catch_up(&self, api: &ApiState, fresh: bool) {
++        let mut behind = self.behind();
++        let Some(owed) = behind.as_mut() else {
++            return;
++        };
++        let state = self.0.state.store();
++        if !fresh && !(owed.unopened && state.unavailable().is_none() && state.is_open()) {
++            return;
++        }
++        let table = Table::of(api);
++        let folder = owed.start.folder(&self.0.tick);
++        let folded = !matches!(
++            heal::fold(&self.0.heal, state, Some(&*folder)),
++            heal::Outcome::Kept(_) | heal::Outcome::Folded { later: Some(_), .. }
++        );
++        let done = folded && {
++            let whole = self.0.store.record(&table, &[]).owed == 0;
++            self.take_open(&table, whole)
++                .map_err(|e| eprintln!("111 heal: the open incidents are not listed: {e}"))
++                .is_ok()
++        };
++        let reason = state.unavailable();
++        owed.unopened = reason.is_some();
++        let closed = reason.is_some_and(|r| r.is_sticky());
++        if !done && !closed {
++            return;
++        }
++        let start = behind.take().map(|b| b.start);
++        drop(behind);
++        if !done {
++            if let Some(start) = start {
++                start.open(start.facts(), api, &self.0.tick, None);
++            }
++            return;
++        }
++        // the fold's own: their frames
++        let ids = start_facts(&table);
++        for id in &ids {
++            if let Some(incident) = table.lock().get(id) {
++                publish(&api.events, incident);
++            }
++        }
++        if let Some(start) = start {
++            let mut facts = Vec::new();
++            let reading = start.reading();
++            for line in &start.unwritten {
++                reading.count(line, &mut facts);
++            }
++            facts.extend(start.absence());
++            start.open(facts, api, &self.0.tick, Some(self));
++        }
++        if self.0.served.load(Ordering::SeqCst) {
++            close_start_facts(&table, api, &self.0.tick);
++        }
++        self.0.store.record(&table, &[]);
++        self.0.filled.store(true, Ordering::SeqCst);
++    }
++
++    /// The incidents the store holds `open`, into the table (§4.1 rule 1). One whose fingerprint the
++    /// table holds under another id, opened while the store was closed, ends `unresolved` when that
++    /// one is written (`whole`): one is open per fingerprint.
++    fn take_open(&self, table: &Table, whole: bool) -> Result<(), HealError> {
++        let mut after = None;
++        let mut left = 0;
++        loop {
++            let page = self.0.store.incidents(Some("open"), after, MAX_LIMIT)?;
++            left += page.unreadable;
++            for stored in page.items {
++                let id = stored.incident.id().clone();
++                let taken = stored.clone().adopt(&mut table.lock());
++                match taken {
++                    Ok(()) => {}
++                    Err(TableError::Duplicate) if table.lock().get(&id).is_some() => {}
++                    Err(TableError::Duplicate) if whole => self.end(stored),
++                    Err(_) => left += 1,
++                }
++            }
++            after = page.next_after_seq;
++            if after.is_none() {
++                break;
++            }
++        }
++        if left > 0 {
++            eprintln!("111 heal: open incidents left in the store, not resumed: {left}");
++        }
++        Ok(())
++    }
++
++    /// Close a stored incident the table has no place for.
++    fn end(&self, stored: StoredIncident) {
++        let one = Table::default();
++        let id = stored.incident.id().clone();
++        let at = Mark::now((self.0.tick)());
++        let closed = {
++            let mut one = one.lock();
++            let taken = stored.adopt(&mut one);
++            taken.and_then(|()| one.close(&id, Closing::Unresolved, at))
++        };
++        if closed.is_ok() {
++            self.0.store.record(&one, &[id]);
++        }
++    }
++}
++
++/// The open incidents that close once the daemon has served for the window.
++pub(super) fn start_facts(table: &Table) -> Vec<IncidentId> {
++    let table = table.lock();
++    let of = |i: &&Incident| {
++        i.is_open()
++            && i.fingerprint().layer() == 1
++            && START_REASONS.contains(&i.fingerprint().reason_code())
++    };
++    table.iter().filter(of).map(|i| i.id().clone()).collect()
++}
++
+ // ---------------------------------------------------------------- the close
+ 
+-/// The incidents the start facts opened, which close once the daemon has served for the window.
++/// The start facts' open incidents, which close once the daemon has served for the window.
+ #[derive(Debug)]
+ pub struct Opened(Vec<IncidentId>);
+ 
++fn close_start_facts(table: &Table, api: &ApiState, tick: &Tick) {
++    for id in start_facts(table) {
++        recovered(&mut table.lock(), &id, api, tick);
++    }
++}
++
+ /// [`Opened`]'s one sleep, if it needs one.
+ pub struct Window(Option<JoinHandle<()>>);
+ 
+@@ -528,17 +1151,24 @@ impl Opened {
+ 
+     /// [`Opened::serving`] with another window (tests).
+     pub fn serving_for(self, api: &Arc<ApiState>, tick: Tick, window: Duration) -> Window {
+-        if self.0.is_empty() {
++        let behind = Kept::of(api).is_some_and(|kept| kept.behind().is_some());
++        if self.0.is_empty() && !behind {
+             return Window(None);
+         }
+         let api: Weak<ApiState> = Arc::downgrade(api);
+         Window(Some(tokio::spawn(async move {
+             tokio::time::sleep(window).await;
+             if let Some(api) = api.upgrade() {
+-                let shared = Table::of(&api);
+-                let mut table = shared.lock();
++                let table = Table::of(&api);
+                 for id in &self.0 {
+-                    recovered(&mut table, id, &api, &tick);
++                    recovered(&mut table.lock(), id, &api, &tick);
++                }
++                if let Some(kept) = Kept::of(&api) {
++                    // with those a store that opened late brought
++                    kept.0.served.store(true, Ordering::SeqCst);
++                    close_start_facts(&table, &api, &tick);
++                    kept.catch_up(&api, true);
++                    kept.write(&api, &self.0);
+                 }
+             }
+         })))
+@@ -560,7 +1190,7 @@ impl Window {
+ }
+ 
+ /// `id` closed `self_recovered`, with its frame; nothing when it is not open.
+-fn recovered(table: &mut super::incident::Incidents, id: &IncidentId, api: &ApiState, tick: &Tick) {
++fn recovered(table: &mut Incidents, id: &IncidentId, api: &ApiState, tick: &Tick) {
+     if table
+         .close(id, Closing::SelfRecovered, Mark::now(tick()))
+         .is_ok()
+@@ -628,11 +1258,17 @@ fn parsed<T>(what: &str, value: Option<T>) -> Option<T> {
+ 
+ /// The newest [`INBOX_LINES`] lines of the grammar, oldest first.
+ fn inbox_lines(bytes: &[u8]) -> Vec<InboxLine> {
++    numbered(bytes).into_iter().map(|(_, line)| line).collect()
++}
++
++/// [`inbox_lines`], each with its place among all the lines of `bytes`.
++fn numbered(bytes: &[u8]) -> Vec<(usize, InboxLine)> {
+     let mut lines = Vec::new();
+     let mut other = 0u32;
+-    for raw in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
++    let raws = bytes.split(|&b| b == b'\n').enumerate();
++    for (n, raw) in raws.filter(|(_, l)| !l.is_empty()) {
+         match InboxLine::parse(raw) {
+-            Some(line) => lines.push(line),
++            Some(line) => lines.push((n, line)),
+             None => other += 1,
+         }
+     }
+diff --git a/1-bootstrap/crates/node111/src/daemon/mod.rs b/1-bootstrap/crates/node111/src/daemon/mod.rs
+index 332b289..c5ec15b 100644
+--- a/1-bootstrap/crates/node111/src/daemon/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/mod.rs
+@@ -959,10 +959,10 @@ async fn daemon_main() -> anyhow::Result<()> {
+     // best-effort; pairing auth for non-loopback peers; mDNS when LAN.
+     let lan = dashboard::bind::lan_configured(&env_pairs, &layout.state_dir());
+     let dashboard = dashboard::start(Arc::clone(&state), layout.clone(), lan).await;
+-    // Layer 9 (§3.3 rule 5): the start facts' incidents, closed below once this run has served
++    // Layer 9 (§3.3 rule 5, J2; row D16): the folder of the witness inbox, for `state::start`
+     let unclean = start_facts.marker.as_ref().map(|m| !m.clean);
+     dashboard.api.insert_ext(heal::facts::LastRun(unclean));
+-    let start_facts = start_facts.record(&dashboard.api, &tick_fn);
++    state::heal::register(start_facts.folder(&tick_fn));
+     // Layer 5 §17: the agent's per-spawn bearer token, checked by require_session
+     if let Some(token) = intelligence.daemon_token() {
+         dashboard.api.insert_ext(token);
+@@ -1050,6 +1050,9 @@ async fn daemon_main() -> anyhow::Result<()> {
+     // then the J2 fold, the legacy import and the spool sweep. Otherwise nothing is opened until a
+     // use; held to the end, where its drop closes the store cleanly
+     let node_state = state::start(&layout, identity.as_ref());
++    // Layer 9 (§4.1 rule 1, row D16): the open incidents, the start facts' among them, which close
++    // below once this run has served
++    let start_facts = start_facts.record(&dashboard.api, &tick_fn);
+     // Layer 5 F2: the messaging fabric (store, identity handle, tcp-lan,
+     // routes' state, SSE `message`/`contact`/`fabric`, `fabric` service facts).
+     let fabric = {
+diff --git a/1-bootstrap/crates/node111/tests/heal_observer.rs b/1-bootstrap/crates/node111/tests/heal_observer.rs
+index 606a49a..b72d0e4 100644
+--- a/1-bootstrap/crates/node111/tests/heal_observer.rs
++++ b/1-bootstrap/crates/node111/tests/heal_observer.rs
+@@ -5,11 +5,14 @@
+ //! §18.2; G19 (2), (13)'s `store_full` half and (14)): the services registry ticked with injected
+ //! facts, the health struct, and the `incident` frames on the bus. Row D13 (§2.1, §5.1 T0, §6.3;
+ //! G21 (2)'s T0 half, (6)'s `observe` half and (10)'s no-playbook half): T0 over the shipped
+-//! playbooks and over ones whose facts the test moves. Hermetic: temp roots, no port but a loopback
++//! playbooks and over ones whose facts the test moves. Row D16 (§4.1 rules 1 and 2; G19 (7)'s
++//! restart half): the same over a real node-state store and the daemon's own start step, one run
++//! after another. Hermetic: temp roots, no port but a loopback
+ //! one of the system's choosing that stands for the agent's and hears nothing; every child is
+ //! stopped on the way out (and dies with the test process otherwise). The orders of events a real
+ //! child cannot fix are `src/daemon/heal/observer.rs`'s own tests.
+ 
++use mesh111::keys::ModeS;
+ use node111::daemon::components::manifest::{self, Component};
+ use node111::daemon::components::registry::ComponentState;
+ use node111::daemon::components::runner::RunnerConfig;
+@@ -25,6 +28,8 @@ use node111::daemon::heal::incident::{
+ use node111::daemon::heal::observer::{self, Observer, Table};
+ use node111::daemon::heal::playbook::eval::Facts as Reads;
+ use node111::daemon::heal::settings::{Autonomy, HealSettings, Setting};
++use node111::daemon::heal::store::HealStore;
++use node111::daemon::heal::witness::{self, Places, WitnessAt};
+ use node111::daemon::intelligence::ChildDisplay;
+ use node111::daemon::ports::PortTable;
+ use node111::daemon::relay::gateway::GatewayFacts;
+@@ -32,6 +37,8 @@ use node111::daemon::services::{
+     tick_and_publish, ChildFacts, FabricFacts, Facts, MeshmudFacts, RadioFacts, Registry,
+     RnodeBound, ServiceId, ServiceState, Supervised,
+ };
++use node111::daemon::state::service::StateService;
++use node111::daemon::state::{heal as j2, NodeState};
+ use node111::daemon::supervise::{
+     spawn_child, BackoffPolicy, ChildControl, ChildHandle, ChildSpec, ChildState,
+ };
+@@ -74,13 +81,16 @@ fn stub_after(name: &str, ms: u64) -> ChildHandle {
+ }
+ 
+ struct Node {
+-    dir: tempfile::TempDir,
++    dir: Arc<tempfile::TempDir>,
+     api: Arc<ApiState>,
+ }
+ 
+ impl Node {
+     fn new() -> Node {
+-        let dir = tempfile::tempdir().unwrap();
++        Node::over(Arc::new(tempfile::tempdir().unwrap()))
++    }
++
++    fn over(dir: Arc<tempfile::TempDir>) -> Node {
+         let layout = DaemonLayout {
+             root: dir.path().to_path_buf(),
+             etc: dir.path().join("etc"),
+@@ -498,7 +508,10 @@ struct Rows {
+ impl Rows {
+     /// Observed from before its first tick, which publishes `facts`.
+     fn new(facts: &Facts) -> Rows {
+-        let n = Node::new();
++        Rows::over(Node::new(), facts)
++    }
++
++    fn over(n: Node, facts: &Facts) -> Rows {
+         let registry = Arc::new(Registry::new());
+         n.api.insert_ext(Arc::clone(&registry));
+         let bus = n.api.events.subscribe(None).rx;
+@@ -592,9 +605,9 @@ fn store_open() -> FabricFacts {
+     }
+ }
+ 
+-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn a_row_in_error_opens_once_and_closes_when_it_leaves() {
+-    let radio = |down: Option<u64>| Facts {
++/// A radio whose stack is up, or down for so long: `starting`, then `error`.
++fn radio(down: Option<u64>) -> Facts {
++    Facts {
+         radio: RadioFacts {
+             rnode: vec![RnodeBound {
+                 interface: "a-secret-name".into(),
+@@ -606,7 +619,11 @@ async fn a_row_in_error_opens_once_and_closes_when_it_leaves() {
+             ..RadioFacts::default()
+         },
+         ..Facts::default()
+-    };
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_row_in_error_opens_once_and_closes_when_it_leaves() {
+     let mut r = Rows::new(&radio(Some(1)));
+     r.quiet().await;
+     assert_eq!(r.held(), Vec::<String>::new(), "`starting` opens nothing");
+@@ -1225,3 +1242,239 @@ async fn a_service_with_two_children_is_read_by_the_one_that_failed() {
+     mud.stop_and_wait(GRACE).await;
+     reader.stop_and_wait(GRACE).await;
+ }
++
++// ---------------------------------------------------------------- over a restart (row D16)
++
++/// One node through several runs of the daemon: its root and its store.
++struct Life {
++    dir: Arc<tempfile::TempDir>,
++    db: Arc<NodeState>,
++}
++
++impl Life {
++    fn new() -> Life {
++        let dir = Arc::new(tempfile::tempdir().unwrap());
++        let keys = ModeS::new(zeroize::Zeroizing::new([7; 32]), [8; 32]);
++        let db = Arc::new(NodeState::new(dir.path(), &keys));
++        let unit = "[Service]\nExecStopPost=/usr/local/bin/111 heal-witness\n";
++        std::fs::write(dir.path().join("unit"), unit).unwrap();
++        Life { dir, db }
++    }
++
++    /// The daemon's next start up to its observer, after a graceful stop.
++    fn start(&self) -> Node {
++        let n = Node::over(Arc::clone(&self.dir));
++        let places = Places {
++            layout: n.api.layout.clone(),
++            boot_id: self.dir.path().join("boot_id"),
++            witness: WitnessAt::Unit(self.dir.path().join("unit")),
++        };
++        let (run, facts) = witness::start(&places, |_| {});
++        run.stopped();
++        let tick: observer::Tick = Arc::new(|| 3);
++        let heal = self.dir.path().join("state/heal");
++        j2::fold(&heal, &self.db, Some(&*facts.folder(&tick)));
++        let service = StateService::of(Arc::clone(&self.db));
++        facts.record_in(Some(service), &n.api, &tick);
++        n
++    }
++
++    /// The store's incidents, `(id, record)`, the last written last.
++    fn stored(&self) -> Vec<(String, serde_json::Value)> {
++        let service = StateService::of(Arc::clone(&self.db));
++        let heal = HealStore::of(Some(service), Path::new("/nonexistent"));
++        let page = heal.incidents(None, None, 100).unwrap();
++        assert_eq!((page.unreadable, page.next_after_seq), (0, None));
++        page.items
++            .iter()
++            .map(|s| {
++                let i = serde_json::to_value(&s.incident).unwrap();
++                (i["id"].as_str().unwrap().to_string(), i)
++            })
++            .collect()
++    }
++
++    /// The incident the store holds, never two: its id, and `count state outcome`.
++    fn held(&self) -> Option<(String, String)> {
++        let mut all = self.stored();
++        assert!(all.len() <= 1, "{all:?}");
++        let (id, i) = all.pop()?;
++        let word = |k: &str| i[k].as_str().unwrap().to_string();
++        Some((
++            id,
++            format!("{} {} {}", i["count"], word("state"), word("outcome")),
++        ))
++    }
++
++    fn one(&self) -> (String, String) {
++        self.held().expect("an incident in the store")
++    }
++
++    async fn reads(&self, want: &str) {
++        let is = |of: &(String, String)| of.1 == want;
++        wait_for(want, || self.held().filter(is)).await;
++    }
++}
++
++/// G19 (7)'s restart half: an incident an earlier run left open is one of this run's. A child that
++/// crashes on keeps it open, its window armed again at each `Running`; one that holds `Running`
++/// closes it; and a later crash goes on the closed record.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_open_incident_of_a_child_is_held_by_the_next_run_until_it_recovers() {
++    let window = Duration::from_millis(1_500);
++    let life = Life::new();
++    let supervised = |n: &Node| {
++        let agent = stub("111-agent");
++        Supervised::default()
++            .with(ServiceId::Agent, Some(agent.control()))
++            .publish(&n.api);
++        agent
++    };
++    let n = life.start();
++    let agent = supervised(&n);
++    let obs = n.observe(LONG);
++    crash(&agent, 0).await;
++    life.reads("1 open open").await;
++    let (id, _) = life.one();
++    // the daemon dies: nothing of it closes or writes
++    drop(obs);
++    agent.stop_and_wait(GRACE).await;
++
++    let n = life.start();
++    assert_eq!(n.incidents().len(), 1, "listed before anything is observed");
++    let agent = supervised(&n);
++    let obs = n.observe(window);
++    let pid = up(&agent, 0).await;
++    tokio::time::sleep(window / 2).await;
++    let i = n.one("it stays open", |_| true).await;
++    assert_eq!((i.count, i.state), (1, IncidentState::Open));
++    signal(pid, libc::SIGKILL);
++    let crashed = std::time::Instant::now();
++    n.one("one more on it", |i| i.count == 2).await;
++    let i = n
++        .one("the close", |i| i.state == IncidentState::Closed)
++        .await;
++    assert!(crashed.elapsed() >= window, "armed again after the crash");
++    assert_eq!((i.count, i.outcome), (2, Outcome::SelfRecovered));
++    life.reads("2 closed self_recovered").await;
++    // a crash after it closed is the same record's
++    crash(&agent, 1).await;
++    life.reads("3 open open").await;
++    obs.stop().await;
++    agent.stop_and_wait(GRACE).await;
++
++    // a child that is well holds its window once, and closes it
++    let n = life.start();
++    let agent = supervised(&n);
++    let obs = n.observe(window);
++    let since = std::time::Instant::now();
++    life.reads("3 closed self_recovered").await;
++    assert!(since.elapsed() >= window, "never before the window");
++    obs.stop().await;
++    agent.stop_and_wait(GRACE).await;
++
++    // closed: the next run's table does not hold it, and its next crash finds it in the store
++    let n = life.start();
++    assert_eq!(n.incidents().len(), 0);
++    let agent = supervised(&n);
++    let obs = n.observe(window);
++    crash(&agent, 0).await;
++    life.reads("4 open open").await;
++    assert_eq!(life.one().0, id, "one record all along");
++    obs.stop().await;
++    agent.stop_and_wait(GRACE).await;
++}
++
++/// The other half: a row's incident is closed by the first row that says its service is out of
++/// `error`, and held, not counted again, by one that says it still is.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn an_incident_whose_row_left_error_closes_at_start_and_one_whose_row_did_not_stays() {
++    let life = Life::new();
++    let mut r = Rows::over(life.start(), &radio(Some(61)));
++    assert!(r.frame().await.starts_with("6 radio stack_down 1 open"));
++    assert_eq!(life.one().1, "1 open open", "written before its frame");
++    r.stop().await;
++    // still down: `starting` says nothing yet, `error` nothing new
++    let mut r = Rows::over(life.start(), &radio(Some(1)));
++    r.quiet().await;
++    r.publish(&radio(Some(61)));
++    r.quiet().await;
++    assert!(r.held()[0].starts_with("6 radio stack_down 1 open"));
++    // the same failure after a recovery is one more
++    r.publish(&radio(None));
++    let closed = "6 radio stack_down 1 closed self_recovered";
++    assert!(r.frame().await.starts_with(closed));
++    r.publish(&radio(Some(61)));
++    assert!(r.frame().await.starts_with("6 radio stack_down 2 open"));
++    r.stop().await;
++    // up again while the daemon was away
++    let mut r = Rows::over(life.start(), &radio(Some(1)));
++    r.quiet().await;
++    r.publish(&radio(None));
++    let closed = "6 radio stack_down 2 closed self_recovered";
++    assert!(r.frame().await.starts_with(closed));
++    assert_eq!(life.one().1, "2 closed self_recovered");
++    r.stop().await;
++}
++
++/// §3.4 the Layer 2 row over a restart: the identity's incident, by either source, under its code.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn the_identitys_open_incident_is_held_or_closed_by_the_next_run() {
++    let restore = fabric(FabricFacts {
++        restore_pending: true,
++        ..store_open()
++    });
++    let well = fabric(store_open());
++    let life = Life::new();
++    let mut r = Rows::over(life.start(), &restore);
++    let f = r.frame().await;
++    assert!(f.starts_with("2 identity restore_pending 1 open"), "{f}");
++    r.stop().await;
++    // still pending: held, not counted again, and no `no_identity` beside it
++    let n = life.start();
++    n.api.dash.write().unwrap().components.identity = false;
++    let mut r = Rows::over(n, &restore);
++    r.quiet().await;
++    r.identity(true);
++    r.quiet().await;
++    assert_eq!(life.one().1, "1 open open");
++    r.stop().await;
++    let mut r = Rows::over(life.start(), &well);
++    let f = r.frame().await;
++    let closed = "2 identity restore_pending 1 closed self_recovered";
++    assert!(f.starts_with(closed), "{f}");
++    r.stop().await;
++    assert_eq!(life.one().1, "1 closed self_recovered");
++}
++
++/// Each run's exits reach T0: the fold bumped an incident an earlier run had evaluated, so its
++/// evidence is evaluated anew.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_start_fact_the_fold_counted_again_is_evaluated_again() {
++    let agents = "layer = 3\nsubject = \"agent\"\nreason = \"child_exit\"";
++    let own = "layer = 1\nsubject = \"111d\"\nreason = \"unclean_exit\"";
++    assert!(FLAGGED.contains(agents));
++    let life = Life::new();
++    let exits = |code: u8| {
++        let line = format!("v1 boot=- result=exit-code code={code} signal=-\n");
++        std::fs::write(life.dir.path().join("state/heal/inbox"), line).unwrap();
++    };
++    life.start()
++        .playbook("repair-111d-unclean-exit.md", &FLAGGED.replace(agents, own));
++    for (n, code, flag, cause) in [(1, 1, false, "plain"), (2, 3, true, "flag")] {
++        exits(code);
++        let n111 = life.start();
++        if flag {
++            n111.flag(true);
++        }
++        let obs = n111.observe(LONG);
++        let want = format!(" => {cause} t0 1000");
++        wait_for(cause, || {
++            let (id, i) = life.stored().remove(0);
++            assert!(id.starts_with("inc-"));
++            Some(()).filter(|()| t0(&i).starts_with(&format!("{n}:")) && t0(&i).ends_with(&want))
++        })
++        .await;
++        obs.stop().await;
++    }
++}
+diff --git a/1-bootstrap/crates/node111/tests/heal_witness.rs b/1-bootstrap/crates/node111/tests/heal_witness.rs
+index 8bcdbc3..4199b86 100644
+--- a/1-bootstrap/crates/node111/tests/heal_witness.rs
++++ b/1-bootstrap/crates/node111/tests/heal_witness.rs
+@@ -6,13 +6,24 @@
+ //! Row D12 (§3.3 rules 1, 5 and 7; G19 (3), (4) and (10)): the daemon's start step over a temp node
+ //! root, unit, hook and boot id, its facts recorded in a real `ApiState`'s incident table. Only the
+ //! recovery window is shortened.
++//!
++//! Row D16 (§3.3 rule 5, §4.1 rules 1 and 2, J2; G19 (3)'s fold half): the same start with a real
++//! node-state store under it, folded by Layer 8's own fold; and whole starts in a child of this test
++//! binary that a real SIGKILL ends between any two steps.
+ 
++use mesh111::keys::ModeS;
+ use node111::daemon::dashboard::api_v1::events::Frame;
+ use node111::daemon::dashboard::{ApiConfig, ApiState, DashboardState};
++use node111::daemon::fabric::sealer::node_state_keys;
++use node111::daemon::heal::incident::{Fingerprint, Mark, Occurrence};
+ use node111::daemon::heal::observer::{Table, Tick};
++use node111::daemon::heal::store::HealStore;
+ use node111::daemon::heal::witness::{
+-    self, InboxLine, LineClass, Places, Run, StartFacts, WitnessAt,
++    self, InboxLine, Kept, LineClass, Opened, Places, Run, StartFacts, WitnessAt, EXITS, HELD_NOTE,
+ };
++use node111::daemon::state::heal::{self as j2, Folder, Found, J2File, Settled};
++use node111::daemon::state::service::{Ops, ServiceError, StateService};
++use node111::daemon::state::{self, NodeState};
+ use node111::daemon::DaemonLayout;
+ use std::ffi::OsStr;
+ use std::os::unix::ffi::OsStrExt;
+@@ -541,6 +552,18 @@ struct Host {
+     places: Places,
+ }
+ 
++/// A Linux node's places over `root`.
++fn places(root: &Path) -> Places {
++    Places {
++        layout: DaemonLayout {
++            root: root.to_path_buf(),
++            etc: root.join("etc"),
++        },
++        boot_id: root.join("boot_id"),
++        witness: WitnessAt::Unit(root.join("witness")),
++    }
++}
++
+ impl Host {
+     fn new(witness: impl FnOnce(PathBuf) -> WitnessAt, text: &str) -> Host {
+         let root = tempfile::tempdir().unwrap();
+@@ -550,12 +573,8 @@ impl Host {
+         std::os::unix::fs::symlink(at("releases").join(RELEASE), at("current")).unwrap();
+         std::fs::create_dir_all(at("state/heal")).unwrap();
+         let places = Places {
+-            layout: DaemonLayout {
+-                root: root.path().to_path_buf(),
+-                etc: at("etc"),
+-            },
+-            boot_id: at("boot_id"),
+             witness: witness(at("witness")),
++            ..places(root.path())
+         };
+         Host { root, places }
+     }
+@@ -940,7 +959,8 @@ fn a_revert_is_told_until_its_facts_are_kept_and_at_no_later_start() {
+     }
+ }
+ 
+-/// Rule 1, and rule 5's order: the old marker stands while the undo record is reconciled.
++/// Rule 1, and rule 5's order: the old marker stands while the undo record is reconciled. What the
++/// marker of a run that died tells is in the inbox before the marker goes.
+ #[test]
+ fn the_marker_counts_the_starts_and_reads_clean_after_a_graceful_stop() {
+     let host = Host::linux();
+@@ -971,8 +991,15 @@ fn the_marker_counts_the_starts_and_reads_clean_after_a_graceful_stop() {
+         let meta = std::fs::metadata(host.at("state/heal/run")).unwrap();
+         assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
+         assert!(meta.len() <= 128);
+-        assert_eq!(names(&host.at("state/heal")), ["run"], "no temp file");
++        let kept: &[&str] = if n < 2 { &["run"] } else { &["inbox", "run"] };
++        assert_eq!(names(&host.at("state/heal")), kept, "no temp file");
+     }
++    assert_eq!(
++        lines(host.root.path()),
++        [format!(
++            "v1 boot={BOOT} result=unclean-exit code=1 signal=0"
++        )]
++    );
+     let dir = std::fs::metadata(host.at("state/heal")).unwrap();
+     assert_eq!(dir.permissions().mode() & 0o7777, 0o700);
+     // with nothing known it still counts
+@@ -1222,3 +1249,662 @@ fn a_grown_inbox_yields_its_newest_256_lines() {
+     let times: Vec<(&str, u64)> = facts.facts().iter().map(|f| (f.reason, f.times)).collect();
+     assert_eq!(times, [("watchdog_kill", 255), ("unclean_exit", 1)]);
+ }
++
++// ---------------------------------------------------------------- the fold (row D16)
++
++/// The node's store, not opened yet.
++fn store(root: &Path) -> Arc<NodeState> {
++    let keys = ModeS::new(zeroize::Zeroizing::new([7; 32]), [8; 32]);
++    Arc::new(NodeState::new(root, &keys))
++}
++
++/// One start over `store`: the start step, Layer 8's fold as `state::start` makes it, the record.
++fn starts(host: &Host, store: &Arc<NodeState>) -> (Arc<ApiState>, Opened) {
++    starts_with(host, store, |folder| folder)
++}
++
++fn starts_with(
++    host: &Host,
++    store: &Arc<NodeState>,
++    wrap: impl FnOnce(Arc<dyn Folder>) -> Arc<dyn Folder>,
++) -> (Arc<ApiState>, Opened) {
++    let (_, facts) = host.start();
++    let dir = host.at("state/heal");
++    j2::fold(&dir, store, Some(&*wrap(facts.folder(&tick()))));
++    let api = api(host.root.path());
++    let service = StateService::of(Arc::clone(store));
++    let opened = facts.record_in(Some(service), &api, &tick());
++    (api, opened)
++}
++
++/// `state line [note]` of every folded line, sorted.
++fn exits(store: &Arc<NodeState>) -> Vec<String> {
++    let page = StateService::of(Arc::clone(store))
++        .list(EXITS, None, None, 1_000)
++        .unwrap();
++    assert_eq!(page.next_after_seq, None);
++    let mut all: Vec<String> = page
++        .items
++        .iter()
++        .map(|r| {
++            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
++            assert_eq!(body["schema"], 1);
++            let note = body["note"].as_str().map(|n| format!(" [{n}]"));
++            let line = body["line"].as_str().unwrap();
++            format!("{} {line}{}", r.state, note.unwrap_or_default())
++        })
++        .collect();
++    all.sort();
++    all
++}
++
++/// The store's incidents as `(id, incident)`, in the order they were last written.
++fn stored(store: &Arc<NodeState>) -> Vec<(String, String)> {
++    let heal = HealStore::of(
++        Some(StateService::of(Arc::clone(store))),
++        Path::new("/nonexistent"),
++    );
++    let page = heal.incidents(None, None, 100).unwrap();
++    assert_eq!((page.unreadable, page.next_after_seq), (0, None));
++    page.items
++        .iter()
++        .map(|s| {
++            let i = serde_json::to_value(&s.incident).unwrap();
++            (i["id"].as_str().unwrap().to_string(), incident(&i))
++        })
++        .collect()
++}
++
++/// [`stored`]'s incidents without their evidence, sorted.
++fn counted(store: &Arc<NodeState>) -> Vec<String> {
++    let bare = |i: String| i.split(" [").next().unwrap().to_string();
++    let mut all: Vec<String> = stored(store).into_iter().map(|(_, i)| bare(i)).collect();
++    all.sort();
++    all
++}
++
++const NEWER: &str = "2026.10.13";
++const CRASH: &str = "result=exit-code code=1 signal=-";
++const LOCKED: &str = "result=exit-code code=75 signal=-";
++const CLEAN: &str = "result=success code=0 signal=-";
++
++/// G19 (3)'s fold half: one event, one incident; the 75 kept with its code and never counted; the
++/// inbox gone once the write stands, the marker never.
++#[test]
++fn the_start_facts_and_the_inbox_are_folded_into_the_store() {
++    let host = Host::linux();
++    host.left(OTHER_BOOT, NEWER, false, 0x1234);
++    host.inbox(&[CRASH, CRASH, LOCKED, CLEAN]);
++    let db = store(host.root.path());
++    let (at, _) = starts(&host, &db);
++    assert_eq!(names(&host.at("state/heal")), ["run"]);
++    assert_eq!(
++        exits(&db),
++        [
++            format!("clean v1 boot={BOOT} {CLEAN}"),
++            format!("fault v1 boot={OTHER_BOOT} result=release-reverted code=52 signal=18"),
++            format!("fault v1 boot={OTHER_BOOT} result=unclean-boot code=52 signal=18"),
++            format!("fault v1 boot={BOOT} {CRASH}"),
++            format!("fault v1 boot={BOOT} {CRASH}"),
++            format!("held v1 boot={BOOT} {LOCKED} [{HELD_NOTE}]"),
++        ]
++    );
++    let of = |reason: &str, times: u64| format!("1 {reason} {times} open");
++    let want = [
++        of("111d unclean_boot", 1),
++        of("111d unclean_exit", 2),
++        of("updater release_reverted_at_start", 1),
++    ];
++    assert_eq!(counted(&db), want);
++    // the table holds the store's records, under their ids
++    let mut held: Vec<(String, String)> = records(&at)
++        .iter()
++        .map(|i| (i["id"].as_str().unwrap().to_string(), incident(i)))
++        .collect();
++    let mut kept = stored(&db);
++    held.sort();
++    kept.sort();
++    assert_eq!(held, kept);
++    // nothing new: nothing written
++    host.left(BOOT, RELEASE, true, 0);
++    starts(&host, &db);
++    assert_eq!(counted(&db), want);
++    // one more exit is one more on the same record
++    host.inbox(&[CRASH]);
++    let (at, _) = starts(&host, &db);
++    assert_eq!(counted(&db)[1], of("111d unclean_exit", 3));
++    let mut again = stored(&db);
++    again.sort();
++    let ids = |all: &[(String, String)]| all.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
++    assert_eq!(ids(&again), ids(&kept));
++    assert_eq!(held.len(), records(&at).len());
++    // without the witness its old lines are kept, and the marker alone counts
++    host.write("witness", "");
++    host.left(BOOT, RELEASE, false, 1);
++    host.inbox(&[CRASH]);
++    starts(&host, &db);
++    assert_eq!(exits(&db).len(), 9);
++    assert_eq!(
++        counted(&db)[..3],
++        [
++            of("111d unclean_boot", 1),
++            of("111d unclean_exit", 4),
++            of("111d witness_absent", 1),
++        ]
++    );
++    // found so again, it did not happen again; found again, it closes, in the store too
++    host.left(BOOT, RELEASE, true, 1);
++    starts(&host, &db);
++    assert_eq!(counted(&db)[2], of("111d witness_absent", 1));
++    host.write("witness", UNIT);
++    host.left(BOOT, RELEASE, true, 1);
++    starts(&host, &db);
++    assert_eq!(counted(&db)[2], "1 111d witness_absent 1 closed");
++}
++
++/// Layer 9's folder, the batch it is handed copied from the first directory to the second.
++struct Copying(Arc<dyn Folder>, PathBuf, PathBuf);
++
++impl Folder for Copying {
++    fn wants(&self, standing: &[J2File]) -> bool {
++        self.0.wants(standing)
++    }
++
++    fn fold(&self, found: &Found, ops: &Ops<'_>) -> Result<Settled, ServiceError> {
++        for name in names(&self.1).iter().filter(|n| *n != "run") {
++            std::fs::copy(self.1.join(name), self.2.join(name)).unwrap();
++        }
++        self.0.fold(found, ops)
++    }
++}
++
++/// J2: the batch of a start that died between the fold's commit and its removal comes back, beside
++/// the line of that death. It adds nothing, nor does the daemon's own line in it, whose record was
++/// older than those the cut to 256 took.
++#[test]
++fn a_batch_that_comes_back_after_its_commit_adds_nothing() {
++    let host = Host::linux();
++    let db = store(host.root.path());
++    host.left(OTHER_BOOT, RELEASE, false, 7);
++    starts(&host, &db);
++    host.left(BOOT, RELEASE, true, 0);
++    host.inbox(&[CLEAN; 10]);
++    starts(&host, &db);
++    assert_eq!(exits(&db).len(), 11);
++    // the same marker once more: its rewrite never reached the disk
++    host.left(OTHER_BOOT, RELEASE, false, 7);
++    host.inbox(&[CRASH; 255]);
++    let (heal, aside) = (host.at("state/heal"), host.at("aside"));
++    std::fs::create_dir(&aside).unwrap();
++    starts_with(&host, &db, |folder| {
++        Arc::new(Copying(folder, heal.clone(), aside.clone()))
++    });
++    let once = ["1 111d unclean_boot 1 open", "1 111d unclean_exit 255 open"];
++    assert_eq!(
++        (counted(&db), exits(&db).len()),
++        (once.map(String::from).to_vec(), 256)
++    );
++    let batch = names(&aside);
++    assert_eq!(batch.len(), 2, "the batch and its id: {batch:?}");
++    for name in batch {
++        std::fs::copy(aside.join(&name), heal.join(&name)).unwrap();
++    }
++    host.left(BOOT, RELEASE, true, 0);
++    host.inbox(&[CRASH]);
++    starts(&host, &db);
++    let more = ["1 111d unclean_boot 1 open", "1 111d unclean_exit 256 open"];
++    assert_eq!(
++        (counted(&db), exits(&db).len()),
++        (more.map(String::from).to_vec(), 256)
++    );
++    assert_eq!(names(&heal), ["run"]);
++}
++
++/// The folded lines are the newest 256, and an old line's place goes to a new one.
++#[test]
++fn the_folded_lines_stay_the_newest_256() {
++    let host = Host::linux();
++    let db = store(host.root.path());
++    for n in 0..3 {
++        host.left(BOOT, RELEASE, true, 0);
++        let line = format!("result=r{n} code=1 signal=-");
++        host.inbox(&vec![line.as_str(); 100]);
++        starts(&host, &db);
++    }
++    let all = exits(&db);
++    let of = |n: u8| {
++        all.iter()
++            .filter(|l| l.contains(&format!("=r{n} ")))
++            .count()
++    };
++    assert_eq!([of(0), of(1), of(2)], [56, 100, 100]);
++    assert_eq!(counted(&db), ["1 111d unclean_exit 300 open"]);
++}
++
++/// §4.1 rule 2 and J2: a store that will not open in this run leaves the files, and the facts are
++/// this run's alone; the first start that opens it folds each line once.
++#[test]
++fn a_store_that_cannot_open_keeps_the_files_and_the_facts_in_memory() {
++    for damaged in [false, true] {
++        let host = Host::linux();
++        host.left(OTHER_BOOT, RELEASE, false, 3);
++        host.inbox(&[CRASH, LOCKED]);
++        let root = host.root.path();
++        let shut = if damaged {
++            std::fs::create_dir_all(host.at("node")).unwrap();
++            host.write("node/state.db", [0x5a; 8192]);
++            store(root)
++        } else {
++            Arc::new(NodeState::without_key(root, "no identity is loaded"))
++        };
++        let own = format!("v1 boot={OTHER_BOOT} result=unclean-boot code=3 signal=0");
++        let mut stands = vec![
++            format!("v1 boot={BOOT} {CRASH}"),
++            format!("v1 boot={BOOT} {LOCKED}"),
++            own.clone(),
++        ];
++        let want = [
++            format!("1 111d unclean_exit 1 open [state/heal/inbox: v1 boot={BOOT} {CRASH}]"),
++            "1 111d unclean_boot 1 open".to_string(),
++        ];
++        // two such starts: the second reads what the first told, and tells nothing twice
++        for _ in 0..2 {
++            let (at, _) = starts(&host, &shut);
++            assert!(shut.unavailable().unwrap().is_sticky());
++            assert_eq!(held(&at), want, "damaged {damaged}");
++            for i in records(&at) {
++                let id = i["id"].as_str().unwrap();
++                let hex = id.strip_prefix("inc-").unwrap();
++                assert!(hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
++            }
++            // a change writes nothing and folds nothing: it is over for this run
++            let kept = Kept::of(&at).unwrap();
++            kept.write(&at, &[]);
++            assert!(!kept.take_filled());
++            assert_eq!(names(&host.at("state/heal")), ["inbox", "run"]);
++            assert_eq!(lines(root), stands);
++            host.left(BOOT, RELEASE, true, 4);
++        }
++        if damaged {
++            assert_eq!(
++                std::fs::read(host.at("node/state.db")).unwrap(),
++                [0x5a; 8192]
++            );
++            std::fs::remove_file(host.at("node/state.db")).unwrap();
++        }
++        let db = store(root);
++        starts(&host, &db);
++        assert_eq!(names(&host.at("state/heal")), ["run"]);
++        assert_eq!(
++            counted(&db),
++            ["1 111d unclean_boot 1 open", "1 111d unclean_exit 1 open"]
++        );
++        stands.sort();
++        let mut folded: Vec<String> = exits(&db)
++            .iter()
++            .map(|l| l.split(' ').skip(1).take(5).collect::<Vec<_>>().join(" "))
++            .collect();
++        folded.sort();
++        assert_eq!(folded, stands);
++    }
++}
++
++/// §4.1 rule 2: a store that did not open yet. The facts wait in the inbox; what happens meanwhile
++/// is in memory under its own id, and keeps it when the store opens; the fold, the write and the
++/// list follow at the next change.
++#[test]
++fn a_store_that_opens_later_takes_both_and_lists_what_it_held() {
++    let agent = || Fingerprint::of("agent", "child_exit").unwrap();
++    let host = Host::linux();
++    let root = host.root.path();
++    // an earlier run left two open
++    host.inbox(&["result=watchdog code=- signal=6"]);
++    let before = {
++        let db = store(root);
++        let (at, _) = starts(&host, &db);
++        let occurrence = Occurrence::once(Mark::now(3));
++        Table::of(&at).lock().observe(agent(), occurrence).unwrap();
++        Kept::of(&at).unwrap().write(&at, &[]);
++        let all = stored(&db);
++        assert_eq!(all.len(), 2, "{all:?}");
++        all
++    };
++    // `node/` cannot be made: no reason that ends the run's tries
++    std::fs::rename(host.at("node"), host.at("aside")).unwrap();
++    host.write("node", "");
++    host.left(BOOT, RELEASE, true, 1);
++    host.inbox(&[CRASH]);
++    let db = store(root);
++    let (at, _) = starts(&host, &db);
++    assert!(!db.unavailable().unwrap().is_sticky());
++    assert_eq!(held(&at), Vec::<String>::new(), "its lines are the fold's");
++    assert_eq!(names(&host.at("state/heal")), ["inbox", "run"]);
++    let kept = Kept::of(&at).unwrap();
++    let table = Table::of(&at);
++    let occurrence = Occurrence::once(Mark::now(3));
++    table.lock().observe(agent(), occurrence).unwrap();
++    let new = table.lock().iter().next().unwrap().id().clone();
++    kept.write(&at, std::slice::from_ref(&new));
++    assert!(!kept.take_filled());
++    assert_eq!(held(&at), ["3 agent child_exit 1 open"]);
++    std::fs::remove_file(host.at("node")).unwrap();
++    std::fs::rename(host.at("aside"), host.at("node")).unwrap();
++    // nothing changed: nobody uses the store, and it is not tried on its own
++    kept.write(&at, &[]);
++    assert!(!kept.take_filled());
++    assert_eq!(names(&host.at("state/heal")), ["inbox", "run"]);
++    kept.write(&at, std::slice::from_ref(&new));
++    assert!(kept.take_filled() && !kept.take_filled());
++    assert_eq!(names(&host.at("state/heal")), ["run"]);
++    let mut open = held(&at);
++    open.sort();
++    assert_eq!(open.len(), 3, "{open:?}");
++    assert!(open[0].starts_with("1 111d unclean_exit 1 open"));
++    assert!(open[1].starts_with("1 111d watchdog_kill 1 open"));
++    assert_eq!(open[2], "3 agent child_exit 1 open");
++    // one open per fingerprint: the older record of the same failure ended, in the store alone
++    let older = before
++        .iter()
++        .find(|(_, i)| i.starts_with("3 agent"))
++        .unwrap();
++    let now = stored(&db);
++    let of = |id: &str| now.iter().find(|(i, _)| i == id).unwrap().1.clone();
++    assert_eq!(of(&older.0), "3 agent child_exit 1 closed");
++    assert_eq!(of(new.as_str()), "3 agent child_exit 1 open");
++    assert_eq!(now.len(), 4, "{now:?}");
++}
++
++/// A witness's file is anybody's: whatever stands there, the start goes on, the line written after
++/// it is folded, and what cannot be read does not come back.
++#[test]
++fn hostile_bytes_in_the_inbox_stop_neither_the_start_nor_a_later_line() {
++    use Bad::{Cut, Dir, Empty, Fifo, Foreign, Huge, Link};
++    let line = format!("v1 boot={BOOT} {CRASH}\n");
++    let junk = |n: usize| -> Vec<u8> { (0..n).map(|i| (i * 7 % 251) as u8).collect() };
++    let around = [junk(700).as_slice(), b"\n", line.as_bytes(), b"v1 boot="].concat();
++    let texts: [(Vec<u8>, u64); 5] = [
++        (junk(1 << 20), 0),
++        (vec![b'\n'; 1 << 20], 0),
++        (vec![b'v'; 3 << 20], 0),
++        (around, 1),
++        (line.as_bytes()[..line.len() - 1].to_vec(), 1),
++    ];
++    let bad = [Empty, Cut, Foreign, Huge, Link, Fifo, Dir].map(|b| (Some(b), Vec::new(), 0));
++    let all = texts.into_iter().map(|(t, n)| (None, t, n)).chain(bad);
++    for (bad, text, whole) in all {
++        let what = format!("{bad:?}, {} bytes", text.len());
++        let host = Host::linux();
++        let at = host.at("state/heal/inbox");
++        host.write("elsewhere", &line);
++        match bad {
++            Some(bad) => put(bad, &at, line.as_bytes(), &host.at("elsewhere")),
++            None => std::fs::write(&at, text).unwrap(),
++        }
++        let db = store(host.root.path());
++        let (api, _) = starts(&host, &db);
++        assert_eq!(held(&api).len() as u64, whole, "{what}");
++        assert_eq!(
++            std::fs::read(host.at("elsewhere")).unwrap(),
++            line.as_bytes()
++        );
++        // a directory is nobody's to remove: it goes by hand, and its place is the witness's again
++        if matches!(bad, Some(Dir)) {
++            let left = names(&host.at("state/heal"));
++            assert!(left.contains(&"run".to_string()), "{left:?}");
++            std::fs::remove_dir_all(host.at("state/heal")).unwrap();
++            std::fs::create_dir(host.at("state/heal")).unwrap();
++        } else {
++            assert_eq!(names(&host.at("state/heal")), ["run"], "{what}");
++        }
++        host.left(BOOT, RELEASE, true, 0);
++        host.inbox(&[CRASH]);
++        starts(&host, &db);
++        let want = format!("1 111d unclean_exit {} open", whole + 1);
++        assert_eq!(counted(&db), [want], "{what}");
++        assert_eq!(names(&host.at("state/heal")), ["run"], "{what}");
++    }
++}
++
++/// §3.3 rule 5's last paragraph over two runs: what a run that ended inside its window left open
++/// closes with the window of the next, in the store too; and the record is gone on with.
++#[tokio::test]
++async fn an_open_start_fact_closes_with_the_window_of_a_later_run() {
++    let window = Duration::from_millis(100);
++    let host = Host::linux();
++    let db = store(host.root.path());
++    host.inbox(&["result=watchdog code=- signal=6"]);
++    let (first, opened) = starts(&host, &db);
++    opened.serving_for(&first, tick(), window).stop();
++    host.left(BOOT, RELEASE, true, 0);
++    let (at, opened) = starts(&host, &db);
++    assert!(held(&at)[0].starts_with("1 111d watchdog_kill 1 open"));
++    let served = opened.serving_for(&at, tick(), window);
++    assert!(served.armed(), "nothing new, and one to close");
++    let end = tokio::time::Instant::now() + Duration::from_secs(20);
++    while counted(&db) != ["1 111d watchdog_kill 1 closed"] {
++        assert!(tokio::time::Instant::now() < end, "{:?}", counted(&db));
++        tokio::time::sleep(Duration::from_millis(5)).await;
++    }
++    let id = stored(&db)[0].0.clone();
++    // closed: a quiet start lists nothing and arms nothing
++    host.left(BOOT, RELEASE, true, 0);
++    let (at, opened) = starts(&host, &db);
++    assert_eq!(held(&at), Vec::<String>::new());
++    assert!(!opened.serving_for(&at, tick(), window).armed());
++    host.left(BOOT, RELEASE, true, 0);
++    host.inbox(&["result=watchdog code=- signal=6"]);
++    starts(&host, &db);
++    assert_eq!(counted(&db), ["1 111d watchdog_kill 2 open"]);
++    assert_eq!(stored(&db)[0].0, id);
++}
++
++// ---------------------------------------------------------------- a kill between any two steps
++
++const CHILD: &str = "NODE111_TEST_START";
++
++/// Where a start dies ([`the_start_that_is_killed`]).
++const STEPS: [&str; 7] = [
++    "reconcile",
++    "marker",
++    "fold",
++    "written",
++    "folded",
++    "recorded",
++    "none",
++];
++
++/// Layer 9's folder, dead before or after its writes, both inside Layer 8's transaction.
++struct Dying(Arc<dyn Folder>, fn(&str));
++
++impl Folder for Dying {
++    fn wants(&self, standing: &[J2File]) -> bool {
++        self.0.wants(standing)
++    }
++
++    fn fold(&self, found: &Found, ops: &Ops<'_>) -> Result<Settled, ServiceError> {
++        (self.1)("fold");
++        let settled = self.0.fold(found, ops);
++        (self.1)("written");
++        settled
++    }
++}
++
++/// Not a test of its own: one start as the daemon makes it, in a child another test kills. `CHILD`
++/// is the step to die at and the node's root.
++#[test]
++fn the_start_that_is_killed() {
++    fn at(step: &str) {
++        let job = std::env::var(CHILD).unwrap();
++        if job.split_once('|').unwrap().0 == step {
++            // SAFETY: a signal to this process.
++            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
++        }
++    }
++    let Ok(job) = std::env::var(CHILD) else {
++        return;
++    };
++    let root = Path::new(job.split_once('|').unwrap().1);
++    let places = places(root);
++    let identity = node111::identity::load(&root.join("identity")).unwrap();
++    let (_, facts) = witness::start(&places, |_| at("reconcile"));
++    at("marker");
++    j2::register(Arc::new(Dying(facts.folder(&tick()), at)));
++    let _store = state::start(&places.layout, Some(&identity));
++    at("folded");
++    facts.record(&api(root), &tick());
++    at("recorded");
++}
++
++/// [`the_start_that_is_killed`], dead at `step`, run by `tracer`.
++fn dying(root: &Path, step: &str, tracer: &[String]) -> Command {
++    let this = std::env::current_exe().unwrap();
++    let mut args = tracer.iter().map(|a| std::ffi::OsString::from(a.as_str()));
++    let mut c = match args.next() {
++        Some(tracer) => {
++            let mut c = Command::new(tracer);
++            c.args(args).arg(this);
++            c
++        }
++        None => Command::new(this),
++    };
++    c.args(["--exact", "the_start_that_is_killed", "--test-threads=1"])
++        .env(CHILD, format!("{step}|{}", root.display()))
++        .stdout(Stdio::null())
++        .stderr(Stdio::null());
++    c
++}
++
++/// A node whose last run died with the box, a newer release's: its marker, two exits alike, a
++/// refused lock and a clean stop. `reverted`: the update's tombstone beside them.
++fn torn(reverted: bool) -> Host {
++    let host = Host::linux();
++    node111::identity::generate(&host.at("identity")).unwrap();
++    host.left(OTHER_BOOT, NEWER, false, 7);
++    host.inbox(&[CRASH, CRASH, LOCKED, CLEAN]);
++    if reverted {
++        host.journal(NEWER, false, false);
++    }
++    host
++}
++
++/// The next life of a node whose start was killed: its unit's hook, then a whole start. Each fact
++/// is counted once, and nothing else is left.
++fn recovers(host: &Host, reverted: bool, what: &str) {
++    let root = host.root.path();
++    witness_ok(
++        root,
++        &[("SERVICE_RESULT", b"signal"), ("EXIT_STATUS", b"KILL")],
++    );
++    let status = dying(root, "none", &[]).status().unwrap();
++    assert!(status.success(), "{what}: {status:?}");
++    let identity = node111::identity::load(&root.join("identity")).unwrap();
++    let db = Arc::new(NodeState::new(root, &node_state_keys(&identity).unwrap()));
++    let updater = match reverted {
++        true => "update_reverted",
++        false => "release_reverted_at_start",
++    };
++    assert_eq!(
++        counted(&db),
++        [
++            "1 111d unclean_boot 1 open".to_string(),
++            // the two exits, and the kill
++            "1 111d unclean_exit 3 open".to_string(),
++            format!("1 updater {updater} 1 open"),
++        ],
++        "{what}"
++    );
++    let all = exits(&db);
++    let of = |part: &str| all.iter().filter(|l| l.contains(part)).count();
++    assert_eq!(
++        (
++            of(CRASH),
++            of(LOCKED),
++            of(CLEAN),
++            of("result=signal"),
++            all.len()
++        ),
++        (2, 1, 1, 1, 7),
++        "{what}: {all:?}"
++    );
++    // beside the temp file of a rename the kill came before
++    let mut left = names(&host.at("state/heal"));
++    left.retain(|n| !(n.starts_with('.') && n.contains(".tmp-")));
++    assert_eq!(left, ["run"], "{what}");
++}
++
++/// J2, exactly once in effect: a real SIGKILL at each step of the start.
++#[test]
++fn a_start_killed_at_any_step_counts_each_fact_once() {
++    for step in STEPS {
++        for reverted in [false, true] {
++            let host = torn(reverted);
++            let status = dying(host.root.path(), step, &[]).status().unwrap();
++            if step != "none" {
++                assert_eq!(status.signal(), Some(libc::SIGKILL), "{step}");
++            }
++            recovers(&host, reverted, step);
++        }
++    }
++}
++
++/// The same before every call that changes a file, wherever it is made: the kill is strace's, at
++/// the N-th of its kind.
++#[test]
++fn a_start_killed_before_any_write_counts_each_fact_once() {
++    let traced = |of: &str, n: usize| -> Vec<String> {
++        let trace = format!("trace={of}");
++        let inject = format!("inject={of}:signal=KILL:when={n}");
++        [
++            "strace",
++            "-f",
++            "-o",
++            "/dev/null",
++            "-e",
++            &trace,
++            "-e",
++            &inject,
++        ]
++        .map(String::from)
++        .to_vec()
++    };
++    let probe = Command::new("strace")
++        .args(["-f", "-o", "/dev/null", "true"])
++        .stderr(Stdio::null())
++        .status();
++    if !probe.is_ok_and(|s| s.success()) {
++        eprintln!("SKIPPED: no strace that may trace");
++        return;
++    }
++    // every call the start changes a file with, under its name on any architecture
++    let calls = [
++        "/^rename",
++        "/^unlink",
++        "/^mkdir",
++        "/^f(data)?sync$",
++        "/^pwrite",
++        "/^ftruncate",
++    ];
++    std::thread::scope(|s| {
++        for of in calls {
++            s.spawn(move || {
++                let mut n = 1;
++                loop {
++                    let reverted = n % 2 == 0;
++                    let host = torn(reverted);
++                    let tracer = traced(of, n);
++                    let status = dying(host.root.path(), "none", &tracer).status().unwrap();
++                    let what = format!("{of} {n}");
++                    if status.success() {
++                        // past its last one
++                        assert!(n > 1, "{what}: never made");
++                        break;
++                    }
++                    assert_eq!(status.signal(), Some(libc::SIGKILL), "{what}");
++                    recovers(&host, reverted, &what);
++                    n += 1;
++                }
++                eprintln!("{of}: killed before each of {}", n - 1);
++            });
++        }
++    });
++}

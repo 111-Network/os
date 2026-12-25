@@ -38,6 +38,14 @@ This repo (`os/`) is the operating layer of the 111network mesh OS: an offline-f
   locked). `plan/layers/` uses the same names, all ten exist. Specs in `<N-slug>/README.md`, boards in
   `<N-slug>/TASKS.md`.
 - Commit in this repo after every verified task. NEVER add Claude co-author or attribution lines.
+- **One thing at a time (owner rule, 2026-12-25; it overrides "parallel" everywhere above and in `plan/EXECUTION.md`):** take the first
+  open item of the handoff's "Left, in order", finish it (code, review, checks, commit, push), then start the next. No parallel lanes, no
+  workflow that starts several agents; at most one subagent at a time, for the independent review of a Rust or security change or a piece of
+  work that would fill the lead's context. More only when the owner asks for it again. Commit and push at every finished step, so a usage
+  limit never costs work.
+- **Usage quota (owner rule, 2026-12-25): at most 50 % of the weekly quota, then stop.** A session cannot read the weekly percentage, so it is
+  never guessed: ask the owner for the figure on their usage page at the start of a session and after at most three landed items; at 50 %
+  or more, stop at a clean point (everything pushed, the handoff current) and say so.
 - **Start of every session, before reading the plan or touching a file:** `git fetch origin && git pull --ff-only` in `os/`
   and in `../website/`, and work only on that base. If local commits exist and `origin/main` has moved, `git pull --rebase`,
   re-run the gates, then continue. `hooks/pre-commit` refuses a commit on a `main` that is behind `origin/main` (it fetches

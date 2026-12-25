@@ -1,0 +1,34 @@
+[
+ {
+  "severity": "medium",
+  "verdict": "CONFIRMED",
+  "where": "1-bootstrap/crates/node111/src/install/packages.rs:499-519 (Notice::record, recorded_by), :540-565 (announce, settle); test gap at tests/install_origin.rs:462-481",
+  "defect": "The receipt's source is not reliably 'the one the bytes came from' (module doc, packages.rs:40-41). (a) With no hub, announce() records '<program>, from <upstream URL>' BEFORE the download; settle() returns early when came == announced, so a FAILED download leaves exactly the record a successful one leaves. (b) recorded_by() only relaxes when the new notice has no source, so a record left by an earlier failed run under a different plan never matches the new one: a second record is pushed, settle() rewrites only the new one, and the stale one stays, naming a source nothing came from. The receipt's own rule 'one per program' (receipt.rs:38-40) is broken the same way on every pin bump whose upstream URL changes.",
+  "scenario": "A member with no internet route and no hub yet runs `111 install --components deltachat`: the fetch fails and the receipt is written with 'Delta Chat core, from https://github.com/...' (fetch_components_with writes the receipt before reporting the failure). It then enrols at a hub and re-runs: the notice 'from your home hub (...), or else https://...' is not equal to the old record, so it is pushed, and after success rewritten to 'Delta Chat core, from your home hub (...)'. Receipt now holds both; the first claims a GitHub download that never happened. The only test of a repeated download (install_origin.rs:462-481) uses the same plan in both runs, so it does not see this.",
+  "fix": "Key a notice record by program name (the part before ', from ') plus licence/url/hash: announce() replaces any earlier record of the same program instead of pushing beside it, and settle() drops every other record of that program. Do not write a source into the record until the bytes are in place (keep the announced record source-less or marked as 'asking', and set the source in settle()); better, take the typed `source: Option<String>` field in receipt.rs before L10. Add a test: fail with no hub, then succeed from a hub, expect one record."
+ },
+ {
+  "severity": "low",
+  "verdict": "CONFIRMED",
+  "where": "1-bootstrap/crates/node111/src/install/packages.rs:353-389 (home_hub_origin) against src/daemon/fabric/settings.rs:400-430 (decode)",
+  "defect": "The installer's reading of fabric/settings is laxer than the daemon's, so the doc claim 'all that is taken from it is an IP address the daemon itself would dial as its hub' does not hold: the private Settings struct checks only `schema == 1` and `home_hub.address`. The daemon rejects the whole file (and moves it aside at its next start) when home_hub.node_id is not a NodeId, a peer row is bad, a paired_hubs row is bad, and so on.",
+  "scenario": "fabric/settings = {\"schema\":1,\"home_hub\":{\"address\":\"203.0.113.9:1\"}} (no node_id): the daemon has no home hub from this file, but the root installer connects to 203.0.113.9:11180 and announces it as 'your home hub'. Nothing can be changed by it (size and sha256 are pinned, time is bounded), so it is a truthfulness and SSRF-surface gap, not a compromise: root makes one GET with a fixed port and path to an IP the unprivileged user chose.",
+  "fix": "Require what the daemon requires of the hub row at least (node_id present and 64 lowercase hex), or expose a read-only `settings::decode`-based helper that returns the home hub's SocketAddr from bytes and use that, so the two can never disagree."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/install/packages.rs:366-376 with src/util/fs.rs:95-98 (fd_path)",
+  "defect": "The settings file is opened through /proc/self/fd/<n>/settings. Where /proc is not mounted (a chroot or a minimal container install), that open fails with NotFound, which home_hub_origin maps to Ok(None): the hub is silently dropped from the list, without the 'your home hub is not asked' line an unreadable file gets.",
+  "scenario": "`111 install --components madmail` run as root inside a chroot without /proc on an enrolled member with no internet route: the hub is never asked, the notice names the upstream only, and the install fails with no hint that the hub was skipped.",
+  "fix": "Read with openat on the directory descriptor (libc::openat(dir_fd, \"settings\", O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)) instead of a /proc path, or tell a missing `fabric`/`settings` (NotFound from the first open or from a fstatat) apart from a failed /proc lookup and report the latter."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/install/packages.rs:276-288 (fetch_hub), src/util/http.rs:276-290 (Fetcher::new)",
+  "defect": "The 3 s connect limit is a separate direct TCP connect; the request that follows opens its own connection with timeout_connect = hub_bound(size) and, as the test's own comment admits (install_origin.rs:440-442), goes through a proxy when root's environment names one. So the pre-check and the request can reach different places, and a host that accepts the first SYN and drops the second costs the full hub_bound (61 s / 157 s) while still counting as 'no answer'. The total stays bounded (3 s + hub_bound), so the lead's bound holds; the stated '3 s to connect' does not, and no test covers a dropping address (declared) or the proxy case (not declared).",
+  "scenario": "Root's environment carries http_proxy (sudo env_keep on a managed LAN): the direct pre-connect to the hub succeeds, the GET is sent to the proxy, which cannot reach the LAN hub and holds the connection: the member waits hub_bound for the first pin instead of 3 s, and the reason printed blames the hub.",
+  "fix": "Build the hub Fetcher with no proxy (ureq config `proxy(None)`) and a connect timeout of HUB_CONNECT of its own (a second constructor or a setter in util/http.rs, which needs the file added to the row), then drop the bare pre-connect."
+ }
+]

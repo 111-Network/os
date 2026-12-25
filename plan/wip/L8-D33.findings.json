@@ -1,0 +1,34 @@
+[
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs:417-429 (whole) with :471 (more)",
+  "defect": "The rule \"an upstream that names no version is joined only when a sha256 was given\" is checked only in `more` (:471), i.e. only while a window is still missing. A `.part` whose windows were joined on `total` alone (record.version = None, run 1 had a sha256) and that is already whole (record.held == total) is hashed and placed by a later run that carries no sha256: `whole` skips the loop, `pass` runs, the sha256 comparison at :422 is skipped (None), and the file is renamed into blob/ and drafted. The record does not say under which guarantee its windows were joined.",
+  "scenario": "Upstream sends no ETag/Last-Modified. Run 1 has sha256 = S: every window is joined with no If-Range, only on equal `total`. The last window lands, then the run ends before the comparison (killed, or `failed` on EIO/ENOSPC while writing `.outboard` in `pass`: the row keeps what it holds). The person posts the same URL again without sha256 (same key in incoming/). Run 2: resume, held == total, no request, one pass, nothing compared, file placed and a draft written for bytes that may be two versions of equal size.",
+  "fix": "In `whole` (or `resume`), before the pass: if `held.record.version.is_none() && self.copy.sha256.is_none() && held.record.total > self.rig.window` (more than one answer went into the file) return `PullError::CannotResume`, as `more` does. A test: Node::left with a nameless version under a given sha256 stopped at `Held { done: SIZE }`, then a run without sha256 must end CannotResume with nothing in blob/."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs:801 (Record::read, `if same { held } else { synced }`), :482-485 (more: put without fsync)",
+  "defect": "Under the same boot id every byte the record counts as held is trusted, although up to 256 MiB of them (SYNC) were never fsynced, and unlike a node-origin pull (which re-checks blocks against the sidecar) nothing can re-check an upstream's bytes. The boot id only covers the machine's page cache, not the filesystem state/origin/ lives on. If that filesystem loses its unsynced pages without a reboot (USB disk on a Pi browning out or re-plugged, a forced remount), the 2 KiB record may have reached the disk by writeback while part of [synced, held) did not.",
+  "scenario": "Hub with state on a USB SSD, copy without a sha256 (upstream has an ETag). Windows 17..30 written, record says held = 30 windows, synced = 16. The disk drops off the bus and comes back; the daemon is restarted, same boot id. Record on disk: held = 30 windows; some pages of windows 17..30 are zeros. Resume trusts held, fetches the rest, hashes what is there, places it and writes a draft for a damaged file. With a sha256 given the same event costs the whole file (NameMismatch discards everything) instead of 256 MiB.",
+  "fix": "Trust `held` beyond `synced` only when the `.part` is on the same mount instance as when it was written (e.g. record the filesystem's st_dev plus the mount id from statx/`/proc/self/mountinfo`, or simply the `.part`'s st_dev and the device's boot-time identity), else fall back to `synced`. Cheaper alternative: fsync on a graceful Stopped and trust only `synced` always (a kill then costs at most SYNC, not one window): an owner decision since it changes the row's one-window claim."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs:578-607 (window: TRIES loop, `Err(e) => no(&e.to_string())` at :604), :691-697 (never)",
+  "defect": "The classification of a failed window is coarse in both directions, undeclared in the report. (a) Any status other than 403/404/410/416/429/503 and any BadAnswer ends as `PullError::NoSource` after two tries made back to back with no gap: a gateway's 500/502/504 in the middle of a multi-day copy ends the run with the terminal error rather than a pause (only 429 and 503 are `Busy`). (b) Every transport error that `never` does not name is `Offline`: a certificate that does not verify, a TLS alert, a host name that does not exist all read as `paused (offline)`, which \u00a77.4 resumes on link events for ever and never tells the person the URL cannot work.",
+  "scenario": "(a) Window 1,900 of a 57 GB file: the CDN answers 502 twice within milliseconds; the run returns NoSource(\"the source answered 502\"); D32 shows `failed` and a person has to start it again (the held bytes are kept, so the cost is the stop, not the data). (b) A typed https URL whose certificate is expired or self-signed: `lead` asks twice (Ask 1, no Came), returns Offline; the job sits `paused (offline)` and is retried at every link event, each time two more handshakes.",
+  "fix": "Map 5xx other than 503 (and 408/425) to `Busy { source: 0 }` so D32's doubling gap applies; add the certificate/TLS variants of `ureq::Error` (Tls, Rustls) to `never` with a fixed text (\"its certificate is not one this node trusts\") so the job ends `failed` with a reason. Tests: Status(502) mid-file expects Busy and a later run that completes; no test can reach TLS here, so a unit test on `never` with a constructed error."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs:555-559 (mirror), :628-634 (put, mode 0o644), :671-686 (landing returns `get_uri().to_string()`)",
+  "defect": "`mirror()` decides \"this is another URL than the typed one\" by string inequality with `get_uri().to_string()`, and \"may carry a secret\" by `?` or `@` alone. ureq/http re-serialises a URL (scheme lowercased, an empty path becomes `/`, a fragment dropped), so a typed URL that does not redirect at all but is not already in that form compares unequal and is written into `.blocks` as the mirror, in a file created 0644 under incoming/ (0755). The struct's own promise for `url` is \"never logged\"; a capability that sits in the path (`https://host/<token>/file.zim`, common for private shares) is neither a `?` nor an `@` and is stored in clear, as is any redirect target of that shape.",
+  "scenario": "A person types `HTTPS://files.example/dl/9f8a7c\u2026/wiki.zim` (or the same with `#x`). No redirect. `landing` returns `https://files.example/dl/9f8a7c\u2026/wiki.zim`, which != the typed text; `mirror()` returns it; every `put` writes it to `incoming/<key>.blocks`, world-readable until the copy ends or is cancelled.",
+  "fix": "Create `.blocks` (and `.part`, `.outboard` while in incoming/) 0600, the tree's mode being set at the rename or left to the origin's own rule; and compare URLs after the same normalisation (parse the typed URL once with `ureq::http::Uri` and compare its `to_string()`), so a URL that leads to itself is never stored."
+ }
+]

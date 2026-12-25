@@ -1,0 +1,62 @@
+# What landed rows hand to rows still open
+
+Kept by the lead; a line goes when the row it names has taken it. `$SP` is a scratch directory of the session that wrote it.
+
+# follow-ups (lead)
+- [x] services/mod.rs:1243 restore_pending text says "restart and run `111 identity restore` when it asks": identity_restore refuses a live dir (cli.rs:664), nothing asks. Correct the way out (trace L2 §8.4 state absent: how the floor is set).
+- [x] heal text rule: action.rs check_text, incident.rs text_ok, cbor.rs is_line, export is_dropped use one rule (fix::body::misleads); joiners U+200C/U+200D and U+FE0F allowed directly after a non-ASCII character (Persian, Indic, emoji), refused elsewhere.
+- [ ] L9 D37 row note: Later::Schema bodies kept once per (fix_id, authenticated sender); never raise high_water.
+- [ ] L9 D42 row note: subject over 24 B / more than 8 ruled-out ids (first 8 in playbook order, card reason)
+- [x] seams.toml L2-L9:fix-signing stub -> built when D7 lands
+- [x] KB: required_by inverse edges for llama-cpp, meshtastic, reticulum (K3)
+- [x] root llms.txt size: playbooks one line? (index contract)
+- [ ] UI: remove dead 'case 8' in settings/model.ts with settings.test.ts:254; mount HistoryNotice in agent/index.tsx so it shows while messages are queued
+- [ ] owner fork: 7.8 KB lazy budget left for L8 U3/U4 and L9 U2-U4
+- [ ] owner fork (V10 #4): metered cap covers only the ntfy carrier, not a paired hub's own link
+- [ ] lock candidates: server minimum for keep_bytes/caps; MAX_RELEASE 14; reason 32
+- lane rule: a lane is free only when journal.py shows a RESULT for its last row's fix pass
+- [x] test flake: api_v1_bridge the_deltachat_seam… expects 409 on a port free_port() released; hold the port or pick one no ephemeral range uses
+- [x] relay/settings.rs:1322,1346 print two lines at every read while relay.json is invalid and cannot be moved (D9's fix has the pattern)
+- [ ] L8 D8 waits at refs/keep/L8-D8 (48f6e94.. 0a12a98): lands with D6, D7, V1 in one push; findings/state.json (D8-a..d) must be fixed on lane a first (fixes.js group "state")
+- [ ] D17: does the EXTEND_TIMEOUT_USEC window cover the legacy import (before READY=1)? (note on the row)
+- [x] test flake: api_v1_messages hub_offer_enroll_send_and_every_route :1071 reason_code null vs waiting_for_key (1 in 14 on base)
+- [x] timing: mesh111 tests/forward.rs the_swap_probe_reads_a_deep_store_on_its_own has a 30 s bound that a box at load 20 can miss (passes alone: 55-69 s total at that load); widen the bound or shrink N
+- [x] flake: tests/supervise_piped.rs a_full_queue_drops_the_oldest_lines fails in about half of its runs on the base too (D12's report, Deviations 1)
+- [ ] L9: record-applier-tape.sh:220 reads agent/decisions/<id>.json, which D7 no longer writes: read GET /api/v1/proposals/{id}; the tapes' agent/decisions row goes with it
+- [x] L1 bug (found by L9 D12): update_guard.rs run_with returns early on ANY journal, also a closed one (pending=false or confirmed), so the torn-payload check never runs after a node's first update; only an open probation may return early. Fix with the install group (lane h), test: tombstone + torn current ⇒ reverted
+- [ ] owner: A12's restart case amended (cuts group): the file never holds a jumped receive high-water
+- [ ] L8 D40 note: drop UNBUILT in 6-transport/verify/bridge.sh when the stop route is built
+- [x] L1: 111 daemon as root on an installed node (default root, receipt.json, user node111) refuses and names systemctl start 111node (lead's default for the owner question)
+- L9 M2 → before D36/D42 send anything: node111 `daemon/fabric/json.rs` `shown` filters only on direction: an own op publishes an empty dashboard `message` event; mesh111 `store/rows.rs thread_counts` counts delivered ops.
+- L9 M2 owner note: a direct op waiting in the outbox is handed to the hub by an older build after a rollback (sealed; metadata only). V11: l5.mesh111.consumers may claim layer 9.
+- L8 D23 owner: `ob_log` 15/16 make a job hold 32/64 MiB (§5.3 allows, §19 says ≤16): lead's default: accept per spec, ask. §5.2/5.3: size ≥ 1. D31: a one-block file's sidecar proves nothing about the root. L6/D25 take the in-place tuple from hash_file's Metadata.
+- dropped: the mock's last_result (tests only).
+- L8 D33 (first copy): send the FIRST window's validator on every later window; compare each window's `Ranged::total` with the first's and the signed size; a 416 past the new end = failed (source cannot resume); stay on the first mirror a redirect reached. D31/D33: `total` is only the source's claim. D32: a running call cannot be interrupted (≤256 s + timeout): decide cancel semantics. Fetcher cap ≥ one block.
+- L4 review/landing: (1) D17's copy of a CONFIRMED release still there when a same-schema N+1 is reverted would be put back (old data): D17 deletes it at the first pass after confirmation; the window is small: check L4's review on it. (2) seam `L1-L8:updates-backup` is a stub and must list update_guard.rs (do it when landing L4). (3) hard-link-less filesystem: the swap refuses. (4) flip failing after restore: up to 32 kept.
+- C2 landing: `Problem` code order: heal_full lands before nothing_to_undo etc.; 111d must map an incident record to the narrower TaskIncident (D24). relay.rs parse_task drops the new members (documented).
+- After L8 D14 lands: (a) keep PruneReport::export_offer_needed in the fabric handle (daemon/fabric/mod.rs capacity_pass) and use it in storage/mod.rs:439; (b) Budget::settings() getter, drop Storage's copy; D21, D26, D30 write through Storage::update; D25 wires the `datasets` figure at storage/mod.rs; D18 must not call publish_now from inside a store operation; seam `L4-L8:hub-content` still a stub. Candidates: `keep` nullable, 500 on PATCH /storage/settings.
+- L4 (fix running): what the previous release reads comes from its manifest [stores], not writes-1.
+- Owner question (S3 review): in 5A ("off between events") a hub with the WAN up and no event of its own never fetches what waits on the server: by design (5B is the live mode), but the UI should say so where the mode is picked. Record in DECISIONS Pending with the carrier landing.
+- N7 review: api_v1_meshtastic.rs embeds a third fake meshtastic-presence not held to presence.schema.json (follow-up row).
+- D39 → D40: `Status` serialises `adapter` null and `start`; directory state/<id>/; registry.rs:598 calls manifest's `is_archive`; Paths itself changes so budget.rs logs_there follows; question: `Run.listen` → `Health::Listen`? (lead: yes if manifest.rs stays small); `start = "on_demand"` with an adapter: refuse at the parser (lead's ruling: refuse, no adapter is on demand in v1). K8 writes the parser rules.
+- L4 finding 1 → findings/oldcopy.json: fix group after L5 lands (lane v).
+- D13: §6.2 root = "run" undefined: loader + build.py refuse it (lead's default, owner to confirm in Pending); §21 "threads, an incident opens: 0" is now one short-lived thread per T0 run (record as measured deviation); D16 extends the start list in `T0::of`; D23 must attach `child_log_tail` evidence; D18 may show "T0 off until restart" when a disk read never returns.
+- C3: proposals.tsx: a `fix` row has no accept button (link to its review screen), `acceptRunsConsent` gains repair (+fix): BEFORE L9 D25 or any row that files a fix. U5/U3. Lazy budget 251.4 of 256 KB after C3.
+- D14: `Budget::reclaims()` exact idle check (small); export_offer_needed; openapi 503/500 (done at landing).
+- D24 → D29: held()/listed() parse anew per call (+27 MB peak): keep what a view needs. D38: on a 304 call keep(&held, Some(source)); D25/D38: `refused` entries are said nowhere (log line, or an additive `Publisher.refused`). L6b: .source given to the node's user. After `nest` lands: the catalogue's check_counts depth uses the shared util.
+- toml 0.8 overflows a 2 MiB stack from ~1600 bytes in a release build (measured): group `nest` (lane h).
+- D15 → D16: holds the one HealStore; `record` after each table change, never with the table locked; on open record first, then list. D17: Kind::reclaim + WithIncident. D25: proposals name `incident_id`. L8-L9:heal-store seam: promote from stub when D16 wires it. J7 wording candidate (import passes over audit + marker lines).
+- C4 → D35: GET /repairs/settings refuses the bearer; one accept_warning cannot widen ask_hub and serve_members together; needs_hub for ask_hub without a home hub. D36: 503 store_unavailable / 409 heal_full on send; {id} = attempt_id. D37: out-of-vocabulary applies_to: keep as "does not apply here".
+- D31 → D25/D32: a `partial` record is settled by Pull::run with an empty source list on the job thread (Ok → present; NameMismatch/HeldDamaged/Entry → failed; else stays partial). D27: Origin::admit / retain_targets must never delete datasets out of blob/ (check when landing D27; security).
+- [ ] L8 U3 → D25/D29: the listing keeps licence + attribution of a held version whose catalogue entry is gone (§9.7); a refresh that survives a reload needs a field on the fetch route (candidate).
+- [ ] L8 V10: register the four --selftest runs of 8-storage/verify (lib.sh, stub-mirror, stub-child, gen-pmtiles); L8 V6: no kiwix-manage beside stub-child.py
+- C5 → D22/D35 (audit + settings GET refuse the bearer, leave UNROUTED), D46/D49 (409 oversize), D47 (403 foreign Origin / Sec-Fetch-Site on the mbox; loopback counts as session; serve though exported not written)
+- U4 → D29: GET /datasets lists the hub's own catalogue (removal ticks need it); candidate StorageOrigin.termux_offered
+- L9 U2 → U4: the `heal.ask_hub` anchor the "needs a hub" link points at; U5: agent view copy line; candidates: Incident.task_running, frame for attempts with no incident, NeedsYouItem.{action,target,confirm_by}. ProposalBody's repair card in the agent view has no probe/"Not undone" column: U5 or D25 decide (lead: agent view links to the Repairs page).
+- A4 → A5: collect the model's diff whole (tasks.rs take_stdout trims/joins), keep the text `judge` returns, off the async threads, Err = failed task; → D47: a CRLF draft needs `git am --keep-cr` (say so in the PR text or refuse).
+- L9 U3 → U4: mount DraftScreen with C5's adapter (files=null when the node-id tick changes), the #heal.fixes.send and #heal.ask_hub anchors; D36: the fix_send consent text carries exact bytes, sealed size, carrier warning
+- BEFORE THE MERGE TO MAIN: the interface says "Accepted repairs are applied with an automatic undo." and "The node watches every layer, explains failures and proposes fixes" (U5): true only with L9 D16–D27, D36 landed. If they are not, take the words back.
+- L8 D25 → D27: `Origin::admit`/`retain_targets` keep every name of `HoldingsIndex::names()`; on any Err delete nothing from blob/; call it for a deletion, never per request. D29: names() before remove(); D29/D32: `Unread`, `SetAside` need a problem+json. WHO WIRES `HoldingsIndex::start`? (no board row names it → D32 or D27). Who logs refused catalogue entries (datasets/catalogue.rs)?
+- D25 owner question: §5.5's tuple (st_dev, st_ino) on USB FAT/exFAT: untouched 90 GB file may 404 and be re-read after a replug.
+- opschats → L9 D36/D42: `Fabric::cancel` accepts an op and sends an empty body: define withdrawal. `since_seq` with > 4096 newer messages starts at the oldest of the newest 4,096, not as the contract says (own row?).
+- U4/U3: Send panel reads heal.fixes.send only when it opens; `Draft.issue_url` shown nowhere.
