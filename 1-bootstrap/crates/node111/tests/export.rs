@@ -475,6 +475,10 @@ fn stop(mut verb: Child, signal: libc::c_int, started: impl Fn() -> bool) -> Out
 /// as they were.
 #[test]
 fn a_verb_that_is_stopped_leaves_nothing() {
+    // A background job of a script (a local CI run) is started without Ctrl-C, and a verb leaves such a
+    // signal alone (`nohup`).
+    // SAFETY: signal(2) with a default action touches no memory.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     let node = Node::new();
     let root = node.root.path();
     let (fabric, own, _) = fill(root, "here");

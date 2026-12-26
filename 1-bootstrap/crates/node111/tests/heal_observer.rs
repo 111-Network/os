@@ -1188,6 +1188,10 @@ async fn a_component_is_served_by_the_any_playbook_and_read_as_its_status_says()
 /// playbook reads it (§3.4 rule 3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_with_two_children_is_read_by_the_one_that_failed() {
+    // A background job of a script (a local CI run) is started without Ctrl-C, and its children with
+    // it.
+    // SAFETY: signal(2) with a default action touches no memory.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     let n = Node::new();
     n.shipped("repair-meshtastic-child-exit.md");
     let (mud, reader) = (stub("meshmud"), stub("meshtastic-presence"));
