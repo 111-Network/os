@@ -46,8 +46,8 @@
 //! `api.ext::<T>()` — no field additions here.
 //!
 //! Loopback-only operations (R2: `settings.lan_enabled`, `settings.offer`) use
-//! [`auth::LoopbackOnly`] (whole route) or [`auth::peer_is_loopback`] (per field)
-//! and answer `403 loopback_only`.
+//! [`auth::LoopbackOnly`] (whole route) or [`auth::on_node`] (per field) and
+//! answer `403 loopback_only`; no route reads the peer address for itself.
 
 pub mod actions;
 pub mod auth;

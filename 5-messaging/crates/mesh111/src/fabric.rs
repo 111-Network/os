@@ -1731,6 +1731,18 @@ impl Fabric {
         self.call(move |c| c.forget(id)).await?
     }
 
+    /// [`Fabric::forget_contact`] for a caller that may not end a pairing
+    /// (Layer 7 §13.1, I15): `false`, and nothing changed, for a hub this one
+    /// records as paired. One step of the fabric task: a pairing is recorded
+    /// before it (and refuses it) or after it.
+    pub async fn forget_unpaired(&self, id: NodeId) -> Result<bool> {
+        self.call(move |c| match c.find_pair(&id) {
+            Some(_) => Ok(false),
+            None => c.forget(id).map(|()| true),
+        })
+        .await?
+    }
+
     /// This node's card.
     pub async fn card(&self) -> Result<CardView> {
         self.call(|c| CardView {
@@ -10572,6 +10584,40 @@ mod tests {
         }
         let s = n.f.settings().await.expect("settings");
         assert!(s.home_hub.is_none() && s.paired_hubs.is_empty());
+    }
+
+    /// Layer 7 I15: [`Fabric::forget_unpaired`] leaves a paired hub (half
+    /// recorded here or whole) as it is and forgets any other contact.
+    #[tokio::test]
+    async fn a_paired_hub_is_not_forgotten_as_an_unpaired_one() {
+        let (half, whole) = (NodeId::from([0xb7; 32]), NodeId::from([0xb8; 32]));
+        let n = test_node(
+            "i15-forget",
+            FabricSettings {
+                hub_role: true,
+                paired_hubs: vec![
+                    PairedHub {
+                        ours: false,
+                        ..peer_pair(half, PairVia::Tcp)
+                    },
+                    peer_pair(whole, PairVia::Carrier),
+                ],
+                ..FabricSettings::default()
+            },
+        );
+        let other = NodeId::from([0xb9; 32]);
+        for id in [half, whole, other] {
+            let hex: String = id.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            n.f.add_contact_node_id(&hex).await.expect("added");
+        }
+        for id in [half, whole] {
+            assert!(!n.f.forget_unpaired(id).await.expect("an answer"));
+            n.f.contact(id).await.expect("the contact stays");
+        }
+        assert_eq!(n.f.settings().await.expect("settings").paired_hubs.len(), 2);
+        assert!(n.f.forget_unpaired(other).await.expect("an answer"));
+        let again = n.f.forget_unpaired(other).await;
+        assert!(matches!(again, Err(FabricError::NotFound)), "{again:?}");
     }
 
     /// Layer 7 §5.9 (review V10): a hub whose counter store takes no write

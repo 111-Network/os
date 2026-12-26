@@ -98,3 +98,6 @@ saved are a 500 too._
 _after the build (2026-12-25, lab scenario S4): two power cuts of a hub in a row left its members deaf. A put the hub ignored goes again on the
 hub's answer to a put first sent later, an unanswered fetch once per link-up, and a commit opens the stream (§9, as built); the cause itself was
 id111's receive jump (`2-identity/README.md` §13.1, A12)._
+
+_after the security review (2026-12-26): the panel listeners refuse `111.localhost`, and the `.local` names while LAN sharing is off (§13 as built).
+`Fabric::forget_unpaired` forgets a contact unless it is a paired hub, in one step of the fabric task (Layer 7 I15)._

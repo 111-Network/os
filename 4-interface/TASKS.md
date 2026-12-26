@@ -49,4 +49,9 @@ be saved is a 500, the browser is out in this run, and the node writes it as soo
 answer says when its consent to identify is gone; a sign-in made on a full disk lasts until the restart. Between the listener's start and the
 fabric's, a message route is a 503 "Messaging is starting", never the word that the store did not open._
 
+_after the security review (2026-12-26): a page under a name a LAN neighbour answers with `127.0.0.1` had the owner's rights on the node's own
+machine. "On the node" is now one check, `auth::on_node` (a loopback peer and a `Host` nobody else can answer for), behind the trust, every loopback-only
+rule and the agent's bearer. A new route uses it or the `LoopbackOnly` extractor and never reads the peer address for itself. §11 as built; `smoke.sh`
+asks for it; `plan/cross-layer/security.md` S2._
+
 _deferred (honest, per spec §15 + D16 "Open"): device-connection core (Layer 6 opener, `plan/cross-layer/devices.md`), Nearby radar/map (L7), Messaging (L5), per-layer settings panels beyond structure, TLS, `.111` DNS, Cmd-K, e2e browser tests as a CI gate (judges ran headless Chrome by hand; scripts in the session scratchpad only), PWA, i18n, Meshtastic native panel. External gates before the first signed release: V1 on-device phone run (run-as env, pair link, `.local` on Android), a real-Android check of the LAN-IP pair link, `interactive-widget=resizes-content` with a real keyboard. Known: with `/v1` gated, an unpaired LAN visitor on a too-old browser has no working page (pairing needs JS); status frames carry a placeholder `auth` (clients keep their own)._

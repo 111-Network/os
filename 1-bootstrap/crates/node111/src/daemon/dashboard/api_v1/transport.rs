@@ -473,7 +473,7 @@ async fn patch_posture(State(api): State<Arc<ApiState>>, bytes: Bytes) -> Respon
 fn session_of(api: &ApiState, headers: &HeaderMap, ext: &Extensions) -> Session {
     if api.auth.session_in(headers).is_some() {
         Session::Paired
-    } else if auth::trusted_loopback(api, ext) {
+    } else if auth::trusted_loopback(api, headers, ext) {
         Session::Loopback
     } else {
         Session::Other

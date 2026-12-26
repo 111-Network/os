@@ -341,9 +341,12 @@ inner() {
   req GET "$B/" -H 'Host: evil.com'
   t "Host: evil.com → 400 problem+json" 'problem_is 400 bad_request'
   req GET "$B/" -H 'Host: 111.localhost'
-  t "Host: 111.localhost → 200" '[ "$ST" = 200 ]'
+  t "Host: 111.localhost → 308 to http://127.0.0.1/" '[ "$ST" = 308 ] && [ "$(hdr location)" = "http://127.0.0.1/" ]'
   req GET "$B/" -H 'Host: 111.local'
   t "Host: 111.local → 200" '[ "$ST" = 200 ]'
+  # a name any LAN neighbour can answer with 127.0.0.1 (DNS rebinding): no loopback trust (§11 as built)
+  req GET "$B/api/v1/status" -H 'Host: 111-7.local'
+  t "from loopback under Host: 111-7.local, /api/v1/status → 401 (a LAN visitor, not the owner)" 'problem_is 401 unauthenticated'
   req GET "$B/" -H 'Host: 127.0.0.1.evil.com'
   t "Host: 127.0.0.1.evil.com → 400" '[ "$ST" = 400 ]'
 
@@ -367,8 +370,8 @@ inner() {
   local port80=0
   if jb '.bind.urls | index("http://111.localhost")'; then
     port80=1
-    req GET "http://127.0.0.1/" -H 'Host: 111.localhost'
-    t ":80 bound (root in the userns) → http://111.localhost/ serves the UI" '[ "$ST" = 200 ] && ct_is text/html'
+    req GET "http://111.localhost/" --resolve 111.localhost:80:127.0.0.1 -L
+    t ":80 bound (root in the userns) → http://111.localhost/ leads to the UI" '[ "$ST" = 200 ] && ct_is text/html'
   else
     note ":80 did not bind in this namespace — http://111.localhost not exercised"
   fi

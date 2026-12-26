@@ -1,11 +1,12 @@
 //! Request guards on every panel request, every method (Layer 5 §13 "Guards"):
 //!
 //! - **Host:** exact match against the dashboard's accepted host list
-//!   ([`routes::host_allowed`]) **minus `localhost`** (the main listener 308s
-//!   `localhost` → `127.0.0.1`, so panels never see it), and the port must be
-//!   the panel's own. `[auth] mode = "loopback-only"` panels accept loopback
-//!   names only (`127.0.0.1`, `[::1]`, `111.localhost`). A missing or repeated
-//!   Host is refused.
+//!   ([`routes::host_allowed`]) **minus `localhost` and `111.localhost`** (the
+//!   main listener 308s both to `127.0.0.1`, so no panel link names them; a
+//!   session of a panel opened under `111.localhost` before it did would go to
+//!   whoever answers that name), and the port must be the panel's own.
+//!   `[auth] mode = "loopback-only"` panels accept the loopback literals only
+//!   (`127.0.0.1`, `[::1]`). A missing or repeated Host is refused.
 //! - **`Sec-Fetch-Site`:** `cross-site` is refused for any method and mode;
 //!   values other than `same-origin` / `same-site` / `none` are refused too
 //!   (fail closed). **On an API path** ([`static_files::is_api_request`], raw
@@ -35,8 +36,8 @@
 //!   `no-cors` `GET` sent with `referrerPolicy: "no-referrer"` or from a page
 //!   that itself sets `no-referrer` (the dashboard does): nothing server-side
 //!   separates them, so such a `GET` still reaches the API (V2 residual #2).
-//!   Loopback names (`127.0.0.1`, `[::1]`, `111.localhost`) are trustworthy,
-//!   browsers send Fetch Metadata there, and the `same-origin`-only rule
+//!   The loopback literals (`127.0.0.1`, `[::1]`) are trustworthy, browsers send
+//!   Fetch Metadata there, and the `same-origin`-only rule
 //!   decides; the fallback still covers clients that send none (curl).
 //! - **Origin authority:** for non-GET/HEAD requests, WebSocket upgrades and
 //!   SSE opens, `Origin` (else `Referer`) must name exactly the request
@@ -99,14 +100,14 @@ pub struct HostPolicy<'a> {
 }
 
 /// May a panel be addressed by `host` (parsed, lowercased, unbracketed)?
-/// The dashboard's accepted list minus `localhost`; loopback names only for
-/// loopback-only panels.
+/// The dashboard's accepted list minus the names it sends on to `127.0.0.1`; the
+/// loopback literals only for loopback-only panels.
 pub fn host_ok(host: &str, policy: &HostPolicy<'_>) -> bool {
-    if host == "localhost" {
+    if matches!(host, "localhost" | "111.localhost") {
         return false;
     }
     if policy.loopback_only {
-        return matches!(host, "127.0.0.1" | "::1" | "111.localhost");
+        return matches!(host, "127.0.0.1" | "::1");
     }
     routes::host_allowed(&url_host(host), policy.lan, policy.own)
 }
@@ -323,20 +324,19 @@ mod tests {
         let off = pol(false, &own, false);
         let on = pol(true, &own, false);
         let lo = pol(true, &own, true);
-        for h in [
-            "127.0.0.1:11190",
-            "[::1]:11190",
-            "111.localhost:11190",
-            "111.local:11190",
-            "111.LOCAL.:11190",
-            "111-2.local:11190",
-        ] {
+        for h in ["127.0.0.1:11190", "[::1]:11190"] {
             assert!(accept_host(&hm(&[("host", h)]), P, &off).is_ok(), "{h}");
+        }
+        // a LAN visitor's names: with LAN sharing on only
+        for h in ["111.local:11190", "111.LOCAL.:11190", "111-2.local:11190"] {
+            assert!(accept_host(&hm(&[("host", h)]), P, &on).is_ok(), "{h}");
+            assert!(accept_host(&hm(&[("host", h)]), P, &off).is_err(), "{h}");
         }
         for h in [
             "localhost:11190",
             "LOCALHOST:11190",
             "localhost.:11190",
+            "111.localhost:11190",
             "127.0.0.1",
             "127.0.0.1:11180",
             "127.0.0.1:80",
@@ -353,11 +353,16 @@ mod tests {
         }
         assert!(accept_host(&hm(&[("host", "192.168.1.5:11190")]), P, &on).is_ok());
         assert!(accept_host(&hm(&[("host", "192.168.1.9:11190")]), P, &on).is_err());
-        // loopback-only: loopback names only, even with LAN sharing on
-        for h in ["127.0.0.1:11190", "[::1]:11190", "111.localhost:11190"] {
+        // loopback-only: the loopback literals only, even with LAN sharing on
+        for h in ["127.0.0.1:11190", "[::1]:11190"] {
             assert!(accept_host(&hm(&[("host", h)]), P, &lo).is_ok(), "{h}");
         }
-        for h in ["192.168.1.5:11190", "111.local:11190", "localhost:11190"] {
+        for h in [
+            "192.168.1.5:11190",
+            "111.local:11190",
+            "localhost:11190",
+            "111.localhost:11190",
+        ] {
             assert!(accept_host(&hm(&[("host", h)]), P, &lo).is_err(), "{h}");
         }
         // missing or repeated Host

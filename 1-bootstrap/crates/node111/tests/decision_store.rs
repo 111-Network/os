@@ -118,7 +118,7 @@ async fn node(root: &Path, svc: Option<&StateService>) -> Node {
     dash.node_id = Some(OWN.into());
     let api = ApiState::new(
         Arc::new(RwLock::new(dash)),
-        ApiConfig::new(layout.clone(), false),
+        ApiConfig::new(layout.clone(), true),
     );
     if let Some(svc) = svc {
         api.insert_ext(svc.clone());
@@ -154,13 +154,18 @@ async fn node(root: &Path, svc: Option<&StateService>) -> Node {
     }
 }
 
-/// `method path` sent to `port`: `headers` are whole lines.
+/// `method path` sent to `port`: `headers` are whole lines, a `Host` of theirs in place of the node's.
 fn send(port: u16, method: &str, path: &str, headers: &str, body: Option<Value>) -> TcpStream {
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let host = if headers.starts_with("Host: ") {
+        String::new()
+    } else {
+        format!("Host: 127.0.0.1:{port}\r\n")
+    };
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{headers}\
+        "{method} {path} HTTP/1.1\r\n{host}Connection: close\r\n{headers}\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
@@ -883,6 +888,8 @@ async fn a_quota_is_accepted_on_loopback_only() {
     });
     let session = session.expect("a session");
     let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+    // a page under a name a LAN neighbour answered with 127.0.0.1, on a browser that paired there
+    let rebound = format!("Host: 111-7.local:{}\r\n{session}", s.n.port);
     let decide = |port: u16, who: &str, id: &str, d: &str| {
         let path = format!("/api/v1/proposals/{id}/decision");
         http_as(
@@ -907,6 +914,7 @@ async fn a_quota_is_accepted_on_loopback_only() {
         s.propose(id, &sizes);
         for (port, who, want) in [
             (lan, &session, (403, "loopback_only")),
+            (s.n.port, &rebound, (403, "loopback_only")),
             (lan, &bearer, (401, "unauthenticated")),
             (s.n.port, &bearer, (401, "unauthenticated")),
         ] {
@@ -926,9 +934,11 @@ async fn a_quota_is_accepted_on_loopback_only() {
         ("prop-none", json!([]), (502, "upstream_error")),
     ] {
         s.propose_actions(id, actions);
-        let (status, _, p) = decide(lan, &session, id, "accepted").await;
-        assert_eq!((status, p["code"].as_str().unwrap()), want, "{id}: {p}");
-        s.assert_open(id).await;
+        for (port, who) in [(lan, &session), (s.n.port, &rebound)] {
+            let (status, _, p) = decide(port, who, id, "accepted").await;
+            assert_eq!((status, p["code"].as_str().unwrap()), want, "{id}: {p}");
+            s.assert_open(id).await;
+        }
     }
     let own =
         s.n.api

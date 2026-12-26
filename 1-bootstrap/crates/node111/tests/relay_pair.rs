@@ -1055,6 +1055,67 @@ async fn a_forgotten_hub_that_is_not_written_answers_500() {
     assert_eq!(forget().status, 404);
 }
 
+/// I15 on the other route that ends a pairing: a paired LAN session cannot forget a hub that is
+/// paired (or being paired) here, and nothing of the pair changes; any other contact and the home
+/// hub follow the usual rule, and the node itself still ends the pairing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_hubs_contact_is_forgotten_on_the_node_only() {
+    let a = node(true).await;
+    let b = node(true).await;
+    let c = node(true).await;
+    let cookie = a.session();
+    let forget = |port: u16, id: &NodeId, headers: &[(&str, &str)]| {
+        let path = format!("/api/v1/contacts/{}", hex(id));
+        let r = http(port, "DELETE", &path, headers, None);
+        check_op("forgetContact", &r);
+        r
+    };
+    let lan = [("Cookie", cookie.as_str())];
+    let bundle_a = a.offer("leaf", "tcp");
+    let r = b.pair(json!({"bundle": bundle_a, "role": "gateway", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+    let bundle_b = b.offer("gateway", "tcp");
+    let r = a.pair(json!({"bundle": bundle_b, "role": "leaf", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+    until(30, "the pair recorded", || async {
+        let recs = a.records().await;
+        recs.iter().any(|p| p.node_id == b.id).then_some(())
+    })
+    .await;
+    // an attempt in flight: its half only, no record yet
+    let bundle_c = rewritten(&c.offer("peer", "tcp"), "192.0.2.7:11183", true);
+    let r = a.pair(json!({"bundle": bundle_c, "role": "peer", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+
+    forget(a.lan, &c.id, &lan).problem(403, "loopback_only");
+    forget(a.lan, &b.id, &lan).problem(403, "loopback_only");
+    // no session at all: nothing about the hub is said
+    forget(a.lan, &b.id, &[]).problem(401, "unauthenticated");
+    assert!(a.records().await.iter().any(|p| p.node_id == b.id));
+    assert!(a.link(&b.id).is_some());
+    let f = a.fabric.fabric().unwrap();
+    assert!(f.contact(b.id).await.is_ok(), "the contact stays");
+
+    // a contact that is no pair goes for the session, as before
+    let other = NodeId::from([0x5c; 32]);
+    f.add_contact_node_id(&hex(&other)).await.unwrap();
+    assert_eq!(forget(a.lan, &other, &lan).status, 204);
+    forget(a.lan, &other, &lan).problem(404, "not_found");
+    assert_eq!(forget(a.port, &b.id, &[]).status, 204);
+    assert!(a.records().await.iter().all(|p| p.node_id != b.id));
+
+    // the home hub is left from a session, as the enroll route's 409 tells it to
+    let m = node(false).await;
+    let at = b.fabric.listen_addr().await.unwrap();
+    let offer = b.fabric.fabric().unwrap().offer(Some(at)).await.unwrap();
+    let f = m.fabric.fabric().unwrap();
+    f.enroll(at, &offer.code, Some(&offer.card)).await.unwrap();
+    m.fabric.sync_settings().await.unwrap();
+    let cookie = m.session();
+    let r = forget(m.lan, &b.id, &[("Cookie", &cookie)]);
+    assert_eq!(r.status, 204, "{}", r.body);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_hubs_pair_inside_tls_and_unpair() {
     let a = node(true).await;

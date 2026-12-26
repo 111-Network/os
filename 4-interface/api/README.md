@@ -55,7 +55,8 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     (`kind: message`) and the human accepts in the UI. Peer-authored strings (`Message.text`, `NearbyNode.*` names) are
     untrusted: text-only rendering.
   - *Writes that are loopback-only* (403 `loopback_only` otherwise): `PATCH /fabric/settings`, `POST /fabric/hub/offer`; Layer 7 adds
-    `POST /relay/pair/offer`, `POST /relay/pair`, `DELETE /relay/paired/{node_id}` (below); Layer 8 adds `PATCH /storage/settings`,
+    `POST /relay/pair/offer`, `POST /relay/pair`, `DELETE /relay/paired/{node_id}` (below) and `DELETE /contacts/{id}` when the
+    contact is a paired hub's (it ends the pairing; the home hub's is not); Layer 8 adds `PATCH /storage/settings`,
     `DELETE /storage/set-aside/{file}`, `POST /storage/start-empty` and `POST /datasets/adopt` (below); Layer 9 adds `PATCH /repairs/settings`. The rest follow the usual rule (loopback or a paired session).
   - *Problem codes:* `port_busy` (409 on `identify` when the port has another owner), `panel_ticket_expired` (403, sent
     by a **panel listener** on its own port, not by `/api/v1`: a spent or expired ticket without a cookie),

@@ -1,13 +1,22 @@
 //! Dashboard pairing auth (spec §11, D15 "token auth now").
 //!
 //! - **Loopback = trusted, by policy** ([`loopback_trusted`], read once at
-//!   start): a request whose peer address is loopback (incl.
-//!   `::ffff:127.0.0.1`) bypasses auth — except under Termux, where Android
-//!   gives apps no per-app loopback isolation (any app on the phone could
-//!   drive the node through `127.0.0.1:11180`), so loopback peers pair like
-//!   LAN peers. `DASHBOARD_TRUST_LOOPBACK=true|false` overrides the detection.
-//!   Either way a loopback peer still *is* loopback for the `loopback_only`
-//!   field checks, and `/health` and `POST /auth/pair` stay open.
+//!   start): a request made on the node itself bypasses auth — except under
+//!   Termux, where Android gives apps no per-app loopback isolation (any app on
+//!   the phone could drive the node through `127.0.0.1:11180`), so loopback
+//!   peers pair like LAN peers. `DASHBOARD_TRUST_LOOPBACK=true|false` overrides
+//!   the detection. Either way a loopback peer still *is* loopback for the
+//!   `loopback_only` field checks, and `/health` and `POST /auth/pair` stay open.
+//! - **"On the node" is the peer and the Host** ([`on_node`], the one check
+//!   behind the trust, the loopback-only rules and the bearer): the peer
+//!   address is loopback (incl. `::ffff:127.0.0.1`) *and* `Host` is
+//!   `127.0.0.1`, `[::1]` or `localhost`. A `.local` name is whatever a LAN
+//!   neighbour says it is: resolved to `127.0.0.1` (DNS rebinding) its page is
+//!   same-origin with the dashboard from a loopback peer, so it is a LAN
+//!   visitor here. So is `111.localhost`: a browser that leaves it to a
+//!   resolver which knows only `localhost` (glibc without `nss-myhostname`)
+//!   asks the network's DNS. The listener sends it on to `127.0.0.1` first
+//!   ([`localhost_location`](crate::daemon::dashboard::routes::localhost_location)).
 //! - **Everyone else needs a session**: cookie `s111=<64 hex>` whose sha256 is in
 //!   `<root>/state/dashboard-sessions.json` (`{schema, sessions:[{hash, created,
 //!   last_seen, peer, user_agent?}]}`), obtained by `POST /api/v1/auth/pair {code}` with the
@@ -46,6 +55,7 @@
 //! Nothing in production inserts `MockConnectInfo`, and `ConnectInfo` wins.
 
 use super::{ApiRouter, ApiState, Problem};
+use crate::daemon::dashboard::routes::parse_host;
 use crate::util::fs::{atomic_write_owned, fsync_dir};
 use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
 use axum::extract::{FromRequestParts, Request, State};
@@ -149,14 +159,23 @@ pub fn peer_addr(ext: &Extensions) -> Option<SocketAddr> {
         .or_else(|| ext.get::<MockConnectInfo<SocketAddr>>().map(|m| m.0))
 }
 
-/// Loopback peer (fails closed: unknown peer = not loopback).
-pub fn peer_is_loopback(ext: &Extensions) -> bool {
+/// Was this request made on the node itself (§11)? A loopback peer *and* exactly
+/// one `Host`, which no name server has a say in: `127.0.0.1`, `[::1]` or
+/// `localhost` (any port: an `ssh -L` forward has its own). Every "loopback"
+/// rule goes through here; the peer address alone never answers it (module
+/// docs). Fails closed: an unknown peer or a missing, repeated or malformed
+/// `Host` is not on the node.
+pub fn on_node(headers: &HeaderMap, ext: &Extensions) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
     peer_addr(ext).is_some_and(|a| a.ip().to_canonical().is_loopback())
-}
-
-/// Is this request from a loopback peer (R2 uses it for loopback-only fields).
-pub fn is_loopback(req: &Request) -> bool {
-    peer_is_loopback(req.extensions())
+        && host
+            .to_str()
+            .ok()
+            .and_then(parse_host)
+            .is_some_and(|(name, _)| matches!(name.as_str(), "127.0.0.1" | "::1" | "localhost"))
 }
 
 /// Extractor for loopback-only routes: rejects with `403 loopback_only`.
@@ -166,7 +185,7 @@ impl<S: Send + Sync> FromRequestParts<S> for LoopbackOnly {
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if peer_is_loopback(&parts.extensions) {
+        if on_node(&parts.headers, &parts.extensions) {
             Ok(LoopbackOnly)
         } else {
             Err(loopback_only())
@@ -1098,9 +1117,10 @@ fn unauthenticated() -> Problem {
     .detail("Run `111 dashboard` on the node and enter its pair code.")
 }
 
-/// A loopback peer *and* loopback is trusted by policy: no session needed.
-pub fn trusted_loopback(api: &ApiState, ext: &Extensions) -> bool {
-    api.auth.loopback_trusted() && peer_is_loopback(ext)
+/// Made on the node ([`on_node`]) *and* loopback is trusted by policy: no
+/// session needed.
+pub fn trusted_loopback(api: &ApiState, headers: &HeaderMap, ext: &Extensions) -> bool {
+    api.auth.loopback_trusted() && on_node(headers, ext)
 }
 
 /// The companion `DeviceRecord.id` of the session behind `token` (the device
@@ -1121,7 +1141,7 @@ pub fn session_label(api: &ApiState, headers: &HeaderMap, ext: &Extensions) -> S
     if let Some((token, _)) = api.auth.session_in(headers) {
         return format!("paired:{}", companion_device_id(&token));
     }
-    if trusted_loopback(api, ext) {
+    if trusted_loopback(api, headers, ext) {
         return "loopback".into();
     }
     "unknown".into()
@@ -1144,14 +1164,14 @@ pub async fn require_session(
     let token = api.ext::<DaemonToken>();
     match bearer_verdict(
         req.headers(),
-        peer_is_loopback(req.extensions()),
+        on_node(req.headers(), req.extensions()),
         token.as_ref(),
     ) {
         BearerVerdict::Accepted => return next.run(req).await,
         BearerVerdict::Refused => return bearer_refused().into_response(),
         BearerVerdict::Absent => {}
     }
-    if trusted_loopback(&api, req.extensions()) {
+    if trusted_loopback(&api, req.headers(), req.extensions()) {
         return next.run(req).await;
     }
     match api.auth.session_in(req.headers()) {
@@ -1250,11 +1270,11 @@ async fn session(
     let session = api.auth.session_in(&headers);
     let device_id = session
         .as_ref()
-        .filter(|_| !trusted_loopback(&api, &ext))
+        .filter(|_| !trusted_loopback(&api, &headers, &ext))
         .map(|(token, _)| companion_device_id(token));
     Json(AuthSession {
         schema: 1,
-        loopback: peer_is_loopback(&ext),
+        loopback: on_node(&headers, &ext),
         paired: session.is_some(),
         lan_enabled: lan_effective(&api),
         created: session.map(|(_, created)| created),
@@ -1291,12 +1311,13 @@ async fn pair(
             );
             let mut resp = Json(AuthSession {
                 schema: 1,
-                loopback: peer_is_loopback(&ext),
+                loopback: on_node(&headers, &ext),
                 paired: true,
                 lan_enabled: lan_effective(&api),
                 created: Some(s.created),
                 loopback_trusted: api.auth.loopback_trusted(),
-                device_id: (!trusted_loopback(&api, &ext)).then(|| companion_device_id(&s.token)),
+                device_id: (!trusted_loopback(&api, &headers, &ext))
+                    .then(|| companion_device_id(&s.token)),
             })
             .into_response();
             if let Ok(v) = HeaderValue::from_str(&cookie) {

@@ -19,16 +19,19 @@
 //!   (`204`; the pair key is zeroized, history kept until capacity pruning;
 //!   the home hub's or a paired hub's is off the disk by then, `500
 //!   internal` when that could not be written: the same request retries).
+//!   Forgetting a hub paired with this one ends the pairing, so it is
+//!   loopback-only like `DELETE /relay/paired` (Layer 7 I15, `403
+//!   loopback_only`), a pairing still under way included.
 //!
 //! The agent's bearer may read (§17 `contacts.read`); every write is `401`
 //! for it.
 
 use super::messages::{bad_request, handle};
-use super::{ApiRouter, ApiState, Problem};
+use super::{auth, ApiRouter, ApiState, Problem};
 use crate::daemon::fabric::{self, json, SyncError};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
@@ -201,7 +204,12 @@ async fn patch(State(api): State<Arc<ApiState>>, Path(id): Path<String>, body: B
     }
 }
 
-async fn forget(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Response {
+async fn forget(
+    State(api): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+    ext: Extensions,
+    headers: HeaderMap,
+) -> Response {
     let Some(id) = json::parse_node_id(&id) else {
         return not_found().into_response();
     };
@@ -212,8 +220,19 @@ async fn forget(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Res
     if h.fabric().is_none() {
         return fabric::not_running().into_response();
     }
-    match h.forget_contact(id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    let gone = if auth::on_node(&headers, &ext) {
+        h.forget_contact(id).await.map(|()| true)
+    } else {
+        h.forget_unpaired(id).await
+    };
+    match gone {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => auth::loopback_only()
+            .detail(
+                "This hub is paired with this node: forgetting it ends the pairing, which is done \
+                 from a browser on the node (loopback).",
+            )
+            .into_response(),
         Err(SyncError::Fabric(FabricError::NotFound)) => not_found().into_response(),
         Err(SyncError::Fabric(e)) => fabric::problem(&e).into_response(),
         Err(SyncError::NotSaved(e)) => Problem::new(

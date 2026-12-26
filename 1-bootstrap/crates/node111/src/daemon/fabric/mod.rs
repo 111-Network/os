@@ -2151,8 +2151,38 @@ impl FabricHandle {
         let f = self
             .fabric()
             .ok_or(SyncError::Fabric(FabricError::Stopped))?;
-        let gone = f.forget_contact(id).await;
-        match (gone, settings::saved_names(&self.cfg.fabric_dir, &id)) {
+        self.forgotten(&id, f.forget_contact(id).await).await
+    }
+
+    /// [`FabricHandle::forget_contact`] for a request not made on the node
+    /// (Layer 7 I15): `Ok(false)`, and nothing changed, for a hub paired with
+    /// this one or being paired. The half is looked for under `persist`, held
+    /// by [`FabricHandle::set_pair_link`] while it records one, and the record
+    /// where the contact goes (`Fabric::forget_unpaired`), so a pairing that
+    /// starts meanwhile never loses the contact it works with.
+    pub async fn forget_unpaired(&self, id: NodeId) -> Result<bool, SyncError> {
+        let f = self
+            .fabric()
+            .ok_or(SyncError::Fabric(FabricError::Stopped))?;
+        let one = self.persist.lock().await;
+        let half = {
+            let pairs = self.pairs.read().unwrap_or_else(|p| p.into_inner());
+            pairs.iter().any(|l| l.node_id == id)
+        };
+        if half {
+            return Ok(false);
+        }
+        let gone = match f.forget_unpaired(id).await {
+            Ok(false) => return Ok(false),
+            gone => gone.map(|_| ()),
+        };
+        drop(one);
+        self.forgotten(&id, gone).await.map(|()| true)
+    }
+
+    /// The settings' part of a forgetting that ended as `gone`.
+    async fn forgotten(&self, id: &NodeId, gone: Result<(), FabricError>) -> Result<(), SyncError> {
+        match (gone, settings::saved_names(&self.cfg.fabric_dir, id)) {
             (Ok(()), Some(false)) => Ok(()),
             // `NotFound`: this run forgot it before, and only the file is left
             (Ok(()), _) | (Err(FabricError::NotFound), Some(true)) => {
@@ -4028,6 +4058,67 @@ mod tests {
         for h in [m, hub] {
             h.shutdown().await;
         }
+    }
+
+    /// Layer 7 I15: a LAN session forgets a contact while the owner starts
+    /// pairing with that hub. The pairing's half is first in line, so the
+    /// request finds it and the contact the attempt needs stays.
+    #[tokio::test]
+    async fn a_pairing_that_starts_first_keeps_its_contact() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api_lan(dir.path(), true);
+        let identity = crate::identity::generate(&dir.path().join("identity")).unwrap();
+        let h = start(lo_cfg(dir.path(), true), Some(identity), &api).await;
+        assert!(h.running(), "{:?}", h.down_reason());
+        api.insert_ext(Arc::clone(&h));
+        let far = NodeId::from([0xb6; 32]);
+        let hex = id111::encoding::hex_encode(far.as_bytes());
+        let f = h.fabric().unwrap();
+        f.add_contact_node_id(&hex).await.unwrap();
+        let peer: SocketAddr = "192.168.1.20:5000".parse().unwrap();
+        let session = api.auth.pair(peer.ip(), &api.auth.pair_code()).unwrap();
+        let app = crate::daemon::dashboard::routes::app(Arc::clone(&api))
+            .layer(axum::extract::connect_info::MockConnectInfo(peer));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let ask = format!(
+            "DELETE /api/v1/contacts/{hex} HTTP/1.1\r\nHost: {at}\r\nCookie: s111={}\r\n\
+             Content-Type: application/json\r\nConnection: close\r\n\r\n",
+            session.token
+        );
+
+        let line = h.persist.lock().await;
+        let pairing = tokio::spawn({
+            let h = Arc::clone(&h);
+            async move { h.set_pair_link(settings::PairLink::new(far)).await }
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await; // one thread: it waits for `persist` now
+        }
+        let mut forget = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+            s.write_all(ask.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut forget).await;
+        drop(line);
+        let answer = match early {
+            Ok(a) => a.unwrap(),
+            Err(_) => forget.await.unwrap(),
+        };
+        pairing.await.unwrap().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(answer.contains("loopback_only"), "{answer}");
+        f.contact(far).await.expect("the contact stays");
+        assert_eq!(h.pair_table().read().unwrap().len(), 1);
+        server.abort();
+        h.shutdown().await;
     }
 
     /// M5c S1: a pump lag alone keeps the §7.7 override and its dial (the

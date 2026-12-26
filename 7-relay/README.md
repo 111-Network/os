@@ -1050,7 +1050,8 @@ the verifier's use, the label's rendering and a Nostr readable-text Adapter are 
 | `/origin/v1/{file}` | GET | the §9.1 files; 404 when not serving; outside `openapi.yaml` (§9.1) | none (the `/health` posture) |
 
 **As built (V10):** Layer 5's `DELETE /contacts/{id}` ends a pairing, or the membership at the home hub, with the contact, so it answers the same way: 204 once
-that is on disk, 500 `internal` when it could not be written, and the same request writes again.
+that is on disk, 500 `internal` when it could not be written, and the same request writes again. For a paired hub (or one being paired) it follows I15 too: 403
+`loopback_only` from a LAN session, and nothing changes; leaving the home hub stays open to a session, like `POST /fabric/hub/enroll`.
 
 New SSE events: `relay` (a full `RelayStatus` on change) and `registry` (the rows); after `reset` the Layer 7 views refetch `/relay` and `/registry`.
 **Problem codes (I3):** "needs hub" is the existing `409 needs_hub` (conventions "Errors", `4-interface/api/README.md:16`); five codes are appended to the

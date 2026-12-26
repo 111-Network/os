@@ -35,7 +35,7 @@ use crate::daemon::dashboard::OfferState;
 use crate::util::fs;
 use anyhow::Context;
 use axum::extract::State;
-use axum::http::{Extensions, StatusCode};
+use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
@@ -305,13 +305,14 @@ pub fn apply(api: &ApiState, p: &Patch) -> anyhow::Result<()> {
 async fn patch_settings(
     State(api): State<Arc<ApiState>>,
     ext: Extensions,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     let patch = match parse_patch(&body) {
         Ok(p) => p,
         Err(problem) => return problem.into_response(),
     };
-    if patch.needs_loopback() && !auth::peer_is_loopback(&ext) {
+    if patch.needs_loopback() && !auth::on_node(&headers, &ext) {
         return auth::loopback_only().into_response();
     }
     if patch.lan_enabled.is_some() && lan_config(&api).locked {

@@ -23,7 +23,12 @@ keep what is right, finish it. An item that lands deletes its files here in the 
 | `LX-N1` | Contract routes, both directions | `7827b73` | author's pass cut early |
 | `LX-N2-N11` | Agent fixtures held to the contract; prompts name real tools | `a8397f3` | author's pass cut near the end |
 
-Two security fixes in work are not here: this repository is public, and they appear with their landed fix. The owner has them as files.
+One security fix in work is not here: this repository is public, and it appears with its landed fix (`plan/cross-layer/security.md`). The owner
+has it as a file, with the findings still open.
+
+**Every item here was cut before 2026-12-26:** `auth::peer_is_loopback` and `auth::is_loopback` no longer exist. A handler takes the request's
+`HeaderMap` as well and asks `auth::on_node(&headers, &ext)`; an internal request made for a decision carries the decider's `Host` on (as
+`proposals.rs` `OnNode` does). A bare `.parse()` or `FromStr` import in a file that names toml types fails `nothing_else_in_the_crate_parses_toml`.
 
 Also here: `hand-offs.md` (what landed rows leave to open ones: read it before a row) and `L7-V9/` (drafts for Layer 7's last row: the D33
 lock amendment, the board summary, the ntfy smoke log).

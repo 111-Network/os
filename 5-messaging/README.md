@@ -567,7 +567,9 @@ source_offer = "THIRD-PARTY-NOTICES.md" # names the pinned tag; CI builds the bu
   `state/panel-sessions.json` (0600) and revoked on `111 dashboard rotate`, panel disable and LAN-off; the ticket query
   is redacted from logs. Each cookie is read by exact name and every copy is tried (D16 f).
 - **Guards on every panel request, every method:** exact Host match against the dashboard's accepted host list
-  (`localhost` excluded — the client prefills its connect dialog from it); refuse `Sec-Fetch-Site: cross-site` for any
+  (`localhost` excluded — the client prefills its connect dialog from it) *[as built (security review, 2026-12-25):
+  `111.localhost` too, which the dashboard now sends on to `127.0.0.1`, and the `.local` names while LAN sharing is off;
+  Layer 4 §11]*; refuse `Sec-Fetch-Site: cross-site` for any
   method and mode, and on API paths anything but `same-origin`; when `Sec-Fetch-*` is absent (browsers send none to a
   non-trustworthy origin such as `http://<LAN IP>` or `http://111.local`), `Origin` (else `Referer`) authority (host
   **and** port) must equal the request authority for non-GET, WebSocket upgrades and SSE opens, and on API paths for

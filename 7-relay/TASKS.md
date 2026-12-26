@@ -158,3 +158,5 @@ machine · the owner's answers to D31 Q1–Q6 and to the numbers kept as default
 
 ## Summary (append when done)
 
+_after the security review (2026-12-26): I15 covers `DELETE /contacts/{id}` too when the contact is a hub paired here or being paired: 403 `loopback_only`
+off the node, and nothing changes. The home hub is still left from a session (§13.1 as built; `plan/cross-layer/security.md` S2)._

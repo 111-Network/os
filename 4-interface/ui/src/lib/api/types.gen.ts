@@ -541,7 +541,7 @@ export interface paths {
         get: operations["getContact"];
         put?: never;
         post?: never;
-        /** @description Forget the contact (and, for a pending request, discard it). Key material for that NodeId is dropped and its cached pair key zeroized; message history is kept until capacity pruning (§10.4). */
+        /** @description Forget the contact (and, for a pending request, discard it). Key material for that NodeId is dropped and its cached pair key zeroized; message history is kept until capacity pruning (§10.4). For a hub paired with this one (or being paired) it ends the pairing, so it is then loopback-only like `DELETE /relay/paired/{node_id}` (403 `loopback_only` otherwise, nothing changed); the home hub is not. */
         delete: operations["forgetContact"];
         options?: never;
         head?: never;
@@ -5575,6 +5575,8 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description loopback_only: a paired hub's contact, from a session that is not on loopback */
+            403: components["responses"]["Problem"];
             404: components["responses"]["Problem"];
             /** @description internal: the home hub or a paired hub is forgotten in this run, but `fabric/settings` could not be written (a full disk), so a restart would use it again: the same request again retries the write */
             500: components["responses"]["Problem"];

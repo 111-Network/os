@@ -25,6 +25,7 @@ os/plan/
     devices.md           device-connection core brief (Layer 6 opener; read by Layers 4, 5, 6)
     parked.md            ideas parked by the owner for later layers
     ci-cd.md             CI/CD and GitHub hygiene (D28): what runs on GitHub, the owner's repository settings, the CD plan
+    security.md          security reviews: what was found, the attack, the fix and its proof (open findings are counted, not described)
   layers/
     N-<slug>/         one folder per layer that has plan material
       README.md          one-screen index: status line, links to every file, spec + TASKS.md in os/N-<slug>/

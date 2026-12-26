@@ -686,6 +686,11 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
   `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
   takes any value from 1 byte: a floor of 64 KiB?
+- **"On the node" is the peer and the name (2026-12-26; the lead's pick for a security finding rated high, built until the owner flips it):** three
+  locked sentences of Layer 4 §11 and Layer 1 change. `http://111.localhost` stays the address to type and answers with a 308 to `127.0.0.1` (some
+  browsers ask the network for that name, so it can carry no trust); `111.local` is accepted only while LAN sharing is on; a paired hub's contact is
+  forgotten on the node only. Rejected: trusting `111.localhost` and saying so (a narrower form of the same hole), and refusing it (the installer and the
+  documents print it). `plan/cross-layer/security.md` S2.
 - **A gateway retries what it owes (2026-12-25; the lead's pick after lab scenario S3, built until the owner flips it):** after a 429, a 5xx or an
   outage the hub's own link does not see, nothing was sent until somebody pressed "Flush now", and a revoked token lost messages for good. The root
   README says that gateways flush "whenever connectivity appears" and G10 item 4 of Layer 7 says "`Retry` with back-off", while §5.9 says "no

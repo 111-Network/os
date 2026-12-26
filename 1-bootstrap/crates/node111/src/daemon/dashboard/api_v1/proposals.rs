@@ -129,7 +129,7 @@ use axum::extract::connect_info::ConnectInfo;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::handler::Handler;
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any_service, get, post};
 use axum::Json;
@@ -927,8 +927,8 @@ struct DecisionReq {
 async fn decision_handler(
     State(api): State<Arc<ApiState>>,
     id: Result<Path<String>, PathRejection>,
-    headers: axum::http::HeaderMap,
-    ext: axum::http::Extensions,
+    headers: HeaderMap,
+    ext: Extensions,
     body: Bytes,
 ) -> Response {
     let Ok(Path(id)) = id else {
@@ -979,7 +979,10 @@ async fn decision_handler(
             let by = super::auth::session_label(&api, &headers, &ext);
             decide_layer6(&api, &svc, p, &decision, accept, by).await
         }
-        STORAGE_KIND => decide_storage(&api, &svc, p, &decision, &ext).await,
+        STORAGE_KIND => {
+            let by = OnNode::of(&headers, &ext);
+            decide_storage(&api, &svc, p, &decision, by).await
+        }
         _ => on_store(&svc, move |s| decide(s, &p.id, &decision))
             .await
             .and_then(|r| r)
@@ -1392,11 +1395,31 @@ fn quota_patches(quotas: &Quotas) -> [Option<Value>; 2] {
     ]
 }
 
-/// `PATCH path` with `body`, from `peer`, answered by `routes`' own handler: its validation and its
+/// A decision made on the node ([`super::auth::on_node`]): the peer and the `Host` it came with, which
+/// [`patch_as`] hands on, so a route's own check judges the request the human sent.
+#[derive(Clone)]
+struct OnNode {
+    peer: SocketAddr,
+    host: HeaderValue,
+}
+
+impl OnNode {
+    fn of(headers: &HeaderMap, ext: &Extensions) -> Option<Self> {
+        if !super::auth::on_node(headers, ext) {
+            return None;
+        }
+        Some(Self {
+            peer: super::auth::peer_addr(ext)?,
+            host: headers.get(header::HOST)?.clone(),
+        })
+    }
+}
+
+/// `PATCH path` with `body`, as `by` asks, answered by `routes`' own handler: its validation and its
 /// `loopback_only` check. The session gate and the bearer's are not on it: the decision passed them.
 async fn patch_as(
     api: &Arc<ApiState>,
-    peer: SocketAddr,
+    by: &OnNode,
     routes: ApiRouter,
     path: &'static str,
     body: &Value,
@@ -1404,7 +1427,8 @@ async fn patch_as(
     let mut req = Request::new(Body::from(body.to_string()));
     *req.method_mut() = Method::PATCH;
     *req.uri_mut() = Uri::from_static(path);
-    req.extensions_mut().insert(ConnectInfo(peer));
+    req.headers_mut().insert(header::HOST, by.host.clone());
+    req.extensions_mut().insert(ConnectInfo(by.peer));
     let route = any_service(routes.with_state(Arc::clone(api)));
     let answer = route.call(req, ()).await;
     // a `400` there is a `409` here (as a relay's): the decision's own body was fine
@@ -1453,27 +1477,23 @@ async fn fabric_sizes(api: &ApiState, quotas: &Quotas) -> Option<Value> {
 /// class quota does (Layer 5 §10.4 steps 1 and 2), never the node's history or a record. The
 /// fabric's route writes one class at a time, for its own callers too: a class set before its store
 /// failed stays set, and accepting again sets them all.
-async fn set_quotas(
-    api: &Arc<ApiState>,
-    peer: SocketAddr,
-    quotas: &Quotas,
-) -> Result<(), ProblemWith> {
+async fn set_quotas(api: &Arc<ApiState>, by: &OnNode, quotas: &Quotas) -> Result<(), ProblemWith> {
     const STORAGE: &str = "/api/v1/storage/settings";
     const FABRIC: &str = "/api/v1/fabric/settings";
     let [storage, fabric] = quota_patches(quotas);
     let mut before = None;
     if let Some(body) = &fabric {
         before = fabric_sizes(api, quotas).await;
-        patch_as(api, peer, super::fabric::router(), FABRIC, body).await?;
+        patch_as(api, by, super::fabric::router(), FABRIC, body).await?;
     }
     let Some(body) = &storage else { return Ok(()) };
-    let set = patch_as(api, peer, super::storage::router(), STORAGE, body).await;
+    let set = patch_as(api, by, super::storage::router(), STORAGE, body).await;
     let Err(mut refused) = set else { return Ok(()) };
     let stands = match (fabric, before) {
         (None, _) => false,
         (Some(_), None) => true,
         (Some(_), Some(was)) => {
-            let back = patch_as(api, peer, super::fabric::router(), FABRIC, &was);
+            let back = patch_as(api, by, super::fabric::router(), FABRIC, &was);
             back.await.is_err()
         }
     };
@@ -1496,7 +1516,7 @@ async fn decide_storage(
     svc: &StateService,
     p: Proposal,
     decision: &str,
-    ext: &axum::http::Extensions,
+    by: Option<OnNode>,
 ) -> Result<Proposal, ProblemWith> {
     let one = MESSAGE_DECIDE.lock().await;
     let p = match to_apply(svc, p, decision).await.map_err(ProblemWith::new)? {
@@ -1505,14 +1525,13 @@ async fn decide_storage(
     };
     // a size decided off loopback is that refusal whatever else is wrong with the proposal; a body
     // with none has no route of that posture to answer for
-    let peer = super::auth::peer_addr(ext).filter(|_| super::auth::peer_is_loopback(ext));
     let off_loopback = || ProblemWith::new(super::auth::loopback_only());
-    if peer.is_none() && sets_a_size(&p.body) {
+    if by.is_none() && sets_a_size(&p.body) {
         return Err(off_loopback());
     }
     check_own_stamp(api, &p)?;
     let quotas = parse_storage_body(&p.body)?;
-    let peer = peer.ok_or_else(off_loopback)?;
+    let by = by.ok_or_else(off_loopback)?;
     // what the routes would refuse, before the pending record and before one of them has written
     if quotas.values().flatten().any(|b| *b > MAX_BYTES) {
         let p = bad_request("A size is at most 2^53 - 1 bytes.");
@@ -1531,7 +1550,7 @@ async fn decide_storage(
         let accepted = record_pending(&svc, &p.id)
             .await
             .map_err(ProblemWith::new)?;
-        match set_quotas(&api, peer, &quotas).await {
+        match set_quotas(&api, &by, &quotas).await {
             Ok(()) => {
                 // `AppliedOther`: `actions` is a relay's there
                 let applied = json!({ "quotas": quotas });

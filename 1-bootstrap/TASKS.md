@@ -170,3 +170,7 @@ sticky), root acts only on what root alone can write, `KillMode=mixed` with `Tim
 at every upgrade, a tight umask no longer locks the daemon out, the journal cap stands where systemd reads it, uninstall leaves nothing. `111
 install` puts a node with the old units right whatever the owners say. The boot guard's damaged-release check also runs after a node's first update.
 As-built notes: `README.md`; tests: `tests/{install_flow,helper_guard}.rs`; the lab's S1 is the proof on systemd._
+
+_after the security review (2026-12-26): the `.local` names are accepted as a `Host` only while LAN sharing is on, `http://111.localhost` leads to
+`127.0.0.1` with a 308, and a request with no `Host`, or two, gets no loopback trust (`/health` answers as before). README "As built" under the Host
+allowlist. The whole story, with what was tried against it: `plan/cross-layer/security.md` S2._

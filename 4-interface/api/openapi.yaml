@@ -321,10 +321,11 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
     delete:
       operationId: forgetContact
-      description: "Forget the contact (and, for a pending request, discard it). Key material for that NodeId is dropped and its cached pair key zeroized; message history is kept until capacity pruning (§10.4)."
+      description: "Forget the contact (and, for a pending request, discard it). Key material for that NodeId is dropped and its cached pair key zeroized; message history is kept until capacity pruning (§10.4). For a hub paired with this one (or being paired) it ends the pairing, so it is then loopback-only like `DELETE /relay/paired/{node_id}` (403 `loopback_only` otherwise, nothing changed); the home hub is not."
       parameters: [ { $ref: "#/components/parameters/contactId" } ]
       responses:
         "204": { description: "Forgotten; the home hub or a paired hub is off the disk too" }
+        "403": { description: "loopback_only: a paired hub's contact, from a session that is not on loopback", $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "500": { description: "internal: the home hub or a paired hub is forgotten in this run, but `fabric/settings` could not be written (a full disk), so a restart would use it again: the same request again retries the write", $ref: "#/components/responses/Problem" }
   /api/v1/fabric:

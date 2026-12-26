@@ -377,7 +377,7 @@ async fn get_status(
     headers: HeaderMap,
 ) -> Json<Status> {
     let view = AuthView {
-        loopback: auth::peer_is_loopback(&ext),
+        loopback: auth::on_node(&headers, &ext),
         paired: api.auth.session_in(&headers).is_some(),
     };
     Json(build(&api, view))

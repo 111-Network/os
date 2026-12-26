@@ -668,6 +668,13 @@ Additive; binding form `api/openapi.yaml`, semantics in `os/5-messaging/README.m
 - **Host guard** (fixed): allow `127.0.0.1`, `localhost`, `[::1]`, `111.localhost`, `111.local`
   (+ `111-N.local` mDNS renames) and, when LAN is on, any Host that is one of the node's own
   addresses. Refusals become `400 problem+json`.
+  *[As built (security review, 2026-12-25): the `.local` names too only when LAN is on. "Loopback" in this section and §11.1 (the
+  trust, the loopback-only fields and routes, the bearer) is a loopback peer **and** a `Host` of `127.0.0.1`, `[::1]` or `localhost`,
+  any port (`auth::on_node`, the one check): a `.local` name can be answered with `127.0.0.1` by any LAN neighbour, so
+  under it a loopback peer is a LAN visitor. A missing or repeated `Host` is not loopback either; `/health` and `/` still answer it.
+  `http://111.localhost` (§1) leads to the dashboard with a **308** to the same path on `127.0.0.1`, as `localhost` does (§11.1),
+  `/api/status` included: a browser that does not map `*.localhost` itself asks the network's DNS for it, so the name earns no trust.
+  The panel listeners refuse `111.localhost`, as they do `localhost`: no panel link names either.]*
 - **CLI:** `111 dashboard` prints the URLs that actually bound, the pair code, and (LAN on) a QR of
   the node's LAN-IP pair link (`http://<lan-ip>/#/pair?code=xxxx-xxxx`; Android browsers do not
   resolve `.local`), with `111.local` and the local URL listed under it; `111 dashboard rotate` regenerates the code and revokes
