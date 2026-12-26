@@ -39,17 +39,16 @@ use crate::daemon::updater::stage::verify_tree;
 use crate::daemon::DaemonLayout;
 use crate::probation::{Journal, Now, Signal, UNHEARD_TIMES};
 use crate::update_helper::{current_version, flip_current, flip_target, flippable};
-use crate::util::fs::{fd_path, open_dir_nofollow};
+use crate::util::fs::{fd_path, lock_within, open_dir_nofollow};
 use crate::util::run::Runner;
 use mesh111::store as mesh_store;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Default)]
 pub struct GuardReport {
@@ -166,18 +165,8 @@ fn hold_lock(root: &Path) -> io::Result<Option<File>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file?,
     };
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        // SAFETY: `file` owns a valid open descriptor for this call's duration.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(file));
-        }
-        match io::Error::last_os_error() {
-            e if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
-            _ if Instant::now() >= until => return Err(io::Error::other("it is in use")),
-            _ => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
+    lock_within(&file, LOCK_WAIT)?;
+    Ok(Some(file))
 }
 
 /// Before each change to a directory: the step a test ends the guard at, or fails.

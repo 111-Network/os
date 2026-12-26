@@ -1497,13 +1497,14 @@ impl Runner for Systemd<'_> {
     }
 }
 
+const RESTART: &str = "systemctl restart 111node-update.path 111node.service";
+const NO_CHANGE: &str = "systemctl enable --now 111node.service 111node-update.path";
+
 /// Lab finding 8: an install over a running node restarts the daemon when the release, a unit or the
 /// configuration changed, and only then.
 #[test]
 fn an_upgrade_restarts_the_daemon_and_a_rerun_does_not() {
     const NEWER: &str = "2026.11.01";
-    const RESTART: &str = "systemctl restart 111node-update.path 111node.service";
-    const NO_CHANGE: &str = "systemctl enable --now 111node.service 111node-update.path";
     let flow = setup(None);
     let env = base_env("debian");
     let host = Systemd {
@@ -1560,6 +1561,49 @@ fn an_upgrade_restarts_the_daemon_and_a_rerun_does_not() {
     let e = node111::install::verify::wait_healthy(&ctx, 0).unwrap_err();
     let e = e.to_string();
     assert!(e.contains(NEWER) && e.contains(RELEASE), "{e}");
+}
+
+/// A [`Systemd`] with a (fake) Python.
+struct WithPython<'a>(&'a Systemd<'a>, &'a fake_python::FakePython);
+
+impl Runner for WithPython<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        match program == "python3" || program.ends_with("bin/pip") {
+            true => self.1.run(program, args),
+            false => self.0.run(program, args),
+        }
+    }
+
+    fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.run(program, args)
+    }
+}
+
+/// The reader looks for its environment when the daemon starts, so the install that builds one the
+/// daemon did not have ("running `111 install` again downloads them") restarts it, and only that one.
+#[test]
+fn a_rerun_that_builds_the_readers_environment_restarts_the_daemon() {
+    let payload = common::build_payload_with(&[(layer5::PRESENCE_LOCK, PRESENCE_LOCK)]);
+    let flow = setup_with(None, payload, &presence_pin(PRESENCE_LOCK));
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let py = fake_python::FakePython::new();
+    let runner = WithPython(&host, &py);
+    let ctx = ctx_for(&flow, &runner, &env, false);
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |fails| {
+        py.fail_install(fails);
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}"));
+        host.starts()
+    };
+    assert_eq!(install(true), [RESTART], "a new node, without the reader");
+    assert_eq!(install(true), [NO_CHANGE]);
+    assert_eq!(install(false), [RESTART], "it has its environment now");
+    assert_eq!(install(false), [NO_CHANGE]);
 }
 
 /// A host whose daemon starts under the old unit in the middle of an install: `node111` has the tree

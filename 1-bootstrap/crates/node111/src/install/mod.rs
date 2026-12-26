@@ -171,9 +171,16 @@ pub fn run_with_components(
     // 6. stage (payload → releases/, flip current, initial floor, symlink,
     //    presence venv — never fatal; a venv it could not build is a degrade
     //    branch)
-    let before = stage::installed_binary(ctx);
+    // (the presence reader starts with the daemon only, so an environment it did not have at its
+    // start is a change too)
+    let presence_env = crate::daemon::transport::venv::presence::venv_dir(&ctx.layout.root);
+    let runs_from = || {
+        let env = std::fs::read_link(&presence_env).ok();
+        (stage::installed_binary(ctx), env)
+    };
+    let before = runs_from();
     let release_dir = stage::run(ctx, fetcher, &pre.manifest)?;
-    let replaced = stage::installed_binary(ctx) != before;
+    let replaced = runs_from() != before;
     if let Some(branch) = presence_degrade(ctx, &pre.manifest, &release_dir) {
         receipt.degrade_branches.push(branch);
     }

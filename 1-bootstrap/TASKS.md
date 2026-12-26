@@ -174,3 +174,6 @@ As-built notes: `README.md`; tests: `tests/{install_flow,helper_guard}.rs`; the 
 _after the security review (2026-12-26): the `.local` names are accepted as a `Host` only while LAN sharing is on, `http://111.localhost` leads to
 `127.0.0.1` with a 308, and a request with no `Host`, or two, gets no loopback trust (`/health` answers as before). README "As built" under the Host
 allowlist. The whole story, with what was tried against it: `plan/cross-layer/security.md` S2._
+
+_after the security review (2026-12-26, S7): `util::fs::lock_within` is the one bounded wait for a lock another user can hold; the update helper (1 s) and
+the presence environment's build (the installer 600 s, the daemon 5 s, its lock file 0600) use it, and the daemon's build holds a start window. Story and tests: `plan/cross-layer/security.md` S7._

@@ -70,7 +70,7 @@ fn remove_old_journald_conf(ctx: &InstallContext) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `replaced`: step 6 put another binary at `current`.
+/// `replaced`: step 6 put another binary at `current`, or another environment at `venvs/presence`.
 pub fn run(ctx: &InstallContext, degraded: bool, replaced: bool) -> anyhow::Result<()> {
     // what the daemon reads at its start is not what a running one started from
     let mut changed = replaced;

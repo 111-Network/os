@@ -242,7 +242,9 @@ recorded in `1-bootstrap/TASKS.md` at build (Layer 5 task B1).
   with `pip install --require-hashes` from the lock the release carries at `share/meshtastic-presence/` and the manifest
   pins; `111 install` downloads its closure into `cache/packages/presence/` with the build venv's own pip, later rebuilds
   after a lock change are offline from that cache; fail closed — a failed build leaves the venv in place — and its result,
-  with a plain-language reason, is in `venvs/presence.status.json`, which the `meshtastic` service reads). `fabric/` is
+  with a plain-language reason, is in `venvs/presence.status.json`, which the `meshtastic` service reads;
+  a build waits for another one at most ten minutes in the installer and five seconds in the daemon, so whoever holds the
+  lock costs the reader's environment, never the install or the start: `plan/cross-layer/security.md` S7). `fabric/` is
   created at runtime, like `agent/`.
 - **Supervision.** `meshmud` and `meshtastic-presence` are supervised children of `111d` exactly like `rnsd` and `111-agent`
   (`supervise.rs` `ChildSpec`, back-off, restart route); the fabric itself runs in-process. Every supervised child is

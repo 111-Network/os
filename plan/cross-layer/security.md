@@ -18,7 +18,8 @@ note in the spec it changes.
 | S4 | medium, and high for what its review found | A wrong clock after an update rolled a healthy release back, data and all; a release that hung at its start called itself healthy | fixed 2026-12-26 |
 | S5 | medium | A neighbour could make a hub spend its owner's data plan on checks, without end | fixed 2026-12-26 |
 | S6 | medium | A server that says one line and hangs up was redialled twice a second, and most of what that cost was not counted | fixed 2026-12-26 |
-| – | two low | open | with the owner; next in the handoff's order |
+| S7 | low | Any local user could make `111 install` hang for good, and the daemon's start fail, by holding one lock | fixed 2026-12-26 |
+| – | one low | open | with the owner; next in the handoff's order |
 
 ### S1: every TOML text from outside is counted before it is parsed
 
@@ -172,3 +173,29 @@ end now, whatever happens below HTTP); and what a held stream had moved when it 
 each time. One thing is not shown live: this box's kernel has no IPv6, so the change of the network comes from the test, not from a router advertisement.
 **Gates on the landed tree:** all 61 test programs of the node's workspace (2,249 tests), clippy, fmt, the cross-layer lint, the live smoke. Reviewed twice, read-only,
 by the same independent reviewer; the repairs after the second look were tested and not reviewed a third time.
+
+### S7: neither the install nor the start waits for ever for a lock
+
+**The attack.** The environment of the presence reader is built under a lock, and whoever wants to build waited for it without an end. Its file belongs to the
+node's user and everybody could read it, which is enough to hold the lock. So any local user takes it and sleeps. `111 install` builds as root: it stood still
+after it had switched to the new release and before it had written the services, set the ownership and restarted the daemon. And the daemon takes the
+same lock before it says that it is ready: systemd ends such a start after 90 s, again and again. The lock has to be needed for this, as it is after an
+update that changes the reader's packages.
+
+**The fix.** The installer waits ten minutes and says so, the daemon five seconds; then the reader has no new environment, its service says why, and the install or the start goes
+on. The next start tries again. Only the node's user can open the lock file now, and one that an earlier release made is closed to the others. An honest
+build that takes long on a small machine no longer counts against the 90 s: the start asks systemd for more time while it runs.
+
+**What the review found.** The first version stopped at the installer. The reviewer followed the lock one step further, to the daemon that the installer starts
+next, and held it as a user with no rights: the install would have failed there instead. A second look found an honest case the repair made worse: a second
+`111 install` that builds the missing environment left the running daemon without it. It restarts the daemon now.
+
+**Shown on the real programs,** started as systemd starts them, with the lock held by another user: the daemon before the fix is not ready after 90 s and is ended;
+the fixed one is ready after 7 s and says why the reader is off.
+
+**Tests:** `daemon_presence_venv.rs` (a lock held for good, one let go in time, a lock file that is somebody else's by a second name) and the unit test of the
+daemon's start in `daemon/mod.rs`; `install_flow.rs` for the restart. Every part was switched off once, and a test failed each time.
+
+**What is left.** The limit is on the wait, not on the build: a `python3` or `pip` that hangs can hold a start for an hour, as any long start may.
+**Gates on the landed tree:** the unit tests (1,419) and the five suites the change reaches (82 tests), clippy, fmt, the cross-layer lint. Reviewed twice,
+read-only, by two reviewers; the repairs after the second look were tested and not reviewed a third time.

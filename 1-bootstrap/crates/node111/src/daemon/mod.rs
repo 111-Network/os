@@ -1220,7 +1220,9 @@ fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send
 /// the lock, nothing at all when it did not, nothing when the release ships no
 /// reader (`transport::venv::presence::ensure_current`). Runs on a blocking
 /// thread and completes before the reader can start, so the reader starts on
-/// the venv this release needs. Never fatal: an unavailable venv is logged
+/// the venv this release needs. The node is not ready yet: an honest build that
+/// takes longer than the unit's start timeout extends it ([`watchdog::start_window`]),
+/// and a build lock somebody holds is waited for a few seconds only (`Mode::wait`). Never fatal: an unavailable venv is logged
 /// here and recorded in `venvs/presence.status.json`, whose reason the
 /// `meshtastic` service row shows.
 pub async fn ensure_presence_venv(
@@ -1229,6 +1231,7 @@ pub async fn ensure_presence_venv(
 ) -> transport::venv::presence::Outcome {
     use transport::venv::presence::{self, Outcome, PresenceVenvError};
     let at = layout.clone();
+    let _window = watchdog::start_window();
     let outcome = tokio::task::spawn_blocking(move || presence::ensure_current(&at, &*runner))
         .await
         .unwrap_or_else(|e| Outcome::Unavailable {
@@ -1273,6 +1276,59 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everybody could read the build lock of the presence environment, and so hold it for good. The
+    /// daemon needs it before it is ready, and systemd ends a start that is not ready within 90 s
+    /// (security.md S7): the start goes on without the reader, long before.
+    #[test]
+    fn a_build_lock_held_for_good_does_not_hold_up_the_start() {
+        use crate::util::run::{Output, Runner};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use transport::venv::presence::{self, Outcome};
+        struct Python;
+        impl Runner for Python {
+            fn run(&self, _program: &str, _args: &[&str]) -> anyhow::Result<Output> {
+                Ok(Output {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+                self.run(program, args)
+            }
+        }
+        let name = "a_build_lock_held_for_good_does_not_hold_up_the_start";
+        let began = std::time::Instant::now();
+        let Some(sent) = watchdog::testing::notified(module_path!(), name) else {
+            let t = tempfile::tempdir().unwrap();
+            let layout = DaemonLayout {
+                root: t.path().to_path_buf(),
+                etc: t.path().join("etc"),
+            };
+            let lock = presence::lockfile(&layout.current_release());
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(&lock, "meshtastic==2.7.11 --hash=sha256:aaaa\n").unwrap();
+            let held = layout.root.join("venvs/.presence.lock");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            std::fs::write(&held, "").unwrap();
+            std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let holder = std::fs::File::open(&held).unwrap();
+            // SAFETY: `holder` owns a valid open descriptor for the whole call.
+            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let out = rt.block_on(ensure_presence_venv(&layout, Arc::new(Python)));
+            assert!(matches!(out, Outcome::Unavailable { .. }), "{out:?}");
+            let mode = holder.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "nobody else opens it from now on");
+            watchdog::ready();
+            return;
+        };
+        assert!(began.elapsed() < watchdog::START_EXTENSION / 3);
+        let extends = |m: &&String| m.starts_with("EXTEND_TIMEOUT_USEC=");
+        assert_eq!(sent.iter().filter(extends).count(), 2, "{sent:?}");
+    }
 
     #[test]
     fn the_bridge_conv_key_is_keyed_by_the_x25519_half_and_its_own_tag() {

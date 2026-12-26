@@ -169,6 +169,7 @@ pub mod presence {
     use crate::util::run::Runner;
     use serde::{Deserialize, Serialize};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     /// Directory of the complete builds the `venvs/presence` link points into.
     pub const BUILDS: &str = "venvs/presence.d";
@@ -234,6 +235,21 @@ pub mod presence {
         Install,
         /// The daemon: the cache only (`--no-index`); nothing downloads.
         Offline,
+    }
+
+    impl Mode {
+        /// How long another build is waited for. The lock is the node user's, so whoever holds it for
+        /// good costs the reader's environment, never the install nor the start of the daemon
+        /// (`os/plan/cross-layer/security.md` S7). Nothing waits for the installer, so it outlasts a slow
+        /// build of the daemon's; that build is lost (`venvs/` is root's by then) and made again here. The
+        /// daemon has not said that it is ready, and the build it can meet here is the installer's, which
+        /// restarts it when it has made one.
+        pub fn wait(self) -> Duration {
+            Duration::from_secs(match self {
+                Mode::Install => 600,
+                Mode::Offline => 5,
+            })
+        }
     }
 
     /// Why no venv was built for the wanted lock.
@@ -434,6 +450,19 @@ pub mod presence {
         cache: &Path,
         mode: Mode,
     ) -> Outcome {
+        ensure_within(root, runner, lock, cache, mode, mode.wait())
+    }
+
+    /// [`ensure`] that waits `wait` for another build: every caller's is [`Mode::wait`], a test sets
+    /// its own.
+    pub fn ensure_within(
+        root: &Path,
+        runner: &dyn Runner,
+        lock: &Path,
+        cache: &Path,
+        mode: Mode,
+        wait: Duration,
+    ) -> Outcome {
         let want = match crate::util::hash::sha256_file(lock) {
             Ok(sha) => sha,
             Err(e) => {
@@ -454,7 +483,7 @@ pub mod presence {
                 return Err(PresenceVenvError::NoPython3);
             }
             let venvs = real_dir(root, "venvs")?;
-            let _lock = BuildLock::acquire(&venvs)?;
+            let _lock = BuildLock::acquire(&venvs, wait)?;
             // another builder may have finished while this one waited
             if built_from(root, &want) {
                 return Ok(false);
@@ -537,23 +566,34 @@ pub mod presence {
     }
 
     impl BuildLock {
-        fn acquire(venvs: &Path) -> Result<Self, PresenceVenvError> {
-            use std::os::fd::AsRawFd;
-            use std::os::unix::fs::OpenOptionsExt;
+        /// Only the node's user opens the lock: a descriptor that reads is enough to hold a `flock`, and
+        /// an earlier release let everybody have one.
+        fn acquire(venvs: &Path, wait: Duration) -> Result<Self, PresenceVenvError> {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             let path = venvs.join(BUILD_LOCK);
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .mode(0o644)
+                .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)
                 .map_err(|e| io("cannot open", &path, e))?;
-            // SAFETY: `file` owns a valid open descriptor for the whole call.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc != 0 {
-                return Err(io("cannot lock", &path, std::io::Error::last_os_error()));
+            // root is here too: a file with a second name may be anybody's, linked here by the node user
+            if let Ok(m) = file.metadata() {
+                if m.is_file() && m.nlink() == 1 && m.mode() & 0o077 != 0 {
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+            }
+            if crate::util::fs::lock_within(&file, Duration::ZERO).is_err() {
+                eprintln!(
+                    "111: another build of the presence reader's environment is under way; waiting for it, \
+                     {} s at most",
+                    wait.as_secs()
+                );
+                crate::util::fs::lock_within(&file, wait)
+                    .map_err(|e| io("cannot lock", &path, e))?;
             }
             Ok(BuildLock { _file: file })
         }

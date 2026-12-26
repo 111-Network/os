@@ -3,6 +3,26 @@
 use anyhow::Context;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The exclusive `flock` of `file`, waited for no longer than `wait`: whoever can open the file can hold
+/// it, for good. Let go when the last descriptor of this opening closes.
+pub fn lock_within(file: &std::fs::File, wait: Duration) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+    let until = Instant::now() + wait;
+    loop {
+        // SAFETY: `file` owns a valid open descriptor for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        match Error::last_os_error() {
+            e if e.kind() != ErrorKind::WouldBlock => return Err(e),
+            _ if Instant::now() >= until => return Err(Error::other("it is in use")),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
 
 /// Write `data` to `path` atomically with the given mode (e.g. 0o600).
 ///
