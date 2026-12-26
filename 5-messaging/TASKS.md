@@ -101,3 +101,7 @@ id111's receive jump (`2-identity/README.md` §13.1, A12)._
 
 _after the security review (2026-12-26): the panel listeners refuse `111.localhost`, and the `.local` names while LAN sharing is off (§13 as built).
 `Fabric::forget_unpaired` forgets a contact unless it is a paired hub, in one step of the fabric task (Layer 7 I15)._
+
+_after the security review (2026-12-26, S3): a sender of whom nothing is kept leaves no counter record and attributes no connection; the refusal of its
+`ENROLL` is `seal_to_stranger`; the fabric tells id111 whose records stay (`Core::keep_counters`) and keeps a forgotten peer's highest received
+counter in `settings` (`forgotten.high.<hex>`). §7.2 (3) as built; tests `tests/strangers.rs`._

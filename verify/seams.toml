@@ -652,7 +652,7 @@ spec = ["5-messaging/README.md §4", "2-identity/README.md §13.1"]
 a = { layer = 2, files = ["2-identity/crates/id111/src/counters.rs"] }
 b = { layer = 5, files = ["5-messaging/crates/mesh111/src/ids.rs", "1-bootstrap/crates/node111/src/daemon/fabric/sealer.rs"] }
 read_first = "b"
-symptom = "duplicates or drops after a restore or crash: a replayed message delivered twice or never"
+symptom = "duplicates or drops after a restore or crash: a replayed message delivered twice or never; or no new contact, member or paired hub gets an answer while the known ones do"
 gap = ""
 
 [[seam]]

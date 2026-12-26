@@ -326,7 +326,14 @@ user-added peers**; L2's 256-entry pin store is a cache of it (L2 amendment A7).
    pending, no ACK sent). Accepting a request never ACKs retroactively more than the messages shown. Pending requests
    are **capacity-bounded** (a pending-request quota, default 256, and refusal at `store_full`): a refused INTRO is
    dropped without an ACK and counted — otherwise anyone who can reach the node could mint identities until the disk
-   is full.
+   is full. *As built (security review, 2026-12-26):* the same holds for L2's table of per-peer counters (1,024 places;
+   `2-identity/README.md` §13.1, the note under A12). A sender of whom nothing is kept (no contact, no pending request)
+   leaves no record in it: its packet is judged without one, and the refusal of an `ENROLL` draws its counter from one
+   sequence all such senders share. Its record starts with the packet that files its request or enrolls it, and only then
+   is the connection its own (§8.1); what it sent before that packet is never fresh afterwards. When the table is full,
+   the records of contacts, pairs and the home hub stay, then the oldest pending requests' (contacts and requests together
+   up to 512; a request never takes a contact's place); any other is dropped. What a forgotten peer sent before is still
+   never fresh: its highest received counter is kept in `settings`.
 
 ### 7.3 Enrollment with a home hub
 
@@ -386,7 +393,7 @@ announce) · `0x03` keepalive (empty) · `0x04` card request (32 B NodeId; §7.2
 Each side sends its announce first; a peer whose announce fails signature verification or conflicts with pinned keys
 is dropped. **Hello and announce authenticate nothing**: a connection is attributed to node X only after a
 `pair_mac`-verified packet from X **that the L2 window judged fresh** (§4) has arrived on it — a replayed packet
-verifies but is never fresh; proactive mailbox pushes, card answers and card forwarding all gate
+verifies but is never fresh (a sender of whom nothing is kept has no window and attributes nothing: §7.2 (3), as built); proactive mailbox pushes, card answers and card forwarding all gate
 on attribution (an attacker replaying a public announce gets nothing but a silent socket). Frames above the length
 cap are refused; reconnect on link events with back-off; no timers in the protocol itself (keepalive interval is a
 transport detail). The stream leaks `dest_hint`, counters and sizes to an on-path observer (§18); content, sender and
@@ -789,7 +796,7 @@ Termux). Tools run inside `111-agent`; writes only via the proposal path (L3 "on
 
 1. Verify before state: `pair_mac` → L2 window verdict (bookkeeping only for `msg_seq` kinds: fresh or stale, never
    rejection; the verdict gates attribution, card answers and pushes) → `msg_seq` dedup (or the kind's idempotency
-   rule) → store. A failure at any step
+   rule) → store. A sender of whom nothing is kept skips the window and leaves no record in it (§7.2 (3), as built). A failure at any step
    leaves no trace except a bounded log counter. A valid `sig` alone never advances any state.
 2. Fail closed on unknown `version`, `crypto_mode`, reserved bits (outer and inner), unknown `kind`, non-empty
    delegation trailer, `frag_count > 16`, `frag_idx ≥ frag_count`.

@@ -2379,6 +2379,25 @@ covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
 
+# plan/cross-layer/security.md S3: whoever reaches a node can mint identities, so a sender nobody knows leaves no counter
+# record. Real TcpLan listeners over the real CounterStore: 1,100 minted senders directly and as mailbox items, wrong codes,
+# a node filled before the fix, a forgotten peer's old packets, a copied one; each time a new member and a new contact are served.
+[[check]]
+id = "l5.mesh111.strangers"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "strangers"]
+tier = "slow"
+layers = [2, 5]
+seams = ["L2-L5:counters-epoch"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test strangers -- --exact {test}"
+rerun_cost = "slow, ~40 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
 # The in-crate mesh111 tests: store:: (81), the frozen-vector drift test, keys, enroll, envelope.
 [[check]]
 id = "l5.mesh111.lib"

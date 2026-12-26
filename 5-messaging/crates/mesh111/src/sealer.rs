@@ -6,6 +6,8 @@
 //! daemon through this trait. `111d` implements it over `id111` in
 //! `daemon/fabric/` (task F2); tests use in-memory doubles.
 
+use std::collections::HashSet;
+
 use id111::keyset::NodeId;
 use id111::seal::{OpenError, SealError, SealHeader};
 
@@ -94,8 +96,29 @@ pub trait Sealer: Send + Sync {
     fn next_send_counter(&self, peer: &NodeId) -> Result<u64, SealerError>;
 
     /// A11: offer `counter` from `peer` to the L2 window and record it
-    /// (high-water advanced either way); returns the freshness verdict.
+    /// (high-water advanced either way); returns the freshness verdict. The
+    /// first counter taken from a peer counts every lower one as seen: what
+    /// it sent as a stranger ([`Sealer::observe_stranger`]) left no record.
     fn observe_counter(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError>;
+
+    /// [`Sealer::observe_counter`] for a sender this node keeps nothing of
+    /// (§7.2 (3)): one without a counter record gets none, and is `Fresh` each
+    /// time, copies included.
+    fn observe_stranger(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError>;
+
+    /// [`Sealer::next_send_counter`] for an answer to such a sender: without a
+    /// record the value is drawn from one rising sequence all strangers share,
+    /// and a record made later starts above it.
+    fn next_stranger_counter(&self, peer: &NodeId) -> Result<u64, SealerError>;
+
+    /// The peers whose counter records stay when the L2 table is full; any
+    /// other may then go. Each call replaces the last. A send counter is never
+    /// used again; what was received is the caller's to keep first
+    /// ([`Sealer::received_high`]).
+    fn keep_counters(&self, keep: HashSet<NodeId>);
+
+    /// The highest counter taken from `peer`, `None` when nothing was.
+    fn received_high(&self, peer: &NodeId) -> Option<u64>;
 
     /// §4 epoch source: a freshly committed announce-counter value. Errors
     /// while a restore floor is pending (`RestoreFloorRequired`): nothing is

@@ -691,6 +691,12 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   browsers ask the network for that name, so it can carry no trust); `111.local` is accepted only while LAN sharing is on; a paired hub's contact is
   forgotten on the node only. Rejected: trusting `111.localhost` and saying so (a narrower form of the same hole), and refusing it (the installer and the
   documents print it). `plan/cross-layer/security.md` S2.
+- **A stranger leaves no counter record (2026-12-26; the lead's pick for a security finding rated high, built until the owner flips it):** A11 of
+  Layer 2 said that every verified packet is offered to the replay window, which gave whoever sent one a place in a table of 1,024. Now only a peer
+  the node keeps something of has a place, and a full table drops the others (`2-identity/README.md` §13.1, the note under A12). Rejected: a larger
+  table (it fills all the same), dropping the oldest record (an attacker then pushes out real peers), and judging a stranger's packet as a replay
+  (enrolment needs it to count). Two questions: (1) 1,024 known peers stay the limit of one node: enough for a hub? (2) before a restored identity
+  gets a product route, its traffic counters must start far higher than 1,024 (the lead recommends 2^32). `plan/cross-layer/security.md` S3.
 - **A gateway retries what it owes (2026-12-25; the lead's pick after lab scenario S3, built until the owner flips it):** after a 429, a 5xx or an
   outage the hub's own link does not see, nothing was sent until somebody pressed "Flush now", and a revoked token lost messages for good. The root
   README says that gateways flush "whenever connectivity appears" and G10 item 4 of Layer 7 says "`Retry` with back-off", while §5.9 says "no

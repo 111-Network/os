@@ -47,7 +47,9 @@
 //!
 //! A sealed frame is opened by [`open_envelope`] (`pair_mac` before anything
 //! else; the INTRO card first, then `pair_mac`), then **every** verified
-//! packet is offered to the L2 window (`Sealer::observe_counter`, A11). The
+//! packet is offered to the L2 window (`Sealer::observe_counter`, A11; an
+//! INTRO sender of whom nothing is kept is judged there without a record,
+//! `Core::judge`: anyone can mint those, and the table is bounded). The
 //! verdict is bookkeeping for `msg_seq` kinds (their content is processed
 //! either way — the store's receive state is the replay authority), but it
 //! gates the three things §8.1 lists:
@@ -55,7 +57,9 @@
 //! - **Attribution** — a connection is attributed to node X only after a
 //!   `pair_mac`-verified packet from X that the window judged `Fresh` arrived
 //!   on it. A replayed packet verifies but is never fresh, so it never
-//!   attributes a connection.
+//!   attributes a connection. A packet of a sender of whom nothing is kept
+//!   has no record to be judged by and attributes nothing, unless it is the
+//!   one that files the request or enrolls the sender.
 //! - **Proactive pushes** — the hub streams `MAILBOX_ITEM`s only on a
 //!   connection attributed to their `dest` that fetched on it.
 //! - **Card answers** — a `node1…` card request is answered only to an
@@ -63,11 +67,12 @@
 //!
 //! Beyond §8.1's list this module answers control requests (`CUSTODY_PUT`,
 //! `MAILBOX_FETCH`, `ENROLL`) only on a connection attributed to their
-//! sender, and sends its own traffic only on a connection attributed to the
-//! peer **or** one it dialed itself to an address configured for that peer
-//! (an outbound connection whose announce names the peer). An inbound,
-//! unattributed connection — hello and announce authenticate nothing — gets
-//! nothing but a silent socket.
+//! sender (a stranger's `ENROLL` on the one it came on), and sends its own
+//! traffic only on a connection attributed to the peer **or** one it dialed
+//! itself to an address configured for that peer (an outbound connection
+//! whose announce names the peer). An inbound, unattributed connection —
+//! hello and announce authenticate nothing — gets nothing but a silent
+//! socket, and at most the refusal of an `ENROLL`.
 //!
 //! ### Delivery (§9)
 //!
@@ -520,9 +525,9 @@ use crate::contacts::{
 use crate::custody::{pkt_ref, CustodyAck, CustodyReceipt, CustodyStatus};
 use crate::enroll::{Code, EnrollError, Offer as EnrollOffer, OfferState};
 use crate::envelope::{
-    open_envelope, payload_budget, seal_envelope, FragPos, Inner, Kind, Opened, PeerKeys, Priority,
-    DEST_HUB_ALONE_LEN, DEST_HUB_LEN, MAX_FRAGMENTS, MAX_PACKET_LEN, MIN_PACKET_LEN,
-    OUTER_OVERHEAD,
+    open_envelope, payload_budget, seal_envelope, seal_to_stranger, FragPos, Inner, Kind, Opened,
+    PeerKeys, Priority, DEST_HUB_ALONE_LEN, DEST_HUB_LEN, MAX_FRAGMENTS, MAX_PACKET_LEN,
+    MIN_PACKET_LEN, OUTER_OVERHEAD,
 };
 use crate::frag::{frag_slice, plan, FragError, TxTracker, CUSTODY_WRAP, MAX_OUTSTANDING};
 use crate::ids::{MsgId, MsgSeq, STREAM_1TO1};
@@ -563,6 +568,17 @@ const DRAIN_ROUNDS: usize = 8;
 /// Paired hubs one hub records at most (Layer 7 §4.6): capacity, not
 /// policy (each is a held connection and a probe target).
 pub const MAX_PAIRED_HUBS: usize = 32;
+/// L2 counter records that contacts and pending requests share by right
+/// (`Core::keep_counters`): half of that table. Contacts come first and may
+/// take more; requests never take a contact's place, whatever their quota.
+const KEPT_COUNTERS: usize = id111::counters::MAX_COUNTER_PEERS / 2;
+
+/// The oldest of `pending` join the peers whose records stay, as far as
+/// [`KEPT_COUNTERS`] leaves room beside those already there.
+fn keep_requests(keep: &mut HashSet<NodeId>, pending: impl Iterator<Item = NodeId>) {
+    keep.extend(pending.take(KEPT_COUNTERS.saturating_sub(keep.len())));
+}
+
 /// The forwarder's hit cache `dest → pair` (Layer 7 §5.5): at most 256
 /// entries (≈ 16 KB), oldest evicted, in memory only (empty at start).
 pub const FORWARD_CACHE: usize = 256;
@@ -1532,6 +1548,7 @@ impl Fabric {
         let (events, _) = broadcast::channel(1024);
         let (sink, mut sink_rx) = mpsc::unbounded_channel::<LinkEvent>();
         let keys = KeyCache::rebuild(&store.contacts()?);
+        let forgotten = store.forgotten_highs()?.into_iter();
         // A schema v5 index the open could not re-create (never fatal,
         // `schema::heal`): a store failure, counted.
         let counters = Counters {
@@ -1564,6 +1581,7 @@ impl Fabric {
             pump_set: BTreeSet::new(),
             commit_owed: None,
             heard: HashSet::new(),
+            forgotten: forgotten.map(|(id, h)| (NodeId::from(id), h)).collect(),
             offer: None,
             offer_pair: None,
             enrolling: None,
@@ -1584,6 +1602,7 @@ impl Fabric {
             frames,
             tasks: Tasks(Vec::new()),
         };
+        core.keep_counters();
         core.recover(unclean)?;
         let fwd_input = input.clone();
         let fwd = tokio::spawn(async move {
@@ -3182,6 +3201,9 @@ struct Core {
     pump_set: BTreeSet<NodeId>,
     commit_owed: Option<u64>,
     heard: HashSet<NodeId>,
+    /// The L2 receive high-waters of the peers this node forgot
+    /// ([`Core::keep_counters`]).
+    forgotten: HashMap<NodeId, u64>,
     offer: Option<EnrollOffer>,
     /// The open offer is a pairing offer (Layer 7 §4.6 step 1): the far
     /// hub's role and link from this hub's side.
@@ -3492,8 +3514,75 @@ impl Core {
                 if let Ok(mut g) = self.gate.cache.write() {
                     *g = self.keys.clone();
                 }
+                self.keep_counters();
             }
             Err(_) => self.counters.errors += 1,
+        }
+    }
+
+    /// §7.2 (3): the L2 counter table is bounded and anybody can fill it, so
+    /// tell the handle whose records stay when it is full: the contacts', the
+    /// pairs', the home hub's and the pending requests'. Another's may go from
+    /// here on, so its receive high-water goes into the store first, when this
+    /// node took anything from it: should it come back, a packet from before
+    /// is still never fresh (§8.1, [`Core::judge`]).
+    fn keep_counters(&mut self) {
+        if self.try_keep_counters().is_err() {
+            // What was kept before stays so.
+            self.counters.errors += 1;
+        }
+    }
+
+    fn try_keep_counters(&mut self) -> Result<()> {
+        let mut keep: HashSet<NodeId> = self.keys.ids().collect();
+        keep.extend(self.settings.home_hub.map(|h| h.node_id));
+        keep.extend(self.settings.paired_hubs.iter().map(|p| p.node_id));
+        let pending = self.store.requests()?.into_iter();
+        keep_requests(&mut keep, pending.map(|(id, _)| NodeId::from(id)));
+        for (peer, _) in self.store.rx_streams()? {
+            let id = NodeId::from(peer);
+            if !keep.contains(&id) && self.keep_high(&id).is_err() {
+                // Its record is then the only one who knows: it stays.
+                self.counters.errors += 1;
+                keep.insert(id);
+            }
+        }
+        self.sealer.keep_counters(keep);
+        Ok(())
+    }
+
+    /// Store the receive high-water of a peer whose record may go.
+    fn keep_high(&mut self, id: &NodeId) -> Result<()> {
+        let Some(high) = self.sealer.received_high(id) else {
+            return Ok(());
+        };
+        if self.forgotten.get(id).is_none_or(|h| *h < high) {
+            self.store.forgotten_high_put(id.as_bytes(), high)?;
+            self.forgotten.insert(*id, high);
+        }
+        Ok(())
+    }
+
+    /// Nothing is kept of `node`: no contact, no pending request.
+    fn is_stranger(&self, node: &NodeId) -> bool {
+        self.keys.get(node).is_none() && !self.request_pending(node)
+    }
+
+    /// The L2 window's verdict on a verified packet (A11). One of a
+    /// `stranger` leaves no record. What a forgotten peer sent before it was
+    /// forgotten is stale.
+    fn judge(
+        &self,
+        sender: &NodeId,
+        counter: u64,
+        stranger: bool,
+    ) -> std::result::Result<Freshness, SealerError> {
+        if self.forgotten.get(sender).is_some_and(|h| counter <= *h) {
+            Ok(Freshness::Stale)
+        } else if stranger {
+            self.sealer.observe_stranger(sender, counter)
+        } else {
+            self.sealer.observe_counter(sender, counter)
         }
     }
 
@@ -4621,17 +4710,6 @@ impl Core {
             }
         };
         let sender = opened.sender.node_id;
-        // Every verified packet is offered to the L2 window (A11). One the
-        // counter store could not judge (a full disk) counts as stale: it
-        // may be a replay.
-        let judged = self.sealer.observe_counter(&sender, opened.counter());
-        let unjudged = judged.is_err();
-        let fresh = judged.unwrap_or(Freshness::Stale);
-        if unjudged {
-            self.counters.errors += 1;
-        } else if fresh == Freshness::Stale {
-            self.counters.stale += 1;
-        }
         // §7.2 (3): INTRO is `tcp-lan`-only in v1 (or a mailbox item, which
         // crossed the member's `tcp-lan` link to its hub).
         if opened.via_intro
@@ -4643,7 +4721,22 @@ impl Core {
             self.forget_provisional(&opened);
             return;
         }
-        if let Some(ck) = &ck {
+        // Every verified packet is offered to the L2 window (A11). One the
+        // counter store could not judge (a full disk) counts as stale: it
+        // may be a replay.
+        let stranger = self.is_stranger(&sender);
+        let judged = self.judge(&sender, opened.counter(), stranger);
+        let unjudged = judged.is_err();
+        let fresh = judged.unwrap_or(Freshness::Stale);
+        if unjudged {
+            self.counters.errors += 1;
+        } else if fresh == Freshness::Stale {
+            self.counters.stale += 1;
+        }
+        // A stranger's packet is fresh each time it comes, copies included:
+        // it attributes the connection only once something of it is kept
+        // (below).
+        if let Some(ck) = ck.as_ref().filter(|_| !stranger) {
             if fresh == Freshness::Fresh {
                 self.attribute(ck, sender);
             }
@@ -4723,12 +4816,27 @@ impl Core {
                 self.on_commit(ck.as_ref(), &sender, &opened.inner.payload);
             }
             Kind::Enroll => {
-                if let Some(ck) = ck.as_ref().filter(|_| attributed) {
+                let first = stranger && fresh == Freshness::Fresh;
+                if let Some(ck) = ck.as_ref().filter(|_| attributed || first) {
                     self.on_enroll(ck, &opened);
                 }
             }
             Kind::EnrollOk => self.on_enroll_ok(&sender, &opened.inner.payload, ck.as_ref()),
             _ => {}
+        }
+        // A stranger no more (its request was filed, its `ENROLL` pinned it):
+        // its record starts with this packet, and the connection is its own.
+        // (A record left from before took the packet already: stale here, and
+        // no less its own.)
+        if stranger && fresh == Freshness::Fresh && !self.is_stranger(&sender) {
+            match self.sealer.observe_counter(&sender, opened.counter()) {
+                Ok(_) => {
+                    if let Some(ck) = &ck {
+                        self.attribute(ck, sender);
+                    }
+                }
+                Err(_) => self.counters.errors += 1,
+            }
         }
         self.forget_provisional(&opened);
     }
@@ -4762,6 +4870,7 @@ impl Core {
             match self.store.request_put(&sb, card) {
                 Ok(RequestPut::Filed) => {
                     self.heard.insert(sender);
+                    self.keep_counters();
                     self.contact_event(sender, ContactChange::Request);
                 }
                 Ok(RequestPut::AlreadyPending) => {
@@ -5404,7 +5513,29 @@ impl Core {
             EnrollOk::refusal(status)
         };
         if let Ok(bytes) = answer.encode() {
-            self.send_control_keys(ck, &member, Kind::EnrollOk, bytes, Tag::None);
+            if self.keys.get(&node).is_some() {
+                self.send_control_keys(ck, &member, Kind::EnrollOk, bytes, Tag::None);
+            } else {
+                self.refuse_stranger(ck, &member, bytes);
+            }
+        }
+    }
+
+    /// The refusal of a node that is no contact: `ENROLL_OK` as any other,
+    /// leaving no counter record (§7.2 (3): identities cost nothing).
+    fn refuse_stranger(&mut self, ck: &ConnKey, to: &PeerKeys, payload: Vec<u8>) {
+        if !self.can_seal() {
+            return;
+        }
+        let inner = Inner::new(&self.own, Kind::EnrollOk, MsgSeq::CONTROL, payload);
+        match seal_to_stranger(&*self.sealer, to, Priority::Control, &inner) {
+            Ok(sealed) if sealed.len() <= self.room(ck) => self.outq.push(Out {
+                ck: ck.clone(),
+                frame: Frame::sealed(sealed),
+                tag: Tag::None,
+            }),
+            Ok(_) => {}
+            Err(_) => self.counters.errors += 1,
         }
     }
 
@@ -6016,6 +6147,8 @@ impl Core {
     }
 
     fn forget(&mut self, id: NodeId) -> Result<()> {
+        // First: once the rows are gone, nothing says that it was known.
+        self.keep_high(&id)?;
         let mut found = false;
         if let Some(row) = self.store.contact(id.as_bytes())? {
             self.store.contact_forget(id.as_bytes())?;
@@ -7797,8 +7930,7 @@ impl Core {
             return Ok(());
         }
         let fresh = self
-            .sealer
-            .observe_counter(&sender, opened.counter())
+            .judge(&sender, opened.counter(), false)
             .unwrap_or(Freshness::Stale);
         if fresh == Freshness::Stale {
             // Already processed (a re-read after a `since` miss, C13):
@@ -9142,6 +9274,25 @@ mod tests {
             "a refused INTRO leaves nothing but a counter"
         );
         assert!(filed_heard, "a filed request's sender holds our card");
+    }
+
+    #[test]
+    fn pending_requests_never_take_a_contacts_counter_record() {
+        let ids = |b: u8, n: u32| {
+            (0..n).map(move |i| {
+                let mut id = [b; 32];
+                id[..4].copy_from_slice(&i.to_le_bytes());
+                NodeId::from(id)
+            })
+        };
+        for (contacts, pending, kept) in [(10, 256, 266), (300, 1000, 512), (900, 256, 900)] {
+            let known: HashSet<NodeId> = ids(1, contacts).collect();
+            let mut keep = known.clone();
+            keep_requests(&mut keep, ids(2, pending));
+            assert_eq!(keep.len(), kept);
+            assert!(known.is_subset(&keep), "a contact's always stays");
+            assert!(ids(2, kept as u32 - contacts).all(|r| keep.contains(&r)));
+        }
     }
 
     /// Layer 7 §2.1 (§19 code seam 2): `attributed_on` names the link kind

@@ -9,7 +9,7 @@
 //! Also carries the tiny strict JSON reader the frozen-vector tests use
 //! (`serde_json` is not in the crate's dependency set).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -255,6 +255,23 @@ impl Sealer for TestSealer {
         } else {
             Freshness::Stale
         })
+    }
+
+    fn observe_stranger(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError> {
+        match self.received_high(peer) {
+            Some(_) => self.observe_counter(peer, counter),
+            None => Ok(Freshness::Fresh),
+        }
+    }
+
+    fn next_stranger_counter(&self, peer: &NodeId) -> Result<u64, SealerError> {
+        self.next_send_counter(peer)
+    }
+
+    fn keep_counters(&self, _keep: HashSet<NodeId>) {}
+
+    fn received_high(&self, peer: &NodeId) -> Option<u64> {
+        self.high.lock().ok()?.get(peer).copied()
     }
 
     fn next_announce_counter(&self) -> Result<u64, SealerError> {

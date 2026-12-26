@@ -68,7 +68,7 @@ use id111::seal::{self, OpenError, SealHeader};
 use mesh111::envelope::derive_pair_key;
 use mesh111::keys::ModeS;
 use mesh111::sealer::{Direction, Freshness, Key32, Sealer, SealerError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 use zeroize::{Zeroize, Zeroizing};
@@ -492,13 +492,42 @@ impl Sealer for IdentitySealer {
             .counters
             .lock()
             .map_err(|_| SealerError::Counters("counter store lock poisoned".into()))?;
+        match c.observe_known(peer, counter).map_err(Self::counters_err)? {
+            L2Freshness::Fresh => Ok(Freshness::Fresh),
+            L2Freshness::Stale => Ok(Freshness::Stale),
+        }
+    }
+
+    fn observe_stranger(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError> {
+        let mut c = self
+            .counters
+            .lock()
+            .map_err(|_| SealerError::Counters("counter store lock poisoned".into()))?;
         match c
-            .observe_counter(peer, counter)
+            .observe_stranger(peer, counter)
             .map_err(Self::counters_err)?
         {
             L2Freshness::Fresh => Ok(Freshness::Fresh),
             L2Freshness::Stale => Ok(Freshness::Stale),
         }
+    }
+
+    fn next_stranger_counter(&self, peer: &NodeId) -> Result<u64, SealerError> {
+        let mut c = self
+            .counters
+            .lock()
+            .map_err(|_| SealerError::Counters("counter store lock poisoned".into()))?;
+        c.next_stranger_counter(peer).map_err(Self::counters_err)
+    }
+
+    fn keep_counters(&self, keep: HashSet<NodeId>) {
+        if let Ok(mut c) = self.counters.lock() {
+            c.keep_peers(keep);
+        }
+    }
+
+    fn received_high(&self, peer: &NodeId) -> Option<u64> {
+        self.counters.lock().ok()?.received_high(peer)
     }
 
     fn next_announce_counter(&self) -> Result<u64, SealerError> {
@@ -635,7 +664,18 @@ mod tests {
         assert_eq!(a.next_send_counter(&peer).unwrap(), 2);
         assert_eq!(a.observe_counter(&peer, 5).unwrap(), Freshness::Fresh);
         assert_eq!(a.observe_counter(&peer, 5).unwrap(), Freshness::Stale);
+        assert_eq!(a.observe_counter(&peer, 4).unwrap(), Freshness::Stale);
         assert_eq!(a.observe_counter(&peer, 6).unwrap(), Freshness::Fresh);
+        assert_eq!(a.received_high(&peer), Some(6));
+        // A stranger leaves no record, whatever it sends and is sent (§7.2).
+        let minted = NodeId::from([0x5a; 32]);
+        for _ in 0..2 {
+            assert_eq!(a.observe_stranger(&minted, 9).unwrap(), Freshness::Fresh);
+        }
+        assert_eq!(a.next_stranger_counter(&minted).unwrap(), 1);
+        assert_eq!(a.next_stranger_counter(&minted).unwrap(), 2);
+        assert_eq!(a.received_high(&minted), None);
+        assert_eq!(a.counters.lock().unwrap().peer_count(), 1);
         let before = a.announce_last();
         let e = a.next_announce_counter().unwrap();
         assert_eq!(e, before + 1);

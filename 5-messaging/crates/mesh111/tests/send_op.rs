@@ -537,6 +537,18 @@ impl Sealer for Witness {
     fn observe_counter(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError> {
         self.ident.observe_counter(peer, counter)
     }
+    fn observe_stranger(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError> {
+        self.ident.observe_stranger(peer, counter)
+    }
+    fn next_stranger_counter(&self, peer: &NodeId) -> Result<u64, SealerError> {
+        self.ident.next_stranger_counter(peer)
+    }
+    fn keep_counters(&self, keep: std::collections::HashSet<NodeId>) {
+        self.ident.keep_counters(keep);
+    }
+    fn received_high(&self, peer: &NodeId) -> Option<u64> {
+        self.ident.received_high(peer)
+    }
     fn next_announce_counter(&self) -> Result<u64, SealerError> {
         self.ident.next_announce_counter()
     }

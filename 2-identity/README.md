@@ -455,6 +455,27 @@ with the `a12_*` set beside it (floor bound, clean open, batch commits, restart,
 > `a12_a_floor_ends_one_jump_after_the_cut_across_orderly_stops` and the random-walk model
 > `a12_model_no_order_of_cuts_and_stops_widens_the_replay_residual`.
 
+> **Note for the owner's lock amendment (2026-12-26, as built; found by the security review, `plan/cross-layer/security.md` S3).** It narrows
+> A11's "every verified packet is still offered to the window" and says who has a place in the table. The table holds 1,024 peers and was
+> filled by whoever sent a packet, so anybody who reached a node could fill it with identities made for the purpose; from then on no new peer
+> could be heard or answered. (1) A sender the host keeps nothing of gets no record: `observe_stranger` judges its packet Fresh without one,
+> each time it comes (Layer 5 lets it attribute nothing), and `next_stranger_counter` draws what is sent to it from `traffic_base`, one
+> rising sequence for all of them. (2) A peer the host knows is judged by `observe_known`: `observe_counter`, and the first counter taken
+> counts everything below it as seen, committed at once, because what the peer sent as a stranger left no record. `observe_counter` itself
+> and its frozen vectors are unchanged. (3) The host names the peers whose records stay (`keep_peers`); a full table drops every other one
+> before it refuses a peer. No send counter comes back: `traffic_base` first goes up past the highest one dropped, and that is committed
+> before the call returns. A dropped receive window is lost, so the host keeps `received_high` of a peer it took anything from. The file's
+> layout is unchanged, an older release reads it, and a node that was filled before recovers at its next start.
+>
+> **What remains.** 1,024 peers the node knows are the limit. A packet that was refused while its sender was a stranger can attribute one
+> connection if it is replayed after the owner added the sender by card and before the sender's own first packet: what is pushed there is
+> sealed to the sender. The same holds for what a peer without a kept place sent between two updates of the kept set, if the table then
+> filled up. **For the restore (§8.4), once it has a product route:** `traffic_base` rises by one for each refused enrolment and past every
+> dropped record, so a restored node's fixed start at 1,024 can lie below what it had sent; its jump for traffic counters has to be far
+> larger (the reviewer names 2^32). Tests: `a_dropped_record_never_brings_a_send_counter_back` (random order of sends, drops, stops and
+> cuts), `nothing_below_the_first_counter_of_a_known_peer_is_fresh` and `…_on_the_rare_paths`,
+> `room_is_made_on_disk_before_a_counter_comes_from_it`, `a_full_table_drops_every_record_that_is_not_kept`.
+
 ### 13.2 Layer 7 amendments (D30-D32, locked 2026-11-02; recorded 2026-11-11)
 
 The A numbers continue §13.1's series (A1-A12) and are this spec's own, unrelated to any build-board task id.

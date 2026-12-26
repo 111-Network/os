@@ -24,6 +24,10 @@ use super::{
     current_local_seq, id32, next_local_seq, to_i64, to_u64, Durability, Result, Store, StoreError,
 };
 
+/// `settings` key prefix of [`Store::forgotten_high_put`]; the peer's NodeId
+/// in hex follows.
+const K_FORGOTTEN_HIGH: &str = "forgotten.high.";
+
 /// Largest message body kept in the DB (Tier 0/1 bodies are far smaller;
 /// larger objects are blobs, §10.3).
 pub const MAX_BODY: usize = 1 << 20;
@@ -1064,6 +1068,45 @@ impl Store {
         for r in rows {
             let (id, a) = r?;
             out.push((id32(id, "requests.node_id")?, a));
+        }
+        Ok(out)
+    }
+
+    // -- forgotten peers (§7.2 (3), §8.1) ------------------------------------
+
+    /// Keep the L2 receive high-water of a peer this node forgot (committed
+    /// FULL): from then on its counter record may go
+    /// ([`crate::sealer::Sealer::keep_counters`]).
+    pub fn forgotten_high_put(&mut self, node_id: &[u8; 32], high: u64) -> Result<()> {
+        let key = format!("{K_FORGOTTEN_HIGH}{}", id111::encoding::hex_encode(node_id));
+        // An INTEGER holds no more; `forgotten_highs` reads it as "all".
+        let high = high.min(i64::MAX as u64);
+        self.with_tx(Durability::Full, |tx| super::set_u64(tx, &key, high))
+    }
+
+    /// Every [`Store::forgotten_high_put`].
+    pub fn forgotten_highs(&self) -> Result<Vec<([u8; 32], u64)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT key, value FROM settings WHERE substr(key, 1, ?1) = ?2")?;
+        let rows = st.query_map(
+            params![K_FORGOTTEN_HIGH.len() as i64, K_FORGOTTEN_HIGH],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (key, high) = r?;
+            let id = id111::encoding::hex_decode(&key[K_FORGOTTEN_HIGH.len()..])
+                .map_err(|_| StoreError::Corrupt("forgotten peer"))?;
+            let high = to_u64(high, "forgotten peer")?;
+            out.push((
+                id,
+                if high == i64::MAX as u64 {
+                    u64::MAX
+                } else {
+                    high
+                },
+            ));
         }
         Ok(out)
     }

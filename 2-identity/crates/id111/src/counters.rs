@@ -106,7 +106,7 @@
 //! next announce/packet uses +1 (§6.2: initial value 0, genesis announce
 //! uses 1). Writes are atomic (temp + fsync + rename + dir fsync, §13).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::num::NonZeroU64;
@@ -132,6 +132,10 @@ pub const DEFAULT_BATCH_N: u64 = 64;
 /// Parse/insert guard (§12 rule 7): the counters file never holds more peer
 /// records than this. Traffic peers are expected ⊆ the §6.3 pinning set
 /// (default cap 256); this guard exists only to bound hostile/corrupt input.
+/// A stranger gets no record ([`CounterStore::observe_stranger`],
+/// [`CounterStore::next_stranger_counter`]), and a full table drops the
+/// records it need not keep before it refuses a peer
+/// ([`CounterStore::keep_peers`]).
 pub const MAX_COUNTER_PEERS: usize = 1024;
 
 /// §13 — the identity-dir file name for counter state (0600; protocol state,
@@ -254,6 +258,13 @@ impl ReceiveWindow {
         Ok(())
     }
 
+    /// Every counter up to `counter` (at most the high-water) counts as seen.
+    fn close_below(&mut self, counter: u64) {
+        let ahead = u32::try_from(self.high.saturating_sub(counter));
+        let seen = ahead.ok().and_then(|n| u32::MAX.checked_shl(n));
+        self.bitmap |= seen.unwrap_or(0);
+    }
+
     /// §6.5 unclean-reboot receive-side forward jump: the high-water advances
     /// by `jump` and the bitmap travels with it (a jump only advances the
     /// window). Saturates at u64::MAX — 2^64 packets is not a reachable state.
@@ -299,7 +310,8 @@ pub enum CounterError {
     /// A counter would exceed u64::MAX — fail closed. (A §8.4 floor is
     /// gossip/operator input, i.e. untrusted; the addition is checked.)
     Overflow,
-    /// §12 rule 7 guard — more than [`MAX_COUNTER_PEERS`] traffic peers.
+    /// §12 rule 7 guard — more than [`MAX_COUNTER_PEERS`] traffic peers, all
+    /// of them to be kept ([`CounterStore::keep_peers`]).
     TooManyPeers,
     /// §6.5 — the acceptance window rejected the packet.
     Window(WindowReject),
@@ -439,6 +451,9 @@ pub struct CounterStore {
     /// peer (≤ [`MAX_COUNTER_PEERS`]); empty after a clean open. While it is
     /// not empty the file is never marked clean ([`Self::persist`]).
     unclean_floors: HashMap<NodeId, UncleanFloor>,
+    /// The peers whose records a full table never drops
+    /// ([`Self::keep_peers`]); until the host names them, none is dropped.
+    keep: Option<HashSet<NodeId>>,
 }
 
 impl CounterStore {
@@ -460,6 +475,7 @@ impl CounterStore {
             batch_n: DEFAULT_BATCH_N,
             clean_on_disk: false,
             unclean_floors: HashMap::new(),
+            keep: None,
         };
         // Initial commit: counter 0 durable. Persisted CLEAN — nothing has been
         // emitted yet, so the first open() must not read this as a crash
@@ -498,6 +514,7 @@ impl CounterStore {
             batch_n: parsed.batch_n,
             clean_on_disk: false,
             unclean_floors: HashMap::new(),
+            keep: None,
         };
         if !parsed.clean {
             store.apply_unclean_jump();
@@ -532,6 +549,7 @@ impl CounterStore {
             batch_n: DEFAULT_BATCH_N,
             clean_on_disk: false,
             unclean_floors: HashMap::new(),
+            keep: None,
         })
     }
 
@@ -604,8 +622,7 @@ impl CounterStore {
     /// harmless, a reused counter is not).
     pub fn next_send_counter(&mut self, peer: &NodeId) -> Result<u64, CounterError> {
         self.mark_running()?;
-        let base = self.traffic_base;
-        let entry = self.peer_entry(*peer, base)?;
+        let entry = self.peer_entry(*peer)?;
         let next = entry
             .send_last
             .checked_add(1)
@@ -626,8 +643,7 @@ impl CounterStore {
     /// again there — and is then committed before this returns.
     pub fn on_receive(&mut self, peer: &NodeId, counter: u64) -> Result<(), CounterError> {
         self.mark_running()?;
-        let base = self.traffic_base;
-        let entry = self.peer_entry(*peer, base)?;
+        let entry = self.peer_entry(*peer)?;
         entry.window.offer(counter).map_err(CounterError::Window)?;
         self.note_accepted(peer, counter)
     }
@@ -687,8 +703,7 @@ impl CounterStore {
         }
         // Fresh: exactly the on_receive path.
         self.mark_running()?;
-        let base = self.traffic_base;
-        let entry = self.peer_entry(*peer, base)?;
+        let entry = self.peer_entry(*peer)?;
         if entry.window.offer(counter).is_err() {
             // Unreachable after the probe above (single-writer store); kept
             // typed so no input can panic.
@@ -696,6 +711,100 @@ impl CounterStore {
         }
         self.note_accepted(peer, counter)?;
         Ok(Freshness::Fresh)
+    }
+
+    /// [`Self::observe_counter`] for a peer the host knows. The first counter
+    /// taken from it counts everything below as seen, committed before this
+    /// returns: until now the peer may have been a stranger, whose packets
+    /// left no record ([`Self::observe_stranger`]), and a copy of one of them
+    /// must not be fresh now that the peer is known.
+    pub fn observe_known(
+        &mut self,
+        peer: &NodeId,
+        counter: u64,
+    ) -> Result<Freshness, CounterError> {
+        let first = self.received_high(peer).is_none();
+        let judged = self.observe_counter(peer, counter);
+        // (taken, whether or not it could be committed)
+        let first = first && self.received_high(peer).is_some();
+        if first {
+            if let Some(t) = self.peers.get_mut(peer) {
+                t.window.close_below(counter);
+            }
+            if let Some(f) = self.unclean_floors.get_mut(peer) {
+                f.window.close_below(counter);
+            }
+        }
+        let verdict = judged?;
+        if first {
+            self.commit()?;
+        }
+        Ok(verdict)
+    }
+
+    /// [`Self::observe_counter`] for a sender the host does not know (Layer 5
+    /// §7.2 (3): whoever reaches the node can mint any number of them). A
+    /// peer without a record gets none, and its counter is `Fresh` each time
+    /// it comes: the host lets a stranger's packet attribute nothing. It calls
+    /// `observe_known` once it keeps something of the peer.
+    pub fn observe_stranger(
+        &mut self,
+        peer: &NodeId,
+        counter: u64,
+    ) -> Result<Freshness, CounterError> {
+        if self.peers.contains_key(peer) {
+            self.observe_known(peer, counter)
+        } else {
+            Ok(Freshness::Fresh)
+        }
+    }
+
+    /// [`Self::next_send_counter`] for an answer to a stranger (Layer 5 §7.3:
+    /// a refused `ENROLL`). A peer without a record gets none: the value is
+    /// the next [`Self::traffic_base`], one sequence for all strangers, so no
+    /// value is used twice with any of them, and one that gets a record later
+    /// starts above every value it was sent. Batch-committed, and covered by
+    /// the §6.5 jump, as a send counter is.
+    pub fn next_stranger_counter(&mut self, peer: &NodeId) -> Result<u64, CounterError> {
+        if self.peers.contains_key(peer) {
+            return self.next_send_counter(peer);
+        }
+        self.mark_running()?;
+        let next = self
+            .traffic_base
+            .checked_add(1)
+            .ok_or(CounterError::Overflow)?;
+        self.traffic_base = next;
+        self.tick_and_maybe_commit()?;
+        Ok(next)
+    }
+
+    /// Name the peers whose records stay whatever happens (the host's
+    /// contacts, pending requests, pairs and hub; each call replaces the
+    /// last). From then on a full table makes room by dropping every other
+    /// record: now, if it is full, and whenever it is full again. Nothing is
+    /// dropped before the first call.
+    ///
+    /// No send counter comes back with a dropped record
+    /// ([`Self::make_room`]); what it knew of received counters is lost, so
+    /// the host first keeps [`Self::received_high`] of a peer it took
+    /// anything from.
+    pub fn keep_peers(&mut self, keep: HashSet<NodeId>) {
+        self.keep = Some(keep);
+        if self.peers.len() >= MAX_COUNTER_PEERS {
+            // Not committed (a full disk): the next new peer tries again.
+            let _ = self.make_room();
+        }
+    }
+
+    /// The highest counter taken from `peer`, without a §6.5 jump in it;
+    /// `None` when nothing was. (0 is no peer's: the first one sent is 1.)
+    pub fn received_high(&self, peer: &NodeId) -> Option<u64> {
+        let w = match self.unclean_floors.get(peer) {
+            Some(f) => f.window,
+            None => self.peers.get(peer)?.window,
+        };
+        (w.high != 0).then_some(w.high)
     }
 
     /// L5 amendment A12 — the peer's unclean floor: its receive high-water as
@@ -749,8 +858,10 @@ impl CounterStore {
         self.announce_last
     }
 
-    /// The init value new per-peer send counters start from (0, or
-    /// [`RESTORE_JUMP`] after a state-absent restore, §8.4).
+    /// The value new per-peer send counters start from: 0, or
+    /// [`RESTORE_JUMP`] after a state-absent restore (§8.4); raised by the
+    /// §6.5 jump, by [`Self::next_stranger_counter`], and past the send
+    /// counters of dropped records ([`Self::keep_peers`]).
     pub fn traffic_base(&self) -> u64 {
         self.traffic_base
     }
@@ -783,14 +894,50 @@ impl CounterStore {
         self.batch_n = n.get();
     }
 
-    fn peer_entry(&mut self, id: NodeId, base: u64) -> Result<&mut PeerTraffic, CounterError> {
+    fn peer_entry(&mut self, id: NodeId) -> Result<&mut PeerTraffic, CounterError> {
         if !self.peers.contains_key(&id) && self.peers.len() >= MAX_COUNTER_PEERS {
-            return Err(CounterError::TooManyPeers);
+            self.make_room()?;
+            if self.peers.len() >= MAX_COUNTER_PEERS {
+                return Err(CounterError::TooManyPeers);
+            }
         }
         Ok(self.peers.entry(id).or_insert(PeerTraffic {
-            send_last: base,
+            send_last: self.traffic_base,
             window: ReceiveWindow::new(),
         }))
+    }
+
+    /// Drop every record that is not in the kept set. The base goes up to the
+    /// highest send counter among them, so a new record of any of those peers
+    /// starts above everything it was sent; it is committed before this
+    /// returns, because a cut may not take a base back that a counter was
+    /// already given from. A failed commit drops nothing.
+    fn make_room(&mut self) -> Result<(), CounterError> {
+        let Some(keep) = &self.keep else {
+            return Ok(());
+        };
+        let (kept, dropped): (HashMap<_, _>, HashMap<_, _>) = self
+            .peers
+            .iter()
+            .map(|(id, t)| (*id, *t))
+            .partition(|(id, _)| keep.contains(id));
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let sent = dropped.values().map(|t| t.send_last);
+        let base = sent.fold(self.traffic_base, u64::max);
+        let mut floors = self.unclean_floors.clone();
+        floors.retain(|id, _| kept.contains_key(id));
+        let before = (
+            std::mem::replace(&mut self.peers, kept),
+            std::mem::replace(&mut self.unclean_floors, floors),
+            std::mem::replace(&mut self.traffic_base, base),
+        );
+        if let Err(e) = self.commit() {
+            (self.peers, self.unclean_floors, self.traffic_base) = before;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn tick_and_maybe_commit(&mut self) -> Result<(), CounterError> {
@@ -2298,6 +2445,266 @@ mod tests {
             let mut model = Model::new([64, 64, 32, 7][(seed % 4) as usize]);
             for _ in 0..40 {
                 model.step(&mut rng);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Strangers (Layer 5 §7.2 (3)): no record for them, room for the rest.
+    // ------------------------------------------------------------------
+
+    /// One of the many a full table is made of.
+    fn minted(i: usize) -> NodeId {
+        let mut b = [0x5a; 32];
+        b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        NodeId::from(b)
+    }
+
+    fn keep(peers: &[NodeId]) -> HashSet<NodeId> {
+        peers.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_stranger_gets_no_record_and_a_peer_with_one_is_judged_by_it() {
+        let tmp = TempDir::new("stranger");
+        let mut s = CounterStore::create(tmp.path()).unwrap();
+        for i in 0..2 * MAX_COUNTER_PEERS {
+            assert_eq!(s.observe_stranger(&minted(i), 7).unwrap(), Freshness::Fresh);
+        }
+        assert_eq!(s.peer_count(), 0);
+        let a = peer(0xa1);
+        assert_eq!(s.received_high(&a), None);
+        s.observe_counter(&a, 7).unwrap();
+        assert_eq!(s.observe_stranger(&a, 7).unwrap(), Freshness::Stale);
+        assert_eq!(s.observe_stranger(&a, 8).unwrap(), Freshness::Fresh);
+        assert_eq!(s.observe_stranger(&a, 8).unwrap(), Freshness::Stale);
+        assert_eq!(s.received_high(&a), Some(8));
+        s.commit().unwrap();
+        drop(s);
+        // the high-water has no jump in it, whatever the window took
+        let s = CounterStore::open(tmp.path()).unwrap();
+        assert!(s.peer_traffic(&a).unwrap().receive_window().high() > 8);
+        assert_eq!(s.received_high(&a), Some(8));
+    }
+
+    /// What a peer sent while it was a stranger left no record; none of it is
+    /// fresh once the peer is known: not after a cut, and not if this node
+    /// had sent to the peer first and was cut then.
+    #[test]
+    fn nothing_below_the_first_counter_of_a_known_peer_is_fresh() {
+        for (sent, first) in [(false, 5), (true, 5), (true, 40), (true, 90)] {
+            let tmp = TempDir::new("first");
+            let mut s = CounterStore::create(tmp.path()).unwrap();
+            let a = peer(0xa2);
+            for c in 1..first {
+                assert_eq!(s.observe_stranger(&a, c).unwrap(), Freshness::Fresh);
+            }
+            if sent {
+                s.next_send_counter(&a).unwrap();
+                s.commit().unwrap();
+                s = CounterStore::open(tmp.path()).unwrap();
+            }
+            assert_eq!(s.observe_known(&a, first).unwrap(), Freshness::Fresh);
+            s = CounterStore::open(tmp.path()).unwrap(); // cut
+            for c in (1..=first).chain((1..=first).rev()) {
+                let was = s.observe_known(&a, c).unwrap();
+                assert_eq!(was, Freshness::Stale, "{c} of {first}, sent {sent}");
+            }
+            // What comes after it is judged as ever, in any order.
+            for c in [first + 1, first + 4, first + 3, first + 9, first + 40] {
+                assert_eq!(s.observe_known(&a, c).unwrap(), Freshness::Fresh, "{c}");
+                assert_eq!(s.observe_known(&a, c).unwrap(), Freshness::Stale, "{c}");
+            }
+        }
+    }
+
+    /// The same where the first counter is taken in an unusual way: after a cut
+    /// and an orderly stop, while the peer was a stranger once more, and by a
+    /// disk that would not commit it.
+    #[test]
+    fn nothing_below_the_first_counter_is_fresh_on_the_rare_paths() {
+        for way in ["cut, then stopped", "a stranger again", "not committed"] {
+            let tmp = TempDir::new("rare");
+            let mut s = CounterStore::create(tmp.path()).unwrap();
+            let a = peer(0xa2);
+            s.next_send_counter(&a).unwrap();
+            s.commit().unwrap();
+            match way {
+                "cut, then stopped" => {
+                    s = CounterStore::open(tmp.path()).unwrap();
+                    s.shutdown().unwrap();
+                    s = CounterStore::open(tmp.path()).unwrap();
+                    assert_eq!(s.received_high(&a), None);
+                    assert_eq!(s.observe_known(&a, 5).unwrap(), Freshness::Fresh);
+                }
+                "a stranger again" => {
+                    assert_eq!(s.observe_stranger(&a, 5).unwrap(), Freshness::Fresh);
+                }
+                _ => {
+                    s.set_batch_n(nz(1));
+                    std::fs::remove_dir_all(tmp.path()).unwrap();
+                    assert!(s.observe_known(&a, 5).is_err());
+                    std::fs::create_dir_all(tmp.path()).unwrap();
+                }
+            }
+            for c in 1..=5 {
+                let was = s.observe_known(&a, c).unwrap();
+                assert_eq!(was, Freshness::Stale, "{way}: {c}");
+            }
+            assert_eq!(s.observe_known(&a, 6).unwrap(), Freshness::Fresh, "{way}");
+        }
+    }
+
+    /// A file filled before the fix, by packets taken or by answers sent: once
+    /// the kept peers are named, every other record goes, no send counter is
+    /// used again, and there is room for new peers.
+    #[test]
+    fn a_full_table_drops_every_record_that_is_not_kept() {
+        for (clean, answered) in [(true, false), (true, true), (false, false), (false, true)] {
+            let tmp = TempDir::new("full");
+            let (kept, sent, new) = (peer(0xb1), peer(0xb2), peer(0xb3));
+            let mut s = CounterStore::create(tmp.path()).unwrap();
+            s.observe_counter(&kept, 5).unwrap();
+            assert_eq!(s.next_send_counter(&kept).unwrap(), 1);
+            for want in 1..=40 {
+                assert_eq!(s.next_send_counter(&sent).unwrap(), want);
+            }
+            for i in 0..MAX_COUNTER_PEERS - 2 {
+                s.observe_counter(&minted(i), 1).unwrap();
+                if answered {
+                    s.next_send_counter(&minted(i)).unwrap();
+                }
+            }
+            if clean {
+                s.shutdown().unwrap();
+            } else {
+                s.commit().unwrap();
+            }
+            drop(s);
+            let mut s = CounterStore::open(tmp.path()).unwrap();
+            assert_eq!(s.peer_count(), MAX_COUNTER_PEERS);
+            // nothing is dropped before the host says what stays
+            assert!(matches!(
+                s.next_send_counter(&new),
+                Err(CounterError::TooManyPeers)
+            ));
+            let next = s.peer_traffic(&kept).unwrap().send_last() + 1;
+            s.keep_peers(keep(&[kept]));
+            assert_eq!(s.peer_count(), 1);
+            assert_eq!(s.observe_counter(&kept, 5).unwrap(), Freshness::Stale);
+            assert_eq!(s.next_send_counter(&kept).unwrap(), next, "not moved");
+            assert!(s.next_send_counter(&sent).unwrap() > 40);
+            assert!(s.next_send_counter(&new).unwrap() > 40);
+            // Full again: room is made when it is needed.
+            for i in 0..3 * MAX_COUNTER_PEERS {
+                s.observe_counter(&minted(i), 1).unwrap();
+            }
+            assert!(s.peer_count() <= MAX_COUNTER_PEERS);
+            assert!(s.peer_traffic(&kept).is_some());
+        }
+    }
+
+    /// Only a table full of kept peers refuses a new one.
+    #[test]
+    fn a_table_full_of_kept_peers_fails_closed() {
+        let tmp = TempDir::new("kept");
+        let mut s = CounterStore::create(tmp.path()).unwrap();
+        let ids: Vec<NodeId> = (0..MAX_COUNTER_PEERS).map(minted).collect();
+        s.keep_peers(keep(&ids));
+        for id in &ids {
+            s.observe_counter(id, 1).unwrap();
+        }
+        assert!(matches!(
+            s.observe_counter(&peer(0xb4), 1),
+            Err(CounterError::TooManyPeers)
+        ));
+        s.keep_peers(keep(&ids[1..]));
+        assert_eq!(s.peer_count(), MAX_COUNTER_PEERS - 1);
+        s.observe_counter(&peer(0xb4), 1).unwrap();
+    }
+
+    /// A cut right after room was made, or a disk that would not take it.
+    #[test]
+    fn room_is_made_on_disk_before_a_counter_comes_from_it() {
+        let tmp = TempDir::new("room");
+        let (sent, new) = (peer(0xb2), peer(0xb3));
+        let mut s = CounterStore::create(tmp.path()).unwrap();
+        for _ in 0..500 {
+            s.next_send_counter(&sent).unwrap();
+        }
+        for i in 0..MAX_COUNTER_PEERS - 1 {
+            s.observe_counter(&minted(i), 1).unwrap();
+        }
+        s.keep_peers(HashSet::new());
+        assert_eq!((s.peer_count(), s.traffic_base()), (0, 500));
+        let first = s.next_send_counter(&new).unwrap();
+        assert_eq!(first, 501);
+        drop(s); // cut: less than a batch since
+        let mut s = CounterStore::open(tmp.path()).unwrap();
+        assert!(s.next_send_counter(&new).unwrap() > first);
+        assert!(s.next_send_counter(&sent).unwrap() > 500);
+
+        for i in 0..MAX_COUNTER_PEERS - 2 {
+            s.observe_counter(&minted(i), 1).unwrap();
+        }
+        let base = s.traffic_base();
+        std::fs::remove_dir_all(tmp.path()).unwrap();
+        s.keep_peers(HashSet::new());
+        let full = (MAX_COUNTER_PEERS, base);
+        assert_eq!((s.peer_count(), s.traffic_base()), full, "as it was");
+        assert!(s.next_send_counter(&peer(0xb4)).is_err());
+        assert_eq!((s.peer_count(), s.traffic_base()), full);
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        s.next_send_counter(&peer(0xb4)).unwrap();
+        assert_eq!(s.peer_count(), 1);
+    }
+
+    /// No order of sends, answers to strangers, dropped records, stops and
+    /// cuts gives a peer a counter it was given before, or a lower one.
+    #[test]
+    fn a_dropped_record_never_brings_a_send_counter_back() {
+        for seed in 0..60u64 {
+            let mut rng = Rng(seed);
+            let tmp = TempDir::new("reuse");
+            let mut s = CounterStore::create(tmp.path()).unwrap();
+            s.set_batch_n(nz(1 + rng.below(8)));
+            s.commit().unwrap();
+            let mut last = [0u64; 6];
+            for step in 0..600 {
+                let p = rng.below(6) as usize;
+                let id = peer(0xc0 + p as u8);
+                match rng.below(12) {
+                    0..=2 => {
+                        let c = s.next_send_counter(&id).unwrap();
+                        assert!(c > last[p], "seed {seed} step {step}: {c}");
+                        last[p] = c;
+                    }
+                    3..=6 => {
+                        let had = s.peer_traffic(&id).is_some();
+                        let c = s.next_stranger_counter(&id).unwrap();
+                        assert!(c > last[p], "seed {seed} step {step}: {c}");
+                        last[p] = c;
+                        assert_eq!(s.peer_traffic(&id).is_some(), had);
+                    }
+                    7 | 8 => {
+                        let c = rng.below(1000);
+                        let _ = s.observe_counter(&id, c).unwrap();
+                    }
+                    9 | 10 => {
+                        let had = s.peer_traffic(&peer(0xc0));
+                        s.keep = Some(keep(&[peer(0xc0)]));
+                        s.make_room().unwrap();
+                        assert_eq!(s.peer_traffic(&peer(0xc0)), had);
+                        assert_eq!(s.peer_count(), usize::from(had.is_some()));
+                    }
+                    _ => {
+                        if rng.below(2) == 0 {
+                            s.shutdown().unwrap();
+                        }
+                        drop(s);
+                        s = CounterStore::open(tmp.path()).unwrap();
+                    }
+                }
             }
         }
     }
