@@ -25,8 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
+use id111::keyset::NodeId;
 use mesh111::contacts::{card_text, ROLE_ALWAYS_ON_HUB, ROLE_MAILBOX};
-use mesh111::envelope::OUTER_OVERHEAD;
+use mesh111::envelope::{blake2b_256, OUTER_OVERHEAD};
 use mesh111::fabric::{
     ContactChange, Fabric, FabricError, FabricEvent, FabricSettings, HomeHub, MessageChange,
     SettingsPatch,
@@ -465,6 +466,24 @@ async fn sender_crash_new_epoch_delivers_every_message_once() {
     assert_eq!(epochs, vec![epoch2, epoch1, epoch1]);
 }
 
+/// The items `hub` holds for `dest` that `dest` has not committed, read on a
+/// connection of its own (the status counts the committed ones too).
+fn uncommitted_at(hub: &Node, dest: NodeId) -> i64 {
+    let conn = rusqlite::Connection::open(hub.dir.join("store.db")).expect("open");
+    let key = blake2b_256(&[b"f1-key", hub.ident.id().as_bytes()]);
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    conn.execute_batch(&format!(
+        "PRAGMA key = \"x'{hex}'\"; PRAGMA cipher_compatibility = 4;"
+    ))
+    .expect("key");
+    conn.query_row(
+        "SELECT count(*) FROM custody WHERE dest = ?1 AND committed = 0",
+        [dest.as_bytes().as_slice()],
+        |r| r.get(0),
+    )
+    .expect("custody")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reenrolling_on_a_new_device_fetches_custody_already_held() {
     let d = Dirs::new();
@@ -475,6 +494,12 @@ async fn reenrolling_on_a_new_device_fetches_custody_already_held() {
     // History at the hub: one item streamed, delivered and committed.
     let m0 = a.f.send(b.ident.id(), "zero", None).await.unwrap();
     until_state(&a.f, m0, MsgState::Delivered, 10).await;
+    // Bob commits only once the hub has answered his receipt (§9), so Alice
+    // can read `delivered` first; until then the hub hands the item out again.
+    until(10, || async {
+        (uncommitted_at(&h, b.ident.id()) == 0).then_some(())
+    })
+    .await;
 
     // Bob's device is gone for good; two items wait in custody for him.
     b.f.shutdown().await.unwrap();
