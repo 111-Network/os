@@ -880,11 +880,12 @@ start_node() {
     tail -20 "${NROOT[$n]}/daemon.log" | sed "s/^/  $n daemon| /"
   fi
 }
-# agent_up NODE — wait until the daemon relays to its own 111-agent
+# agent_up NODE — wait until the daemon relays to its own 111-agent and reports both children running (a child
+# that was not started yet reads `backoff`, and the agent can answer before the status names the model)
 agent_up() {
   local _an=$1
   wait_for 40 'api "$_an" GET /api/v1/agent/status; [ "$ST" = 200 ]' || true
-  api "$_an" GET /api/v1/status
+  wait_for 10 'api "$_an" GET /api/v1/status; [ "$(jget .intelligence.agent)" = running ] && [ "$(jget .intelligence.model_server)" = running ]' || true
   t "$1: daemon spawned its 111-agent + stub model (intelligence.agent=$(jget .intelligence.agent), model_server=$(jget .intelligence.model_server))" \
     '[ "$(jget .intelligence.agent)" = running ] && [ "$(jget .intelligence.model_server)" = running ]'
 }
