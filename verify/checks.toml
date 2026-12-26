@@ -2343,6 +2343,24 @@ covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
 
+# A delivery ACK a member puts to its home hub is owed until the hub answers the put (5-messaging/README.md §9, as built
+# 2026-12-25): over a lost connection, a restart of the receiver from its store, a request accepted while the hub is away and
+# a sender that is connected directly. Each ends with one row in the thread and an idle second without a frame.
+[[check]]
+id = "l5.mesh111.receipts"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "receipts"]
+tier = "slow"
+layers = [5]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test receipts -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
 [[check]]
 id = "l5.mesh111.recovery"
 kind = "unit"

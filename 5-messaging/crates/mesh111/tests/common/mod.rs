@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -294,15 +294,19 @@ pub async fn lossy_pair(
     cfg_a: LossyConfig,
     cfg_b: LossyConfig,
 ) -> (Arc<LossyEnd>, Arc<LossyEnd>) {
+    // Its own names: with an earlier pair's, "connected" can reach the fabric
+    // before the link does and count for the earlier one.
+    static PAIRS: AtomicUsize = AtomicUsize::new(0);
+    let nth = PAIRS.fetch_add(1, Ordering::SeqCst);
     let (ea, eb) = lossy::pair(
         EndSpec {
-            id: LinkId::new("lossy-a"),
+            id: LinkId::new(format!("lossy-a{nth}")),
             announce: a.1.announce_bytes(),
             events: a.0.link_events(),
             cfg: cfg_a,
         },
         EndSpec {
-            id: LinkId::new("lossy-b"),
+            id: LinkId::new(format!("lossy-b{nth}")),
             announce: b.1.announce_bytes(),
             events: b.0.link_events(),
             cfg: cfg_b,

@@ -165,6 +165,31 @@ pub enum StoreError {
     NoObjectKey,
 }
 
+impl StoreError {
+    /// The store could not write now and may later (a full disk, a lock, an
+    /// I/O error), whatever was given to it.
+    pub(crate) fn may_pass(&self) -> bool {
+        use rusqlite::ErrorCode as E;
+        match self {
+            StoreError::Io(_) => true,
+            StoreError::Sql(e) => matches!(
+                e.sqlite_error_code(),
+                Some(
+                    E::DiskFull
+                        | E::SystemIoFailure
+                        | E::DatabaseBusy
+                        | E::DatabaseLocked
+                        | E::ReadOnly
+                        | E::CannotOpen
+                        | E::PermissionDenied
+                        | E::OutOfMemory
+                )
+            ),
+            _ => false,
+        }
+    }
+}
+
 /// Result alias.
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 

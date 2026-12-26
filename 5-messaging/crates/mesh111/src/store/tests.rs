@@ -7765,3 +7765,28 @@ fn a_copy_keeps_the_stores_owner() {
     assert_eq!((m.uid(), m.gid()), (4242, 4243));
     assert_kept(t.path(), 7, &[1]);
 }
+
+/// Which refusals may pass without a change of what was stored: a full disk,
+/// but not a quota, a bad value or a rule of the schema.
+#[test]
+fn only_a_store_that_cannot_write_may_pass() {
+    let sql = |code| {
+        let e = rusqlite::ffi::Error::new(code);
+        StoreError::Sql(rusqlite::Error::SqliteFailure(e, None))
+    };
+    let passes = [
+        rusqlite::ffi::SQLITE_FULL,
+        rusqlite::ffi::SQLITE_BUSY,
+        rusqlite::ffi::SQLITE_IOERR,
+        rusqlite::ffi::SQLITE_READONLY,
+    ];
+    assert!(passes.into_iter().all(|c| sql(c).may_pass()));
+    let stays = [
+        rusqlite::ffi::SQLITE_CONSTRAINT,
+        rusqlite::ffi::SQLITE_TOOBIG,
+        rusqlite::ffi::SQLITE_CORRUPT,
+    ];
+    assert!(!stays.into_iter().any(|c| sql(c).may_pass()));
+    let own = [StoreError::StoreFull, StoreError::Invalid("x")];
+    assert!(!own.iter().any(StoreError::may_pass));
+}

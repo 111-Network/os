@@ -97,8 +97,8 @@ test failed each time.
 **Gates on the landed tree:** every test of `id111` and `mesh111` (657), `111d`'s unit tests (1,412) and the 18 suites that touch messaging, pairing,
 the carriers and the node's stores, clippy and fmt, the seam map's lint and its unit suite (395), `4-interface/verify/smoke.sh`, the three-node smoke,
 and the paired hubs over TLS (`7-relay/verify/forward.sh`, items 1 to 5). The lab was not run: it needs a release build (the handoff's item 3). The
-three-node smoke is red now and then for a fault that is older than this fix and is the handoff's item 2 (`fix-receipt`): a hub killed while a receipt
-is on its way loses the receipt, so the sender's message stays "relayed"; the message itself arrives once.
+three-node smoke was red now and then for a fault older than this fix: a hub killed while a receipt is on its way loses the receipt, so the sender's
+message stays "relayed"; the message itself arrives once. Ended on 2026-12-26 (`5-messaging/README.md` §9).
 
 **Reviewed twice by the same independent reader.** The first pass found the attack closed and two regressions of the fix: a packet refused while its
 sender was a stranger was fresh again after the sender enrolled, and somebody whose request was dismissed and who wrote again was not answered on that

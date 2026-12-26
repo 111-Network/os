@@ -160,8 +160,14 @@
 //!   including one its receive state deferred (range list full): the hub
 //!   keeps the item (evict-first, not deleted) and the sender retransmits it
 //!   directly when the two meet (DTN residual, recorded).
-//! - An ACK sent through the hub is fire-and-forget: if it is lost, the
-//!   sender's next direct retransmission is re-ACKed.
+//! - An ACK sent through the hub is owed until the hub answers its put, a
+//!   reject included (`fabric/receipts.rs`): once the hub holds the sender's
+//!   copy nothing else would bring it. The cursor stays below an item whose
+//!   ACK has no answer, so after a crash the next fetch brings the item and
+//!   the duplicate is re-ACKed; a lost connection's ACKs go again at the next
+//!   link-up. A mailbox item whose sender is connected directly is ACKed
+//!   there and through the hub: the sender re-sends what that connection
+//!   loses only while the hub does not hold it.
 //! - Custody rejects keep `sent` with a reason: `REJECT_FULL` ⇒
 //!   `mailbox_full`; `REJECT_UNKNOWN_DEST` ⇒ `hub_not_yours` (the closest
 //!   contract code for §9's "your hub does not know them");
@@ -467,7 +473,7 @@
 //!   [`crate::mailbox::PUSH_WINDOW`] of them the hub waits for that fetch.
 //!   The hold is kept in memory; the stored cursor, below the item, does
 //!   the same after a restart. `MSG` and every other kind move the cursor
-//!   as before.
+//!   as before, once the receipt they owe is answered.
 //!
 //! ### Ops (Layer 9 `9-evolution/README.md` §11.2, §12.2)
 //!
@@ -506,6 +512,8 @@
 //!   [`Fabric::thread`], [`Fabric::threads`] with its counts, and any page of
 //!   [`Store::chat_newest`] pass over it without loading its body.
 
+mod receipts;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -525,9 +533,9 @@ use crate::contacts::{
 use crate::custody::{pkt_ref, CustodyAck, CustodyReceipt, CustodyStatus};
 use crate::enroll::{Code, EnrollError, Offer as EnrollOffer, OfferState};
 use crate::envelope::{
-    open_envelope, payload_budget, seal_envelope, seal_to_stranger, FragPos, Inner, Kind, Opened,
-    PeerKeys, Priority, DEST_HUB_ALONE_LEN, DEST_HUB_LEN, MAX_FRAGMENTS, MAX_PACKET_LEN,
-    MIN_PACKET_LEN, OUTER_OVERHEAD,
+    open_envelope, payload_budget, seal_envelope, seal_to_stranger, EnvelopeError, FragPos, Inner,
+    Kind, Opened, PeerKeys, Priority, DEST_HUB_ALONE_LEN, DEST_HUB_LEN, MAX_FRAGMENTS,
+    MAX_PACKET_LEN, MIN_PACKET_LEN, OUTER_OVERHEAD,
 };
 use crate::frag::{frag_slice, plan, FragError, TxTracker, CUSTODY_WRAP, MAX_OUTSTANDING};
 use crate::ids::{MsgId, MsgSeq, STREAM_1TO1};
@@ -552,6 +560,7 @@ use crate::store::{
     Offer as RxOffer, RequestPut, SendGroupRow, Seq, StateChange, Store, StoreError, Trust,
     MAX_FOREIGN_BATCH,
 };
+use receipts::HubReceipts;
 
 /// Bytes a stream link's fragment plan keeps free for the INTRO card
 /// (≤ 170 B), a piggybacked ACK block and the 120 B custody wrap.
@@ -1578,6 +1587,7 @@ impl Fabric {
             custody_inflight: HashMap::new(),
             hub_sent: 0,
             ack_owed: BTreeMap::new(),
+            receipts: HubReceipts::default(),
             pump_set: BTreeSet::new(),
             commit_owed: None,
             heard: HashSet::new(),
@@ -1592,6 +1602,8 @@ impl Fabric {
             #[cfg(debug_assertions)]
             consume_fault: false,
             rx_unstored: false,
+            rx_failed: false,
+            rx_receipt: None,
             mailbox_hold: None,
             fwd: Forwarder::default(),
             events: events.clone(),
@@ -2285,10 +2297,34 @@ impl TxMsg {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Owed {
     acked: Option<MsgSeq>,
     strong: Vec<StrongReceipt>,
+}
+
+impl Owed {
+    /// `newer` on top of this one: its packet is the one to acknowledge, and
+    /// of the strong receipts the newest a block can hold stay.
+    fn merge(&mut self, newer: Owed) {
+        self.acked = newer.acked.or(self.acked);
+        for s in newer.strong {
+            if !self.strong.iter().any(|x| x.seq == s.seq) {
+                self.strong.push(s);
+            }
+        }
+        let most = usize::from(u8::MAX);
+        self.strong.drain(..self.strong.len().saturating_sub(most));
+    }
+}
+
+/// A sealed standalone ACK ([`Core::seal_ack`]).
+enum AckSeal {
+    Sealed(Vec<u8>),
+    /// Nothing to say, or nobody to say it to: a later try changes nothing.
+    Never,
+    /// The store or the counters failed: worth another try.
+    NotNow,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2302,6 +2338,8 @@ enum Tag {
     Commit(u64),
     /// Hub: a forward put (its `custody_seq`) to a `tcp` pair (Layer 7 §5.9).
     Forward(u64),
+    /// Member: a receipt's put, by its number in [`Core::hub_sent`].
+    Receipt(u64),
 }
 
 struct Out {
@@ -3198,6 +3236,9 @@ struct Core {
     /// they go out ([`Core::resend_ignored`]).
     hub_sent: u64,
     ack_owed: BTreeMap<NodeId, Owed>,
+    /// Member side: the receipts that go through the home hub, owed until it
+    /// answers their puts (§6.1 through §9; [`receipts`]).
+    receipts: HubReceipts,
     pump_set: BTreeSet<NodeId>,
     commit_owed: Option<u64>,
     heard: HashSet<NodeId>,
@@ -3223,6 +3264,12 @@ struct Core {
     /// was a registry frame left uncommitted (its consumer failed, the
     /// store failed, the fault point fired); [`Core::on_item`] takes it.
     rx_unstored: bool,
+    /// The store could not take the message in hand now
+    /// ([`StoreError::may_pass`]); [`Core::on_item`] takes it.
+    rx_failed: bool,
+    /// Whom the packet in hand owes a receipt (set by [`Core::on_data`],
+    /// taken by [`Core::on_item`]).
+    rx_receipt: Option<NodeId>,
     /// Layer 8 §12.3 over the mailbox (§9): the home hub and the custody
     /// sequence of the lowest item whose registry frame was left
     /// uncommitted. The cursor stays below it until it comes again and is
@@ -3275,8 +3322,9 @@ impl Core {
             self.pump(p);
         }
         for (peer, owed) in std::mem::take(&mut self.ack_owed) {
-            self.send_ack(peer, &owed);
+            self.send_ack(peer, owed);
         }
+        self.put_receipts();
         // A commit stays owed until its frame is queued (and comes back on
         // a send error): a commit owed while the hub is unreachable goes
         // out at the next link-up, beside the fetch.
@@ -3309,7 +3357,7 @@ impl Core {
         for _ in 0..DRAIN_ROUNDS {
             let outs = std::mem::take(&mut self.outq);
             if outs.is_empty() {
-                return;
+                break;
             }
             // Connections whose push stream failed this round: later items
             // would overtake the failed one (a gap the member's cursor would
@@ -3337,6 +3385,7 @@ impl Core {
             }
             self.flush();
         }
+        self.receipts.paused = false;
     }
 
     fn emit(&mut self) {
@@ -3718,6 +3767,7 @@ impl Core {
 
     fn hub_link_up(&mut self, ck: &ConnKey) {
         let Some(hub) = self.home_hub() else { return };
+        self.receipts.link_up();
         let cursor = self.fetch_from_hub(ck, &hub);
         if let Some(c) = self.conns.get_mut(ck) {
             c.fetching = Some(self.hub_sent);
@@ -3752,10 +3802,13 @@ impl Core {
         self.fabric_changed();
     }
 
-    /// `MAILBOX_FETCH` from the stored cursor, which is returned.
+    /// `MAILBOX_FETCH` for what comes after the stored cursor, which is
+    /// returned, and after what this process already took ([`receipts`]). An
+    /// item it could not store comes again.
     fn fetch_from_hub(&mut self, ck: &ConnKey, hub: &NodeId) -> u64 {
         let cursor = self.store.cursor(hub.as_bytes()).unwrap_or(0);
-        self.send_control(ck, hub, Kind::MailboxFetch, encode_cursor(cursor));
+        let from = cursor.max(self.receipts.fetch_from(hub));
+        self.send_control(ck, hub, Kind::MailboxFetch, encode_cursor(from));
         self.hub_sent += 1;
         cursor
     }
@@ -3764,6 +3817,7 @@ impl Core {
         let Some(c) = self.conns.remove(ck) else {
             return;
         };
+        self.receipts.lost(|p| p.ck == *ck);
         let mut nodes: Vec<NodeId> = c.attributed.into_iter().collect();
         nodes.extend(c.claimed.filter(|n| Some(*n) != c.attributed));
         for node in nodes {
@@ -4421,7 +4475,15 @@ impl Core {
                     self.set_state(id, MsgState::Sent, None);
                 }
             }
-            (Tag::None | Tag::Push(_) | Tag::Commit(_) | Tag::Forward(_), Ok(())) => {}
+            (
+                Tag::None | Tag::Push(_) | Tag::Commit(_) | Tag::Forward(_) | Tag::Receipt(_),
+                Ok(()),
+            ) => {}
+            (Tag::Receipt(nth), Err(e)) => {
+                self.receipts.lost(|p| p.nth == nth);
+                self.receipts.paused = true;
+                self.on_send_error(ck, &e);
+            }
             (Tag::Forward(seq), Err(e)) => {
                 // Not written: the row waits for its turn's next connection,
                 // judged again first (M4g: its inputs may have changed while
@@ -4471,52 +4533,132 @@ impl Core {
         }
     }
 
-    /// The standalone ACK (§6.1) for `peer`, unless a message request from
-    /// it is pending (never ACKed until accepted, §7.2 (3)).
-    fn send_ack(&mut self, peer: NodeId, owed: &Owed) {
-        if !self.can_seal() || self.request_pending(&peer) {
-            return;
-        }
-        let Some(keys) = self.keys.get(&peer) else {
-            return;
+    /// The standalone ACK (§6.1) for `peer` on its direct connection. Lost
+    /// with it, it is the sender's to ask for: its own link-down marks the
+    /// message lost and it sends again. Without one the receipt goes through
+    /// the home hub ([`Core::put_receipts`]).
+    fn send_ack(&mut self, peer: NodeId, owed: Owed) {
+        let Route::Direct(ck) = self.route(&peer) else {
+            return self.receipts.owe(peer, owed);
         };
-        let (ck, hub, room) = match self.route(&peer) {
-            Route::Direct(ck) => {
-                let room = self.room(&ck);
-                (ck, None, room)
-            }
-            Route::Hub(ck, hub) => {
-                let room = self.room(&ck).saturating_sub(CUSTODY_WRAP);
-                (ck, Some(hub), room)
-            }
-            Route::None(_) => return,
-        };
-        let Ok(snap) = self.store.rx_snapshot(peer.as_bytes(), STREAM_1TO1) else {
-            self.counters.errors += 1;
-            return;
-        };
-        let budget = payload_budget(room, false, MsgSeq::CONTROL, None, false).unwrap_or(0);
-        let Some(block) = build_ack_block(&snap, owed.acked, &owed.strong, budget) else {
-            return;
-        };
-        let Ok(p) = AckPayload::build(&*self.sealer, block, &peer, STREAM_1TO1, false) else {
-            return;
-        };
-        let inner = Inner::new(&self.own, Kind::Ack, MsgSeq::CONTROL, p.encode());
-        let Ok(sealed) = seal_envelope(&*self.sealer, &keys, Priority::Control, &inner) else {
-            self.counters.errors += 1;
-            return;
-        };
-        match hub {
-            None => self.outq.push(Out {
+        if let AckSeal::Sealed(sealed) = self.seal_ack(&peer, &owed, self.room(&ck)) {
+            self.outq.push(Out {
                 ck,
                 frame: Frame::sealed(sealed),
                 tag: Tag::None,
-            }),
-            Some(hub) => {
-                // Through the mailbox: the ACK rides as a custody item.
-                self.send_control(&ck, &hub, Kind::CustodyPut, encode_put(&peer, &sealed));
+            });
+        }
+    }
+
+    /// The ACK packet for `peer` within `room` sealed bytes, unless a message
+    /// request from it is pending (never ACKed until accepted, §7.2 (3)).
+    fn seal_ack(&mut self, peer: &NodeId, owed: &Owed, room: usize) -> AckSeal {
+        if !self.can_seal() {
+            return AckSeal::NotNow;
+        }
+        if self.request_pending(peer) {
+            return AckSeal::Never;
+        }
+        let Some(keys) = self.keys.get(peer) else {
+            return AckSeal::Never;
+        };
+        let Ok(snap) = self.store.rx_snapshot(peer.as_bytes(), STREAM_1TO1) else {
+            self.counters.errors += 1;
+            return AckSeal::NotNow;
+        };
+        let budget = payload_budget(room, false, MsgSeq::CONTROL, None, false).unwrap_or(0);
+        let Some(block) = build_ack_block(&snap, owed.acked, &owed.strong, budget) else {
+            return AckSeal::Never;
+        };
+        let Ok(p) = AckPayload::build(&*self.sealer, block, peer, STREAM_1TO1, false) else {
+            return AckSeal::Never;
+        };
+        let inner = Inner::new(&self.own, Kind::Ack, MsgSeq::CONTROL, p.encode());
+        match seal_envelope(&*self.sealer, &keys, Priority::Control, &inner) {
+            Ok(sealed) => AckSeal::Sealed(sealed),
+            Err(e) => {
+                self.counters.errors += 1;
+                match e {
+                    EnvelopeError::Sealer(SealerError::Counters(_) | SealerError::Entropy) => {
+                        AckSeal::NotNow
+                    }
+                    _ => AckSeal::Never,
+                }
             }
+        }
+    }
+
+    /// Hand the owed receipts to the home hub, each as a custody item (§9),
+    /// when it is there; they stay owed otherwise, and until it answers
+    /// ([`receipts`]). One that can never be put settles what waited for it.
+    fn put_receipts(&mut self) {
+        if !self.receipts.is_owed() {
+            return;
+        }
+        let Some(hub) = self.home_hub() else {
+            self.receipts = HubReceipts::default();
+            return;
+        };
+        let Some(ck) = self.sendable_conn(&hub) else {
+            return;
+        };
+        if self.keys.get(&hub).is_none() {
+            return;
+        }
+        let room = self.room(&ck).saturating_sub(CUSTODY_WRAP);
+        for (peer, owed) in self.receipts.take_owed(hub) {
+            // The hub's own messages come on its connection, never as items.
+            let ack = if peer == hub {
+                AckSeal::Never
+            } else {
+                self.seal_ack(&peer, &owed, room)
+            };
+            let item = match ack {
+                AckSeal::Sealed(item) => item,
+                AckSeal::Never => {
+                    self.settle_receipt(&hub, &peer, u64::MAX);
+                    continue;
+                }
+                AckSeal::NotNow => {
+                    self.receipts.owe(peer, owed);
+                    continue;
+                }
+            };
+            let nth = self.hub_sent + 1;
+            let put = encode_put(&peer, &item);
+            if self.send_control_tagged(&ck, &hub, Kind::CustodyPut, put, Tag::Receipt(nth)) {
+                self.hub_sent = nth;
+                let sent = PutSent {
+                    ck: ck.clone(),
+                    nth,
+                };
+                self.receipts.put(peer, owed, pkt_ref(&item), sent);
+            } else {
+                self.receipts.owe(peer, owed);
+            }
+        }
+    }
+
+    /// The items of `peer` up to `upto` wait for its receipt no more: the
+    /// stored cursor follows, and the commit after it.
+    fn settle_receipt(&mut self, hub: &NodeId, peer: &NodeId, upto: u64) {
+        if self.receipts.settle(peer, upto) && self.store_cursor(hub) {
+            self.owe_commit();
+        }
+    }
+
+    /// Store the mailbox cursor as far as every receipt is answered.
+    fn store_cursor(&mut self, hub: &NodeId) -> bool {
+        let stored = self
+            .store
+            .advance_cursor(hub.as_bytes(), self.receipts.reach());
+        self.counters.errors += u64::from(stored.is_err());
+        stored.is_ok()
+    }
+
+    fn owe_commit(&mut self) {
+        if let Some(c) = self.receipts.commit_due() {
+            self.commit_owed = Some(self.commit_owed.unwrap_or(0).max(c));
         }
     }
 
@@ -4858,6 +5000,7 @@ impl Core {
     fn on_data(&mut self, opened: &Opened, attributed: bool) {
         let sender = opened.sender.node_id;
         let sb = sender.to_bytes();
+        self.rx_failed = false;
         let mut held = self.request_pending(&sender);
         if self.keys.get(&sender).is_none() {
             // An INTRO from a never-contacted sender: a message request.
@@ -4881,10 +5024,7 @@ impl Core {
                     self.counters.refused_requests += 1;
                     return;
                 }
-                Err(_) => {
-                    self.counters.errors += 1;
-                    return;
-                }
+                Err(e) => return self.not_stored(&e),
             }
             held = true;
         }
@@ -4912,12 +5052,16 @@ impl Core {
                 Ok(FragOffer::Stored { complete: true }) => {
                     ack = self.finish_partial(sender, opened.stream, seq, kind, change);
                 }
-                Ok(FragOffer::Stored { complete: false }) | Ok(FragOffer::DuplicateFragment) => {
-                    ack = true;
+                Ok(FragOffer::Stored { complete: false }) => ack = true,
+                Ok(FragOffer::DuplicateFragment) => {
+                    // The last one may be here and the message not, when the
+                    // store failed in between.
+                    self.finish_partial(sender, opened.stream, seq, kind, change);
+                    ack = !self.rx_failed;
                 }
                 Ok(FragOffer::Delivered(o)) => ack = o.re_ack(),
                 Ok(FragOffer::StaleEpoch | FragOffer::Deferred | FragOffer::Mismatch) => {}
-                Err(_) => self.counters.errors += 1,
+                Err(e) => self.not_stored(&e),
             }
         } else {
             let msg = NewMessage {
@@ -4950,10 +5094,11 @@ impl Core {
                         });
                     }
                 }
-                Err(_) => self.counters.errors += 1,
+                Err(e) => self.not_stored(&e),
             }
         }
         if ack && !held {
+            self.rx_receipt = Some(sender);
             let o = self.ack_owed.entry(sender).or_default();
             o.acked = Some(seq);
             if let Some(s) = strong {
@@ -5108,8 +5253,8 @@ impl Core {
         {
             Ok(Some(w)) => w,
             Ok(None) => return false,
-            Err(_) => {
-                self.counters.errors += 1;
+            Err(e) => {
+                self.not_stored(&e);
                 return false;
             }
         };
@@ -5137,11 +5282,17 @@ impl Core {
                 }
                 o.deliver() || o.re_ack()
             }
-            Err(_) => {
-                self.counters.errors += 1;
+            Err(e) => {
+                self.not_stored(&e);
                 false
             }
         }
+    }
+
+    /// The store refused what a contact sent.
+    fn not_stored(&mut self, e: &StoreError) {
+        self.counters.errors += 1;
+        self.rx_failed |= e.may_pass();
     }
 
     /// §6.1 at the sender: delivered messages leave the outbox; listed
@@ -5577,12 +5728,13 @@ impl Core {
         let Ok(ack) = CustodyAck::decode(payload) else {
             return;
         };
+        let status = ack.receipt.status;
+        let member = status != CustodyStatus::RejectUnenrolled;
         let Some(((id, idx), first)) = self.custody_pending.remove(&ack.receipt.pkt_ref) else {
-            return;
+            return self.on_receipt_ack(ck, sender, &ack.receipt.pkt_ref, status);
         };
         self.custody_inflight.remove(&(id, idx));
         if ck == Some(&first.ck) {
-            let member = ack.receipt.status != CustodyStatus::RejectUnenrolled;
             self.resend_ignored(sender, &first, member);
         }
         let Some((count, peer)) = self.tx.get(&id).map(|m| (m.count, m.peer)) else {
@@ -5615,12 +5767,37 @@ impl Core {
         }
     }
 
+    /// The home hub answered a receipt's put. Its items wait no more,
+    /// whatever the verdict: it holds the receipt, or it never will, or it
+    /// has no room, and then the receipt goes again at the next link-up, as a
+    /// refused message does. Asking again at once would loop.
+    fn on_receipt_ack(
+        &mut self,
+        ck: Option<&ConnKey>,
+        hub: &NodeId,
+        pkt_ref: &[u8; 16],
+        status: CustodyStatus,
+    ) {
+        let Some(put) = self.receipts.answered(pkt_ref) else {
+            return;
+        };
+        if status == CustodyStatus::RejectFull {
+            self.receipts.refuse(put.peer, put.owed);
+        }
+        self.settle_receipt(hub, &put.peer, put.upto);
+        if ck == Some(&put.sent.ck) {
+            let member = status != CustodyStatus::RejectUnenrolled;
+            self.resend_ignored(hub, &put.sent, member);
+        }
+    }
+
     /// The home hub answered a fragment whose first put on the connection was
     /// `put`. It answers there in order and at once (§9: `on_custody_put`,
     /// `on_fetch`), so whatever last went out before `put` and has no answer
     /// was ignored: a packet its window judged stale, or one lost on the way.
     /// Those fragments leave the flight and are put again in message order,
     /// the same stored bytes (the hub dedups by `pkt_ref`); an ignored
+    /// receipt is owed again ([`receipts`]); an ignored
     /// `MAILBOX_FETCH` is sent again to a hub this node is a `member` of, or
     /// that hub would stream nothing here.
     ///
@@ -5648,6 +5825,7 @@ impl Core {
                 self.pump_set.insert(m.peer);
             }
         }
+        self.receipts.lost(|p| p.ck == put.ck && p.nth < put.nth);
         let conn = self.conns.get_mut(&put.ck).filter(|_| member);
         if let Some(c) = conn.filter(|c| c.fetching.is_some_and(|nth| nth < put.nth)) {
             c.fetching = None;
@@ -5673,14 +5851,35 @@ impl Core {
         let item = item.to_vec();
         self.counters.items_received += 1;
         self.rx_unstored = false;
+        self.rx_failed = false;
+        self.rx_receipt = None;
         self.on_sealed(None, &item);
-        let unstored = std::mem::take(&mut self.rx_unstored);
+        let new = self.receipts.arrives(&hub, seq);
+        // One that was taken before is on the disk, whatever its copy met:
+        // holding it would wait for an item that never comes again.
+        let unstored = std::mem::take(&mut self.rx_unstored) && new;
+        let failed = std::mem::take(&mut self.rx_failed) && new;
+        let receipt = self
+            .rx_receipt
+            .take()
+            .map(|p| (p, self.ack_owed.get(&p).cloned().unwrap_or_default()));
         if !self.cursor_may_pass(hub, seq, unstored) {
             return;
         }
-        match self.store.advance_cursor(hub.as_bytes(), seq) {
-            Ok(c) => self.commit_owed = Some(self.commit_owed.unwrap_or(0).max(c)),
-            Err(_) => self.counters.errors += 1,
+        // An item that owes a receipt is durable by its own transaction (or
+        // was before), and the cursor stays below it until the hub has the
+        // receipt. The cursor's transaction makes any other item durable.
+        let waits = receipt.is_some();
+        self.receipts.taken(hub, seq, receipt);
+        if failed {
+            self.receipts.failed(seq);
+        } else if waits && self.receipts.ask_at_once() {
+            if let Some(ck) = self.sendable_conn(&hub) {
+                self.fetch_from_hub(&ck, &hub);
+            }
+        }
+        if waits || self.store_cursor(&hub) {
+            self.owe_commit();
         }
     }
 
@@ -5767,6 +5966,10 @@ impl Core {
                 let _ = r.send(Ok(()));
             }
             return;
+        }
+        if self.home_hub() != Some(*sender) {
+            self.left_hub();
+            self.receipts.at(*sender);
         }
         self.settings.home_hub = Some(HomeHub {
             node_id: *sender,
@@ -5918,6 +6121,7 @@ impl Core {
             m.hub_rejected = false;
         }
         self.custody_inflight.clear();
+        self.receipts.lost(|_| true);
         self.pump_set.extend(peers);
     }
 
@@ -6111,6 +6315,9 @@ impl Core {
         self.pin(&ann, &announce, Trust::Tofu)?;
         self.store.request_remove(id.as_bytes())?;
         self.ack_owed.entry(id).or_default();
+        // The request may have come through the hub, which then holds the
+        // sender's copy: the receipt goes there whatever the route.
+        self.receipts.owe(id, Owed::default());
         self.pump_set.insert(id);
         self.contact_event(id, ContactChange::Updated);
         Ok(())
@@ -6191,6 +6398,12 @@ impl Core {
             }
         }
         self.rebuild_keys();
+        // Its items wait for no receipt any more, or the next fetch would
+        // bring them, and with them the forgotten one as a new request.
+        self.receipts.drop_peer(&id);
+        if let Some(hub) = self.home_hub() {
+            self.settle_receipt(&hub, &id, u64::MAX);
+        }
         self.contact_event(id, ContactChange::Removed);
         Ok(())
     }
@@ -6209,15 +6422,22 @@ impl Core {
                 d.release(addr);
             }
         }
+        self.receipts = HubReceipts::default();
+        self.left_hub();
+        self.pump_all();
+        self.settings_changed();
+        self.fabric_changed();
+    }
+
+    /// What waits for the home hub, or counts by its sequences, is not the
+    /// next one's.
+    fn left_hub(&mut self) {
         self.commit_owed = None;
         self.custody_inflight.clear();
         self.custody_pending.clear();
         for m in self.tx.values_mut() {
             m.hub_rejected = false;
         }
-        self.pump_all();
-        self.settings_changed();
-        self.fabric_changed();
     }
 
     /// The `node1…` contact's card arrived (or it was scanned): it leaves
@@ -9571,8 +9791,8 @@ mod tests {
             (m, by_hand)
         }
 
-        /// What the member sends the hub now: kinds, and a put's item.
-        fn takes(&self, c: &mut Core) -> Vec<(Kind, Vec<u8>)> {
+        /// What the member sends the hub now: kinds and payloads.
+        fn frames(&self, c: &mut Core) -> Vec<(Kind, Vec<u8>)> {
             c.flush();
             std::mem::take(&mut c.outq)
                 .into_iter()
@@ -9580,11 +9800,76 @@ mod tests {
                 .map(|o| {
                     let o = open_envelope(&self.hub, &o.frame.bytes, &|_| vec![self.member])
                         .expect("opens");
-                    let p = &o.inner.payload;
-                    let item = decode_put(p).map_or(Vec::new(), |(_, i)| i.to_vec());
-                    (o.inner.kind, item)
+                    (o.inner.kind, o.inner.payload)
                 })
                 .collect()
+        }
+
+        /// What the member sends the hub now: kinds, and a put's item.
+        fn takes(&self, c: &mut Core) -> Vec<(Kind, Vec<u8>)> {
+            let item = |p: Vec<u8>| decode_put(&p).map_or(Vec::new(), |(_, i)| i.to_vec());
+            let frames = self.frames(c);
+            frames.into_iter().map(|(k, p)| (k, item(p))).collect()
+        }
+
+        /// The hub streams message `n` of `from` as its item `seq`.
+        fn streams(&self, c: &mut Core, from: &TestSealer, seq: u64, n: u32) {
+            let text = MessageBody::text(format!("m{n}")).encode();
+            self.streams_a(c, from, seq, (Kind::Msg, n), text);
+        }
+
+        fn streams_a(
+            &self,
+            c: &mut Core,
+            from: &TestSealer,
+            seq: u64,
+            (kind, n): (Kind, u32),
+            payload: Vec<u8>,
+        ) {
+            let inner = Inner::new(&from.node_id(), kind, MsgSeq::new(1, n), payload);
+            self.streams_inner(c, from, seq, inner);
+        }
+
+        fn streams_inner(&self, c: &mut Core, from: &TestSealer, seq: u64, inner: Inner) {
+            let item = seal_envelope(from, &self.member, Priority::Interactive, &inner);
+            let item = encode_item(seq, &item.expect("sealed"));
+            self.says(c, &self.ck, Kind::MailboxItem, item);
+        }
+
+        /// The member puts one receipt, for a message of `from`, and nothing
+        /// else: its item.
+        fn receipt(&self, c: &mut Core, from: &TestSealer, n: u32) -> Vec<u8> {
+            let mut out = self.frames(c);
+            assert_eq!(out.len(), 1, "one frame: {out:?}");
+            let (kind, put) = out.remove(0);
+            assert_eq!(kind, Kind::CustodyPut);
+            self.acks(from, &put, n)
+        }
+
+        /// `put` carries `from` an ACK of its message `n`.
+        fn acks(&self, from: &TestSealer, put: &[u8], n: u32) -> Vec<u8> {
+            let (dest, item) = decode_put(put).expect("put");
+            assert_eq!(dest, from.node_id());
+            let o = open_envelope(from, item, &|_| vec![self.member]).expect("opens");
+            let ack = AckPayload::decode(&o.inner.payload).expect("ack");
+            assert!(ack.block.acks(MsgSeq::new(1, n)));
+            item.to_vec()
+        }
+
+        /// The connection dies, and the member is back at its hub.
+        fn reconnects(&self, c: &mut Core) {
+            c.drop_conn(&self.ck);
+            assert_eq!(self.frames(c), vec![], "nothing goes to a hub that is away");
+            let conn = Conn {
+                attributed: Some(self.hub.node_id()),
+                ..Conn::default()
+            };
+            c.conns.insert(self.ck.clone(), conn);
+            c.hub_link_up(&self.ck);
+        }
+
+        fn cursor(&self, c: &Core) -> u64 {
+            c.store.cursor(self.hub.node_id().as_bytes()).expect("read")
         }
 
         fn says(&self, c: &mut Core, ck: &ConnKey, kind: Kind, payload: Vec<u8>) {
@@ -9752,6 +10037,367 @@ mod tests {
             let fourth = h.put_one(c, "fourth");
             h.answers(c, &ck, &fourth, CustodyStatus::RejectUnenrolled);
             assert_eq!(h.takes(c), vec![]);
+        })
+        .await
+        .expect("actor");
+    }
+
+    fn cursor_frame(kind: Kind, cursor: u64) -> (Kind, Vec<u8>) {
+        (kind, encode_cursor(cursor))
+    }
+
+    /// §6.1 through §9: the mailbox cursor, stored and committed, passes an
+    /// item once the hub answered the receipt it owes, whatever the answer;
+    /// the receipt goes again after a lost connection and never otherwise.
+    #[tokio::test]
+    async fn a_receipt_is_owed_until_the_hub_answers_its_put() {
+        let (m, h) = HubByHand::new().await;
+        let sealer = m.sealer.clone();
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            let commit = |s| cursor_frame(Kind::MailboxCommit, s);
+            let all = [
+                CustodyStatus::Accepted,
+                CustodyStatus::Duplicate,
+                CustodyStatus::RejectFull,
+                CustodyStatus::RejectUnknownDest,
+                CustodyStatus::RejectUnenrolled,
+            ];
+            for (n, status) in (1..).zip(all) {
+                h.streams(c, &bob, n.into(), n);
+                let receipt = h.receipt(c, &bob, n);
+                assert_eq!(h.frames(c), vec![], "{status:?}: once");
+                assert_eq!(h.cursor(c), u64::from(n) - 1, "{status:?}: waits");
+                h.answers(c, &ck, &receipt, status);
+                assert_eq!(h.frames(c), vec![commit(n.into())], "{status:?}");
+                assert_eq!(h.cursor(c), u64::from(n));
+                h.answers(c, &ck, &receipt, status);
+                assert_eq!(h.frames(c), vec![], "{status:?}: settled");
+            }
+
+            // 6 is stored and its receipt dies with the connection, as does
+            // the one a write error kept back.
+            h.streams(c, &bob, 6, 6);
+            let lost = h.receipt(c, &bob, 6);
+            let nth = c.hub_sent;
+            let e = std::io::Error::new(std::io::ErrorKind::WouldBlock, "write queue full");
+            c.on_sent(&ck, Tag::Receipt(nth), Err(LinkError::Io(e)));
+            assert_eq!(h.frames(c), vec![], "one try in a round");
+            c.receipts.paused = false; // the round ends
+            assert_ne!(h.receipt(c, &bob, 6), lost);
+            h.reconnects(c);
+            let mut out = h.frames(c);
+            let again = h.acks(&bob, &out.pop().expect("put").1, 6);
+            // It has 6; the stored cursor is for a restart, which has not.
+            let fetch = cursor_frame(Kind::MailboxFetch, 6);
+            assert_eq!(out, [fetch, commit(5)]);
+            // 6 comes again all the same: stored once, acknowledged again.
+            h.streams(c, &bob, 6, 6);
+            let second = h.receipt(c, &bob, 6);
+            h.answers(c, &ck, &lost, CustodyStatus::Accepted);
+            assert_eq!((h.frames(c), h.cursor(c)), (vec![], 5), "that one was lost");
+            h.answers(c, &ck, &again, CustodyStatus::Accepted);
+            assert_eq!((h.frames(c), h.cursor(c)), (vec![commit(6)], 6));
+            h.answers(c, &ck, &second, CustodyStatus::Accepted);
+            assert_eq!(h.frames(c), vec![]);
+            assert_eq!(c.thread(h.bob, 100).expect("rows").messages.len(), 6);
+
+            // The counters take no write: the receipt waits for one that does.
+            h.streams(c, &bob, 7, 7);
+            sealer.fail_send.store(true, Ordering::SeqCst);
+            assert_eq!((h.frames(c), h.cursor(c)), (vec![], 6));
+            sealer.fail_send.store(false, Ordering::SeqCst);
+            let seventh = h.receipt(c, &bob, 7);
+            h.answers(c, &ck, &seventh, CustodyStatus::Accepted);
+            assert_eq!((h.frames(c), h.cursor(c)), (vec![commit(7)], 7));
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// A hub that answers no receipt (its store takes no write) still streams
+    /// all it holds: the commit waits half its window at most. The next
+    /// link-up asks once for all of it.
+    #[tokio::test]
+    async fn a_hub_that_answers_no_receipt_still_streams_everything() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            let mut window = PushWindow::default();
+            window.fetch(0);
+            for n in 1..=200u32 {
+                assert!(window.room() > 0, "stalled at {n}");
+                window.pushed(n.into());
+                h.streams(c, &bob, n.into(), n);
+                for (kind, p) in h.frames(c) {
+                    if kind == Kind::MailboxCommit {
+                        window.commit(decode_cursor(&p).expect("cursor"));
+                    } else {
+                        h.acks(&bob, &p, n);
+                    }
+                }
+            }
+            assert_eq!(c.thread(h.bob, 1000).expect("rows").messages.len(), 200);
+            assert_eq!(h.cursor(c), 0, "a restart asks for all of it");
+            h.reconnects(c);
+            let out = h.frames(c);
+            let kinds: Vec<Kind> = out.iter().map(|(k, _)| *k).collect();
+            assert_eq!(kinds, vec![Kind::MailboxFetch, Kind::CustodyPut]);
+            let receipt = h.acks(&bob, &out[1].1, 200);
+            h.answers(c, &ck, &receipt, CustodyStatus::Accepted);
+            // nothing came for the fetch before it: once per link-up it is asked again
+            let after = [Kind::MailboxFetch, Kind::MailboxCommit].map(|k| cursor_frame(k, 200));
+            assert_eq!(h.frames(c), after);
+            assert_eq!(h.cursor(c), 200);
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// A receipt that the hub had no room for goes again at the next
+    /// link-up, and only there; its item waits no more.
+    #[tokio::test]
+    async fn a_receipt_the_hub_had_no_room_for_goes_again_at_the_next_link_up() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            h.streams(c, &bob, 1, 1);
+            let refused = h.receipt(c, &bob, 1);
+            h.answers(c, &ck, &refused, CustodyStatus::RejectFull);
+            assert_eq!(h.frames(c), vec![cursor_frame(Kind::MailboxCommit, 1)]);
+            assert_eq!((h.frames(c), h.cursor(c)), (vec![], 1));
+            let hello = [Kind::MailboxFetch, Kind::MailboxCommit].map(|k| cursor_frame(k, 1));
+            for full in [true, false] {
+                h.reconnects(c);
+                let mut out = h.frames(c);
+                let again = h.acks(&bob, &out.pop().expect("put").1, 1);
+                assert_eq!(out, hello);
+                let status = match full {
+                    true => CustodyStatus::RejectFull,
+                    false => CustodyStatus::Accepted,
+                };
+                h.answers(c, &ck, &again, status);
+                // the hub answered nothing to the fetch before it
+                assert_eq!(h.frames(c), vec![cursor_frame(Kind::MailboxFetch, 1)]);
+            }
+            h.reconnects(c);
+            assert_eq!(h.frames(c), hello, "taken: never again");
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// The copy of an item that was taken before holds nothing when the store
+    /// fails on it: that item never comes again, so nothing would end the
+    /// wait, and every later item would be refused.
+    #[tokio::test]
+    async fn a_failing_store_on_an_items_copy_holds_nothing_up() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            let op = |c: &mut Core, n: u32| {
+                h.streams_a(c, &bob, n.into(), (Kind::AgentOp, n), vec![7; 9]);
+            };
+            for n in 1..=3 {
+                op(c, n);
+            }
+            h.reconnects(c);
+            let errors = c.counters.errors;
+            c.store.conn.execute_batch("BEGIN").expect("begin");
+            op(c, 2);
+            c.store.conn.execute_batch("ROLLBACK").expect("rollback");
+            assert!(c.counters.errors > errors, "the store failed on it");
+            op(c, 4);
+            let (_, item) = h.takes(c).pop().expect("the receipt");
+            h.answers(c, &ck, &item, CustodyStatus::Accepted);
+            assert_eq!(h.cursor(c), 4);
+
+            // One that was never taken does: it has to come again first.
+            c.store.conn.execute_batch("BEGIN").expect("begin");
+            op(c, 5);
+            c.store.conn.execute_batch("ROLLBACK").expect("rollback");
+            op(c, 6);
+            h.reconnects(c);
+            assert_eq!(h.frames(c)[0], cursor_frame(Kind::MailboxFetch, 4));
+            op(c, 5);
+            op(c, 6);
+            let (_, item) = h.takes(c).pop().expect("the receipt");
+            h.answers(c, &ck, &item, CustodyStatus::Accepted);
+            assert_eq!(h.cursor(c), 6);
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// Messages that met a store which could not write (a full disk) come
+    /// again once it can, or at the next link-up. What came after them is
+    /// taken all the same, and the stored cursor passes none of them, though
+    /// items of the old stream arrive after the fetch, the link dies before
+    /// the new one, or the message fails again.
+    #[tokio::test]
+    async fn messages_that_a_full_disk_refused_come_again() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            let stranger = TestSealer::from_label("nobody");
+            let rows = |c: &Core| c.thread(h.bob, 1000).expect("rows").messages.len();
+            let stream = |c: &mut Core, full: bool, from: u32, to: u32| {
+                let sql = format!("PRAGMA query_only = {full}");
+                c.store.conn.execute_batch(&sql).expect("pragma");
+                for n in from..=to {
+                    h.streams(c, &bob, n.into(), n);
+                }
+            };
+            // The member's frames, its receipt for `n` answered.
+            let answered = |c: &mut Core, n: u32| {
+                let mut out = h.frames(c);
+                let put = out.iter().position(|(k, _)| *k == Kind::CustodyPut);
+                let (_, put) = out.remove(put.expect("a receipt"));
+                h.answers(c, &ck, &h.acks(&bob, &put, n), CustodyStatus::Accepted);
+                out.extend(h.frames(c));
+                out
+            };
+            let fetch = |s| cursor_frame(Kind::MailboxFetch, s);
+            let commit = |s| cursor_frame(Kind::MailboxCommit, s);
+            stream(c, false, 1, 1);
+            assert_eq!(answered(c, 1), vec![commit(1)]);
+
+            stream(c, true, 2, 2);
+            stream(c, false, 3, 3);
+            assert_eq!(answered(c, 3), vec![fetch(1)], "at once");
+            stream(c, false, 4, 4); // was on its way
+            assert_eq!((answered(c, 4), h.cursor(c)), (vec![], 1));
+            h.reconnects(c);
+            assert_eq!(h.frames(c), vec![fetch(1), commit(1)]);
+            stream(c, true, 2, 2);
+            stream(c, false, 3, 3);
+            assert_eq!(answered(c, 3), vec![fetch(1)], "once per link-up");
+            assert_eq!((rows(c), h.cursor(c)), (3, 1));
+            stream(c, false, 2, 4);
+            assert_eq!(answered(c, 4), vec![commit(4)]);
+            assert_eq!((rows(c), h.cursor(c)), (4, 4));
+
+            // More than the hub's half window, and no second try on this link.
+            stream(c, true, 5, 44);
+            stream(c, false, 45, 45);
+            assert_eq!(answered(c, 45), vec![commit(45)], "the mailbox goes on");
+            assert_eq!((rows(c), h.cursor(c)), (5, 4));
+            h.reconnects(c);
+            assert_eq!(h.frames(c), vec![fetch(4), commit(4)]);
+            stream(c, false, 5, 45);
+            assert_eq!(answered(c, 45), vec![commit(36), commit(45)]);
+            assert_eq!((rows(c), h.cursor(c)), (45, 45));
+
+            // The hub holds 46 no more when it is asked for: given up.
+            stream(c, true, 46, 46);
+            stream(c, false, 47, 47);
+            assert_eq!(answered(c, 47), vec![fetch(45)]);
+            h.streams(c, &stranger, 48, 1); // owes no receipt
+            assert_eq!((h.frames(c), h.cursor(c)), (vec![], 45));
+            stream(c, false, 47, 47);
+            assert_eq!(answered(c, 47), vec![commit(47)]);
+            assert_eq!((rows(c), h.cursor(c)), (46, 47));
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// The last fragment is stored and the disk is full before the message
+    /// is: the fragment's next copy finishes it.
+    #[tokio::test]
+    async fn a_message_whose_last_step_failed_is_finished_by_the_next_copy() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let bob = TestSealer::from_label("bob");
+            let body = MessageBody::text("in two halves").encode();
+            let (one, two) = body.split_at(body.len() / 2);
+            let half = |c: &mut Core, seq: u64, idx: u8| {
+                let part = if idx == 0 { one } else { two }.to_vec();
+                let mut inner = Inner::new(&bob.node_id(), Kind::Msg, MsgSeq::new(1, 1), part);
+                inner.frag = Some(crate::envelope::FragPos { idx, count: 2 });
+                h.streams_inner(c, &bob, seq, inner);
+            };
+            let rows = |c: &Core| c.thread(h.bob, 100).expect("rows").messages.len();
+            half(c, 1, 0);
+            let stop = "CREATE TEMP TRIGGER stop BEFORE INSERT ON messages
+                        BEGIN SELECT RAISE(ABORT, 'no'); END";
+            c.store.conn.execute_batch(stop).expect("trigger");
+            half(c, 2, 1);
+            assert_eq!(rows(c), 0);
+            c.store
+                .conn
+                .execute_batch("DROP TRIGGER stop")
+                .expect("drop");
+            half(c, 2, 1);
+            assert_eq!(rows(c), 1);
+            half(c, 2, 1);
+            assert_eq!(rows(c), 1, "once");
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// A commit that was lost with its link goes again once the receipts it
+    /// did not wait for are answered, though no item comes any more.
+    #[tokio::test]
+    async fn a_commit_lost_with_its_link_goes_again() {
+        let (m, h) = HubByHand::new().await;
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            for n in 1..=32 {
+                h.streams(c, &bob, n.into(), n);
+            }
+            let kinds: Vec<Kind> = h.frames(c).iter().map(|(k, _)| *k).collect();
+            assert_eq!(kinds, vec![Kind::CustodyPut, Kind::MailboxCommit]);
+            h.reconnects(c);
+            let (_, put) = h.frames(c).pop().expect("the receipt");
+            let receipt = h.acks(&bob, &put, 32);
+            h.answers(c, &ck, &receipt, CustodyStatus::Accepted);
+            assert!(h.frames(c).contains(&cursor_frame(Kind::MailboxCommit, 32)));
+        })
+        .await
+        .expect("actor");
+    }
+
+    /// A receipt the hub ignored goes again when it answers a later put, one
+    /// try per answer, and holds only its own item and what came after it. A
+    /// receipt that can never be put (its sender was forgotten) holds
+    /// nothing.
+    #[tokio::test]
+    async fn an_ignored_receipt_goes_again_and_an_impossible_one_holds_nothing() {
+        let (m, h) = HubByHand::new().await;
+        let carol = TestSealer::from_label("carol");
+        pin_on(&m, &carol, Trust::Oob).await;
+        m.f.call(move |c| {
+            let (ck, bob) = (h.ck.clone(), TestSealer::from_label("bob"));
+            h.streams(c, &carol, 3, 1);
+            let first = h.receipt(c, &carol, 1);
+            h.answers(c, &ck, &first, CustodyStatus::Accepted);
+            assert_eq!(h.frames(c), vec![cursor_frame(Kind::MailboxCommit, 3)]);
+
+            h.streams(c, &bob, 5, 1);
+            h.receipt(c, &bob, 1);
+            h.streams(c, &carol, 6, 2);
+            let second = h.receipt(c, &carol, 2);
+            h.answers(c, &ck, &second, CustodyStatus::Accepted);
+            h.receipt(c, &bob, 1);
+            assert_eq!(h.cursor(c), 3, "below bob's");
+            for i in 0..5 {
+                let later = h.put_one(c, &format!("{i}"));
+                h.answers(c, &ck, &later, CustodyStatus::Accepted);
+                h.receipt(c, &bob, 1);
+                h.answers(c, &ck, &later, CustodyStatus::Accepted);
+                assert_eq!(h.frames(c), vec![], "{i}: once");
+            }
+            assert_eq!(h.cursor(c), 3);
+
+            c.forget(h.bob).expect("forgotten");
+            assert_eq!(h.cursor(c), 6);
+            assert_eq!(h.frames(c), vec![cursor_frame(Kind::MailboxCommit, 6)]);
+            h.reconnects(c);
+            let hello = [Kind::MailboxFetch, Kind::MailboxCommit].map(|k| cursor_frame(k, 6));
+            assert_eq!(h.frames(c), hello);
+            assert_eq!(h.frames(c), vec![]);
         })
         .await
         .expect("actor");

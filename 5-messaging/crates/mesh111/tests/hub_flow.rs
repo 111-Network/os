@@ -241,8 +241,12 @@ async fn hub_killed_mid_transfer_resumes_by_cursor() {
 
     let m1 = a.f.send(b.ident.id(), "one", None).await.unwrap();
     until_state(&a.f, m1, MsgState::Delivered, 10).await;
+    // His cursor passes it once the hub answered his receipt (§9).
+    until(10, || async {
+        (b.f.status().await.unwrap().hub.cursor > 0).then_some(())
+    })
+    .await;
     let c1 = b.f.status().await.unwrap().hub.cursor;
-    assert!(c1 > 0, "bob committed his cursor");
     let items_before = b.f.status().await.unwrap().counters.items_received;
 
     // Bob leaves; two more go into custody.
@@ -276,7 +280,10 @@ async fn hub_killed_mid_transfer_resumes_by_cursor() {
         2,
         "items above the cursor only"
     );
-    assert!(st.hub.cursor > c1);
+    until(10, || async {
+        (b.f.status().await.unwrap().hub.cursor > c1).then_some(())
+    })
+    .await;
 }
 
 /// Read every frame a raw `tcp-lan` peer receives within `ms`.

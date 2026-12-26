@@ -424,6 +424,19 @@ whose hub is not yours stays `queued`, reason "their hub is not yours; it is del
   *As built (2026-12-25, two power cuts in a row):* a `MAILBOX_COMMIT` opens the hub's stream on that connection as a fetch does. A
   `CUSTODY_ACK` makes the member send again the unanswered puts it last sent before that put's first fragment, and its unanswered fetch,
   the fetch once per link-up: a packet the hub dropped (an unproven counter) is repeated on the hub's next word, never on a timer.
+  *As built (2026-12-25, a hub killed with a receipt on its way):* a delivery ACK (§6.1) that goes through the hub is owed until the hub
+  answers its `CUSTODY_PUT`, whatever the status. The member's stored cursor stays below the lowest item whose ACK has no answer: after a
+  crash the fetch starts there, that item comes again and the duplicate is re-ACKed. A member that lives fetches after the last item it
+  took, so links that each die early still bring the whole backlog, and nothing twice. What a lost connection took goes again at the next
+  link-up, and so does what the hub had no room for; what the hub ignored goes on its next answer. `MAILBOX_COMMIT` waits too, for 32 items
+  at most (half the hub's push window), so a hub that answers no put still streams all it holds. An ACK that can never be put (a forgotten
+  contact, a pending request) holds nothing. An item whose sender is connected directly is ACKed there and through the hub: a sender sends
+  again what a direct connection lost, but not what the hub holds for it. An item that the store could not write (a full disk) keeps the
+  cursor below it too: the member asks for it again as soon as the store takes an item, once per link-up, else at the next link-up. A commit
+  may pass it after 32 more items, so that one bad spot on a disk does not stop the mailbox: the hub evicts a committed item first, and
+  hands it out until then. At a change of home hub nothing counted at the old one is kept; the owed ACKs go to the new one. **Left:** two
+  ACKs wait in memory only, that of a request accepted while the hub was away and one that the hub had no room for. If the member stops
+  before the next link-up, their sender reads "relayed" until the next message between the two.
 - **Cross-hub custody (Layer 7 §5)** is single-copy push: the origin hub hands each held item to the dest's hub, or to its carrier, with `CUSTODY_PUT`, and the receiving hub applies its own gate. Multi-copy replication, if built, reconciles `pkt_ref` sets; the §4 vectors are not computable by a hub (`n` is sealed).
 - The hub never opens items; it sees `dest`, size, `prio_flags`, `dest_hint`, counters.
 
