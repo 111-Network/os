@@ -909,27 +909,13 @@ impl BootClock {
     pub fn now() -> BootClock {
         BootClock {
             boot_id: read_boot_id(Path::new(BOOT_ID_PATH)),
-            boot_s: boottime_s().unwrap_or(0),
+            boot_s: crate::util::clock::since_boot().map_or(0, |d| d.as_secs()),
         }
     }
 }
 
-/// `CLOCK_BOOTTIME` in whole seconds (monotonic, counts suspend).
-fn boottime_s() -> Option<u64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid, writable timespec; CLOCK_BOOTTIME is a valid clock id on Linux.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    if rc != 0 {
-        return None;
-    }
-    u64::try_from(ts.tv_sec).ok()
-}
-
 /// The boot id in `path` (hex digits and dashes), size checked before the read.
-fn read_boot_id(path: &Path) -> Option<String> {
+pub(crate) fn read_boot_id(path: &Path) -> Option<String> {
     let bytes = read_capped(path, BOOT_ID_MAX).ok()?;
     let id = std::str::from_utf8(&bytes).ok()?.trim();
     (!id.is_empty() && id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))

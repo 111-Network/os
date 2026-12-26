@@ -3426,6 +3426,7 @@ mod tests {
             previous: "2026.10.12".into(),
             deadline_epoch: 1_763_280_000,
             health_confirmed: false,
+            ..Default::default()
         };
         assert_eq!(
             NewEvidence::update_tombstone(&j).excerpt(),

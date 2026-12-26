@@ -429,6 +429,7 @@ mod tests {
                 previous: OLD.into(),
                 deadline_epoch: 0,
                 health_confirmed,
+                ..Default::default()
             }
             .write(&self.state().join(JOURNAL))
             .unwrap();

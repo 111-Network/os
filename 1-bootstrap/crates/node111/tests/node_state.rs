@@ -1280,6 +1280,7 @@ fn the_start_heeds_an_update_without_copy_and_the_pass_ends_the_window() {
             previous: "2026.11.1".into(),
             deadline_epoch: 0,
             health_confirmed: false,
+            ..Default::default()
         };
         let path = layout.state_dir().join("update.json");
         journal.write(&path).unwrap();

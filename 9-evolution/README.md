@@ -1658,8 +1658,8 @@ baseline and idle RSS under its ceiling (G7, extended). A change to the first co
 ## 24. Plan corrections recorded
 
 **From the brief §4 (items 1-19), with what this spec does.** (1) `L1:183` (the brief cited `:158`): the probation wording corrected (§23 L1 item 5); the 5 s
-probation tick (`N/mod.rs:140`) runs with no probation pending, a Layer 1 timer for the trim list; the deadline is wall-clock epoch seconds
-(`NI/update_guard.rs:90-93`). · (2) `L1:156` (cited `:131`) and `L1:185` (cited `:160`): §3.3 and §12.6. · (3) `L3:51` "restarts a dead child ≤10 s" holds
+probation tick (`N/mod.rs:140`) runs with no probation pending, a Layer 1 timer for the trim list; the deadline was wall-clock epoch seconds
+(`NI/update_guard.rs:90-93`; since 2026-12-26 it is the seconds of one boot, security.md S4). · (2) `L1:156` (cited `:131`) and `L1:185` (cited `:160`): §3.3 and §12.6. · (3) `L3:51` "restarts a dead child ≤10 s" holds
 for the first four exits; the fifth in 60 s is `Degraded` until a restart request (`N/supervise.rs:61-71`, `:990-1008`). · (4) `L3:55` does not hold on hubs
 as built (§8.1); `L3:19`, `:35-36` call opencode adopted on hubs while nothing installs it (§8.2); the code comment pins 1.18.18 (`A/src/tasks.rs:33-36`). ·
 (5) `L3:86` G2's "fetches its provider SDK" needs a re-test with the five flags (R07g1 F4). · (6) `L3:48`, `:110` LAN offload is not built on the hub side;

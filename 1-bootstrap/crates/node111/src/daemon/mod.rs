@@ -57,6 +57,7 @@ pub mod watchdog;
 
 use crate::install::categorize::{categorize, Classification, Refusal};
 use crate::install::probe::{self, Env, Facts};
+use crate::probation::{Journal, Watch};
 use dashboard::{ApiState, DashboardState, ErrorState, OfferState, SharedState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -150,50 +151,30 @@ fn read_offer(layout: &DaemonLayout) -> Option<OfferState> {
     })
 }
 
-/// Probation monitor (daemon side, spec §Updates): while a journal is pending,
-/// sustained-green (60s) ⇒ drop `health-confirmed.json`; sustained-red ⇒
-/// drop `revert-request.json` (READY-but-503). The root helper acts on both.
-async fn probation_monitor(layout: DaemonLayout, state: SharedState) {
-    let mut green_since: Option<std::time::Instant> = None;
-    let mut red_since: Option<std::time::Instant> = None;
+/// Probation monitor (daemon side, spec §Updates): while a journal of `release`, the one that runs, is
+/// pending, sustained-green (60s) ⇒ drop `health-confirmed.json`; sustained-red ⇒
+/// drop `revert-request.json` (READY-but-503). The root helper acts on both. Only once the daemon is
+/// READY: its components are green long before its stores are open, and a release that hangs or dies in
+/// between would call itself healthy.
+async fn probation_monitor(
+    _ready: watchdog::Ready,
+    layout: DaemonLayout,
+    state: SharedState,
+    release: String,
+) {
+    let path = layout.state_dir().join("update.json");
+    let mut watch = Watch::default();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tick.tick().await;
-        let journal = match crate::probation::Journal::read(&layout.state_dir().join("update.json"))
-        {
-            Ok(Some(j)) if j.pending => j,
-            _ => {
-                green_since = None;
-                red_since = None;
-                continue;
-            }
-        };
-        let _ = journal;
+        let journal = Journal::read(&path).ok().flatten();
         let green = health::evaluate(&state.read().unwrap().components) == health::HealthStatus::Ok;
-        if green {
-            red_since = None;
-            let since = green_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= Duration::from_secs(60) {
-                let body = serde_json::json!({"schema": 1, "at": rfc3339_now()});
-                let _ = crate::util::fs::atomic_write(
-                    &layout.state_dir().join("health-confirmed.json"),
-                    body.to_string().as_bytes(),
-                    0o644,
-                );
-                green_since = None;
-            }
-        } else {
-            green_since = None;
-            let since = red_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= Duration::from_secs(60) {
-                let body = serde_json::json!({"schema": 1, "reason": "ready-but-unhealthy", "at": rfc3339_now()});
-                let _ = crate::util::fs::atomic_write(
-                    &layout.state_dir().join("revert-request.json"),
-                    body.to_string().as_bytes(),
-                    0o644,
-                );
-                red_since = None;
-            }
+        let now = std::time::Instant::now();
+        let Some(signal) = watch.look(journal.as_ref(), &release, green, now) else {
+            continue;
+        };
+        if let Err(e) = signal.send(&layout.state_dir(), &release, &rfc3339_now()) {
+            eprintln!("111 daemon: {}: {e:#}", signal.file());
         }
     }
 }
@@ -950,9 +931,6 @@ async fn daemon_main() -> anyhow::Result<()> {
         Arc::new(move || t.load(Ordering::SeqCst))
     };
 
-    // probation monitor (health-confirmed / revert-request signals)
-    tokio::spawn(probation_monitor(layout.clone(), Arc::clone(&state)));
-
     // dashboard (Layer 4, D15): loopback unless LAN sharing is on (settings.json
     // lan_enabled, unless DASHBOARD_LAN in the env file overrides it —
     // bind::lan_config); :11180 + :80
@@ -1174,7 +1152,14 @@ async fn daemon_main() -> anyhow::Result<()> {
     let _agent_events = dashboard::api_v1::relay::start_events(&dashboard.api);
 
     // READY once serving (components may still be warming — /health reflects)
-    watchdog::ready();
+    let ready = watchdog::ready();
+    // probation monitor (health-confirmed / revert-request signals)
+    tokio::spawn(probation_monitor(
+        ready,
+        layout.clone(),
+        Arc::clone(&state),
+        version.clone(),
+    ));
 
     // signals: SIGTERM/SIGINT → graceful; voluntary exit(0) = Layer 9 primitive
     let stop = stop_signal()?;

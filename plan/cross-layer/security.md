@@ -15,7 +15,8 @@ note in the spec it changes.
 | S1 | high (two findings, one cause) | A small TOML text from outside could end the daemon or fill its memory | fixed 2026-12-25, `55eaf94` |
 | S2 | high and low | A web page could act as the owner through a name a neighbour answers for; a second way to end a pairing from the LAN | fixed 2026-12-26 |
 | S3 | high | Anybody who reached a node could take away its ability to meet anyone new, for good | fixed 2026-12-26 |
-| – | three medium, two low | open | with the owner; next in the handoff's order |
+| S4 | medium, and high for what its review found | A wrong clock after an update rolled a healthy release back, data and all; a release that hung at its start called itself healthy | fixed 2026-12-26 |
+| – | two medium, two low | open | with the owner; next in the handoff's order |
 
 ### S1: every TOML text from outside is counted before it is parsed
 
@@ -104,3 +105,36 @@ commit that failed). All five are fixed, each with a test that failed before.
 **Left as it is:** a node serves at most 1,024 peers it knows (contacts, members, pairs); a hub with more cannot answer the next one. A packet refused
 while its sender was a stranger can take one connection if it is replayed after the owner added that sender by card and before the sender's own first
 packet; what is pushed there is sealed to the sender. Both are in the note in `2-identity/README.md`, for the owner.
+
+### S4: an update is judged on a clock nobody can set
+
+**The attack.** After an update a release is on probation for ten minutes: its daemon says "healthy" after 60 s, a root helper writes that down, and a
+root guard goes back to the release before if that never happened. The end of the ten minutes was a time on the wall clock. If that clock jumped
+forward in the first minute or two, the helper threw the daemon's word away as too late, and the update stayed open for good. The next start, that day or
+weeks later, then went back to the old release **and to the copies of the stores made before the update**; what was written since was set aside. It took
+one false NTP answer on the LAN at the right moment, or no attacker at all: a Raspberry Pi without a clock chip that finds the time a minute after its start, or a
+laptop that slept.
+
+**Proven on the real program,** the state of a node 70 s after its flip with the clock one day ahead, `111 update-helper` and then `111 update-guard`: the build before
+the fix says "Nothing", then "probation expired unconfirmed" and goes back; with the fix the release is confirmed and stays.
+
+**The fix.** The ten minutes are counted on the kernel's monotonic clock, which nobody sets; a new boot begins them again and is counted, and at the first start of
+the fourth one after the flip the release has had its time. A word of health is never too late. It names the release it is about, so what one release says of
+itself never confirms, or takes back, another one. As built: `1-bootstrap/README.md` (Probation), `src/probation.rs`.
+
+**What the review found, all fixed.** The worst is older than this fix: the daemon began to watch its health before its stores were open, so a release that hung or
+died in a long migration could call itself healthy after 60 s and was never taken back. It watches only once it serves now, and the compiler holds that
+order. Four were edges of the first version: a waiting word held the guard off for ever, a power cut in the middle of the guard's revert was a new
+chance for the release on half-restored stores, a helper cut in the middle of its revert was not asked again, and a directory in the place of the word pinned a
+node to its old release. An update the helper refuses no longer keeps it from hearing the daemon.
+
+**Tests:** `helper_guard.rs`, `full_disk.rs`, the unit tests of `probation.rs` and `update_guard.rs` (a revert cut at each of its steps and finished in the next boot).
+Every part of the fix was switched off once, and a test failed each time.
+**Gates on the landed tree:** `111d`'s unit tests (1,414) and the 12 suites that touch updates, the installer and the stores, clippy and fmt, the seam map's lint,
+`4-interface/verify/smoke.sh` (120). The CI jobs run locally: all 61 test programs of `1-bootstrap` (2,239 tests), the messaging workspace with its musl
+builds, the UI and the fast tier; red only in the two gate scripts a cloud session cannot run (the handoff's box notes). Not run: a real update under systemd; that is the lab's
+scenario S5, not built yet (the handoff's item 5).
+
+**Left as it is:** the ten minutes also pass while the service is stopped, so a release that is stopped by hand before it was confirmed, and started more than ten
+minutes later, goes back. And a release whose daemon is healthy but whose own update helper never runs goes back at a start after twice the time, as it did
+before: it could never be updated again.

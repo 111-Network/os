@@ -1,5 +1,6 @@
 //! I/O utilities. All filesystem writes that matter are atomic (tmp + fsync + rename).
 
+pub mod clock;
 pub mod fs;
 pub mod hash;
 pub mod http;

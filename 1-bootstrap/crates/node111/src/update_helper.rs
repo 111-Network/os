@@ -22,6 +22,12 @@
 //! T3, the tarball pin, the tree check, the Layer 5 pins). The helper reads no
 //! field naming an origin and has no path that trusts one. It stays a oneshot
 //! (111node-update.path → .service): no process, timer or listener is added.
+//!
+//! **Its passes do not wait on each other.** An update it refuses stays requested, so every later pass
+//! refuses it again: the daemon's word on its own health is taken all the same ([`run_with`]). It counts
+//! for the release the journal and `current` name and no other (`on_probation`), and no clock can make it too late
+//! (`probation.rs`): a release that is healthy and not confirmed is rolled back, stores and all, at
+//! some later start.
 
 use crate::calver::Calver;
 use crate::daemon::updater::stage::safe_unpack;
@@ -30,7 +36,7 @@ use crate::daemon::DaemonLayout;
 use crate::floor::Floor;
 use crate::install::layout;
 use crate::manifest::{ChannelManifest, MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
-use crate::probation::{Journal, PROBATION_SECS};
+use crate::probation::{Journal, Now, Signal};
 use crate::util::fs::{fd_path, open_dir_nofollow, read_regular};
 use crate::util::run::Runner;
 use anyhow::Context;
@@ -201,7 +207,7 @@ pub fn check_min_upgrade_from(
 fn handle_update_request(
     layout: &DaemonLayout,
     runner: &dyn Runner,
-    now_epoch: u64,
+    now: &Now,
     report: &mut HelperReport,
 ) -> anyhow::Result<()> {
     let req_path = layout.state_dir().join("update-request.json");
@@ -293,17 +299,13 @@ fn handle_update_request(
     let dest = releases_dir.join(&version);
     crate::util::fs::replace_dir(&tmp, &dest)?;
 
-    // 4. Journal BEFORE the flip (the actor that survives the restart).
+    // 4. Journal BEFORE the flip (the actor that survives the restart). What the release before said
+    //    of an earlier probation ends with it.
     let previous = current_version(layout).unwrap_or_default();
-    Journal {
-        schema: 1,
-        pending: true,
-        version: version.clone(),
-        previous: previous.clone(),
-        deadline_epoch: now_epoch + PROBATION_SECS,
-        health_confirmed: false,
+    for signal in [Signal::Confirmed, Signal::Revert] {
+        signal.take(&layout.state_dir());
     }
-    .write(&layout.state_dir().join("update.json"))?;
+    Journal::begin(&version, &previous, now).write(&layout.state_dir().join("update.json"))?;
 
     // 5. Advance the monotonic floor (root-written).
     Floor::raise(&layout.state_dir().join("floor.json"), &manifest)?;
@@ -317,28 +319,37 @@ fn handle_update_request(
     Ok(())
 }
 
+/// The open probation the standing `signal` is about: of the release `current` names, or, for a revert
+/// that was cut after its flip, the one it goes back to.
+fn on_probation(layout: &DaemonLayout, signal: Signal) -> anyhow::Result<Option<Journal>> {
+    let state = layout.state_dir();
+    let running = current_version(layout).unwrap_or_default();
+    Ok(Journal::read(&state.join("update.json"))?.filter(|j| {
+        j.pending
+            && signal.says(&state, &j.version)
+            && (running == j.version || signal == Signal::Revert && running == j.previous)
+    }))
+}
+
 /// READY-but-503 revert: the daemon asked for a rollback of its own release.
 fn handle_revert_request(
     layout: &DaemonLayout,
     runner: &dyn Runner,
     report: &mut HelperReport,
 ) -> anyhow::Result<()> {
-    let req_path = layout.state_dir().join("revert-request.json");
-    if read_request(&req_path)?.is_none() {
+    let state = layout.state_dir();
+    if !Signal::Revert.stands(&state) {
         return Ok(());
     }
-    consume(&req_path);
-    let journal = Journal::read(&layout.state_dir().join("update.json"))?;
-    let Some(j) = journal else {
+    let about = on_probation(layout, Signal::Revert);
+    // First: the daemon asks again every minute, as long as it runs and is red.
+    Signal::Revert.take(&state);
+    let Some(j) = about?.filter(|j| !j.previous.is_empty()) else {
         report.actions.push(HelperAction::Nothing);
         return Ok(());
     };
-    if !j.pending || j.previous.is_empty() {
-        report.actions.push(HelperAction::Nothing);
-        return Ok(());
-    }
     flip_current(layout, &j.previous)?;
-    Journal::clear(&layout.state_dir().join("update.json"))?;
+    Journal::clear(&state.join("update.json"))?;
     runner.run("systemctl", &["restart", "111node.service"])?;
     report
         .actions
@@ -348,28 +359,21 @@ fn handle_revert_request(
 
 /// Probation finalization: the daemon's sustained-green signal confirms the
 /// journal; prune to exactly 2 (never during an open probation).
-fn handle_health_confirmed(
-    layout: &DaemonLayout,
-    now_epoch: u64,
-    report: &mut HelperReport,
-) -> anyhow::Result<()> {
-    let signal = layout.state_dir().join("health-confirmed.json");
-    if !signal.exists() {
+fn handle_health_confirmed(layout: &DaemonLayout, report: &mut HelperReport) -> anyhow::Result<()> {
+    let state = layout.state_dir();
+    if !Signal::Confirmed.stands(&state) {
         return Ok(());
     }
-    consume(&signal);
-    let Some(mut j) = Journal::read(&layout.state_dir().join("update.json"))? else {
+    let Some(mut j) = on_probation(layout, Signal::Confirmed)? else {
+        Signal::Confirmed.take(&state);
         report.actions.push(HelperAction::Nothing);
         return Ok(());
     };
-    if !j.pending || now_epoch > j.deadline_epoch {
-        // Expired probations are update-guard's job at the next start.
-        report.actions.push(HelperAction::Nothing);
-        return Ok(());
-    }
     j.health_confirmed = true;
     j.pending = false;
-    j.write(&layout.state_dir().join("update.json"))?;
+    j.write(&state.join("update.json"))?;
+    // Last: until the journal has it, the guard goes by it.
+    Signal::Confirmed.take(&state);
     prune_releases(layout, 2, None)?;
     report
         .actions
@@ -377,17 +381,28 @@ fn handle_health_confirmed(
     Ok(())
 }
 
-/// Full pass over every pending signal (path-unit trigger).
+/// Full pass over every pending signal (path-unit trigger): each handler runs, whatever became of the
+/// ones before it (module doc). The first error is returned, the others are told here.
 pub fn run_with(
     layout: &DaemonLayout,
     runner: &dyn Runner,
-    now_epoch: u64,
+    now: impl Into<Now>,
 ) -> anyhow::Result<HelperReport> {
     let mut report = HelperReport::default();
-    handle_update_request(layout, runner, now_epoch, &mut report)?;
-    handle_revert_request(layout, runner, &mut report)?;
-    handle_health_confirmed(layout, now_epoch, &mut report)?;
-    Ok(report)
+    let done = [
+        handle_update_request(layout, runner, &now.into(), &mut report),
+        handle_revert_request(layout, runner, &mut report),
+        handle_health_confirmed(layout, &mut report),
+    ];
+    for action in &report.actions {
+        eprintln!("111 update-helper: {action:?}");
+    }
+    let mut errors = done.into_iter().filter_map(Result::err);
+    let first = errors.next();
+    for e in errors {
+        eprintln!("111 update-helper: {e:#}");
+    }
+    first.map_or(Ok(report), Err)
 }
 
 /// Production entry (`111 update-helper`, root via 111node-update.service).
@@ -397,12 +412,6 @@ pub fn run() -> anyhow::Result<()> {
         root: crate::util::paths::root(),
         etc: PathBuf::from("/etc/111"),
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    let report = run_with(&layout, &crate::util::run::SystemRunner, now)?;
-    for action in &report.actions {
-        eprintln!("111 update-helper: {action:?}");
-    }
+    run_with(&layout, &crate::util::run::SystemRunner, Now::read())?;
     Ok(())
 }

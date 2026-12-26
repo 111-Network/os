@@ -1530,6 +1530,7 @@ fn an_upgrade_restarts_the_daemon_and_a_rerun_does_not() {
         previous: "2026.10.01".into(),
         deadline_epoch: 1,
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&journal)
     .unwrap();

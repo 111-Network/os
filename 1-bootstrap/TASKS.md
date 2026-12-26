@@ -105,12 +105,12 @@ Target-gated lockfile entries the crate adds (resolved by Cargo, **never compile
 - `probe::collect(env: &dyn Env) -> Facts` · `categorize::categorize(f: &Facts) -> (Category, bool /*gateway*/)` — pure, no I/O outside injected env.
 - `health::Components { identity: bool, kb: bool, transport: TransportHealth, updater_idle: bool }` · `health::evaluate(&Components) -> HealthStatus` (200 iff all green; transport green = `Alive | DeliberatelyAbsent`).
 - `daemon::supervise::spawn_child(spec: ChildSpec) -> ChildHandle` — restart-in-place, exp backoff (250ms→cap 60s, ×2, ±20% jitter), crash-loop detector (≥5 restarts/60s ⇒ `Degraded`).
-- `probation::{Journal { schema, pending, version, previous, deadline_epoch, health_confirmed }, read/write/verify}` — journal write precedes flip, always.
+- `probation::{Journal { schema, pending, version, previous, deadline_epoch, health_confirmed, since?, boots }, read/write/begin/start/over/decide, Signal::{send, says, stands, take}, Watch::look, Now}` — journal write precedes flip, always.
 - `manifest::{ChannelManifest::parse+verify(minisig, pubkey)+check_floor(&Floor)}`, `floor::Floor { schema, highest_release, highest_manifest_date, highest_keychain_generation }`.
 
 **On-disk schemas** (all JSON `{ "schema": 1, ... }`, additive-only):
-- `state/update-request.json`: `{schema, version, manifest_sha256, staged_path, requested_at}` · `state/revert-request.json`: `{schema, reason, requested_at}`
-- `state/update.json` (journal, root-written): `{schema, pending, version, previous, deadline_epoch, health_confirmed}`
+- `state/update-request.json`: `{schema, version, manifest_sha256, staged_path, requested_at}` · `state/revert-request.json`: `{schema, version, reason, at}` · `state/health-confirmed.json`: `{schema, version, at}` (`version` = the release that says it; without it, or with another, the helper drops the signal)
+- `state/update.json` (journal, root-written): `{schema, pending, version, previous, deadline_epoch, health_confirmed, since?: {boot_id, mono_s}, boots}` (`since`, `boots`: security.md S4; `boots` = 4294967295: the revert is decided; absent in an older helper's)
 - `state/floor.json` (root-written): `{schema, highest_release, highest_manifest_date, highest_keychain_generation}`
 - `state/facts.json`: `{schema, facts: <Facts serde>, category, gateway, probed_at}`
 - `state/offer.json`: `{schema, tier: "standard", state: "offered"|"accepted"|"dismissed", recorded_at}`

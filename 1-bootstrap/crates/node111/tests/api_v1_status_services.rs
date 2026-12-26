@@ -610,6 +610,7 @@ fn update_block_derivation_from_state_files() {
         previous: "2026.10.13".into(),
         deadline_epoch: 0,
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&sd.join("update.json"))
     .unwrap();

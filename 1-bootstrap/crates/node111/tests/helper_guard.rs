@@ -15,7 +15,9 @@
 mod common;
 
 use node111::daemon::DaemonLayout;
-use node111::probation::{Journal, PROBATION_SECS};
+use node111::probation::{
+    Awake, Journal, Now, Signal, PROBATION_BOOTS, PROBATION_SECS, UNHEARD_TIMES,
+};
 use node111::update_guard::{self, GuardReport};
 use node111::update_helper::{self, HelperAction};
 use node111::util::run::{Output, SystemRunner};
@@ -329,10 +331,11 @@ fn finalize_confirms_and_prunes_to_two() {
         previous: "2026.10.05".into(),
         deadline_epoch: 1_760_000_600,
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&node.path().join("state/update.json"))
     .unwrap();
-    std::fs::write(node.path().join("state/health-confirmed.json"), "{}").unwrap();
+    say(node.path(), Signal::Confirmed, "2026.10.12");
 
     let layout = layout_at(node.path());
     let runner = node111::testkit::MockRunner::new(Vec::<(String, Output)>::new());
@@ -366,6 +369,7 @@ fn f2_crash_before_ready_guard_reverts() {
         previous: "2026.10.01".into(),
         deadline_epoch: 1_760_000_000, // in the past at guard time
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&node.path().join("state/update.json"))
     .unwrap();
@@ -399,6 +403,7 @@ fn guard_leaves_open_probation_alone() {
         previous: "2026.10.01".into(),
         deadline_epoch: 1_760_000_600, // still open
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&node.path().join("state/update.json"))
     .unwrap();
@@ -423,14 +428,11 @@ fn f3_ready_but_503_helper_reverts_on_daemon_request() {
         previous: "2026.10.01".into(),
         deadline_epoch: 1_760_000_600,
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&node.path().join("state/update.json"))
     .unwrap();
-    std::fs::write(
-        node.path().join("state/revert-request.json"),
-        r#"{"schema":1,"reason":"health-red"}"#,
-    )
-    .unwrap();
+    say(node.path(), Signal::Revert, "2026.10.12");
 
     let layout = layout_at(node.path());
     let runner =
@@ -446,6 +448,284 @@ fn f3_ready_but_503_helper_reverts_on_daemon_request() {
         .unwrap();
     assert!(!j.pending);
     runner.assert_exhausted();
+}
+
+/// The daemon of `release` says `signal`.
+fn say(root: &Path, signal: Signal, release: &str) {
+    signal
+        .send(&root.join("state"), release, "2026-10-12T00:00:00Z")
+        .unwrap();
+}
+
+/// The wall clock at `epoch`, `mono_s` into the boot `boot`.
+fn now(epoch: u64, boot: &str, mono_s: u64) -> Now {
+    Now {
+        epoch,
+        awake: Some(Awake {
+            boot_id: boot.into(),
+            mono_s,
+        }),
+    }
+}
+
+const FLIP: u64 = 1_760_000_000;
+const DAY: u64 = 86_400;
+const N0: &str = "2026.10.01";
+const N1: &str = "2026.10.12";
+
+/// N1 on probation since `at`, N0 the release before.
+fn on_probation(at: &Now) -> tempfile::TempDir {
+    let node = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(node.path().join("state")).unwrap();
+    make_release(node.path(), N0);
+    make_release(node.path(), N1);
+    flip_to(node.path(), N1);
+    Journal::begin(N1, N0, at)
+        .write(&node.path().join("state/update.json"))
+        .unwrap();
+    node
+}
+
+fn journal(node: &tempfile::TempDir) -> Journal {
+    Journal::read(&node.path().join("state/update.json"))
+        .unwrap()
+        .unwrap()
+}
+
+/// One start of the unit at `at`: the release it leaves `current` at.
+fn start(node: &tempfile::TempDir, at: Now) -> String {
+    let runner = node111::testkit::MockRunner::new(vec![(
+        "systemctl reset-failed 111node.service",
+        ok_out(),
+    )]);
+    update_guard::run_with(&layout_at(node.path()), &runner, at);
+    current_basename(node.path())
+}
+
+fn helper(node: &tempfile::TempDir, at: Now) -> anyhow::Result<Vec<HelperAction>> {
+    let runner =
+        node111::testkit::MockRunner::new(vec![("systemctl restart 111node.service", ok_out())]);
+    update_helper::run_with(&layout_at(node.path()), &runner, at).map(|r| r.actions)
+}
+
+/// security.md S4: whoever answers the node's NTP steps its clock a day on before the first 60 s of
+/// green are over. The daemon's word is taken all the same, and no later start goes back.
+#[test]
+fn health_is_confirmed_whatever_the_clock_says() {
+    let node = on_probation(&now(FLIP, "a", 100));
+    say(node.path(), Signal::Confirmed, N1);
+    let done = helper(&node, now(FLIP + DAY, "a", 170)).unwrap();
+    assert_eq!(done, [HelperAction::Finalized { version: N1.into() }]);
+    let j = journal(&node);
+    assert_eq!((j.pending, j.health_confirmed), (false, true));
+    assert_eq!(start(&node, now(FLIP + 30 * DAY, "b", 5)), N1);
+}
+
+/// The clock stepped either way moves the end of a probation nowhere: it is 600 s of one boot.
+#[test]
+fn a_probation_is_not_counted_on_the_wall_clock() {
+    let node = on_probation(&now(FLIP, "a", 100));
+    for epoch in [FLIP + DAY, FLIP + 300 * DAY, 0] {
+        assert_eq!(start(&node, now(epoch, "a", 100 + PROBATION_SECS)), N1);
+    }
+    assert_eq!(journal(&node).boots, 0);
+    assert_eq!(start(&node, now(0, "a", 101 + PROBATION_SECS)), N0);
+    assert!(!journal(&node).pending);
+}
+
+/// A time does not reach from one boot into the next: each begins the 600 s again, and a release that
+/// got none of so many boots to its health goes.
+#[test]
+fn every_new_boot_is_counted() {
+    let boot = |n: u32| format!("boot-{n}");
+    let node = on_probation(&now(FLIP, "first", 5_000));
+    for n in 1..PROBATION_BOOTS {
+        assert_eq!(start(&node, now(FLIP + DAY, &boot(n), 9)), N1);
+        // A start in the same boot is not another one, and has what is left of its seconds.
+        assert_eq!(start(&node, now(0, &boot(n), 9 + PROBATION_SECS)), N1);
+        assert_eq!(journal(&node).boots, n);
+    }
+    assert_eq!(start(&node, now(FLIP, &boot(PROBATION_BOOTS), 9)), N0);
+
+    // Within one of them the seconds end it too.
+    let node = on_probation(&now(FLIP, "first", 5_000));
+    assert_eq!(start(&node, now(FLIP, "second", 9)), N1);
+    assert_eq!(start(&node, now(FLIP, "second", 10 + PROBATION_SECS)), N0);
+}
+
+/// A journal an older helper wrote has only the wall clock's end: the first start that can counts from
+/// itself. Where no other clock can be read, that end still holds.
+#[test]
+fn an_older_journal_is_counted_from_the_first_start() {
+    let node = on_probation(&Now::from(FLIP));
+    assert_eq!(start(&node, now(FLIP + 30 * DAY, "a", 50)), N1);
+    let j = journal(&node);
+    assert_eq!(
+        (j.since.unwrap().mono_s, j.boots, j.deadline_epoch),
+        (50, 0, FLIP + PROBATION_SECS)
+    );
+    assert_eq!(start(&node, now(FLIP, "a", 51 + PROBATION_SECS)), N0);
+
+    let node = on_probation(&Now::from(FLIP));
+    assert_eq!(start(&node, Now::from(FLIP + PROBATION_SECS)), N1);
+    assert_eq!(start(&node, Now::from(FLIP + PROBATION_SECS + 1)), N0);
+}
+
+/// The daemon said it was green and the root helper has not taken it yet: the release has its time
+/// twice, and no longer, for a helper that never runs is the end of every later update.
+#[test]
+fn a_green_release_is_not_reverted_while_its_word_waits() {
+    let twice = 100 + PROBATION_SECS * u64::from(UNHEARD_TIMES);
+    for (about, at, left) in [
+        (N1, 101 + PROBATION_SECS, N1),
+        (N1, twice, N1),
+        (N1, twice + 1, N0),
+        (N0, 101 + PROBATION_SECS, N0),
+        ("", 101 + PROBATION_SECS, N0),
+    ] {
+        let node = on_probation(&now(FLIP, "a", 100));
+        say(node.path(), Signal::Confirmed, about);
+        let what = format!("about {about:?} at {at}");
+        assert_eq!(start(&node, now(FLIP, "a", at)), left, "{what}");
+    }
+    // The same in boots, and on the wall clock where there is no other.
+    let node = on_probation(&now(FLIP, "first", 100));
+    say(node.path(), Signal::Confirmed, N1);
+    for n in 1..PROBATION_BOOTS * UNHEARD_TIMES {
+        assert_eq!(start(&node, now(FLIP, &format!("boot-{n}"), 9)), N1, "{n}");
+    }
+    assert_eq!(start(&node, now(FLIP, "the last", 9)), N0);
+    let node = on_probation(&Now::from(FLIP));
+    say(node.path(), Signal::Confirmed, N1);
+    let twice = FLIP + PROBATION_SECS * u64::from(UNHEARD_TIMES);
+    assert_eq!(start(&node, Now::from(twice)), N1);
+    assert_eq!(start(&node, Now::from(twice + 1)), N0);
+
+    // Red since: the word is no longer true.
+    let node = on_probation(&now(FLIP, "a", 100));
+    say(node.path(), Signal::Confirmed, N1);
+    say(node.path(), Signal::Revert, N1);
+    assert_eq!(start(&node, now(FLIP, "a", 101 + PROBATION_SECS)), N0);
+    // What is no file of the daemon's says nothing, and holds nothing up.
+    let node = on_probation(&now(FLIP, "a", 100));
+    mkfifo(&node.path().join("state/health-confirmed.json"));
+    assert_eq!(start(&node, now(FLIP, "a", 101 + PROBATION_SECS)), N0);
+}
+
+/// The helper flipped back and was cut before it closed the journal and restarted the daemon: the red
+/// daemon asks again, and is heard.
+#[test]
+fn a_revert_that_was_cut_is_done_when_asked_again() {
+    let node = on_probation(&now(FLIP, "a", 100));
+    flip_to(node.path(), N0);
+    say(node.path(), Signal::Confirmed, N1);
+    say(node.path(), Signal::Revert, N1);
+    let done = helper(&node, now(FLIP, "a", 300)).unwrap();
+    let back = HelperAction::Reverted { to: N0.into() };
+    assert_eq!(done, [back, HelperAction::Nothing]);
+    assert!(!journal(&node).pending);
+    assert_eq!(current_basename(node.path()), N0);
+}
+
+/// A directory where the daemon has to write its word is taken away, by whoever passes first.
+#[test]
+fn a_directory_in_the_place_of_a_signal_is_no_signal_and_goes() {
+    let state = |node: &tempfile::TempDir| node.path().join("state");
+    let plant = |node: &tempfile::TempDir| {
+        for signal in [Signal::Confirmed, Signal::Revert] {
+            std::fs::create_dir_all(state(node).join(signal.file()).join("x")).unwrap();
+        }
+    };
+    let node = on_probation(&now(FLIP, "a", 100));
+    plant(&node);
+    make_staging(node.path(), "2026.10.20");
+    let done = helper(&node, now(FLIP, "a", 160)).unwrap();
+    let version = "2026.10.20".into();
+    assert_eq!(done, [HelperAction::Promoted { version }]);
+    say(node.path(), Signal::Confirmed, "2026.10.20");
+
+    let node = on_probation(&now(FLIP, "a", 100));
+    plant(&node);
+    let done = helper(&node, now(FLIP, "a", 160)).unwrap();
+    assert_eq!(done, [HelperAction::Nothing, HelperAction::Nothing]);
+    assert!(journal(&node).open());
+    say(node.path(), Signal::Confirmed, N1);
+}
+
+/// What a release said of itself neither confirms nor takes back another one.
+#[test]
+fn a_signal_counts_for_the_release_it_names() {
+    for signal in [Signal::Confirmed, Signal::Revert] {
+        for about in [N0, "", "2026.10.13"] {
+            let node = on_probation(&now(FLIP, "a", 100));
+            say(node.path(), signal, about);
+            let done = helper(&node, now(FLIP, "a", 170)).unwrap();
+            assert_eq!(done, [HelperAction::Nothing], "{signal:?} about {about:?}");
+            assert_eq!(current_basename(node.path()), N1);
+            assert!(journal(&node).open());
+            assert!(!node.path().join("state").join(signal.file()).exists());
+        }
+        // One with no name at all is an older daemon's.
+        let node = on_probation(&now(FLIP, "a", 100));
+        std::fs::write(node.path().join("state").join(signal.file()), "{}").unwrap();
+        assert_eq!(
+            helper(&node, now(FLIP, "a", 170)).unwrap(),
+            [HelperAction::Nothing]
+        );
+        assert!(journal(&node).open());
+    }
+}
+
+/// The release before was green, or red, when its successor is promoted: the new one starts its own
+/// probation, whatever stands in `state/`.
+#[test]
+fn a_promotion_forgets_what_the_release_before_said() {
+    for signal in [Signal::Confirmed, Signal::Revert] {
+        let node = on_probation(&now(FLIP, "a", 100));
+        // Even where the old daemon names the release it does not run yet.
+        say(node.path(), signal, "2026.10.20");
+        make_staging(node.path(), "2026.10.20");
+        let done = helper(&node, now(FLIP + 60, "a", 160)).unwrap();
+        let promoted = HelperAction::Promoted {
+            version: "2026.10.20".into(),
+        };
+        assert_eq!(done, [promoted], "{signal:?}");
+        assert_eq!(
+            journal(&node),
+            Journal::begin("2026.10.20", N1, &now(FLIP + 60, "a", 160))
+        );
+    }
+}
+
+/// An update the helper refuses stays requested and is refused at every pass: the daemon's word on its
+/// own release is taken all the same.
+#[test]
+fn a_refused_update_holds_no_signal_up() {
+    for (signal, left) in [(Signal::Confirmed, N1), (Signal::Revert, N0)] {
+        let node = on_probation(&now(FLIP, "a", 100));
+        std::fs::write(
+            node.path().join("state/update-request.json"),
+            r#"{"schema":1,"version":"../x"}"#,
+        )
+        .unwrap();
+        say(node.path(), signal, N1);
+        let e = helper(&node, now(FLIP, "a", 170)).unwrap_err();
+        assert!(e.to_string().contains("request refused"), "{e:#}");
+        assert!(!journal(&node).pending, "{signal:?}");
+        assert_eq!(current_basename(node.path()), left);
+    }
+}
+
+/// The daemon's own clock is what the journal of a real flip carries.
+#[test]
+fn the_real_clock_does_not_go_with_the_wall_clock() {
+    let at = Now::read();
+    let awake = at.awake.clone().expect("this kernel tells its boot id");
+    let mut j = Journal::begin(N1, N0, &at);
+    assert_eq!(j.since.as_ref(), Some(&awake));
+    assert!(!j.start(&Now::read()) && !j.over(&Now::read(), 1));
+    let text = serde_json::to_string(&j).unwrap();
+    assert_eq!(serde_json::from_str::<Journal>(&text).unwrap(), j);
 }
 
 #[test]
@@ -506,6 +786,7 @@ fn a_torn_payload_is_found_after_an_update_too() {
             previous: "2026.10.01".into(),
             deadline_epoch: 1_760_000_600,
             health_confirmed: confirmed,
+            ..Default::default()
         }
         .write(&node.path().join("state/update.json"))
         .unwrap();
@@ -848,6 +1129,7 @@ fn expired_journal(root: &Path, previous: &str) -> PathBuf {
         previous: previous.into(),
         deadline_epoch: PAST - 600,
         health_confirmed: false,
+        ..Default::default()
     }
     .write(&path)
     .unwrap();

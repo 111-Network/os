@@ -916,6 +916,7 @@ fn a_revert_is_told_until_its_facts_are_kept_and_at_no_later_start() {
             previous: RELEASE.into(),
             deadline_epoch: 600,
             health_confirmed: false,
+            ..Default::default()
         };
         journal.write(&host.at("state/update.json")).unwrap();
         update_helper::flip_current(layout, newer).unwrap();

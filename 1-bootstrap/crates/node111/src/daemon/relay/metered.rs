@@ -69,16 +69,7 @@ impl Clock {
 
 /// `CLOCK_BOOTTIME` in whole seconds (monotonic, counts suspend; never the wall clock).
 pub fn boottime_s() -> Option<u64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid, writable timespec; CLOCK_BOOTTIME is a valid clock id on Linux.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    if rc != 0 {
-        return None;
-    }
-    u64::try_from(ts.tv_sec).ok()
+    crate::util::clock::since_boot().map(|d| d.as_secs())
 }
 
 /// The boot id in `path` (36 chars of hex and dashes), size checked before parse; `None` when it

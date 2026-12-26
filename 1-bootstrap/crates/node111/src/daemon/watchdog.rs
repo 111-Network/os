@@ -126,9 +126,14 @@ pub fn restore(default_usec: u64) -> anyhow::Result<()> {
 
 /// READY=1 (dashboard serving; components may still be warming — /health
 /// reflects those).
-pub fn ready() {
+pub fn ready() -> Ready {
     let _ = sd_notify(sd_notify::NotifyState::Ready);
+    Ready(())
 }
+
+/// That [`ready`] was told: what may only run in a daemon that serves asks for it.
+#[derive(Debug)]
+pub struct Ready(());
 
 #[cfg(test)]
 pub(crate) mod testing {

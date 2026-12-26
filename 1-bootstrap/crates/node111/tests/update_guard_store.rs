@@ -81,6 +81,7 @@ impl Node {
             previous: OLD.into(),
             deadline_epoch: DEADLINE,
             health_confirmed: false,
+            ..Default::default()
         }
         .write(&self.at("state/update.json"))
         .unwrap();
@@ -124,7 +125,10 @@ impl Node {
                 assert_eq!(report.reverted.as_deref(), Some(OLD));
             }
             Way::Helper => {
-                self.write("state/revert-request.json", r#"{"schema":1}"#);
+                self.write(
+                    "state/revert-request.json",
+                    &format!(r#"{{"schema":1,"version":"{NEW}"}}"#),
+                );
                 update_helper::run_with(&self.layout(), &systemctl("restart"), DEADLINE).unwrap();
                 assert_eq!(self.current().as_deref(), Some(OLD));
                 let report = self.guard(old, DEADLINE);

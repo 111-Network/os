@@ -1000,8 +1000,8 @@ probation stays in the rolled-back file, its blob files kept (§2.7 S3), which t
 shipped (`NI/manifest.rs:140-143`), so no field store has migrated: Layer 7's V4 and V5 (`M/store/schema.rs:76`; committed, rows M1b and M1c) run on
 development nodes only. The copy exists before the first migration after the first signed release; if Layer 7's migration is that one, Layer 7's build
 takes this step (Q21, a cross-layer request, §21 L7). Likewise the guard's two rules of (3), the legacy files' trigger included, ship in the release
-before the first one that carries the node-state store; if that release is Layer 7's, its build carries them (the same cross-layer request). · (5) **The bound, before the flip.** A probation lasts 600 s from the flip (`NI/probation.rs:57`) and
-a health confirmation after the deadline is ignored (`NI/update_helper.rs:326-330`), so a copy that outlasts it leaves a revert at some later start. The
+before the first one that carries the node-state store; if that release is Layer 7's, its build carries them (the same cross-layer request). · (5) **The bound, before the flip.** A probation lasts 600 s of one boot from the flip (`NI/probation.rs`), and
+a start after them and before the health confirmation reverts, so a copy that outlasts them is one crash in that boot from a revert (as built 2026-12-26: a confirmation is never too late, security.md S4). The
 release manifest names the store schema versions each release writes (`[stores]`: `fabric`, `node_state`; additive, as `[source]`, §11.6). Release N−1's
 updater compares them with the versions it writes; an update that migrates a store whose copy does not fit above the floor (free − the store's size <
 floor), or cannot be copied inside the probation window at the rate measured on an SD card at build, is refused when its manifest is read, before anything is staged: no request waits on

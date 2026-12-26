@@ -1,6 +1,7 @@
 //! Routes that answer for a write, on a full disk: `500 internal`, never a success that the next
 //! restart undoes (Layer 4 §11 sign-out, §6.3 forget; Layer 6 §2.1 rule 5, a component's switch), and
-//! what holds of a change made of two files (Layer 4 §10 settings, Layer 6 §12 posture).
+//! what holds of a change made of two files (Layer 4 §10 settings, Layer 6 §12 posture). And the word
+//! of a release on probation, which the root helper cannot write down.
 //!
 //! The full disk is a small `RLIMIT_FSIZE` with `SIGXFSZ` ignored: a write past it fails and every
 //! file stays readable, for root too. It holds for the whole process, so this binary has one test.
@@ -24,13 +25,45 @@ use node111::daemon::transport::posture::Spine;
 use node111::daemon::transport::rnstatus::{FactsCache, Rnstatus, TickConfig};
 use node111::daemon::transport::{config, interfaces};
 use node111::daemon::{DaemonLayout, Layer6};
+use node111::probation::{Awake, Journal, Now, Signal, PROBATION_SECS};
 use node111::testkit::MockRunner;
+use node111::update_guard;
+use node111::update_helper::{self, HelperAction};
 use node111::util::hash::sha256_bytes;
 use node111::util::run::Output;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, RwLock};
+
+/// A directory deeper than this process has open files to remove it with, where the daemon writes its
+/// word: it cannot be removed, but its place is free.
+fn a_deep_directory_is_out_of_the_way(state: &std::path::Path) {
+    let word = Signal::Confirmed;
+    let mut deep = state.join(word.file());
+    for _ in 0..400 {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    // SAFETY: getrlimit and setrlimit read and write only `old` and `few`.
+    unsafe {
+        let mut old: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut old), 0);
+        let few = libc::rlimit {
+            rlim_cur: 100,
+            ..old
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &few), 0);
+        word.take(state);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &old), 0);
+    }
+    assert!(!word.stands(state));
+    word.send(state, "2026.12.02", "2026-12-26T00:00:00Z")
+        .unwrap();
+    let left = std::fs::read_dir(state).unwrap().flatten();
+    let gone = left.filter(|e| e.file_name().to_string_lossy().contains(".gone-"));
+    assert_eq!(gone.count(), 1, "only the limit kept it from being removed");
+}
 
 /// Every write to a file fails until this is dropped.
 struct FullDisk(libc::rlimit);
@@ -138,8 +171,61 @@ fn send_body(
     )
 }
 
+/// The probation journal cannot be written (security.md S4): the daemon's word that its release is
+/// healthy stays where it is, for the guard and for the helper's next pass.
+fn a_word_that_was_not_written_down_is_not_lost() {
+    const FLIP: u64 = 1_760_000_000;
+    let at = |boot: &str, late: u64| Now {
+        epoch: FLIP + late,
+        awake: Some(Awake {
+            boot_id: boot.into(),
+            mono_s: late,
+        }),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DaemonLayout {
+        root: dir.path().to_path_buf(),
+        etc: dir.path().join("etc"),
+    };
+    let state = layout.state_dir();
+    std::fs::create_dir_all(&state).unwrap();
+    for release in ["2026.12.01", "2026.12.02"] {
+        std::fs::create_dir_all(layout.root.join("releases").join(release)).unwrap();
+    }
+    update_helper::flip_current(&layout, "2026.12.02").unwrap();
+    let journal = state.join("update.json");
+    Journal::begin("2026.12.02", "2026.12.01", &at("a", 0))
+        .write(&journal)
+        .unwrap();
+    Signal::Confirmed
+        .send(&state, "2026.12.02", "2026-12-26T00:00:00Z")
+        .unwrap();
+    let none = MockRunner::new(Vec::<(String, Output)>::new());
+    {
+        let _full = FullDisk::new();
+        update_helper::run_with(&layout, &none, at("a", 70)).unwrap_err();
+        assert!(Journal::read(&journal).unwrap().unwrap().open());
+        // Nor can a new boot be counted: the wall clock says when it is over, and the word holds.
+        for late in [5, PROBATION_SECS + 5] {
+            let report = update_guard::run_with(&layout, &none, at("b", late));
+            assert_eq!(report.reverted, None, "{late} s");
+        }
+        let read = Journal::read(&journal).unwrap().unwrap();
+        assert_eq!(
+            read,
+            Journal::begin("2026.12.02", "2026.12.01", &at("a", 0))
+        );
+    }
+    let done = update_helper::run_with(&layout, &none, at("b", 700)).unwrap();
+    let version = "2026.12.02".into();
+    assert_eq!(done.actions, [HelperAction::Finalized { version }]);
+    assert!(!Signal::Confirmed.stands(&state));
+    a_deep_directory_is_out_of_the_way(&state);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_route_reports_a_change_that_a_restart_undoes() {
+    a_word_that_was_not_written_down_is_not_lost();
     let dir = tempfile::tempdir().unwrap();
     let layout = DaemonLayout {
         root: dir.path().to_path_buf(),

@@ -1,7 +1,11 @@
 //! `111 update-guard` — root ExecStartPre before every daemon start. If a probation
-//! journal is pending and its deadline passed without confirmed health: flip
+//! journal is pending and has had its time without confirmed health: flip
 //! `current` back, clear the failed state. The node can never be permanently dead
 //! on a bad release (crash-before-READY, READY-but-503, torn payload).
+//!
+//! That time is counted on a clock nobody sets (`probation.rs`). A release whose daemon said that it was
+//! green, a word the root helper has not taken yet, has it twice: a revert puts the stores back as they
+//! were before the update.
 //!
 //! **The stores follow the release (Layer 8 §13.6 (3), §2.5).** A release that migrates a store keeps
 //! it as `<file>.pre-v<K>` first (`mesh111`'s `store/copy.rs`), K the version it writes, and the first
@@ -33,7 +37,7 @@ use crate::daemon::state::legacy::{Kind, LEGACY_DIR, RING, RING_LEGACY};
 use crate::daemon::storage::lock;
 use crate::daemon::updater::stage::verify_tree;
 use crate::daemon::DaemonLayout;
-use crate::probation::Journal;
+use crate::probation::{Journal, Now, Signal, UNHEARD_TIMES};
 use crate::update_helper::{current_version, flip_current, flip_target, flippable};
 use crate::util::fs::{fd_path, open_dir_nofollow};
 use crate::util::run::Runner;
@@ -583,17 +587,18 @@ fn ring_back(root: &Path) -> io::Result<()> {
 /// One pass. Nothing in the tree stops the daemon from starting on the release `current` names: a
 /// journal that is corrupt, or not root's own (the daemon can create one while there is none), is
 /// refused, logged and dropped, and a revert that cannot be made is logged.
-pub fn run_with(layout: &DaemonLayout, runner: &dyn Runner, now_epoch: u64) -> GuardReport {
-    run_as(layout, runner, now_epoch, Writes::OURS)
+pub fn run_with(layout: &DaemonLayout, runner: &dyn Runner, now: impl Into<Now>) -> GuardReport {
+    run_as(layout, runner, now, Writes::OURS)
 }
 
 /// [`run_with`] as the guard of a build that writes `writes`: a test's older or newer release.
 pub fn run_as(
     layout: &DaemonLayout,
     runner: &dyn Runner,
-    now_epoch: u64,
+    now: impl Into<Now>,
     writes: Writes,
 ) -> GuardReport {
+    let now = now.into();
     let mut report = GuardReport::default();
     put_back(&layout.root, writes, writes.node_state == 0);
     let path = layout.state_dir().join("update.json");
@@ -610,11 +615,33 @@ pub fn run_as(
         }
     };
 
-    if let Some(j) = journal.filter(|j| j.pending && !j.health_confirmed) {
-        if now_epoch > j.deadline_epoch && !j.previous.is_empty() {
-            // Crash-before-READY: probation expired unconfirmed.
-            revert(&j.previous, &mut report);
+    if let Some(mut j) = journal.filter(Journal::open) {
+        let read = j.clone();
+        if j.start(&now) {
+            if let Err(e) = j.write(&path) {
+                // Not counted, so the next start could not tell: the wall clock then says it.
+                say(format_args!("this boot is not counted: {e:#}"));
+                j = read;
+            }
         }
+        if j.previous.is_empty() || !j.over(&now, 1) {
+            return report;
+        }
+        let says = |signal: Signal| signal.says(&layout.state_dir(), &j.version);
+        if says(Signal::Confirmed) && !says(Signal::Revert) && !j.over(&now, UNHEARD_TIMES) {
+            say(format_args!(
+                "{} stays: its daemon says that it is healthy, and `111 update-helper` has not taken its word yet",
+                j.version
+            ));
+            return report;
+        }
+        // Crash-before-READY: probation expired unconfirmed.
+        if j.decide() {
+            if let Err(e) = j.write(&path) {
+                say(format_args!("the revert is not written down: {e:#}"));
+            }
+        }
+        revert(&j.previous, &mut report);
         return report;
     }
 
@@ -646,10 +673,7 @@ pub fn run() -> anyhow::Result<()> {
         root: crate::util::paths::root(),
         etc: PathBuf::from("/etc/111"),
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let report = run_with(&layout, &crate::util::run::SystemRunner, now);
+    let report = run_with(&layout, &crate::util::run::SystemRunner, Now::read());
     let why = if report.torn_payload {
         "the release `current` names is damaged"
     } else {
@@ -672,6 +696,7 @@ mod tests {
     //! `tests/update_guard_store.rs`.
 
     use super::*;
+    use crate::probation::{Awake, PROBATION_SECS};
     use crate::testkit::MockRunner;
     use crate::util::run::Output;
     use std::collections::BTreeMap;
@@ -822,6 +847,7 @@ mod tests {
                 previous: OLD.into(),
                 deadline_epoch: DEADLINE,
                 health_confirmed: false,
+                ..Default::default()
             }
             .write(&self.at("state/update.json"))
             .unwrap();
@@ -848,7 +874,7 @@ mod tests {
         }
 
         /// The guard of the release `current` names.
-        fn guard(&self, now: u64) -> GuardReport {
+        fn guard(&self, now: impl Into<Now>) -> GuardReport {
             let writes = match current_version(&self.layout()).as_deref() {
                 Some(NEW) => N,
                 _ => BEFORE,
@@ -1011,6 +1037,43 @@ mod tests {
                 assert!(steps > 20, "{way}: {steps} steps");
             }
         }
+    }
+
+    /// The same cut, and the next start is the next boot's: the revert goes on there, and is not a new
+    /// chance for the release on stores that are half put back. Nor does its daemon's word stop it.
+    #[test]
+    fn a_revert_that_was_cut_goes_on_in_the_next_boot() {
+        let at = |boot: &str, mono_s: u64| Now {
+            epoch: 0,
+            awake: Some(Awake {
+                boot_id: boot.into(),
+                mono_s,
+            }),
+        };
+        let mut steps = 0;
+        loop {
+            let node = Node::on_probation();
+            let what = format!("cut at step {steps}");
+            let path = node.layout().state_dir().join("update.json");
+            Journal::begin(NEW, OLD, &at("a", 9)).write(&path).unwrap();
+            let all = node.texts();
+            cut::arm(steps, How::Kill);
+            let cut = catch_unwind(AssertUnwindSafe(|| {
+                node.guard(at("a", 10 + PROBATION_SECS))
+            }));
+            if cut::disarm() {
+                break;
+            }
+            assert!(cut.is_err(), "{what}");
+            Signal::Confirmed
+                .send(&node.layout().state_dir(), NEW, "")
+                .unwrap();
+            node.guard(at("b", 5));
+            node.reverted(&what);
+            assert_eq!(node.texts(), all, "{what}");
+            steps += 1;
+        }
+        assert!(steps > 20, "{steps} steps");
     }
 
     /// A step that fails (a bad sector, a full disk) leaves what a daemon can start on, and the next
