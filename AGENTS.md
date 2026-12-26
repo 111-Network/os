@@ -48,6 +48,12 @@ This repo (`os/`) is the operating layer of the 111network mesh OS: an offline-f
 - **Usage quota (owner rule, 2026-12-25): at most 50 % of the weekly quota, then stop.** A session cannot read the weekly percentage, so it is
   never guessed: ask the owner for the figure on their usage page at the start of a session and after at most three landed items; at 50 %
   or more, stop at a clean point (everything pushed, the handoff current) and say so.
+- **CI runs locally, not on GitHub (owner rule, 2026-12-26, until the owner says otherwise):** every commit message ends with the line
+  `[skip ci]` (GitHub then starts no workflow for the push, the pull request or the merge that has it as its head), and nobody starts a run by
+  hand. The same jobs (`.github/workflows/ci.yml`) run here before a push of finished work, as far as the change reaches them:
+  `sh 1-bootstrap/scripts/check.sh` · fmt, clippy and tests in `2-identity` · `sh 3-intelligence/scripts/check.sh` ·
+  `python3 0-knowledge/_meta/build.py --check`, `sh 6-transport/sidecars/lxmf-sidecar/run-tests.sh` and `pnpm gen:types` without a diff ·
+  `python3 -I -B verify/run.py --tier fast --ci --scratch <dir>`. All of them before a merge to `main`, whose result is written in the handoff.
 - **Start of every session, before reading the plan or touching a file:** `git fetch origin && git pull --ff-only` in `os/`
   and in `../website/`, and work only on that base. If local commits exist and `origin/main` has moved, `git pull --rebase`,
   re-run the gates, then continue. `hooks/pre-commit` refuses a commit on a `main` that is behind `origin/main` (it fetches
