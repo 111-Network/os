@@ -1424,18 +1424,18 @@ impl FabricHandle {
     /// address over the fabric's copy, §7.7), and whether they are on disk.
     ///
     /// `s` may be older than what this handle last applied (a route's
-    /// `sync_settings` and the pump race; M5b F2). So when `s` lacks a pair
-    /// record this handle holds, the fabric's **current** settings are
-    /// re-read (one actor call, only then) and applied instead: a record,
+    /// `sync_settings` and the pump race; M5b F2). So when `s` is not what
+    /// this handle holds, the fabric's **current** settings are re-read (one
+    /// actor call, only then) and applied instead: the far side's half of a
+    /// pair (`theirs`), a switch or the home hub never goes back to an older
+    /// value, in memory or in the file a restart reads. A record,
     /// and the daemon's half beside it, is dropped only when the fabric no
     /// longer holds it (an unpairing); a half whose record has not arrived
-    /// yet stays (module doc, "Layer 7 seams"). The same re-read runs when
-    /// `s` holds a record this handle lacks (M5c S2: a view older than an
-    /// unpairing [`FabricHandle::set_pair_link`] already folded in must not
-    /// bring the record back, or the unpairing's own event would then drop
-    /// the fresh half); a new pairing's `ENROLL_OK` costs that one call.
-    /// When that re-read fails
-    /// (the fabric stopped) nothing is persisted. The pairing table and the
+    /// yet stays (module doc, "Layer 7 seams"); nor does a view older than an
+    /// unpairing [`FabricHandle::set_pair_link`] already folded in bring the
+    /// record back (M5c S2: the unpairing's own event would then drop the
+    /// fresh half). When that re-read fails (the fabric stopped) and the
+    /// records differ nothing is persisted. The pairing table and the
     /// file bytes are produced under the `persisted` lock and the file is
     /// written under `persist`, so both follow the changes in one order.
     /// A home-hub address the §7.7 override leaves is released under
@@ -1454,16 +1454,20 @@ impl FabricHandle {
                     .iter()
                     .any(|h| !has(&p.fabric.paired_hubs, &h.node_id))
         });
-        if records_differ {
-            let Some(f) = self.fabric() else {
-                return (s, Err(SyncError::Fabric(FabricError::Stopped)));
+        let differ = self.persisted.lock().is_ok_and(|p| p.fabric != s);
+        if differ {
+            let current = match self.fabric() {
+                Some(f) => f.settings().await,
+                None => Err(FabricError::Stopped),
             };
-            match f.settings().await {
+            match current {
                 Ok(current) => s = current,
-                Err(e) => {
+                Err(e) if records_differ => {
                     eprintln!("111 fabric: settings not re-read ({e}); nothing persisted");
                     return (s, Err(SyncError::Fabric(e)));
                 }
+                // the fabric stopped: `s` is the last the pump or a route has of it
+                Err(_) => {}
             }
         }
         let stale = self.apply_rehome(&mut s);
@@ -3845,6 +3849,16 @@ mod tests {
         assert_eq!(h.persisted().fabric.paired_hubs, current.paired_hubs);
         assert_eq!(h.pair_table().read().unwrap().len(), 1);
         assert_eq!(on_disk()["paired_hubs"][0]["address"], "127.0.0.1:9");
+        // the same record in an older state (the far half not there yet), an
+        // older switch: neither goes back, in memory or on disk
+        let mut older_half = current.clone();
+        let now = older_half.paired_hubs[0].theirs;
+        older_half.paired_hubs[0].theirs = !now;
+        older_half.listen_lan = !current.listen_lan;
+        let (applied, _) = h.on_settings(older_half).await;
+        assert_eq!(applied, current);
+        assert_eq!(h.persisted().fabric, current);
+        assert_eq!(on_disk()["paired_hubs"][0]["theirs"], now);
         // concurrent half changes and stale settings: one order for all
         let h2 = Arc::clone(&h);
         let mut jobs = Vec::new();
