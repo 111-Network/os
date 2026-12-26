@@ -23,8 +23,8 @@ keep what is right, finish it. An item that lands deletes its files here in the 
 | `LX-N1` | Contract routes, both directions | `7827b73` | author's pass cut early |
 | `LX-N2-N11` | Agent fixtures held to the contract; prompts name real tools | `a8397f3` | author's pass cut near the end |
 
-No security finding is here: this repository is public, and a finding appears with its landed fix (`plan/cross-layer/security.md`). The owner has the
-ones still open as a file.
+No security finding is here: this repository is public, and a finding appears with its landed fix (`plan/cross-layer/security.md`). None is open
+(2026-12-26).
 
 **Every item here was cut before 2026-12-26:** `auth::peer_is_loopback` and `auth::is_loopback` no longer exist. A handler takes the request's
 `HeaderMap` as well and asks `auth::on_node(&headers, &ext)`; an internal request made for a decision carries the decider's `Host` on (as

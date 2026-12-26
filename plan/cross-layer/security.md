@@ -193,8 +193,8 @@ build that takes long on a small machine no longer counts against the 90 s: the 
 next, and held it as a user with no rights: the install would have failed there instead. A second look found an honest case the repair made worse: a second
 `111 install` that builds the missing environment left the running daemon without it. It restarts the daemon now.
 
-**Shown on the real programs,** started as systemd starts them, with the lock held by another user: the daemon before the fix is not ready after 90 s and is ended;
-the fixed one is ready after 7 s and says why the reader is off.
+**Shown on the real programs,** under a real systemd with the unit file as it ships and the lock held by another user: the daemon before the fix is ended after
+90 s and started again, for good; the fixed one is `active (running)` after 7 s and says why the reader is off.
 
 **Tests:** `daemon_presence_venv.rs` (a lock held for good, one let go in time, a lock file that is somebody else's by a second name) and the unit test of the
 daemon's start in `daemon/mod.rs`; `install_flow.rs` for the restart. Every part was switched off once, and a test failed each time.
