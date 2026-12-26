@@ -468,6 +468,17 @@ describe("the hub's code", () => {
     expect(out).toContain("After five wrong tries the hub locks it");
   });
 
+  it("a hub on two networks shows the other address too, with its interface", async () => {
+    const a = await load("healthy");
+    const offer = await mintOffer(a, apiStore);
+    expect(html(h(OfferCard, { offer }))).not.toContain("other network");
+    const addresses = [
+      { address: offer.address!, interface: "eth0" },
+      { address: "10.111.2.11:11183", interface: "wlan0" },
+    ];
+    expect(html(h(OfferCard, { offer: { ...offer, addresses } }))).toContain("From its other network: 10.111.2.11:11183 (wlan0)");
+  });
+
   it("a hub with no LAN address says so instead of showing nothing", () => {
     const offer = { schema: 1, code: "K7M29X4P", address: null, card: { text: "x", qr: { size: 21, rows: [] } }, bundle: { text: "x", qr: { size: 21, rows: [] } } } as unknown as HubOffer;
     expect(offerAddressText(offer)).toMatch(/does not know its network address yet/);

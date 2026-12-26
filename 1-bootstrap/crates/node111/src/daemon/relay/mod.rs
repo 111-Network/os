@@ -43,6 +43,8 @@ pub mod tls;
 use crate::daemon::dashboard::api_v1::relay7;
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::fabric::FabricHandle;
+use futures_util::future::BoxFuture;
+use id111::keyset::NodeId;
 use mesh111::fabric::FabricEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -111,6 +113,11 @@ pub trait CarrierHook: Send + Sync {
     fn metered_cap_reached(&self) -> bool;
     /// The carrier's path would ride a board marked licensed (§12: a hard block, no override).
     fn licensed_board(&self) -> bool;
+    /// The two topic names of the pair with `peer` on the carrier's server, this hub's to it and
+    /// back: what the server's access list grants (§6.2). `None` while no carrier is built.
+    fn topics(&self, _peer: NodeId) -> BoxFuture<'_, Option<(String, String)>> {
+        Box::pin(std::future::ready(None))
+    }
 }
 
 /// The hook of an `ApiState` used without [`start`] (and of tests): it records each request (a

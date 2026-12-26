@@ -55,6 +55,7 @@ import {
   OFFER_GONE_TEXT,
   OFFER_NOTE,
   offerAddressText,
+  offerOtherAddresses,
   offerCodeText,
   offerStep,
   OUTSTANDING_NOTE,
@@ -403,6 +404,9 @@ export function OfferCard({ offer }: { offer: HubOffer }) {
       <div className="flex flex-col gap-1">
         <span className={H2}>hub address</span>
         <p className="break-all font-mono text-sm text-foreground">{offerAddressText(offer)}</p>
+        {offerOtherAddresses(offer).map((a) => (
+          <p key={a} className={`break-all text-muted-foreground ${FEEDBACK}`}>{`From its other network: ${a}`}</p>
+        ))}
         {offer.address ? (
           <div>
             <CopyButton text={offer.address} label="copy address" ariaLabel="Copy the hub's address" />

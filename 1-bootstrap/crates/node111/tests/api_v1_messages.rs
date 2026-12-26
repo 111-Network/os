@@ -878,6 +878,11 @@ async fn hub_offer_enroll_send_and_every_route() {
     assert_eq!(r.header("cache-control"), Some("no-store"));
     let offer = r.json();
     assert_eq!(offer["address"], a_addr.to_string());
+    // a listener bound to one address offers that one
+    assert_eq!(
+        offer["addresses"],
+        json!([{ "address": a_addr.to_string(), "interface": null }])
+    );
     assert!(offer["bundle"]["text"]
         .as_str()
         .unwrap()

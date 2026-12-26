@@ -542,6 +542,14 @@ pub struct RelayRoles {
     pub carrier: Option<GatewayOffer>,
 }
 
+/// One address a member reaches this hub at ([`FabricHandle::offer_addresses`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferAddr {
+    pub address: SocketAddr,
+    /// The interface it is on; `None` when the listener or the config names the address.
+    pub interface: Option<String>,
+}
+
 /// The hub offer's `gateway {carrier, mode}` (§7.5; contract `GatewayOffer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatewayOffer {
@@ -1160,20 +1168,34 @@ impl FabricHandle {
         }
     }
 
-    /// The `tcp-lan` address a hub offer advertises: the bound listener,
-    /// with an unspecified bind address replaced by the configured or first
-    /// LAN IPv4 (D16 e); `None` while nothing listens on the LAN.
+    /// The `tcp-lan` address a hub offer advertises: the first of
+    /// [`FabricHandle::offer_addresses`].
     pub async fn offer_address(&self) -> Option<SocketAddr> {
-        let a = self.listen_addr().await?;
-        if !a.ip().is_unspecified() {
-            return Some(a);
+        self.offer_addresses().await.first().map(|o| o.address)
+    }
+
+    /// Every `tcp-lan` address a member can use: the bound listener, with an
+    /// unspecified bind address replaced by the configured address or the
+    /// LAN IPv4s (D16 e, [`offer_addrs`](crate::daemon::dashboard::bind::offer_addrs));
+    /// empty while nothing listens on the LAN.
+    pub async fn offer_addresses(&self) -> Vec<OfferAddr> {
+        let Some(a) = self.listen_addr().await else {
+            return Vec::new();
+        };
+        let fixed = Some(a.ip()).filter(|ip| !ip.is_unspecified());
+        if let Some(ip) = fixed.or(self.cfg.offer_host) {
+            return vec![OfferAddr {
+                address: SocketAddr::new(ip, a.port()),
+                interface: None,
+            }];
         }
-        let ip = self.cfg.offer_host.or_else(|| {
-            crate::daemon::dashboard::bind::lan_ipv4s()
-                .first()
-                .map(|v4| IpAddr::V4(*v4))
-        })?;
-        Some(SocketAddr::new(ip, a.port()))
+        crate::daemon::dashboard::bind::offer_addrs()
+            .into_iter()
+            .map(|i| OfferAddr {
+                address: SocketAddr::new(i.ip, a.port()),
+                interface: Some(i.name),
+            })
+            .collect()
     }
 
     /// The display time of message `id` (recorded now when unseen).
@@ -1348,7 +1370,7 @@ impl FabricHandle {
 
     /// Keep `views` as the latest read (Layer 7 §3.2, row D3b): the time is
     /// always taken, the generation bumped only when they changed.
-    fn store_pair_views(&self, views: &[PairView]) {
+    pub(crate) fn store_pair_views(&self, views: &[PairView]) {
         let mut v = self.pair_views.lock().unwrap_or_else(|p| p.into_inner());
         v.at = Some(Instant::now());
         if v.views != views {

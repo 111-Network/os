@@ -10,6 +10,7 @@ import { Panel } from "../../../components/panel";
 import { Segmented } from "../../../components/segmented";
 import { Textarea } from "../../../components/textarea";
 import { Toggle } from "../../../components/toggle";
+import { apiStore } from "../../../lib/api";
 import { useFabric } from "../../../lib/api/hooks";
 import { plain } from "../../nearby/model";
 import type { PairOffer, PairRole, PairVia, PairedHub, RelayStatus } from "../../../lib/api/types";
@@ -270,6 +271,11 @@ function PairForm({ gated }: { gated: boolean }) {
 
 function PairedRow({ hub, call }: { hub: PairedHub; call: RelayCall }) {
   const name = plain(hub.label, 24);
+  const { topics, via } = hub;
+  // no `relay` frame names a topic: a person's GET does, once for each pair shown
+  useEffect(() => {
+    if (via === "carrier") void apiStore.refreshRelay();
+  }, [via]);
   return (
     <li className="flex flex-col gap-2 border-b border-border py-3 first:pt-0 last:border-b-0 last:pb-0" data-testid="paired-hub">
       <div className="flex flex-wrap items-center gap-2">
@@ -286,6 +292,7 @@ function PairedRow({ hub, call }: { hub: PairedHub; call: RelayCall }) {
         </Button>
       </div>
       <p className={`text-muted-foreground ${FEEDBACK}`}>{pairFacts(hub).join(" · ")}</p>
+      {topics ? <p className={`break-all text-muted-foreground ${FEEDBACK}`}>{`Topics to allow on the server: ${topics.out} ${topics.in}`}</p> : null}
       {hub.tls === "plain" ? <p className={`text-foreground ${FEEDBACK}`}>This link is not encrypted. You accepted that when you paired.</p> : null}
     </li>
   );

@@ -19,9 +19,13 @@ Modelled:
             fallback; which one upstream does is the section 6.4 bench item, unverified from this box)
   limiter   upstream's defaults: a burst of --burst requests per visitor (client IP), then one per
             --replenish seconds (a token bucket on a monotonic clock) => 429; at most
-            --subscriptions held streams per visitor => 429
+            --subscriptions held streams per visitor => 429; --retry-after N: those 429s carry
+            "Retry-After: N" (seconds)
   auth      --token T (repeatable): requests without "Authorization: Bearer <T>" are refused
-            (no header 403, as `auth-default-access: deny-all`; an unknown token 401)
+            (no header 403, as `auth-default-access: deny-all`; an unknown token 401).
+            --token-file FILE: the accepted tokens, one a line, read again for every request, so a
+            gate revokes a token while a held stream stays open (as a server does: the stream was
+            authorized when it opened)
   cache     in memory only, --cache-duration seconds (upstream's default 12 h): a restart of this
             process loses every message, which is the point
   health    GET /v1/health => {"healthy":true} (never limited)
@@ -169,6 +173,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = body.encode("utf-8")
         self.log_access(status, len(data))
         self.send_response(status)
+        if status == 429 and self.server.store.args.retry_after > 0:
+            self.send_header("Retry-After", str(self.server.store.args.retry_after))
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
@@ -177,8 +183,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
     def authorized(self):
-        tokens = self.server.store.args.token
-        if not tokens:
+        args = self.server.store.args
+        tokens = list(args.token)
+        if args.token_file:
+            try:
+                with open(args.token_file) as f:
+                    tokens += f.read().split()
+            except OSError:
+                pass  # no file: no token is accepted
+        elif not tokens:
             return True
         header = self.headers.get("Authorization", "")
         if not header:
@@ -348,11 +361,13 @@ def main():
     ap.add_argument("--keepalive", type=float, default=45.0, help="seconds; 0 = never")
     ap.add_argument("--burst", type=int, default=60)
     ap.add_argument("--replenish", type=float, default=5.0, help="seconds per request token")
+    ap.add_argument("--retry-after", type=int, default=0, help="seconds in a 429's header; 0: none")
     ap.add_argument("--subscriptions", type=int, default=30, help="held streams per visitor")
     ap.add_argument("--message-limit", type=int, default=4096, help="bytes")
     ap.add_argument("--cache-duration", type=float, default=12 * 3600.0, help="seconds")
     ap.add_argument("--since-miss", choices=("error", "all"), default="error")
     ap.add_argument("--token", action="append", default=[])
+    ap.add_argument("--token-file", default="", help="accepted tokens, one a line, read per request")
     ap.add_argument("--access-log", default="", help="append one JSON line per request to FILE")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()

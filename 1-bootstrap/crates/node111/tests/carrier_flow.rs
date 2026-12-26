@@ -25,7 +25,8 @@ use axum::extract::connect_info::MockConnectInfo;
 use id111::keyset::NodeId;
 use mesh111::fabric::{PairRole, PairVia};
 use mesh111::store::{Dir, MsgState};
-use node111::daemon::carrier::{ntfy, CarrierRuntime, RuntimeOptions};
+use node111::daemon::carrier::{ntfy, CarrierRuntime, RuntimeOptions, TAKE_MAX};
+use node111::daemon::dashboard::api_v1::auth::DaemonToken;
 use node111::daemon::dashboard::api_v1::relay7;
 use node111::daemon::dashboard::{routes, ApiConfig, ApiState, DashboardState, SharedState};
 use node111::daemon::fabric::{self, FabricConfig, FabricHandle};
@@ -47,6 +48,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// One test at a time (threads counted by name; the `gateway` row is a process static).
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -180,6 +182,120 @@ impl Drop for Stub {
     }
 }
 
+// ---------------------------------------------------------------- in front of the stub
+
+/// The answer of a sign-in page.
+const SIGN_IN: &str = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/\r\n\
+                       Content-Length: 0\r\nConnection: close\r\n\r\n";
+/// A limiter's answer.
+const UNAVAILABLE: &str = "HTTP/1.1 503 Service Unavailable\r\n\
+    Content-Length: 0\r\nConnection: close\r\n\r\n";
+const UNAUTHORIZED: &str = "HTTP/1.1 401 Unauthorized\r\n\
+    Content-Length: 0\r\nConnection: close\r\n\r\n";
+const LIMITED: &str = "HTTP/1.1 429 Too Many Requests\r\n\
+                       Content-Length: 0\r\nConnection: close\r\n\r\n";
+/// A limiter's answer that names its wait.
+const LIMITED_4_S: &str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\n\
+                           Content-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// What stands between one hub and the stub: it passes requests on, or answers them itself.
+#[derive(Clone)]
+struct Front {
+    port: u16,
+    /// What the first line of a request answered here has in it (`""`: every one) and the answer;
+    /// `None`: passed on.
+    own: Arc<Mutex<Option<(&'static str, &'static str)>>>,
+    /// The requests answered here: the first line and when.
+    answered: Arc<Mutex<Vec<(String, Instant)>>>,
+    /// How long an answer from here takes.
+    late: Arc<Mutex<Duration>>,
+    /// The connections passed on.
+    open: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Front {
+    fn of(stub: &Stub) -> Front {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let front = Front {
+            port: l.local_addr().unwrap().port(),
+            own: Arc::default(),
+            answered: Arc::default(),
+            late: Arc::default(),
+            open: Arc::default(),
+        };
+        let (f, to) = (front.clone(), stub.port);
+        std::thread::spawn(move || {
+            for c in l.incoming().map_while(Result::ok) {
+                let f = f.clone();
+                std::thread::spawn(move || f.serve(c, to));
+            }
+        });
+        front
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Answer what has `line` in its first line with `answer` from now on; what is open is cut.
+    fn answers(&self, line: &'static str, answer: &'static str) {
+        *self.own.lock().unwrap() = Some((line, answer));
+        for c in self.open.lock().unwrap().drain(..) {
+            let _ = c.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn passes(&self) {
+        *self.own.lock().unwrap() = None;
+    }
+
+    /// When a request whose first line has `what` in it was answered here.
+    fn answered(&self, what: &str) -> Vec<Instant> {
+        let a = self.answered.lock().unwrap();
+        a.iter()
+            .filter(|(l, _)| l.contains(what))
+            .map(|a| a.1)
+            .collect()
+    }
+
+    /// The held stream's tries that were answered here.
+    fn dials(&self) -> usize {
+        self.answered("/json?since=").len()
+    }
+
+    fn serve(&self, mut c: TcpStream, to: u16) {
+        let mut head = [0u8; 4096];
+        let n = c.read(&mut head).unwrap_or(0);
+        let head = &head[..n];
+        let line = String::from_utf8_lossy(head.split(|b| *b == b'\r').next().unwrap());
+        let own = *self.own.lock().unwrap();
+        if let Some((_, answer)) = own.filter(|(l, _)| line.contains(l)) {
+            let mut answered = self.answered.lock().unwrap();
+            answered.push((line.into_owned(), Instant::now()));
+            drop(answered);
+            let late = *self.late.lock().unwrap();
+            std::thread::sleep(late);
+            let _ = c.write_all(answer.as_bytes());
+            let _ = c.shutdown(Shutdown::Write);
+            // the rest of a body is read, so the close is no reset
+            let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = std::io::copy(&mut c, &mut std::io::sink());
+            return;
+        }
+        let mut up = TcpStream::connect(("127.0.0.1", to)).unwrap();
+        up.write_all(head).unwrap();
+        let (mut c2, mut up2) = (c.try_clone().unwrap(), up.try_clone().unwrap());
+        self.open
+            .lock()
+            .unwrap()
+            .extend([c.try_clone().unwrap(), up.try_clone().unwrap()]);
+        std::thread::spawn(move || std::io::copy(&mut c2, &mut up2));
+        let _ = std::io::copy(&mut up, &mut c);
+        let _ = c.shutdown(Shutdown::Both);
+        let _ = up.shutdown(Shutdown::Both);
+    }
+}
+
 // ---------------------------------------------------------------- a scripted netlink watch
 
 /// A netlink source the test fires: each send is one forced change.
@@ -235,6 +351,39 @@ fn fired_watch() -> (&'static NetWatch, tokio::sync::mpsc::UnboundedSender<()>) 
     (Box::leak(Box::new(w)), tx)
 }
 
+/// A Termux host that hides everything (§3.4): no netlink bind, no readable table.
+struct Blind;
+
+impl Opener for Blind {
+    fn open(&self, _groups: u32) -> anyhow::Result<Box<dyn LinkEvents>> {
+        anyhow::bail!("no netlink here")
+    }
+}
+
+impl NetRead for Blind {
+    fn routes(&self) -> Option<u64> {
+        None
+    }
+    fn addresses(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// The watch of a [`Blind`] host: one poll every `gateway.termux_poll_min` × `unit`.
+fn blind_watch(unit: Duration) -> &'static NetWatch {
+    let cfg = netwatch::Config {
+        quiet: Duration::from_millis(30),
+        max_wait: Duration::from_millis(200),
+        poll_unit: unit,
+        termux: true,
+    };
+    Box::leak(Box::new(NetWatch::new(
+        cfg,
+        Box::new(Blind),
+        Arc::new(Blind),
+    )))
+}
+
 // ---------------------------------------------------------------- nodes
 
 struct Node {
@@ -287,6 +436,9 @@ fn options(watch: Option<&'static NetWatch>, licensed: Arc<AtomicBool>) -> Runti
         net_wait: (Duration::ZERO, Duration::ZERO),
         licensed: Arc::new(move || licensed.load(Ordering::SeqCst)),
         metered_active: Arc::new(|_m: &MeteredMatch| true),
+        // the daemon's: no wake inside a test that does not ask for shorter ones
+        retry_held: (Duration::from_secs(5), Duration::from_secs(60)),
+        retry_5a: (Duration::from_secs(60), Duration::from_secs(900)),
     }
 }
 
@@ -374,11 +526,16 @@ impl Node {
 
     /// One request to `/api/v1/{path}` on the loopback dashboard: (status, body).
     fn http(&self, method: &str, path: &str, body: &str) -> (u16, Value) {
+        self.http_as(method, path, body, "")
+    }
+
+    /// [`Node::http`] with `header` lines (each ended by CRLF) added.
+    fn http_as(&self, method: &str, path: &str, body: &str, header: &str) -> (u16, Value) {
         let mut conn = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let req = format!(
-            "{method} /api/v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+            "{method} /api/v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{header}\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -565,36 +722,22 @@ async fn world_with(
     metered_a: Vec<MeteredLink>,
     edit_a: impl FnOnce(&mut RelaySettings),
 ) -> World {
-    world_at(stub, &stub.url(), mode_a, metered_a, edit_a).await
+    let mut sa = carrier_on(&stub.url(), mode_a, metered_a);
+    edit_a(&mut sa);
+    world_of(stub, sa, |_| {}).await
 }
 
-/// [`world_with`] with A's carrier at `server_a` (B's at the stub).
-async fn world_at(
-    stub: &Stub,
-    server_a: &str,
-    mode_a: CarrierMode,
-    metered_a: Vec<MeteredLink>,
-    edit_a: impl FnOnce(&mut RelaySettings),
-) -> World {
-    world_of(stub, server_a, mode_a, metered_a, edit_a, |_| {}).await
-}
-
-/// [`world_at`] with A's options changed.
+/// Two hubs as [`world`], A with the settings `sa` and its options edited (B's at the stub).
 async fn world_of(
     stub: &Stub,
-    server_a: &str,
-    mode_a: CarrierMode,
-    metered_a: Vec<MeteredLink>,
-    edit_a: impl FnOnce(&mut RelaySettings),
-    opts_a: impl FnOnce(&mut RuntimeOptions),
+    sa: RelaySettings,
+    edit_opts: impl FnOnce(&mut RuntimeOptions),
 ) -> World {
     let (wa, net_a) = fired_watch();
     let off = Arc::new(AtomicBool::new(false));
-    let mut opts = options(Some(wa), off.clone());
-    opts_a(&mut opts);
-    let mut sa = carrier_on(server_a, mode_a, metered_a);
-    edit_a(&mut sa);
-    let a = node(true, Some(sa), Some(opts)).await;
+    let mut oa = options(Some(wa), off.clone());
+    edit_opts(&mut oa);
+    let a = node(true, Some(sa), Some(oa)).await;
     let b = node(
         true,
         Some(carrier_on(&stub.url(), CarrierMode::FiveA, vec![])),
@@ -856,17 +999,12 @@ async fn a_held_stream_stops_when_the_route_moves_to_a_spent_link() {
         ));
         s.set_metered_window(w).unwrap();
     };
-    let w = world_of(
-        &stub,
-        &stub.url(),
-        CarrierMode::FiveB,
-        cap,
-        spent,
-        move |o| {
-            o.net_wait = (Duration::from_secs(600), Duration::from_secs(900));
-            o.metered_active = Arc::new(move |_| on.load(Ordering::SeqCst));
-        },
-    )
+    let mut sa = carrier_on(&stub.url(), CarrierMode::FiveB, cap);
+    spent(&mut sa);
+    let w = world_of(&stub, sa, move |o| {
+        o.net_wait = (Duration::from_secs(600), Duration::from_secs(900));
+        o.metered_active = Arc::new(move |_| on.load(Ordering::SeqCst));
+    })
     .await;
     until(10, "A holds the stream", || async {
         (w.a.rt().held() == Some(w.b.id)).then_some(())
@@ -1964,4 +2102,878 @@ async fn a_held_frame_not_taken_is_read_again() {
         streams_on(&stub, &w.t_ba) >= 2,
         "held again from the commit"
     );
+}
+
+// ---------------------------------------------------------------- the lab's findings (S3)
+
+/// The `gateway` row (a process static) follows `n`'s settings: a member started last left its
+/// own there.
+fn row_of(n: &Node) {
+    gateway::apply(&n.fabric, &n.settings());
+    gateway::refresh();
+    assert!(gateway::facts().configured);
+}
+
+const TOKEN_REFUSED: &str = "The carrier refused the token.";
+
+/// Lab S3, finding 1 (§5.9): a token revoked while a 5B stream is held (the server closes no
+/// open stream) keeps the rows a post carried, says so in the `gateway` row, and no post follows
+/// until a person asks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_token_keeps_the_rows_and_posts_nothing_until_a_person_asks() {
+    let _one = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let tokens = dir.path().join("tokens");
+    std::fs::write(&tokens, "tk_pair_ab\n").unwrap();
+    let stub = Stub::start(&["--keepalive", "1", "--token-file", tokens.to_str().unwrap()]);
+    let w = world_with(&stub, CarrierMode::FiveB, vec![], |s| {
+        s.set_ntfy_token(Some(Zeroizing::new("tk_pair_ab".into())))
+            .unwrap();
+    })
+    .await;
+    row_of(&w.a);
+    a_holds(&stub, &w).await;
+    std::fs::write(&tokens, "tk_other\n").unwrap();
+    send(&w.ma, &w.mb, "one").await;
+    let posts = || count(&stub.requests(), |r| r.is_post(&w.t_ab));
+    until(30, "the 401", || async { (posts() == 1).then_some(()) }).await;
+    w.a.idle().await;
+    assert_eq!(w.a.forward_rows().await, 1, "a refused token keeps the row");
+    assert_eq!(w.a.counters().await.forward_refused, 0);
+    assert_eq!(gateway::facts().error.as_deref(), Some(TOKEN_REFUSED));
+    // a wrong token does not hammer the server: another message, an address change
+    send(&w.ma, &w.mb, "two").await;
+    until(30, "the second row", || async {
+        (w.a.forward_rows().await == 2).then_some(())
+    })
+    .await;
+    w.net_a.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    w.a.idle().await;
+    assert_eq!(posts(), 1, "no post with a refused token");
+    assert_eq!(
+        gateway::facts().error.as_deref(),
+        Some(TOKEN_REFUSED),
+        "an answer elsewhere clears nothing"
+    );
+    // the token is accepted again and a person presses Check now: both rows go
+    std::fs::write(&tokens, "tk_pair_ab\n").unwrap();
+    let (s, _) = w.a.carrier("check");
+    assert_eq!(s, 202);
+    until(30, "posted", || async {
+        stub.requests()
+            .iter()
+            .any(|r| r.is_post(&w.t_ab) && r.status == 200)
+            .then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(posts(), 2, "one batch");
+    assert_eq!(w.a.forward_rows().await, 2, "posted, not committed");
+    assert_eq!(gateway::facts().error, None);
+}
+
+/// A's posts to `topic(A→B)` as the stub's access log has them: (monotonic seconds, status).
+fn posts_at(log: &std::path::Path, topic: &str) -> Vec<(f64, u64)> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["m"] == "POST" && v["p"] == format!("/{topic}"))
+        .filter_map(|v| Some((v["t"].as_f64()?, v["s"].as_u64()?)))
+        .collect()
+}
+
+/// Lab S3, finding 2 (§5.9): what a server that was away refused goes when the held stream is
+/// accepted again, with no event at this hub (its own wake is minutes away here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_b_posts_what_is_owed_when_the_stream_opens_again() {
+    let _one = SERIAL.lock().await;
+    let mut stub = Stub::start(&["--keepalive", "1"]);
+    let long = Duration::from_secs(600);
+    let w = world_of(
+        &stub,
+        carrier_on(&stub.url(), CarrierMode::FiveB, vec![]),
+        |o| o.retry_held = (long, long),
+    )
+    .await;
+    a_holds(&stub, &w).await;
+    stub.kill();
+    send(&w.ma, &w.mb, "while the server is away").await;
+    until(30, "the row, not posted", || async {
+        (w.a.forward_rows().await == 1 && w.a.rt().stats().waiting == 1).then_some(())
+    })
+    .await;
+    stub.spawn(stub.port);
+    until(30, "posted", || async {
+        stub.requests()
+            .iter()
+            .any(|r| r.is_post(&w.t_ab) && r.status == 200)
+            .then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(count(&stub.requests(), |r| r.is_post(&w.t_ab)), 1);
+    assert_eq!(w.a.rt().stats().waiting, 0, "nothing owed: no timer");
+}
+
+/// Lab S3, finding 2: a 429 is tried again on the daemon's own wake, not before the back-off,
+/// until it is taken; then nothing is owed and there is no timer and no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_429_is_tried_again_after_the_back_off_and_only_while_owed() {
+    let _one = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access");
+    // one token, taken by the held stream; the next is there 3 s later
+    let stub = Stub::start(&[
+        "--burst",
+        "1",
+        "--replenish",
+        "3",
+        "--keepalive",
+        "1",
+        "--access-log",
+        log.to_str().unwrap(),
+    ]);
+    let w = world_of(
+        &stub,
+        carrier_on(&stub.url(), CarrierMode::FiveB, vec![]),
+        |o| o.retry_held = (Duration::from_millis(500), Duration::from_secs(2)),
+    )
+    .await;
+    a_holds(&stub, &w).await;
+    assert_eq!(w.a.rt().stats().waiting, 0, "an idle hub has no timer");
+    // the token of the wait for the stream, if one is back by now
+    let _ = ureq::Agent::new_with_defaults()
+        .get(&format!("{}/drain/json?poll=1", stub.url()))
+        .call();
+    send(&w.ma, &w.mb, "limited").await;
+    let posts = until(30, "posted", || async {
+        let p = posts_at(&log, &w.t_ab);
+        p.last().is_some_and(|(_, s)| *s == 200).then_some(p)
+    })
+    .await;
+    w.a.idle().await;
+    assert!(
+        posts.len() >= 2 && posts[0].1 == 429,
+        "the 429, then the daemon's own tries: {posts:?}"
+    );
+    for (i, p) in posts.windows(2).enumerate() {
+        let least = [0.5, 1.0, 2.0][i.min(2)];
+        assert!(p[1].0 - p[0].0 >= least - 0.01, "try {i}: {posts:?}");
+    }
+    // posted, unacknowledged: owed no more, so no timer and no request
+    assert_eq!(w.a.forward_rows().await, 1);
+    assert_eq!(w.a.rt().stats().waiting, 0);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(posts_at(&log, &w.t_ab).len(), posts.len(), "no re-post");
+}
+
+/// Lab S3, finding 2: a 429's `Retry-After` is waited out, by the wake and by the events
+/// meanwhile; a person's request is not held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_after_is_waited_out() {
+    let _one = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access");
+    let stub = Stub::start(&[
+        "--burst",
+        "1",
+        "--replenish",
+        "3600",
+        "--retry-after",
+        "3",
+        "--keepalive",
+        "1",
+        "--access-log",
+        log.to_str().unwrap(),
+    ]);
+    let w = world_of(
+        &stub,
+        carrier_on(&stub.url(), CarrierMode::FiveB, vec![]),
+        |o| o.retry_held = (Duration::from_millis(100), Duration::from_millis(200)),
+    )
+    .await;
+    a_holds(&stub, &w).await;
+    send(&w.ma, &w.mb, "one").await;
+    until(30, "the 429", || async {
+        (posts_at(&log, &w.t_ab).len() == 1).then_some(())
+    })
+    .await;
+    send(&w.ma, &w.mb, "two").await;
+    let posts = until(30, "the wake's try", || async {
+        let p = posts_at(&log, &w.t_ab);
+        (p.len() == 2).then_some(p)
+    })
+    .await;
+    assert!(posts[1].0 - posts[0].0 >= 2.99, "{posts:?}");
+    assert_eq!(w.a.forward_rows().await, 2);
+    assert_eq!(w.a.carrier("flush").0, 202);
+    until(2, "a person's flush", || async {
+        (posts_at(&log, &w.t_ab).len() == 3).then_some(())
+    })
+    .await;
+}
+
+/// Lab S3, finding 2: 5A tries again on its own, longer, wake (the drain that found no server is
+/// a `Retry` too), only while something is owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_a_tries_again_only_while_owed() {
+    let _one = SERIAL.lock().await;
+    let mut stub = Stub::start(&[]);
+    let w = world_of(
+        &stub,
+        carrier_on(&stub.url(), CarrierMode::FiveA, vec![]),
+        |o| o.retry_5a = (Duration::from_millis(800), Duration::from_secs(2)),
+    )
+    .await;
+    stub.kill();
+    // nothing owed: a check that fails arms nothing
+    assert!(w.a.rt().check());
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0);
+    send(&w.ma, &w.mb, "while the server is away").await;
+    until(30, "the row, a wake armed", || async {
+        (w.a.forward_rows().await == 1 && w.a.rt().stats().waiting == 1).then_some(())
+    })
+    .await;
+    stub.spawn(stub.port);
+    until(30, "posted on the wake", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0, "posted: no timer");
+    let n = stub.requests().len();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(stub.requests().len(), n, "nothing owed: no request");
+}
+
+/// Lab S3, finding 2: a sign-in page that answers for the server (a redirect) is not the server:
+/// the row waits for the wake, not for an unrelated event, and goes once the server answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_a_tries_again_after_an_answer_that_is_not_the_servers() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let front = Front::of(&stub);
+    let w = world_of(
+        &stub,
+        carrier_on(&front.url(), CarrierMode::FiveA, vec![]),
+        |o| o.retry_5a = (Duration::from_millis(800), Duration::from_secs(2)),
+    )
+    .await;
+    front.answers("", SIGN_IN);
+    send(&w.ma, &w.mb, "behind a sign-in page").await;
+    until(30, "the row, a wake armed", || async {
+        (w.a.forward_rows().await == 1 && w.a.rt().stats().waiting == 1).then_some(())
+    })
+    .await;
+    front.passes();
+    until(30, "posted on the wake", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0, "posted: no timer");
+}
+
+const NOT_NTFY: &str = "The answer was not an ntfy server's: a wrong address, or a sign-in page.";
+
+/// Lab S3, finding 2, inbound: one answer that is not the server's does not end the held stream.
+/// It comes back on its own back-off, and what the far hub posted meanwhile is read with no
+/// event at this hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_held_stream_comes_back_after_an_answer_that_is_not_the_servers() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "1"]);
+    let front = Front::of(&stub);
+    let sa = carrier_on(&front.url(), CarrierMode::FiveB, vec![]);
+    let w = world_of(&stub, sa, |_| {}).await;
+    row_of(&w.a);
+    a_holds(&stub, &w).await;
+    front.answers("", SIGN_IN);
+    until(30, "the row says so", || async {
+        (gateway::facts().error.as_deref() == Some(NOT_NTFY)).then_some(())
+    })
+    .await;
+    assert!(!front.answered("GET").is_empty());
+    assert_eq!(w.a.rt().stats().waiting, 0, "nothing owed: no wake");
+    front.passes();
+    send(&w.mb, &w.ma, "from the far hub").await;
+    until(30, "A read it and answered", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) >= 1).then_some(())
+    })
+    .await;
+    assert_eq!(w.a.rt().held(), Some(w.b.id));
+    assert_eq!(threads_named(ntfy::THREAD_5B), 1);
+    assert_eq!(gateway::facts().error, None);
+}
+
+/// §5.9: the back-off such an answer grows is not waited out when a person asks, or when the
+/// address changes: the stream tries once at once. Once only: a neighbour can change the address
+/// as often as they like (security.md S5), and each try is a connection over the owner's plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_press_or_an_address_change_buys_the_held_stream_one_try() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "1"]);
+    let front = Front::of(&stub);
+    let sa = carrier_on(&front.url(), CarrierMode::FiveB, vec![]);
+    let w = world_of(&stub, sa, |o| {
+        o.net_wait = (Duration::from_secs(600), Duration::from_secs(900));
+    })
+    .await;
+    a_holds(&stub, &w).await;
+    front.answers("", SIGN_IN);
+    // 0.5, 1, 2, 4 s between them: the next is 8 s away, the ones after it 16 and 32 s
+    until(40, "a long back-off", || async {
+        (front.dials() >= 4).then_some(())
+    })
+    .await;
+    assert_eq!(front.dials(), 4);
+    for _ in 0..20 {
+        w.net_a.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(front.dials(), 5, "twenty changes of the address");
+    assert_eq!(w.a.carrier("check").0, 202);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(front.dials(), 6, "a press: the back-off did not start over");
+    front.passes();
+    assert_eq!(w.a.carrier("check").0, 202);
+    until(4, "held again", || async {
+        (w.a.rt().held() == Some(w.b.id) && gateway::facts().error.is_none()).then_some(())
+    })
+    .await;
+    assert_eq!(threads_named(ntfy::THREAD_5B), 1, "the same stream");
+}
+
+/// §5.9: an address that answers but is no ntfy server may never be one: the held pair's wake
+/// grows past its own bound, to the 5A one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_is_not_the_servers_is_asked_less_and_less() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "1"]);
+    let front = Front::of(&stub);
+    let ms = Duration::from_millis;
+    let sa = carrier_on(&front.url(), CarrierMode::FiveB, vec![]);
+    let w = world_of(&stub, sa, |o| {
+        o.retry_held = (ms(100), ms(200));
+        o.retry_5a = (ms(100), ms(60_000));
+    })
+    .await;
+    a_holds(&stub, &w).await;
+    front.answers("", SIGN_IN);
+    send(&w.ma, &w.mb, "to a wrong address").await;
+    let posts = until(30, "five tries", || async {
+        let p = front.answered("POST");
+        (p.len() >= 5).then_some(p)
+    })
+    .await;
+    for (i, p) in posts.windows(2).enumerate().take(4) {
+        assert!(p[1] - p[0] >= ms(100 << i), "try {i}: {:?}", p[1] - p[0]);
+    }
+}
+
+/// §5.9: an ack whose post the server did not take is owed as a put is: it goes on the wake, and
+/// the far hub's row commits with no re-post.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ack_the_server_did_not_take_goes_on_the_wake() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "1"]);
+    let front = Front::of(&stub);
+    let sa = carrier_on(&front.url(), CarrierMode::FiveB, vec![]);
+    let w = world_of(&stub, sa, |o| {
+        o.retry_held = (Duration::from_millis(300), Duration::from_secs(1));
+    })
+    .await;
+    a_holds(&stub, &w).await;
+    // the member is away: its hub owes the far one the ack and nothing else
+    w.ma.fabric.shutdown().await;
+    front.answers("POST", LIMITED);
+    send(&w.mb, &w.ma, "for a member that is away").await;
+    until(30, "the ack refused, and tried again", || async {
+        (front.answered("POST").len() >= 2).then_some(())
+    })
+    .await;
+    assert_eq!(w.a.forward_rows().await, 0, "no put is owed");
+    front.passes();
+    let acks = || count(&stub.requests(), |r| r.is_post(&w.t_ab));
+    until(30, "the ack posted", || async {
+        (acks() == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0, "posted: no timer");
+    assert!(w.b.rt().check());
+    until(30, "B's row committed", || async {
+        (w.b.forward_rows().await == 0).then_some(())
+    })
+    .await;
+    assert_eq!(w.b.reposts(&w.a.id).await, 0);
+    assert_eq!(acks(), 1, "posted once");
+}
+
+/// §5.9, §3.4: a `Retry-After` holds back the Termux poll that sees no network change (it is the
+/// daemon's own timer), also while nothing is owed; a message that comes meanwhile goes after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_termux_poll_waits_out_a_retry_after() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let front = Front::of(&stub);
+    let sa = carrier_on(&front.url(), CarrierMode::FiveA, vec![]);
+    let w = world_of(&stub, sa, |o| {
+        o.netwatch = Some(blind_watch(Duration::from_millis(30)));
+        o.retry_5a = (Duration::from_millis(100), Duration::from_millis(200));
+    })
+    .await;
+    until(30, "the poll asks", || async {
+        (count(&stub.requests(), |r| r.is_poll(&w.t_ba)) >= 2).then_some(())
+    })
+    .await;
+    front.answers("GET", LIMITED_4_S);
+    let asked = || front.answered("GET");
+    let first = until(30, "the 429", || async { asked().first().copied() }).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(asked().len(), 1, "three polls later");
+    send(&w.ma, &w.mb, "meanwhile").await;
+    until(2, "a wake armed for it", || async {
+        (w.a.rt().stats().waiting == 1).then_some(())
+    })
+    .await;
+    let next = until(30, "asked again", || async { asked().get(1).copied() }).await;
+    assert!(next - first >= Duration::from_millis(3_990));
+}
+
+/// Lab S3, finding 2: on a metered link 5A never tries on its own; the next event does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_a_never_wakes_on_a_metered_link() {
+    let _one = SERIAL.lock().await;
+    let mut stub = Stub::start(&[]);
+    let short = Duration::from_millis(200);
+    let w = world_of(
+        &stub,
+        carrier_on(&stub.url(), CarrierMode::FiveA, ssid_cap(100_000_000)),
+        |o| o.retry_5a = (short, short),
+    )
+    .await;
+    stub.kill();
+    send(&w.ma, &w.mb, "on a phone's plan").await;
+    until(30, "the row", || async {
+        (w.a.forward_rows().await == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0);
+    stub.spawn(stub.port);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+    w.net_a.send(()).unwrap();
+    until(30, "posted on the event", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+}
+
+/// Lab S3, finding 2: a backlog longer than one `forward_take` goes out whole on the one event
+/// that opens the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_longer_than_one_take_goes_out_whole() {
+    let _one = SERIAL.lock().await;
+    let mut stub = Stub::start(&["--burst", "5000", "--replenish", "0.01"]);
+    let w = world(&stub, CarrierMode::FiveA).await;
+    stub.kill();
+    let all = TAKE_MAX as u64 + 4;
+    for i in 0..all {
+        send(&w.ma, &w.mb, &format!("backlog {i}")).await;
+    }
+    until(60, "the rows", || async {
+        (w.a.forward_rows().await == all).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    stub.spawn(stub.port);
+    w.net_a.send(()).unwrap();
+    let fabric = w.a.fabric.fabric().unwrap();
+    until(30, "every row posted", || async {
+        (fabric.forward_owed(w.b.id).await.unwrap() == 0).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.reposts(&w.b.id).await, 0, "each posted once");
+    assert_eq!(w.a.rt().stats().waiting, 0);
+}
+
+/// Lab S3, finding 3: a corrected server, then a corrected topic secret, post what went where
+/// nobody reads once more, with no event and no press; a write that corrects nothing asks
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrected_setting_posts_again_with_no_event() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let wrong = Stub::start(&[]);
+    let w = world_of(
+        &stub,
+        carrier_on(&wrong.url(), CarrierMode::FiveA, vec![]),
+        |_| {},
+    )
+    .await;
+    let posts = |s: &Stub| count(&s.requests(), |r| r.method == "POST");
+    send(&w.ma, &w.mb, "to the wrong place").await;
+    until(30, "posted at the wrong server", || async {
+        (posts(&wrong) == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    let n = wrong.requests().len();
+    w.a.write(&w.a.settings());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(wrong.requests().len(), n, "nothing corrected, no request");
+    // the right server, the topic of a secret the far hub does not have
+    let right = carrier_on(&stub.url(), CarrierMode::FiveA, vec![]);
+    let mut other = right.clone();
+    other
+        .set_ntfy_topic_secret(Some(&format!("{}a", "b".repeat(51))))
+        .unwrap();
+    w.a.write(&other);
+    until(30, "posted at the right server", || async {
+        (posts(&stub) == 1).then_some(())
+    })
+    .await;
+    assert_eq!(count(&stub.requests(), |r| r.is_post(&w.t_ab)), 0);
+    w.a.write(&right);
+    until(30, "posted to the pair's topic", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    w.b.rt().check();
+    until(30, "the far ack posted", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ba)) >= 1).then_some(())
+    })
+    .await;
+    w.a.rt().check();
+    until(30, "committed", || async {
+        (w.a.forward_rows().await == 0).then_some(())
+    })
+    .await;
+}
+
+/// The re-post a corrected server owes waits for a round that runs: the first one is refused by a
+/// spent cap, or (`busy`) the carrier is replaced by the token's own write while the old server
+/// still holds the last request.
+async fn the_corrected_server_gets_it(busy: bool) {
+    let _one = SERIAL.lock().await;
+    let (stub, wrong) = (Stub::start(&[]), Stub::start(&[]));
+    let front = Front::of(&wrong);
+    let on = |url: &str, cap| carrier_on(url, CarrierMode::FiveA, ssid_cap(cap));
+    let w = world_of(&stub, on(&front.url(), 100_000_000), |_| {}).await;
+    let posts = |s: &Stub| count(&s.requests(), |r| r.method == "POST");
+    send(&w.ma, &w.mb, "to the wrong place").await;
+    until(30, "posted at the wrong server", || async {
+        (posts(&wrong) == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    let write = |mut s: RelaySettings| {
+        s.set_metered_window(w.a.settings().metered_window().clone())
+            .unwrap();
+        w.a.write(&s);
+    };
+    if busy {
+        *front.late.lock().unwrap() = Duration::from_secs(2);
+        front.answers("", UNAVAILABLE);
+        w.a.rt().check();
+        until(10, "a request in flight", || async {
+            (!front.answered("GET").is_empty()).then_some(())
+        })
+        .await;
+        write(on(&stub.url(), 100_000_000));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut s = on(&stub.url(), 100_000_000);
+        s.set_ntfy_token(Some(Zeroizing::new("tk_pair_ab".into())))
+            .unwrap();
+        write(s);
+    } else {
+        write(on(&stub.url(), 100));
+        until(10, "refused", || async {
+            (w.a.rt().stats().refused >= 1).then_some(())
+        })
+        .await;
+        w.a.idle().await;
+        assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+        write(on(&stub.url(), 100_000_000));
+    }
+    until(15, "posted at the right server", || async {
+        (posts(&stub) == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    w.a.rt().check();
+    w.a.idle().await;
+    assert_eq!((posts(&stub), w.a.reposts(&w.b.id).await), (1, 1), "once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrected_server_whose_first_round_was_refused_gets_the_re_post_later() {
+    the_corrected_server_gets_it(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrected_server_followed_by_another_write_gets_the_re_post() {
+    the_corrected_server_gets_it(true).await;
+}
+
+/// §5.9: in 5A the drain meets the refused token; the settings write that follows a token accepted
+/// again sends what waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_a_a_settings_write_sends_what_a_refused_token_held() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let front = Front::of(&stub);
+    let on = carrier_on(&front.url(), CarrierMode::FiveA, vec![]);
+    let w = world_of(&stub, on, |_| {}).await;
+    front.answers("", UNAUTHORIZED);
+    send(&w.ma, &w.mb, "token revoked").await;
+    until(30, "the 401", || async {
+        (front.answered("GET").len() == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0, "no wake for a refused token");
+    front.passes();
+    w.a.write(&w.a.settings());
+    until(10, "posted", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+}
+
+/// §5.9, §6.2: while a post waits out its back-off, what a server (or who answers in its place)
+/// writes on the held stream buys no request; without a wait a delivery is answered at once
+/// (`five_b_holds_one_stream_and_posts_once_per_forward_event`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_b_a_delivery_buys_no_post_past_the_back_off() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "1", "--burst", "5000", "--replenish", "0.01"]);
+    let front = Front::of(&stub);
+    let on = carrier_on(&front.url(), CarrierMode::FiveB, vec![]);
+    let w = world_of(&stub, on, |_| {}).await;
+    a_holds(&stub, &w).await;
+    *front.own.lock().unwrap() = Some(("POST", UNAVAILABLE));
+    send(&w.ma, &w.mb, "refused for now").await;
+    until(30, "the 503", || async {
+        (front.answered("POST").len() == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 1);
+    let before = w.a.rt().dropped();
+    let (url, body) = (format!("{}/{}", stub.url(), w.t_ba), [&[0x41u8][..]]);
+    let body = ntfy::encode_batch(&body).unwrap();
+    let told = tokio::task::spawn_blocking(move || {
+        for _ in 0..40 {
+            ureq::post(&url).send(&body).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    told.await.unwrap();
+    until(10, "every one read", || async {
+        (w.a.rt().dropped() == before + 40).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    // at most the one wake (5 s) that may have come meanwhile on a slow machine
+    assert!(front.answered("POST").len() <= 2, "the back-off holds");
+    *front.own.lock().unwrap() = None;
+    until(15, "posted on the wake", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+}
+
+/// §5.9: the gateway switched off and on while a post is in flight that then fails for now: the
+/// carrier built since tries it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn off_and_on_while_a_post_is_in_flight_leaves_nothing_behind() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let front = Front::of(&stub);
+    let on = carrier_on(&front.url(), CarrierMode::FiveA, vec![]);
+    let w = world_of(&stub, on.clone(), |_| {}).await;
+    *front.late.lock().unwrap() = Duration::from_secs(2);
+    front.answers("POST", UNAVAILABLE);
+    send(&w.ma, &w.mb, "in flight").await;
+    until(30, "a post in flight", || async {
+        (front.answered("POST").len() == 1).then_some(())
+    })
+    .await;
+    let mut off = on.clone();
+    off.set_gateway_enabled(false);
+    w.a.write(&off);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    front.passes();
+    w.a.write(&on);
+    until(15, "posted by the new one", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+    assert_eq!(w.a.rt().stats().builds, 2);
+}
+
+/// §5.9: on a metered link 5A never tries again on its own, but what came inside a `Retry-After`
+/// had no first try: it gets that one when the wait is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_a_on_a_metered_link_a_message_held_back_gets_its_one_try() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let front = Front::of(&stub);
+    let on = carrier_on(&front.url(), CarrierMode::FiveA, ssid_cap(100_000_000));
+    let short = Duration::from_millis(200);
+    let w = world_of(&stub, on, |o| o.retry_5a = (short, short)).await;
+    front.answers("", LIMITED_4_S);
+    w.net_a.send(()).unwrap();
+    until(30, "the 429", || async {
+        (front.answered("GET").len() == 1).then_some(())
+    })
+    .await;
+    let closed = Instant::now();
+    w.a.idle().await;
+    assert_eq!(w.a.rt().stats().waiting, 0, "nothing owed");
+    front.answers("", UNAVAILABLE);
+    send(&w.ma, &w.mb, "inside the wait").await;
+    until(15, "its one try", || async {
+        (front.answered("GET").len() == 2).then_some(())
+    })
+    .await;
+    assert!(closed.elapsed() >= Duration::from_millis(3_500), "waited");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(front.answered("").len(), 2, "one, not one after the other");
+    assert_eq!(w.a.rt().stats().waiting, 0);
+}
+
+/// §5.9 re-post trigger (3): the server lost its cache, and the read that follows the miss fails:
+/// what was posted there is owed again all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_since_miss_counts_although_the_next_read_fails() {
+    let _one = SERIAL.lock().await;
+    let mut stub = Stub::start(&[]);
+    let front = Front::of(&stub);
+    let on = carrier_on(&front.url(), CarrierMode::FiveA, vec![]);
+    let short = Duration::from_millis(500);
+    let w = world_of(&stub, on, |o| o.retry_5a = (short, short)).await;
+    let post_ab = |r: &Req| r.is_post(&w.t_ab);
+    // a drain position of A's: the far hub's ack of a first message
+    send(&w.ma, &w.mb, "one").await;
+    until(30, "posted", || async {
+        (count(&stub.requests(), post_ab) == 1).then_some(())
+    })
+    .await;
+    w.b.rt().check();
+    w.b.idle().await;
+    w.a.rt().check();
+    until(30, "one committed", || async {
+        (w.a.forward_rows().await == 0).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    let posted = count(&stub.requests(), post_ab);
+    send(&w.ma, &w.mb, "two").await;
+    until(30, "two posted", || async {
+        (count(&stub.requests(), post_ab) == posted + 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    let fabric = w.a.fabric.fabric().unwrap();
+    assert_eq!(fabric.forward_owed(w.b.id).await.unwrap(), 0, "all posted");
+    stub.restart();
+    let n = stub.requests().len();
+    *front.own.lock().unwrap() = Some(("since=all", UNAVAILABLE));
+    w.a.rt().check();
+    until(30, "the failed read after the miss", || async {
+        (!front.answered("since=all").is_empty()).then_some(())
+    })
+    .await;
+    front.passes();
+    until(15, "posted again on the wake", || async {
+        (count(&stub.requests()[n..], post_ab) == 1).then_some(())
+    })
+    .await;
+}
+
+/// Lab S3, findings 3 and 4: what a metered cap holds back is in the badge while it waits, and
+/// goes when the cap is lifted, with no event and no press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lifted_cap_posts_what_it_held_and_the_badge_counts_it() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let w = world_with(&stub, CarrierMode::FiveA, ssid_cap(100), |_| {}).await;
+    row_of(&w.a);
+    assert!(w.a.rt().check());
+    w.a.idle().await;
+    assert!(w.a.rt().metered_cap_reached());
+    send(&w.ma, &w.mb, "held back").await;
+    until(30, "the row", || async {
+        (w.a.forward_rows().await == 1).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    let badge = || {
+        let (s, v) = w.a.http("GET", "relay", "");
+        assert_eq!(s, 200);
+        assert_eq!(v["paired_hubs"][0]["pending"], 1, "{v}");
+        (
+            v["gateway"]["pending"].clone(),
+            v["gateway"]["state"].clone(),
+        )
+    };
+    let waits = (Value::from(1), Value::from("carrier_pending"));
+    assert_eq!(badge(), waits);
+    // a settings write or a start gives the row new facts: the count is the pairs' own
+    row_of(&w.a);
+    assert_eq!(badge(), waits);
+    assert_eq!(gateway::facts().pending, 1);
+    assert_eq!(count(&stub.requests(), |r| r.is_post(&w.t_ab)), 0);
+    let mut s = w.a.settings();
+    s.set_metered(ssid_cap(100_000_000)).unwrap();
+    let c = consent::carrier_enable_for(&s).unwrap();
+    s.set_consent_hash(ConsentKind::CarrierEnable, Some(&c.hash))
+        .unwrap();
+    w.a.write(&s);
+    until(10, "posted", || async {
+        (count(&stub.requests(), |r| r.is_post(&w.t_ab)) == 1).then_some(())
+    })
+    .await;
+    assert_eq!(w.a.rt().stats().builds, 1, "the same carrier");
+}
+
+/// Lab S3, finding 6: a person reads the two topic names the server's access list grants; the
+/// agent's bearer and the `relay` frame every reader shares hold null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_reads_the_pairs_topics_and_the_agent_reads_null() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let w = world(&stub, CarrierMode::FiveA).await;
+    let token = DaemonToken::mint().unwrap();
+    w.a.api.insert_ext(token.clone());
+    let read = |header: &str| {
+        let (s, v) = w.a.http_as("GET", "relay", "", header);
+        assert_eq!(s, 200, "{v}");
+        v["paired_hubs"][0].get("topics").cloned()
+    };
+    assert_eq!(
+        read(""),
+        Some(serde_json::json!({ "out": w.t_ab, "in": w.t_ba }))
+    );
+    let bearer = format!("Authorization: Bearer {}\r\n", token.as_str());
+    assert_eq!(read(&bearer), Some(Value::Null));
+    let frame = relay7::status(&w.a.api).await.to_string();
+    assert!(
+        !frame.contains(&w.t_ab) && !frame.contains(&w.t_ba),
+        "{frame}"
+    );
+    // no carrier, no topic
+    let mut off = w.a.settings();
+    off.set_gateway_enabled(false);
+    w.a.write(&off);
+    assert_eq!(read(""), Some(Value::Null));
 }

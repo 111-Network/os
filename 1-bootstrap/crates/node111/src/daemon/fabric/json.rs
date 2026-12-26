@@ -60,6 +60,7 @@ use mesh111::store::{
 use serde_json::{json, Map, Value};
 
 use super::times::rfc3339;
+use super::OfferAddr;
 
 /// `msg-<id>` (contract `MessageId`).
 pub fn msg_id(id: i64) -> String {
@@ -429,6 +430,15 @@ pub fn status_down(s: &FabricSettings) -> Value {
         },
         "settings": settings(s, &[]),
     })
+}
+
+/// `HubOffer.addresses` (additive): every address a member can use, the
+/// bundle's first.
+pub fn offer_addresses(addrs: &[OfferAddr]) -> Value {
+    addrs
+        .iter()
+        .map(|a| json!({ "address": a.address.to_string(), "interface": a.interface }))
+        .collect()
 }
 
 /// `HubOffer`. Without a LAN address the bundle still carries card and code

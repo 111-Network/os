@@ -32,7 +32,11 @@
 #      ack is posted once.
 #   4  the largest POST body of the whole run is ≤ 4,096 B (so a 4,097 B body was never posted); an item over 2,937 B is
 #      refused at the gate (`forward.too_large`) and posted never; a 413 (a stub with a small limit) returns the row
-#      (refused, counted); a 429 keeps it and the daemon makes no retry of its own (no timer).
+#      (refused, counted); a 429 keeps it: no retry before the back-off (60 s in 5A), and the corrected server gets the row
+#      with no event. In 5B (a stub that answers 429 for a while): no retry before 5 s, one after it, the next no sooner
+#      than twice that, until it is taken; then nothing is owed and there is no request at all.
+#      A token revoked while the 5B stream is held (a stub with --token-file): the 401 on the post keeps the row, is the
+#      gateway row's error and is the only post until Check now.
 #   5  a third client polling the topic reads base64url batches whose frames hold neither the message text nor any
 #      NodeId; a batch it posts (a frame no hub sealed) is dropped and counted in the fabric's `dropped`; a made-up topic
 #      yields nothing; only the two topics are ever used.
@@ -1020,7 +1024,7 @@ items() {
   # a quiet window first: a posted, unacknowledged row, the stub REACHABLE, no event: no request at all
   nl0=$(nlines)
   sleep "$QUIET"
-  t "item 1: a posted, unacknowledged row with the stub reachable and no event: no request in ${QUIET} s (the daemon has no retry timer)" '[ "$(nlines)" = "$nl0" ]'
+  t "item 1: a posted, unacknowledged row with the stub reachable and no event: no request in ${QUIET} s (a posted row is owed nothing: no timer)" '[ "$(nlines)" = "$nl0" ]'
   nx G ip route add blackhole "$L7_G10_IP_NTFY/32"
   sleep 4
   nl0=$(nlines)
@@ -1028,7 +1032,7 @@ items() {
   m2=$MID
   tw 20 "item 2: the second row is owed at G (the posted first row and this one)" '[ "$(pend G GP)" = 2 ]'
   sleep "$SETTLE"
-  t "item 1: a row owed with the stub unreachable (the harness's own blackhole: this line shows only that the daemon had no other path; the proof of no timer is the quiet window just above and the 6 s after the 429)" '[ "$(nlines)" = "$nl0" ]'
+  t "item 1: a row owed with the stub unreachable (the harness's own blackhole: this line shows only that the daemon had no other path; the wake after a Retry comes 60 s later in 5A; the proof that a posted row has none is the quiet window just above)" '[ "$(nlines)" = "$nl0" ]'
   nx G ip route del blackhole "$L7_G10_IP_NTFY/32"
   wait_for 20 '[ "$(nlines)" -gt "$nl0" ]'
   quiet_log
@@ -1331,18 +1335,74 @@ items_more() {
   tw 30 "item 4: G's post was answered 429" '[ "$(status_after "$nl0" G post)" = 429 ]'
   nl1=$(nlines)
   sleep "$((SETTLE + 3))"
-  t "item 4: a 429 is Retry: the row stays pending ($(pend G GP)) and the daemon made no retry of its own in $((SETTLE + 3)) s (no timer: $(($(nlines) - nl1)) request(s))" '[ "$(pend G GP)" = 1 ] && [ "$(nlines)" = "$nl1" ]'
+  t "item 4: a 429 is Retry: the row stays pending ($(pend G GP)) and no retry comes before the 5A back-off (60 s): $(($(nlines) - nl1)) request(s) in $((SETTLE + 3)) s" '[ "$(pend G GP)" = 1 ] && [ "$(nlines)" = "$nl1" ]'
   relay G
   t "item 4: nothing was refused by the 429 (forward.refused unchanged: $(jget .forward.refused))" '[ "$(jnum .forward.refused)" = "$((ref0 + 1))" ]'
-  # back to the main stub: the retained row goes out on the next event
-  patch G "$(jq -nc --arg s "$NTFY_URL" '{carrier: {server: $s}}')"
-  t "item 4: G points at the main stub again (HTTP $ST)" '[ "$ST" = 200 ]'
+  # back to the main stub: the corrected server gets the retained row, with no event and no press
   use_log main
   nl0=$(nlines)
-  nx G ip route add 198.18.20.0/24 via "$L7_G10_IP_NTFY"
-  tw 30 "item 4: after the 429 the row went out on the next event" '[ "$(count_after "$nl0" G post AB)" -ge 1 ]'
+  patch G "$(jq -nc --arg s "$NTFY_URL" '{carrier: {server: $s}}')"
+  t "item 4: G points at the main stub again (HTTP $ST)" '[ "$ST" = 200 ]'
+  tw 30 "item 4: the corrected server gets the row the 429 left, with no event" '[ "$(count_after "$nl0" G post AB)" -ge 1 ]'
   quiet_log
   tw 120 "item 4: and was delivered once (LGP holds it)" 'pump; [ "$(nrecv LGP LG "$MARK 429")" = 1 ]'
+
+  # ---- 5B and a 429: the daemon's own wake. Opening the held stream takes the stub's two requests (a new server does
+  # not know the saved since id: 400, then since=all), the next one is there 20 s later
+  echo "== item 4: 5B, a 429 is tried again after the back-off, and only while something is owed"
+  stub_start wake "$((NP + 4))" --burst 2 --replenish 20 --keepalive 5 || return
+  use_log wake
+  patch G "$(jq -nc --arg s "http://$L7_G10_IP_NTFY:$((NP + 4))" '{carrier: {server: $s, mode: "5B"}}')"
+  t "item 4: G now points at a server that then allows one request in 20 s, in 5B (HTTP $ST)" '[ "$ST" = 200 ]'
+  tw 20 "item 4: G holds the stream" '[ "$(status_after 0 G held | tr " " "\n" | tail -n 1)" = 200 ]'
+  send LG LGP "$MARK wake"
+  tw 90 "item 4: the daemon itself posted until it was taken, with no event" '[ "$(status_after 0 G post | tr " " "\n" | tail -n 1)" = 200 ]'
+  local gaps
+  gaps=$(jq -sr '[.[] | select(.m == "POST") | .t] | [range(1; length) as $i | .[$i] - .[$i - 1] | . * 10 | floor / 10] | map(tostring) | join(" ")' "$NLOG")
+  t "item 4: the first post was answered 429 ($(status_after 0 G post)) and each try waited the back-off, 5 s then twice as long (seconds between them: $gaps)" \
+    '[ "$(status_after 0 G post | cut -d" " -f1)" = 429 ] && awk -v g="$gaps" "BEGIN { n = split(g, a, \" \"); w = 5; for (i = 1; i <= n; i++) { if (a[i] < w - 0.2 || a[i] > w + 10) exit 1; w *= 2 }; exit n < 1 }"'
+  nl1=$(nlines)
+  sleep "$((SETTLE + 9))"
+  t "item 4: posted and unacknowledged, nothing is owed: no request in $((SETTLE + 9)) s ($(($(nlines) - nl1)))" '[ "$(nlines)" = "$nl1" ] && [ "$(pend G GP)" = 1 ]'
+  use_log main
+  nl0=$(nlines)
+  patch G "$(jq -nc --arg s "$NTFY_URL" '{carrier: {server: $s, mode: "5A"}}')"
+  tw 30 "item 4: another server set (HTTP $ST): the row posted at the old one goes again, with no press" '[ "$(count_after "$nl0" G post AB)" -ge 1 ]'
+  quiet_log
+  tw 120 "item 4: and was delivered once" 'pump; [ "$(nrecv LGP LG "$MARK wake")" = 1 ]'
+
+  # ---- a token revoked while the 5B stream is held (the server closes no open stream): the post meets the 401 first
+  echo "== item 4: 5B, a revoked token keeps the row and is asked once"
+  printf 'tk_g10\n' >"$W/tokens"
+  stub_start tok "$((NP + 3))" --burst 5000 --replenish 0.01 --keepalive 5 --token-file "$W/tokens" || return
+  patch G "$(jq -nc --arg s "http://$L7_G10_IP_NTFY:$((NP + 3))" '{carrier: {server: $s, token: "tk_g10", mode: "5B"}}')"
+  t "item 4: G now points at a server that wants a token, in 5B (HTTP $ST)" '[ "$ST" = 200 ]'
+  use_log tok
+  tw 20 "item 4: G holds the stream with its token" '[ "$(status_after 0 G held | tr " " "\n" | tail -n 1)" = 200 ] && [ "$(threads_named G 111d-ntfy-5b)" = 1 ]'
+  quiet_log
+  relay G
+  ref0=$(jnum .forward.refused)
+  printf 'tk_other\n' >"$W/tokens"
+  nl0=$(nlines)
+  send LG LGP "$MARK 401"
+  tw 30 "item 4: the token revoked, G's post was answered 401" '[ "$(status_after "$nl0" G post)" = 401 ]'
+  sleep "$SETTLE"
+  relay G
+  t "item 4: a refused token refuses no message: the row stays (pending $(pend G GP)), forward.refused is still $ref0" '[ "$(pend G GP)" = 1 ] && relay G && [ "$(jnum .forward.refused)" = "$ref0" ]'
+  # a row's state follows two equal looks, 2 s apart (services/mod.rs, the debounce)
+  tw 10 "item 4: and the gateway row says so" 'api G GET /api/v1/services/gateway; jb ".reason_code == \"carrier_pending\" and .detail.error == \"The carrier refused the token.\""'
+  nl1=$(nlines)
+  send LG LGP "$MARK 401b"
+  nx G ip route add 198.18.24.0/24 via "$L7_G10_IP_NTFY"
+  sleep "$((SETTLE + 6))"
+  t "item 4: another message, a route event and $((SETTLE + 6)) s make no post with that token ($(count_after "$nl1" G post) posts; pending $(pend G GP))" '[ "$(count_after "$nl1" G post)" = 0 ] && [ "$(pend G GP)" = 2 ]'
+  printf 'tk_g10\n' >"$W/tokens"
+  check_now G
+  tw 30 "item 4: the token accepted again, Check now posts what is owed" '[ "$(status_after "$nl1" G post)" = 200 ]'
+  patch G "$(jq -nc --arg s "$NTFY_URL" '{carrier: {server: $s, mode: "5A"}}')"
+  t "item 4: G points at the main stub again, 5A, the token gone with its server (HTTP $ST)" '[ "$ST" = 200 ] && jb ".carrier.token.set == false"'
+  use_log main
+  tw 120 "item 4: and both were delivered once" 'pump; [ "$(nrecv LGP LG "$MARK 401")" = 1 ] && [ "$(nrecv LGP LG "$MARK 401b")" = 1 ]'
   [ "${G10_STOP_AFTER:-}" = limits ] && return
 
   # ================================================================== item 6: the metered cap, the switch
@@ -1368,10 +1428,9 @@ items_more() {
     '[ "$(reqs_after "$nl0" | grep -c "^G ")" = 0 ] && [ "$(pend G GP)" = 1 ]'
   patch G '{"metered": [{"match": {"iface": "eth0"}, "daily_cap_bytes": 100000000}]}'
   t "item 6: the cap raised to 100 MB (consent asked again: HTTP $ST)" '[ "$ST" = 200 ]'
-  nl0=$(nlines)
+  tw 30 "item 6: and the waiting row is posted, with no press and no event" '[ "$(count_after "$nl0" G post AB)" -ge 1 ]'
   flush_now G
   t "item 6: Flush now is accepted again (202)" '[ "$ST" = 202 ]'
-  tw 30 "item 6: and the waiting row is posted" '[ "$(count_after "$nl0" G post AB)" -ge 1 ]'
   tw 120 "item 6: and delivered" 'pump; [ "$(nrecv LGP LG "$MARK metered")" = 1 ]'
   note "item 6: the carrier's own licensed_board 409 has no source on the wire in v1 (RuntimeOptions::production licensed = || false; N/carrier/mod.rs:308-327): that refusal is SKIPPED here and covered in-process by tests/carrier_flow.rs; the wire-level I12 claim (no Layer 7 path sends to a licensed board) is checked at the end with a bridge stub"
   # switch off: the same strace sees the connect() while on (control) and none while off
@@ -1608,7 +1667,9 @@ leaf_phase() {
   note "leaf-hub phase: after G′'s flush: requests $(seq_after "$nl0"); LGP copies $(nrecv LGP M "$txt"); G pending $(pend G GP); M reads $(mstate M LGP "$mid")"
   t "leaf-hub phase: G′ flushed and delivered it to LGP exactly once" '[ "$(nrecv LGP M "$txt")" = 1 ]'
   t "leaf-hub phase: G′ posted the ack on the reverse topic" '[ "$(count_after "$nl0" GP post BA)" -ge 1 ]'
-  t "leaf-hub phase: G has not drained the ack yet: it still holds the row and M still reads relayed/forwarding" '[ "$(pend G GP)" = 1 ] && [ "$(mstate M LGP "$mid")" = relayed/forwarding ]'
+  # the ack counts once G has drained it, never before. G may have done so by now: the link that came back is a change of its network,
+  # whose check waits its time (daemon/pace.rs: 5 s after the one before, then longer)
+  t "leaf-hub phase: G still holds the row and M still reads relayed/forwarding, unless a check of G's own has drained the ack" '{ [ "$(pend G GP)" = 1 ] && [ "$(mstate M LGP "$mid")" = relayed/forwarding ]; } || [ "$(count_after "$nl0" G poll BA)" -ge 1 ]'
   tw 120 "leaf-hub phase: the far ACK returned the same way (reverse topic, G, LH): M reads delivered" 'pump; [ "$(mstate M LGP "$mid")" = delivered/- ]'
   note "leaf-hub phase: at the end: LGP copies $(nrecv LGP M "$txt"); pending G $(pend G GP), G′ $(pend GP G), LH $(pend LH G); G′ posts to the reverse topic $(count_after "$nl0" GP post BA)"
   t "leaf-hub phase: the far member holds it once and no hub holds a forward row (G, G′, LH)" \

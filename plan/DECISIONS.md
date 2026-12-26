@@ -718,5 +718,11 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   the network asked for, 5 s to 15 min: a hub whose uplink flaps for hours with nothing to carry can take up to 15 min to fetch what waits for it, unless
   somebody presses "Check now"; a shorter bound costs data whenever a neighbour plays with the network. And §12's "bodies and headers" now means every
   byte at the socket, TLS included, so a cap is reached somewhat earlier than before (about 6 KB more for each connection).
+- **The ntfy gateway tries again what it owes (2026-12-26; lab scenario S3; built until the owner flips it):** a frame the server refused for now goes again
+  after a back-off (5 s doubling to 60 s with a held stream; 60 s to 15 min without; without a held stream never on a metered link, but for one first try of a message
+  that came inside a `Retry-After`), on one timer that exists only while something is owed. The locked "never on a timer" stays the rule of a re-post. A refused
+  token keeps the rows and stops the posts until a settings write or a press. **For the owner:** in the mode "off between events" a hub with no event of its own
+  never fetches what waits on the server; that is by design (the held stream is the live mode), but the page where the mode is picked does not say so. A
+  sentence there (the lead recommends it), or a slow fetch, which would cost the idle hub a timer?
 - **Layers 8 and 9 are locked (D38, D39)**: Layer 8's board is written (T0 next); Layer 9's board comes next; no Layer 9 code before its board.
 - **The cross-layer test system (D36, D37)**: building per `plan/cross-layer/test-system/TASKS.md`.

@@ -18,8 +18,10 @@
 //!   token as `Authorization: Bearer`, *unverified from this box*); drain `GET
 //!   <server>/<topic(peer→me)>/json?poll=1&since=<id>` (NDJSON); a `since` miss is
 //!   [`CarrierError::SinceMiss`] and the next read is `since=all` (*unverified from this box*).
-//! - **Outcomes** (§5.9): 2xx ⇒ `Taken`; 413, 401, 403 ⇒ `Rejected`; 429, 5xx, no route ⇒ `Retry`;
-//!   a status §5.9 does not name ⇒ `Rejected` (fail closed: the row returns, never dropped).
+//! - **Outcomes** (§5.9): 2xx ⇒ `Taken`; 413 ⇒ `Rejected`; 429, 5xx, no route ⇒ `Retry`. A 401, a
+//!   403 and a status §5.9 does not name refuse the request, not the message: a post's rows stay
+//!   (`Retry`), and the drain, the held stream and [`NtfyCarrier::post`] report
+//!   [`CarrierError::Rejected`].
 //!
 //! The §5.9 re-post triggers, the consent record, the metered budget and the licensed-board rule
 //! (§6.1 rule 6, §12) are the daemon's runtime in [`super`] (row D11), which also counts
@@ -97,8 +99,12 @@ const MAX_SERVER_URL: usize = 2048;
 /// 5B reconnect back-off bounds (the `tcp-lan` dial bounds, `M/link/tcp_lan.rs:128-129`).
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The same after an answer that is not an ntfy server's (§5.9): the bound of the 5A wake.
+const BACKOFF_FOREIGN_MAX: Duration = Duration::from_secs(15 * 60);
 /// A 5B connection that lasted this long starts the back-off over.
 const BACKOFF_FRESH: Duration = Duration::from_secs(600);
+/// The longest `Retry-After` honoured (a server cannot park the rows for longer).
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(15 * 60);
 /// Deliveries the 5B thread queues ahead of the consumer (backpressure beyond: the socket).
 const HOLD_QUEUE: usize = 16;
 /// Request records kept when [`NtfyConfig::trace`] is on (the smoke log's instrument).
@@ -389,21 +395,24 @@ enum Outcome {
     Ok,
     /// Transient: no route, 429, 5xx.
     Retry(String),
-    /// Permanent: 413, 401, 403, and every other status (fail closed).
+    /// Permanent for this message: 413.
     Rejected(&'static str),
+    /// The request is refused whatever it carries: 401, 403, and every other status. A put it
+    /// carried stays (`Retry`): the token or the server is wrong, not the message.
+    Refused(&'static str),
 }
 
-/// The §5.9 status mapping. A status the spec does not name (a redirect, which the agent never
-/// follows, or another 4xx) is permanent: the row returns to the other targets, never dropped.
+/// The §5.9 status mapping. A status the spec does not name is a redirect, which the agent never
+/// follows, or another 4xx (a captive portal, a server that is not ntfy).
 fn status_outcome(status: u16) -> Outcome {
     match status {
         200..=299 => Outcome::Ok,
         413 => Outcome::Rejected("ntfy: 413 message too large"),
-        401 => Outcome::Rejected("ntfy: 401 unauthorized"),
-        403 => Outcome::Rejected("ntfy: 403 forbidden"),
+        401 => Outcome::Refused("ntfy: 401 unauthorized"),
+        403 => Outcome::Refused("ntfy: 403 forbidden"),
         429 => Outcome::Retry("ntfy: 429 too many requests".into()),
         500..=599 => Outcome::Retry(format!("ntfy: {status} server error")),
-        _ => Outcome::Rejected("ntfy: unexpected status"),
+        _ => Outcome::Refused("ntfy: unexpected status"),
     }
 }
 
@@ -411,7 +420,7 @@ impl Outcome {
     fn done(&self) -> ForwardDone {
         match self {
             Outcome::Ok => ForwardDone::Taken,
-            Outcome::Retry(_) => ForwardDone::Retry,
+            Outcome::Retry(_) | Outcome::Refused(_) => ForwardDone::Retry,
             Outcome::Rejected(why) => ForwardDone::Rejected { why },
         }
     }
@@ -420,19 +429,15 @@ impl Outcome {
         match self {
             Outcome::Ok => None,
             Outcome::Retry(why) => Some(CarrierError::Retry(why)),
-            Outcome::Rejected(why) => Some(CarrierError::Rejected(why)),
+            Outcome::Rejected(why) | Outcome::Refused(why) => Some(CarrierError::Rejected(why)),
         }
     }
 
     /// A publish answer after which the rest of a flush is not posted: a transient failure (the
-    /// limiter or the route would refuse the next one too) or an auth refusal. A 413 concerns its
-    /// own batch only.
+    /// limiter or the route would refuse the next one too) or a refused request. A 413 concerns
+    /// its own batch only.
     fn stops_flush(&self) -> bool {
-        match self {
-            Outcome::Ok => false,
-            Outcome::Retry(_) => true,
-            Outcome::Rejected(why) => !why.starts_with("ntfy: 413"),
-        }
+        matches!(self, Outcome::Retry(_) | Outcome::Refused(_))
     }
 }
 
@@ -780,6 +785,8 @@ struct Cursor {
     committed: Option<String>,
     /// The last id a read returned since the last commit.
     seen: Option<String>,
+    /// A drain met a `since` miss that [`NtfyCarrier::take_missed`] has not reported yet.
+    missed: bool,
 }
 
 struct Inner {
@@ -795,6 +802,10 @@ struct Inner {
     trace: Option<Mutex<VecDeque<RequestRecord>>>,
     slot: Arc<HoldSlot>,
     wire: Arc<Wire>,
+    /// [`NtfyCarrier::take_retry_after`], in seconds.
+    retry_after: AtomicU64,
+    /// Wakes the 5B thread out of its back-off ([`NtfyCarrier::hurry`]); dead without a stream.
+    hurry: Mutex<Weak<std::sync::mpsc::Sender<()>>>,
 }
 
 /// What the 5B held stream of [`NtfyCarrier::hold_owned`] yields besides errors.
@@ -896,6 +907,8 @@ impl NtfyCarrier {
                 trace: cfg.trace.then(|| Mutex::new(VecDeque::new())),
                 slot: cfg.hold_slot,
                 wire,
+                retry_after: AtomicU64::new(0),
+                hurry: Mutex::default(),
             }),
         })
     }
@@ -997,6 +1010,28 @@ impl NtfyCarrier {
         self.inner.wire.limit.store(limit, Ordering::Release);
     }
 
+    /// The wait the last publish or drain answered 429 was told (`Retry-After`), once.
+    pub fn take_retry_after(&self) -> Option<Duration> {
+        match self.inner.retry_after.swap(0, Ordering::SeqCst) {
+            0 => None,
+            s => Some(Duration::from_secs(s)),
+        }
+    }
+
+    /// The held stream's thread, waiting out a back-off, tries once now; the back-off goes on from
+    /// where it was. Nothing without a held stream.
+    pub fn hurry(&self) {
+        let tx = self
+            .inner
+            .hurry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
     /// The server's health route, `GET <server>/v1/health` (one request, in `spawn_blocking`):
     /// the §3.2 check when no `carrier` pair is paired yet (a pair's check is its drain). `Ok`
     /// for a 2xx; the status mapping of §5.9 otherwise. Counted in [`NtfyStats::wire_bytes`].
@@ -1030,6 +1065,8 @@ impl NtfyCarrier {
             Ok(f) => f,
             Err(CarrierError::SinceMiss) => {
                 since_miss = true;
+                self.inner
+                    .with_cursor(&inbound_topic(pair), |c| c.missed = true);
                 self.drain(pair).await?
             }
             Err(e) => return Err(e),
@@ -1052,6 +1089,63 @@ impl NtfyCarrier {
             all_taken,
             committed,
         })
+    }
+
+    /// Whether a drain of `pair` met a `since` miss since this was last asked, also one whose read
+    /// after it failed: the server lost what it held, the puts posted to it too (§5.9 re-post
+    /// trigger (3)).
+    pub fn take_missed(&self, pair: &Pair) -> bool {
+        self.inner
+            .with_cursor(&inbound_topic(pair), |c| std::mem::take(&mut c.missed))
+    }
+
+    /// Post `out` to `topic(own→peer)` in custody order, packed into as few batches as fit, in one
+    /// `spawn_blocking` (§6.2 "Publish"). One outcome per frame, in `out`'s order: a frame over
+    /// [`MAX_FRAME`] or empty is `Rejected` and never posted; a batch's answer applies to each of
+    /// its frames; after a 429, a 5xx, no route, a 401, a 403 or an unexpected status the rest
+    /// are not posted and stay (`Retry`). With them, what stopped the flush there (§5.9).
+    pub async fn post(
+        &self,
+        pair: &Pair,
+        out: Vec<CarrierFrame>,
+    ) -> (Vec<(Option<u64>, ForwardDone)>, Option<CarrierError>) {
+        let topic = outbound_topic(pair);
+        let (slots, bodies) = plan_batches(&out);
+        let mut sizes = vec![0usize; bodies.len()];
+        for s in &slots {
+            if let Slot::Batch(i) = s {
+                sizes[*i] += 1;
+            }
+        }
+        let batches: Vec<(String, usize)> = bodies.into_iter().zip(sizes).collect();
+        let n = batches.len();
+        let inner = self.inner.clone();
+        let outcomes = if n == 0 {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || inner.post_all(&topic, &batches))
+                .await
+                .unwrap_or_else(|e| vec![Outcome::Retry(join_error(e).to_string()); n])
+        };
+        let done = out
+            .iter()
+            .zip(slots)
+            .map(|(f, slot)| {
+                let done = match slot {
+                    Slot::Refused(why) => ForwardDone::Rejected { why },
+                    Slot::Batch(i) => outcomes
+                        .get(i)
+                        .map(Outcome::done)
+                        .unwrap_or(ForwardDone::Retry),
+                };
+                (f.custody_seq, done)
+            })
+            .collect();
+        let stopped = outcomes
+            .into_iter()
+            .find(Outcome::stops_flush)
+            .and_then(Outcome::error);
+        (done, stopped)
     }
 
     /// The §6.2 5A flush over `handoff`: drain (acks first, so acked rows are not posted again),
@@ -1095,6 +1189,16 @@ impl NtfyCarrier {
         report.second = self.drain_into(pair, handoff).await?;
         Ok(report)
     }
+}
+
+/// The seconds a 429's `Retry-After` asks for, at most [`RETRY_AFTER_MAX`]. Its date form is not
+/// read: it needs a wall clock both sides agree on.
+fn retry_after(resp: &ureq::http::Response<ureq::Body>) -> u64 {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |s| s.min(RETRY_AFTER_MAX.as_secs()))
 }
 
 /// The agent settings 5A and 5B share: the WebPKI roots as `wan_probe` uses them, statuses as
@@ -1175,6 +1279,15 @@ impl Inner {
         (MAX_PUBLISH_ANSWER - body.limit()) as usize
     }
 
+    /// The status of a publish's or a drain's answer, a 429's `Retry-After` kept.
+    fn answered(&self, resp: &ureq::http::Response<ureq::Body>) -> u16 {
+        let status = resp.status().as_u16();
+        if status == 429 {
+            self.retry_after.store(retry_after(resp), Ordering::SeqCst);
+        }
+        status
+    }
+
     /// One publish (blocking).
     fn post_blocking(&self, topic: &str, body: &str, frames: usize) -> Outcome {
         let url = format!("{}/{}", self.server, topic);
@@ -1185,7 +1298,7 @@ impl Inner {
         }
         match req.send(body) {
             Ok(resp) => {
-                let status = resp.status().as_u16();
+                let status = self.answered(&resp);
                 let received = self.discard(resp);
                 self.record(RequestRecord {
                     method: "POST",
@@ -1298,7 +1411,7 @@ impl Inner {
                 return Err(CarrierError::Retry(format!("ntfy: poll: {e}")));
             }
         };
-        let status = resp.status().as_u16();
+        let status = self.answered(&resp);
         if let Some(err) = status_outcome(status).error() {
             self.record(RequestRecord {
                 method: "GET",
@@ -1389,52 +1502,13 @@ impl Carrier for NtfyCarrier {
         MAX_FRAME
     }
 
-    /// Post `out` to `topic(own→peer)` in custody order, packed into as few batches as fit, in one
-    /// `spawn_blocking` (§6.2 "Publish"). One outcome per frame, in `out`'s order: a frame over
-    /// [`MAX_FRAME`] or empty is `Rejected` and never posted; a batch's answer applies to each of
-    /// its frames; after a 429, a 5xx, no route, a 401 or a 403 the rest stay (`Retry`).
+    /// [`NtfyCarrier::post`]'s outcomes.
     fn flush<'a>(
         &'a self,
         pair: &'a Pair,
         out: Vec<CarrierFrame>,
     ) -> BoxFuture<'a, Vec<(Option<u64>, ForwardDone)>> {
-        async move {
-            if out.is_empty() {
-                return Vec::new();
-            }
-            let topic = outbound_topic(pair);
-            let (slots, bodies) = plan_batches(&out);
-            let mut sizes = vec![0usize; bodies.len()];
-            for s in &slots {
-                if let Slot::Batch(i) = s {
-                    sizes[*i] += 1;
-                }
-            }
-            let batches: Vec<(String, usize)> = bodies.into_iter().zip(sizes).collect();
-            let n = batches.len();
-            let inner = self.inner.clone();
-            let outcomes = if n == 0 {
-                Vec::new()
-            } else {
-                tokio::task::spawn_blocking(move || inner.post_all(&topic, &batches))
-                    .await
-                    .unwrap_or_else(|e| vec![Outcome::Retry(join_error(e).to_string()); n])
-            };
-            out.iter()
-                .zip(slots)
-                .map(|(f, slot)| {
-                    let done = match slot {
-                        Slot::Refused(why) => ForwardDone::Rejected { why },
-                        Slot::Batch(i) => outcomes
-                            .get(i)
-                            .map(Outcome::done)
-                            .unwrap_or(ForwardDone::Retry),
-                    };
-                    (f.custody_seq, done)
-                })
-                .collect()
-        }
-        .boxed()
+        async move { self.post(pair, out).await.0 }.boxed()
     }
 
     /// One 5A poll of `topic(peer→own)` from the saved id (or `since=all`), in `spawn_blocking`
@@ -1470,8 +1544,9 @@ impl Carrier for NtfyCarrier {
 
     /// 5B (§6.2 "Held"): the held `GET …/json?since=<id|all>` of `topic(peer→own)` on the one
     /// thread [`THREAD_5B`]; frames as they arrive. The stream yields `Err(Retry)` when the
-    /// connection drops (it reconnects with back-off), `Err(SinceMiss)` when the saved id is gone
-    /// (it reconnects at once with `since=all`), and ends after `Err(Rejected)` (401, 403, …).
+    /// connection drops and `Err(Rejected)` for an answer that is not the server's (it reconnects
+    /// with back-off), `Err(SinceMiss)` when the saved id is gone (it reconnects at once with
+    /// `since=all`), and ends after a refused token (401, 403).
     /// One held stream per [`HoldSlot`]: a second `hold` while the thread lives yields one
     /// `Err(Retry)` and ends. Dropping the stream shuts its connection down and ends the thread
     /// ([`StreamStop`]). The cursor moves only through
@@ -1565,8 +1640,8 @@ impl Drop for StopOnDrop {
 /// Dropped in this order: the thread finds its queue closed once its read is woken.
 struct HoldState {
     rx: tokio::sync::mpsc::Receiver<HoldItem>,
-    /// Wakes the thread out of its back-off wait.
-    _cancel: std::sync::mpsc::Sender<()>,
+    /// Its end wakes the thread out of its back-off wait (the only strong one: [`Inner::hurry`]).
+    _cancel: Arc<std::sync::mpsc::Sender<()>>,
     /// Wakes it out of a read.
     _stop: StopOnDrop,
     buf: VecDeque<Vec<u8>>,
@@ -1592,6 +1667,8 @@ fn hold_stream(
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<HoldItem>(HOLD_QUEUE);
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
+    let cancel_tx = Arc::new(cancel_tx);
+    *inner.hurry.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&cancel_tx);
     let flag = HoldFlag(inner.slot.clone());
     let stop = StreamStop::new();
     let thread_stop = stop.clone();
@@ -1643,17 +1720,19 @@ fn hold_stream(
 enum StreamEnd {
     /// The stream was dropped.
     Closed,
-    /// A permanent refusal: the stream ends.
+    /// The token was refused: the stream ends.
     Rejected(&'static str),
     /// The saved id is gone: reconnect at once with `since=all`.
     SinceMiss,
-    /// A drop or a transient refusal: reconnect after the back-off.
-    Dropped(String),
+    /// A drop, a transient refusal or an answer that is not an ntfy server's (a sign-in page's
+    /// redirect): reconnect after the back-off.
+    Dropped(CarrierError),
     /// [`Wire::limit`] reached (§12): the thread ends.
     Budget,
 }
 
-/// The 5B thread: hold, read, reconnect with back-off, until the stream is dropped or refused.
+/// The 5B thread: hold, read, reconnect with back-off, until the stream is dropped or the token
+/// refused.
 fn hold_thread(
     inner: &Arc<Inner>,
     topic: &str,
@@ -1715,19 +1794,32 @@ fn hold_thread(
                 // back-off is from start to start, so a server that cuts each after 50 s costs
                 // little of the stream.
                 let lasted = opened.elapsed();
-                if lasted >= BACKOFF_FRESH {
-                    backoff = BACKOFF_MIN;
-                }
-                if tx.blocking_send(Err(CarrierError::Retry(why))).is_err() {
+                let max = backoff_max(&why);
+                backoff = if lasted >= BACKOFF_FRESH {
+                    BACKOFF_MIN
+                } else {
+                    backoff.min(max)
+                };
+                if tx.blocking_send(Err(why)).is_err() {
                     return;
                 }
                 match cancel.recv_timeout(backoff.saturating_sub(lasted).max(BACKOFF_MIN)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => return,
+                    // [`NtfyCarrier::hurry`], however often it came: one try
+                    Ok(()) => while cancel.try_recv().is_ok() {},
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                backoff = backoff.saturating_mul(2).min(max);
             }
         }
+    }
+}
+
+/// The longest wait before a held stream dropped with `why` reconnects.
+fn backoff_max(why: &CarrierError) -> Duration {
+    match why {
+        CarrierError::Rejected(_) => BACKOFF_FOREIGN_MAX,
+        _ => BACKOFF_MAX,
     }
 }
 
@@ -1761,7 +1853,7 @@ fn stream_once(
         Ok(r) => r,
         Err(e) => {
             inner.record(record(None, Some(e.to_string())));
-            return StreamEnd::Dropped(format!("ntfy: 5B: {e}"));
+            return StreamEnd::Dropped(CarrierError::Retry(format!("ntfy: 5B: {e}")));
         }
     };
     let status = resp.status().as_u16();
@@ -1769,8 +1861,11 @@ fn stream_once(
     match status_outcome(status) {
         Outcome::Ok => {}
         _ if status == 400 && matches!(since, Since::Id(_)) => return StreamEnd::SinceMiss,
-        Outcome::Retry(why) => return StreamEnd::Dropped(why),
-        Outcome::Rejected(why) => return StreamEnd::Rejected(why),
+        Outcome::Refused(why) if matches!(status, 401 | 403) => return StreamEnd::Rejected(why),
+        Outcome::Rejected(why) | Outcome::Refused(why) => {
+            return StreamEnd::Dropped(CarrierError::Rejected(why))
+        }
+        Outcome::Retry(why) => return StreamEnd::Dropped(CarrierError::Retry(why)),
     }
     if tx.blocking_send(Ok(Msg::Opened)).is_err() {
         return StreamEnd::Closed;
@@ -1784,7 +1879,8 @@ fn stream_once(
         }
         match read_line_capped(&mut reader, &mut line, MAX_LINE) {
             Ok(Line::Eof) => {
-                return StreamEnd::Dropped("ntfy: 5B: the stream ended".into());
+                let why = CarrierError::Retry("ntfy: 5B: the stream ended".into());
+                return StreamEnd::Dropped(why);
             }
             Ok(Line::TooLong) => bump(&inner.counters.malformed, 1),
             Ok(Line::Complete) => match parse_event(&line, topic) {
@@ -1823,7 +1919,7 @@ fn stream_once(
                 } else {
                     format!("ntfy: 5B: {e}")
                 };
-                return StreamEnd::Dropped(why);
+                return StreamEnd::Dropped(CarrierError::Retry(why));
             }
         }
         // after the line was handed on: what was read is not read again
@@ -2280,15 +2376,15 @@ mod tests {
     #[test]
     fn status_mapping_follows_5_9() {
         assert_eq!(status_outcome(200), Outcome::Ok);
-        for s in [413, 401, 403] {
-            assert!(matches!(status_outcome(s), Outcome::Rejected(_)), "{s}");
-        }
         for s in [429, 500, 502, 503, 507] {
             assert!(matches!(status_outcome(s), Outcome::Retry(_)), "{s}");
         }
-        // statuses §5.9 does not name fail closed (permanent; the row is returned, never lost)
-        for s in [301, 400, 404, 418] {
-            assert!(matches!(status_outcome(s), Outcome::Rejected(_)), "{s}");
+        // a refused request: the put it carried stays, and the caller learns why
+        for s in [401, 403, 301, 400, 404, 418] {
+            let o = status_outcome(s);
+            assert!(matches!(o, Outcome::Refused(_)) && o.stops_flush(), "{s}");
+            assert!(matches!(o.done(), ForwardDone::Retry), "{s}");
+            assert!(matches!(o.error(), Some(CarrierError::Rejected(_))), "{s}");
         }
         assert!(matches!(
             status_outcome(413).done(),
@@ -2297,8 +2393,12 @@ mod tests {
         assert!(matches!(status_outcome(429).done(), ForwardDone::Retry));
         assert!(matches!(status_outcome(201).done(), ForwardDone::Taken));
         assert!(!status_outcome(413).stops_flush());
-        assert!(status_outcome(403).stops_flush());
         assert!(status_outcome(429).stops_flush());
+        // the held stream: a wrong address is asked less often than a server that is away
+        let away = CarrierError::Retry("ntfy: 502 server error".into());
+        assert_eq!(backoff_max(&away), Duration::from_secs(60));
+        let foreign = CarrierError::Rejected("ntfy: unexpected status");
+        assert_eq!(backoff_max(&foreign), Duration::from_secs(900));
     }
 
     #[test]

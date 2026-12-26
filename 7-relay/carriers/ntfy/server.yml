@@ -38,6 +38,10 @@ cache-duration: "168h"
 #   ntfy access 111-pair-ab '<topic(B→A)>' rw                 # (§6.2 "Topic")
 #   ntfy token add 111-pair-ab                                # → carrier.ntfy.token on both hubs
 #
+# Either hub shows the two names once the pair is made and its carrier is on: Settings, Paired hubs,
+# or `curl -s http://127.0.0.1:11180/api/v1/relay`, `paired_hubs[].topics` (`out`: this hub posts
+# there; `in`: it reads there; the other hub shows the same two the other way round).
+#
 # (On a server that serves only 111 pairs, `ntfy access 111-pair-ab '111*' rw` is the coarse
 # form: every pair's token then reaches every pair's topics, which still hold sealed bytes only.)
 # The client sends the token as `Authorization: Bearer <token>` (unverified from this box).

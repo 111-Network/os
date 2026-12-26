@@ -1103,7 +1103,7 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
           M.offer = { code };
           M.fabric.hub = { ...M.fabric.hub, offer_active: true };
           publishFabric();
-          return { schema: 1, code, address, card: M.card, bundle: cardFor(hubBundleText(M.card.text, code, address)) };
+          return { schema: 1, code, address, addresses: [{ address, interface: "eth0" }], card: M.card, bundle: cardFor(hubBundleText(M.card.text, code, address)) };
         }),
       dismissHubOffer: () =>
         rest(() => {

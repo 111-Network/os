@@ -446,6 +446,8 @@ pub fn paired_hub_json(
         "reachable": view.is_some_and(|v| v.reachable),
         "pending": view.map_or(0, |v| v.pending),
         "reposts": view.map_or(0, |v| v.reposts),
+        // a person's `GET /relay` fills it in (`relay7::get_relay`)
+        "topics": null,
     })
 }
 

@@ -433,21 +433,23 @@ async fn the_default_limiter_answers_429_and_that_is_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn auth_refusals_are_rejected_and_the_token_is_taken() {
+async fn an_auth_refusal_keeps_the_rows_and_the_token_is_taken() {
     let stub = Stub::start(&["--token", "tk_pair_ab"]);
     let (pa, pb) = pairs();
     let none = carrier(&stub.url(), Duration::from_secs(45));
-    let res = none
-        .flush(&pa, vec![put(1, 10), put(2, ntfy::MAX_FRAME)])
+    let (res, why) = none
+        .post(&pa, vec![put(1, 10), put(2, ntfy::MAX_FRAME)])
         .await;
-    match &res[0].1 {
-        ForwardDone::Rejected { why } => assert!(why.contains("403"), "{why}"),
-        other => panic!("403 must be Rejected, got {}", label(other)),
-    }
     assert!(
-        matches!(res[1].1, ForwardDone::Retry),
-        "not posted after a 403"
+        res.iter().all(|(_, d)| matches!(d, ForwardDone::Retry)),
+        "a 403 refuses the token, not the put"
     );
+    let why = why.expect("what stopped the flush");
+    assert!(
+        why.token_refused() && why.to_string().contains("403"),
+        "{why}"
+    );
+    assert_eq!(none.take_trace().len(), 1, "nothing posted after a 403");
     assert!(matches!(
         none.drain(&pb).await,
         Err(CarrierError::Rejected(_))
@@ -456,10 +458,13 @@ async fn auth_refusals_are_rejected_and_the_token_is_taken() {
     let mut cfg = NtfyConfig::new(stub.url());
     cfg.token = Some(Zeroizing::new("tk_wrong".into()));
     let wrong = NtfyCarrier::new(cfg).unwrap();
-    match &wrong.flush(&pa, vec![put(1, 10)]).await[0].1 {
-        ForwardDone::Rejected { why } => assert!(why.contains("401"), "{why}"),
-        other => panic!("401 must be Rejected, got {}", label(other)),
-    }
+    let (res, why) = wrong.post(&pa, vec![put(1, 10)]).await;
+    assert!(matches!(res[0].1, ForwardDone::Retry));
+    let why = why.expect("what stopped the flush");
+    assert!(
+        why.token_refused() && why.to_string().contains("401"),
+        "{why}"
+    );
 
     let mut cfg = NtfyConfig::new(stub.url());
     cfg.token = Some(Zeroizing::new("tk_pair_ab".into()));

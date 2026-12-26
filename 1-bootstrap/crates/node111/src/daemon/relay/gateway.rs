@@ -9,7 +9,8 @@
 //! monotonic [`Instant`] difference taken when the row is read, never a wall-clock stamp.
 //!
 //! **What "internet" rests on (§3.2).** Either the owner's carrier (ntfy, §6.2: its checks and
-//! flushes are D11's and arrive through [`record_check`], [`record_flush`] and [`set_pending`]),
+//! flushes are D11's and arrive through [`record_check`] and [`record_flush`]; what waits for it
+//! is the sum of its pairs' own counts, read with the pair views),
 //! or a paired hub reached over the internet: a whole `tcp` pair whose daemon half is not marked
 //! LAN and whose address is known and not private (§4.1 rule 1: the one
 //! [`super::tls::is_private`] the TLS path uses; loopback is never a peer), whose fabric
@@ -373,7 +374,6 @@ struct CarrierFacts {
     answered: Option<bool>,
     error: Option<String>,
     last_flush: Option<Instant>,
-    pending: u32,
 }
 
 #[derive(Debug, Default)]
@@ -388,6 +388,9 @@ struct Inner {
     pairs_checked: Option<Instant>,
     pairs_error: Option<String>,
     carrier: CarrierFacts,
+    /// Forward rows waiting for the `carrier` pairs ([`PairView::pending`], summed): the rows',
+    /// not the carrier's, so a changed carrier, a refused round or a restart leaves it true.
+    carrier_pending: u64,
 }
 
 impl Inner {
@@ -428,7 +431,7 @@ impl Gateway {
 
     /// Take the switches (§6.3) and the fabric handle the facts are read from. Disarming drops
     /// every fact held (a later arm starts from nothing). While armed, the carrier's facts
-    /// (its check, answer, error, last flush, pending) are dropped whenever the configured
+    /// (its check, answer, error, last flush) are dropped whenever the configured
     /// carrier differs (another kind, server, endpoint, mode or consent: they were about the
     /// old one), and the pair facts whenever `gateway.enabled` flips (row D3b).
     pub fn configure(&self, cfg: GatewayConfig, fabric: Option<&Arc<FabricHandle>>) {
@@ -499,6 +502,12 @@ impl Gateway {
             i.ids = ids;
             i.seen = Some(views.generation);
         }
+        i.carrier_pending = views
+            .views
+            .iter()
+            .filter(|v| v.hub.via == PairVia::Carrier)
+            .map(|v| u64::from(v.pending))
+            .sum();
         match views.at {
             Some(at) => {
                 i.pairs = pair_facts(&i.ids, &views.views);
@@ -531,11 +540,6 @@ impl Gateway {
         lock(&self.inner).carrier.last_flush = Some(now);
     }
 
-    /// D11: the items waiting for the carrier (`FabricEvent::Forward::pending`, summed).
-    pub fn set_pending(&self, pending: u32) {
-        lock(&self.inner).carrier.pending = pending;
-    }
-
     /// The row's facts at `now` (ages taken here). The configured carrier is the claim when one
     /// is set (the owner's chosen endpoint, §3.2); else the internet pairs.
     pub fn facts(&self, now: Instant) -> GatewayFacts {
@@ -557,7 +561,7 @@ impl Gateway {
             f.answered = i.carrier.answered;
             f.checked_ago_s = ago(i.carrier.checked, now);
             f.last_flush_ago_s = ago(i.carrier.last_flush, now);
-            f.pending = u64::from(i.carrier.pending);
+            f.pending = i.carrier_pending;
             f.error = i.carrier.error.clone();
         } else {
             let shown = i
@@ -629,13 +633,6 @@ pub fn record_flush() {
     }
 }
 
-/// D11: the items waiting for the carrier (see [`Gateway::set_pending`]).
-pub fn set_pending(pending: u32) {
-    if let Some(g) = GATEWAY.get() {
-        g.set_pending(pending);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +663,13 @@ mod tests {
             pending,
             reposts: 0,
         }
+    }
+
+    /// A `carrier` pair with `pending` rows waiting.
+    fn waits(id: NodeId, pending: u32) -> PairView {
+        let mut v = view(id, false, pending);
+        v.hub.via = PairVia::Carrier;
+        v
     }
 
     /// The fabric's views as read at `at`.
@@ -919,8 +923,16 @@ mod tests {
             (GatewayState::CarrierOk, None)
         );
         assert_eq!(f.last_flush_ago_s, Some(60));
-        g.set_pending(2);
-        assert_eq!(g.facts(t0).state(), GatewayState::CarrierPending);
+        // the carrier pairs' own counts (lab S3, finding 4); a `tcp` pair's is not the carrier's
+        g.observe(
+            None,
+            &read(
+                t0,
+                vec![waits(nid(8), 2), view(nid(9), true, 5), waits(nid(10), 1)],
+            ),
+        );
+        let f = g.facts(t0);
+        assert_eq!((f.pending, f.state()), (3, GatewayState::CarrierPending));
         // off by choice: the carrier stays configured
         cfg.enabled = false;
         g.configure(cfg, None);
@@ -933,7 +945,8 @@ mod tests {
     }
 
     /// G2: the facts of an old carrier are never reported against a new one (fails without the
-    /// fix: a changed server or consent kept the old check, answer, error, flush and pending).
+    /// fix: a changed server or consent kept the old check, answer, error and flush). The rows
+    /// that wait are the pairs', and wait for the new one.
     #[test]
     fn a_changed_carrier_starts_from_nothing() {
         let t0 = Instant::now();
@@ -945,7 +958,7 @@ mod tests {
         let primed = |g: &Gateway| {
             g.record_check(Err("The carrier did not answer.".into()), t0);
             g.record_flush(t0);
-            g.set_pending(4);
+            g.observe(None, &read(t0, vec![waits(nid(8), 4)]));
         };
         type Change = (&'static str, fn(&mut CarrierSwitch));
         let changes: [Change; 4] = [
@@ -975,8 +988,8 @@ mod tests {
             let f = g.facts(t0);
             assert_eq!(
                 (f.answered, f.checked_ago_s, f.last_flush_ago_s, f.pending),
-                (None, None, None, 0),
-                "{what}: a changed carrier's facts start from nothing"
+                (None, None, None, 4),
+                "{what}: a changed carrier's facts start from nothing, its rows still wait"
             );
             assert_eq!(f.error, None, "{what}");
         }

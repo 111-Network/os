@@ -291,6 +291,10 @@ pub fn daemon_alive(file: &DashboardFile) -> bool {
 pub struct IfAddr {
     pub name: String,
     pub ip: IpAddr,
+    /// Up with a carrier (`IFF_UP` and `IFF_RUNNING`): not switched off, no cable out.
+    pub running: bool,
+    /// A point-to-point link (`IFF_POINTOPOINT`): a tunnel or a dial-up, not a LAN.
+    pub point_to_point: bool,
 }
 
 /// Every address on every interface (`getifaddrs`; empty on failure).
@@ -326,7 +330,13 @@ pub fn interface_addrs() -> Vec<IfAddr> {
             }
             _ => continue,
         };
-        out.push(IfAddr { name, ip });
+        let on = |flags: i32| ifa.ifa_flags & flags as libc::c_uint == flags as libc::c_uint;
+        out.push(IfAddr {
+            name,
+            ip,
+            running: on(libc::IFF_UP | libc::IFF_RUNNING),
+            point_to_point: on(libc::IFF_POINTOPOINT),
+        });
     }
     unsafe { libc::freeifaddrs(head) };
     out
@@ -349,26 +359,90 @@ fn virtual_iface(name: &str) -> bool {
     .any(|p| name.starts_with(p))
 }
 
-/// LAN IPv4s to print (non-loopback, non-link-local, no container bridges).
+/// A LAN IPv4 (non-loopback, non-link-local, not on a container bridge).
+fn lan_ipv4(a: &IfAddr) -> Option<Ipv4Addr> {
+    match a.ip {
+        _ if virtual_iface(&a.name) => None,
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => {
+            Some(ip)
+        }
+        _ => None,
+    }
+}
+
+/// LAN IPv4s to print.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
-    let mut v: Vec<Ipv4Addr> = interface_addrs()
-        .into_iter()
-        .filter(|a| !virtual_iface(&a.name))
-        .filter_map(|a| match a.ip {
-            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => {
-                Some(ip)
-            }
-            _ => None,
-        })
-        .collect();
+    let mut v: Vec<Ipv4Addr> = interface_addrs().iter().filter_map(lan_ipv4).collect();
     v.sort();
     v.dedup();
+    v
+}
+
+/// The addresses a hub offer names (Layer 5 §7.3), each with its interface: the LAN IPv4s of
+/// [`lan_ipv4s`] that a member can reach. An address whose link has no carrier, and one on a
+/// point-to-point link, is named only while there is nothing better.
+pub fn offer_addrs() -> Vec<IfAddr> {
+    reachable_first(interface_addrs())
+}
+
+fn reachable_first(all: Vec<IfAddr>) -> Vec<IfAddr> {
+    let mut v: Vec<IfAddr> = all.into_iter().filter(|a| lan_ipv4(a).is_some()).collect();
+    let lan: fn(&IfAddr) -> bool = |a| a.running && !a.point_to_point;
+    let running: fn(&IfAddr) -> bool = |a| a.running;
+    if let Some(keep) = [lan, running].into_iter().find(|k| v.iter().any(k)) {
+        v.retain(keep);
+    }
+    v.sort_by_key(|a| a.ip);
+    v.dedup_by_key(|a| a.ip);
     v
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lab S3, finding 5: the enrolment line named the numerically first address, a tunnel's or
+    /// one whose cable was out included.
+    #[test]
+    fn an_offer_names_the_addresses_a_member_can_reach() {
+        let a = |name: &str, ip: &str, running, point_to_point| IfAddr {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            running,
+            point_to_point,
+        };
+        let names = |v: Vec<IfAddr>| -> Vec<String> {
+            reachable_first(v).into_iter().map(|a| a.name).collect()
+        };
+        let lo = a("lo", "127.0.0.1", true, false);
+        let v6 = a("eth0", "2001:db8::1", true, false);
+        let bridge = a("docker0", "172.17.0.1", true, false);
+        let vpn = a("wg0", "10.8.0.2", true, true);
+        let out = a("eth1", "10.111.2.11", false, false);
+        let wifi = a("wlan0", "192.168.1.4", true, false);
+        let lan = a("eth0", "192.168.1.3", true, false);
+        let none = [lo, v6, bridge];
+        let with = |more: &[&IfAddr]| -> Vec<IfAddr> {
+            none.iter().chain(more.iter().copied()).cloned().collect()
+        };
+        assert_eq!(
+            names(with(&[&vpn, &out, &wifi, &lan])),
+            ["eth0", "wlan0"],
+            "every LAN, by address"
+        );
+        assert_eq!(
+            names(with(&[&out, &vpn])),
+            ["wg0"],
+            "a tunnel before a dead link"
+        );
+        assert_eq!(names(with(&[&out])), ["eth1"], "never fewer than before");
+        assert!(names(with(&[])).is_empty());
+        // the kernel's own flags: the loopback is up, has a carrier and is no tunnel
+        assert!(interface_addrs()
+            .iter()
+            .filter(|a| a.ip.is_loopback())
+            .all(|a| a.running && !a.point_to_point));
+    }
 
     #[test]
     fn url_list_nicest_first() {

@@ -436,6 +436,29 @@ describe("the store handles `relay` and `registry`", () => {
     store.detach();
   });
 
+  it("a `relay` frame names no topic: each pair keeps the names a person's GET gave it, and nothing is asked again", async () => {
+    const { store, adapter, load, relayCalls, setStatus } = storeWith();
+    const pair = (id: string, topics: { out: string; in: string } | null, pending = 0) =>
+      ({ node_id: id.repeat(32), label: id, role: "peer", via: "carrier", tls: "none", lan: false, reachable: true, pending, reposts: 0, topics }) as const;
+    const names = { out: "111aaa", in: "111bbb" };
+    const paired = (...paired_hubs: ReturnType<typeof pair>[]) => ({ ...STATUS, paired_hubs }) as RelayStatus;
+    await store.attach(adapter);
+    store.attachRelay(load);
+    setStatus(paired(pair("ab", names)));
+    await store.refreshRelay();
+    const first = store.getState().relay;
+    store.applyFrame(frame("relay", paired(pair("ab", null))));
+    expect(store.getState().relay).toBe(first); // nothing moved: no render
+    store.applyFrame(frame("relay", paired(pair("ab", null, 2), pair("cd", null))));
+    expect(store.getState().relay?.paired_hubs).toEqual([pair("ab", names, 2), pair("cd", null)]);
+    expect(relayCalls.status).toBe(1);
+    // the GET after a changed topic secret is the one that is right
+    setStatus(paired(pair("ab", { out: "111ccc", in: "111ddd" })));
+    await store.refreshRelay();
+    expect(store.getState().relay?.paired_hubs[0]?.topics?.out).toBe("111ccc");
+    store.detach();
+  });
+
   it("after `reset` the loaded Layer 7 slices are refetched, and a node that never loaded them asks nothing", async () => {
     const quiet = storeWith();
     await quiet.store.attach(quiet.adapter);

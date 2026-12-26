@@ -590,6 +590,33 @@ pub trait Carrier: Send + Sync {
   miss re-posts it sooner.
 - `Retry` = transient (no route, HTTP 429 or 5xx): the row stays for the next flush. `Rejected` = permanent (413, 401, 403): the row returns to the other
   targets; with none left it is refused and counted (§5.8, C1). Never silently dropped.
+- **As built (lab S3): a refused token keeps the row.** 401 and 403 refuse the token, not the message, and so does an unexpected status (a redirect, a 404):
+  on a post each is `Retry`, and only 413 is `Rejected`. After a 401 or a 403 on a post, "The carrier refused the token." is the `gateway` row's error and
+  no post follows (nothing is taken either) until a settings write, "Check now" or "Flush now", so a wrong token never hammers the server; an address change
+  still drains. In 5A the flush's first drain meets the 401 first: nothing is taken or posted, one request per event.
+- **As built (lab S3; additive): what is owed is tried again.** "Never on a timer" is the rule of a re-post. A row never posted or answered `Retry` is owed,
+  and waited for an unrelated event before: now it goes when the server accepts the 5B stream again, and after a back-off, on one single-shot wake armed only
+  while frames are owed to a pair whose last flush was answered `Retry` (the drain that found no server, or a sign-in page in its place, included): 5 s
+  doubling to 60 s for the held pair, 60 s doubling to 15 min in 5A and there never on a metered link, neither past the metered cap. A 429's `Retry-After`
+  (seconds, at most 15 min) is waited out, also by the messages that come meanwhile, each of which still gets its first try when the wait is over (one, on a
+  metered link in 5A); an address change, a settings write and a person's press are not held back. While the held pair's wake is armed, a delivery on the
+  stream buys no post: what is owed goes with the wake, so a server that refuses posts cannot make this hub post by writing on the stream. A carrier
+  switched off and on while a post is in flight takes over what that post leaves owed. The wake is dropped as soon as nothing is owed: an idle hub, and a hub whose rows are all posted, has no timer (§16). A backlog longer than one
+  `forward_take` (256 frames) goes in as many rounds.
+- **As built (lab S3; additive): an answer that is not the server's.** An unexpected status (a sign-in page's redirect, a 404) may pass or may never, so it
+  is retried, but ever less often: the held pair's wake then grows to 15 min too, and the 5B stream is a dropped stream, which reconnects after 0.5 s
+  doubling to 15 min (60 s for a server that is away); only a 401 or a 403 ends the stream. An address change, a settings write and a person's press make a
+  waiting stream try once at once, and the back-off goes on from where it was: address changes are paced (`daemon/pace.rs`, `plan/cross-layer/security.md`
+  S5), so a neighbour who makes many buys one connection. The `gateway` row says "The answer was not an ntfy server's: a wrong address, or a sign-in page."
+  The Termux poll that cannot see whether the network changed (§3.4) is a timer, so a `Retry-After` holds it back; one that saw a change is an address
+  change, paced as one.
+- **As built (lab S3; additive): an ack that was not posted is owed.** C7 is about an ack the server took: it is never posted twice. One whose batch was
+  answered `Retry` goes back to the fabric (`forward_unposted`, §19 "Code seams" 5), which counts it in `forward_owed`, and goes with the next flush or on the
+  wake. Lost only with the process, or when the pairing ends; the far hub's re-post then heals it as before.
+- **As built (lab S3; additive): a corrected setting posts at once.** (5) A changed server or topic secret posts the posted rows once more: they went where
+  the far hub does not read. That stays owed until a round reached the pair, whatever refused or replaced the rounds before it. A carrier rebuilt from other settings (a token, the mode too) runs one round for each pair without waiting for an event, and so
+  does the settings write after a refusal (the metered cap raised, the consent accepted, the token accepted again, in 5A too, where the drain met the refusal). A first build and a carrier switched off
+  and on ask the server nothing before an event (§3.1).
 - `carrier_inbound` processes a frame with no connection, the way a mailbox item is (INTRO allowed, `M/fabric.rs:2552-2558`); a `carrier` pair's put meets
   the `fwd = 3` branch of §5.2.
 
@@ -1088,6 +1115,10 @@ consent (`pair_plain`), never a code of its own.
 (`carrier.ntfy.token`, `topic_secret`) are write-only, answered as `"set": true`, never echoed, logged or sent on SSE. `paired_hubs[].reposts` counts the
 carrier re-posts of §5.9 (C6); `forward` mirrors the fabric's `forward_refused` and `forward_too_large` counters (§5.8, §5.2).
 
+*As built (lab S3; additive):* `paired_hubs[].topics` = `{"out", "in"}`, a `carrier` pair's two topic names for the server's access list (§6.2), only in
+the `GET` a person's session makes while the carrier is on; null for the agent's bearer and in the `relay` frame. `gateway.pending` is the sum of the
+`carrier` pairs' own `pending`, so the badge reads `carrier_pending` while a row waits, a refused round or a restart included.
+
 ### 13.2 Additions to existing shapes
 
 - `NearbySource.kind` gains `111` (`API:1118`); `NearbyNode` gains optional `heard_ago_s`, `heard_seq`, `evidence`, `roles`, `position_precision_bits`
@@ -1237,6 +1268,10 @@ real ntfy release, `REQUIRE_NTFY=1` for the lock run). Asserts, after R07g2 §2 
    post per row per far-hub round), and `reposts` counts it. **Acks (C7):** a taken ack is never posted twice; a dropped ack heals by G′'s re-post and a
    `DUPLICATE`.
 4. A 4,097 B body is never posted; a 413 is `Rejected`; a 429 is `Retry` with back-off; an item over 2,937 B is refused at the gate.
+   *As built (lab S3; additive):* no retry before the back-off, one after it, and no request once nothing is owed (§5.9). A token revoked while the 5B
+   stream is held: the 401 on the post keeps the row, is the `gateway` row's error, and is the only post until "Check now" (§5.9). A row
+   posted at the wrong server is posted again when the server is changed, and a row the metered cap held back when the cap is raised (item 6), with no
+   event.
 5. A third client polling the topic reads sealed bytes only; a frame it posts is dropped and counted; the wrong topic yields nothing.
 6. The metered cap stops flushes; with the Layer 6 bridge stub reporting a licensed board, no Layer 7 path sends to it (I12); with the switch off there is no
    `connect()` at all.
@@ -1284,6 +1319,9 @@ recorded, never counted as tree faults (D29), and CI and the owner's machine run
 | memory | binary delta only | 0 | TLS session + share of the ≤ 16 KB cache | transient per flush | one stream | 0 | measured at build |
 | disk | 0 | 0 | +32 B per forward row (`fwd_from`, V4) | `state/relay.json` | as 5A | 0 | design |
 | netlink sockets | 0 | 0 | 0 | +1 while configured | +1 | +1 while mdns-sd runs | design |
+
+*As built (lab S3; additive):* while a carrier `Retry` is owed, the carrier's task sleeps on one single-shot timer (§5.9); with nothing owed the timers
+stay 0 in both modes.
 
 The origin adds no resident cost and stores the payload per served target (measured at build). **Rule:** the build records each figure, measured on the
 release binaries, in `7-relay/TASKS.md` beside Layer 6's (`111` 19.4 MB, idle RSS 19.7 MB, D29 post-lock), and any change to a non-hub column fails the gate
@@ -1418,6 +1456,9 @@ the `forwarding` reason; members enrolled earlier and every contact learn nothin
    transport unknown (`evidence[].transport = "111"`), and no accessor.
 3. The `PairedHub {node_id, role, via}` record shape (panel C9): inside amendment 10, the one record the fabric's gate reads; byte-identical with no pairing.
 4. The role-bit names (I9): bits 3–5 and their name map in node111 (`N/fabric/sealer.rs`, `roles(s)` at `N/fabric/mod.rs:334-343`); no mesh111 change.
+5. *As built (lab S3; additive; no wire byte):* two calls beside amendment 11's hand-off API (§5.9). `Fabric::forward_owed(target) -> u32`: how many frames
+   `forward_take` would return now; read-only. `Fabric::forward_unposted(target, acks)`: acks of a take that the carrier did not post are owed again, at most
+   `CARRIER_ACK_QUEUE`. In node111 both are methods of `HandOff` with defaults (0; dropped), so a carrier or a fake without them behaves as amendment 11 says.
 
 **Owner forks (D31 (1)–(6), each applied as the lead recommends; a different answer lands as v0.3).** Q1 the stream seam as a code seam (§4.4, D1) · Q2
 code seams beside the twelve, with `attributed_on` (§2.1, above) · Q3 a hub's own messages cross islands only through its home hub in v1 (§5.1, §17; panel

@@ -8,9 +8,8 @@ keep what is right, finish it. An item that lands deletes its files here in the 
 
 | Item | What | Base | Where it stands |
 |---|---|---|---|
-| `fix-carrier` | The ntfy gateway retries what it owes; its back-off | `e234aa7` | reviewed; second pass cut, the last commit may not compile. Since then S5 and S6 (`de5c40c`, `dccf1cf`) changed `carrier/mod.rs` and `ntfy.rs`: the back-off, the byte count and the pace are theirs, take only what they do not have |
 | `fix-floor` | The Raspberry Pi floor: fewer idle writes and wakeups | `e234aa7` | author's pass cut; no review yet |
-| `lab-S3` | Lab scenarios S3, S4, S6, S7 and their library | `0e098c8` | S6 and S2 green; S3 waits for `fix-carrier`, S7 for `fix-floor` |
+| `lab-S3` | Lab scenarios S3, S4, S6, S7 and their library | `0e098c8` | S6 and S2 green; S3 can run again (`fix-carrier` landed on 2026-12-26), S7 waits for `fix-floor` |
 | `L8-D18` | The integrity check after an unclean stop | `e234aa7` | built, reviewed (5 low, in the findings file); fix pass not started |
 | `L8-L9` | The installer asks the home hub first | `939cc61` | built, reviewed (findings file); fix pass not started |
 | `L8-D33` | The first copy of a dataset from its upstream | `e234aa7` | built, reviewed (4 low); fix pass begun in the last commit |

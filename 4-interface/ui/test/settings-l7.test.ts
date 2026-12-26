@@ -441,6 +441,16 @@ describe("pairing: the bundle, the complement rule, the pick", () => {
     expect(bundleSummary(parsePairBundle(BUNDLE("peer", "tcp", ""))!)).toContain("no address");
   });
 
+  it("a carrier pair shows the two topics its server has to allow, when the node names them", async () => {
+    const a = await load("hub");
+    const relay = await a.mock.relay.status();
+    const pair = { node_id: "ab".repeat(32), label: "abcd-efgh-ij", role: "peer", via: "carrier", tls: "none", lan: false, reachable: false, pending: 0, reposts: 0 } as const;
+    const shown = (topics: { out: string; in: string } | null) =>
+      html(h(PairingSection, { relay: { ...relay, paired_hubs: [{ ...pair, topics }] }, hubGate: false }));
+    expect(shown({ out: "111aaa", in: "111bbb" })).toContain("Topics to allow on the server: 111aaa 111bbb");
+    expect(shown(null)).not.toContain("Topics to allow");
+  });
+
   it("the page lists each pair with its protection, the lan mark and unpair; an empty list says so", async () => {
     const a = await load("hub");
     const r = a.mock.relay;

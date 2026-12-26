@@ -2725,6 +2725,13 @@ export interface components {
             code: string;
             /** @description host:port of this hub's tcp-lan listener (the LAN IP); null while no LAN address is known */
             address: string | null;
+            /** @description Additive: every address a member can use, `address` (the one in `bundle`) first; empty while it is null. A link without a carrier and a point-to-point one (a tunnel) are left out while there is another. A member on another network than the first enrolls with the address of its own */
+            addresses?: {
+                /** @description host:port */
+                address: string;
+                /** @description the network interface it is on; null when the listener is bound to that address */
+                interface: string | null;
+            }[];
             /** @description this hub's own card */
             card: components["schemas"]["Card"];
             /** @description what the member scans or pastes: the hub's card, address and code in one text and QR */
@@ -3580,6 +3587,13 @@ export interface components {
             pending: number;
             /** @description carrier re-posts of §5.9 (C6) */
             reposts: number;
+            /** @description Additive: the pair's two topic names on the carrier's server, for its access list (§6.2). Only in `GET /relay` answered to a person's session, for a `carrier` pair while the carrier is on; null for the agent's bearer, in the `relay` frame and in every other answer */
+            topics?: {
+                /** @description this hub posts there, the paired hub reads */
+                out: string;
+                /** @description the paired hub posts there, this hub reads */
+                in: string;
+            } | null;
         };
         /** @description One transport's presence beat (§2.4): visible and inert in v1 (every write is refused). `0` is events only. */
         RelayHeartbeat: {

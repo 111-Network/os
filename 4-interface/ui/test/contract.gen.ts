@@ -1231,6 +1231,21 @@ export const schemas: Record<string, JsonSchema> = {
         "type": ["string","null"],
         "description": "host:port of this hub's tcp-lan listener (the LAN IP); null while no LAN address is known"
       },
+      "addresses": {
+        "type": "array",
+        "description": "Additive: every address a member can use, `address` (the one in `bundle`) first; empty while it is null. A link without a carrier and a point-to-point one (a tunnel) are left out while there is another. A member on another network than the first enrolls with the address of its own",
+        "items": {
+          "type": "object",
+          "required": ["address","interface"],
+          "properties": {
+            "address": {"type":"string","description":"host:port"},
+            "interface": {
+              "type": ["string","null"],
+              "description": "the network interface it is on; null when the listener is bound to that address"
+            }
+          }
+        }
+      },
       "card": {"$ref":"#/components/schemas/Card","description":"this hub's own card"},
       "bundle": {
         "$ref": "#/components/schemas/Card",
@@ -2679,7 +2694,16 @@ export const schemas: Record<string, JsonSchema> = {
       },
       "reachable": {"type":"boolean"},
       "pending": {"type":"integer","minimum":0,"description":"forward rows waiting for this pair"},
-      "reposts": {"type":"integer","minimum":0,"description":"carrier re-posts of §5.9 (C6)"}
+      "reposts": {"type":"integer","minimum":0,"description":"carrier re-posts of §5.9 (C6)"},
+      "topics": {
+        "type": ["object","null"],
+        "required": ["out","in"],
+        "description": "Additive: the pair's two topic names on the carrier's server, for its access list (§6.2). Only in `GET /relay` answered to a person's session, for a `carrier` pair while the carrier is on; null for the agent's bearer, in the `relay` frame and in every other answer",
+        "properties": {
+          "out": {"type":"string","description":"this hub posts there, the paired hub reads"},
+          "in": {"type":"string","description":"the paired hub posts there, this hub reads"}
+        }
+      }
     }
   },
   "RelayHeartbeat": {

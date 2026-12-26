@@ -327,7 +327,8 @@ async fn offer(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>) -> Response 
         .detail("Nothing is announced until the identity restore completes (§4).")
         .into_response();
     }
-    let address = h.offer_address().await;
+    let addresses = h.offer_addresses().await;
+    let address = addresses.first().map(|a| a.address);
     let mut view = match f.offer(address).await {
         Ok(v) => v,
         Err(FabricError::Invalid(_)) => return Problem::new(
@@ -345,6 +346,7 @@ async fn offer(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>) -> Response 
     with_current_card(&mut view, &h.own_announce());
     match json::offer(&view) {
         Ok(mut v) => {
+            v["addresses"] = json::offer_addresses(&addresses);
             with_gateway(&mut v, h.gateway_offer());
             let mut resp = Json(v).into_response();
             resp.headers_mut()

@@ -6,9 +6,9 @@
 //! `Link` in v1; its accept is a "posted" mark and only the far hub's `CUSTODY_ACK` commits;
 //! before every flush it consults the consent record, the metered budget and the licensed-board
 //! rule. In v1 it runs in-process behind the hand-off API (§5.9; §19 D12): [`HandOff`] over the
-//! fabric's `forward_take`, `forward_done`, `carrier_inbound` and `forward_repost` (mesh111,
-//! row M4), whose [`CarrierFrame`] and [`ForwardDone`] this module re-exports. Row P1 implements
-//! [`Carrier`] for ntfy in `ntfy.rs`.
+//! fabric's `forward_take`, `forward_done`, `carrier_inbound`, `forward_repost`, `forward_owed`
+//! and `forward_unposted` (mesh111, row M4), whose [`CarrierFrame`] and [`ForwardDone`] this
+//! module re-exports. Row P1 implements [`Carrier`] for ntfy in `ntfy.rs`.
 //!
 //! **The runtime (row D11).** [`CarrierRuntime`] is the daemon's [`relay::CarrierHook`] (it
 //! replaces the no-op hook in `ApiState` ext at `relay::start`, [`install`]). It holds nothing
@@ -24,8 +24,17 @@
 //!   the writes are serialised and each writes the state current when it runs.
 //! - **One driver task** that waits on the debounced netlink subscription (row D4,
 //!   `netwatch::Consumer::Carrier`; on a Termux hub whose bind failed, its coarse poll), the
-//!   fabric's events, and in 5B the held stream; no timer of its own but the one-shot wait of a
-//!   network change that came too soon after the last (`daemon/pace.rs`): anybody on the LAN can make one.
+//!   fabric's events, in 5B the held stream, the one-shot wait of a network change that came too
+//!   soon after the last (`daemon/pace.rs`: anybody on the LAN can make one) and the one wake below.
+//! - **A `Retry` is tried again (§5.9)**: while frames are owed to a pair whose last flush was
+//!   answered `Retry`, one single-shot wake ([`Waits`]) after a back-off, 5 s doubling to 60 s
+//!   for the held pair, 60 s doubling to 15 min in 5A and there never on a metered link; an
+//!   answer that is not an ntfy server's grows the held pair's wait to 15 min too ([`Again`]).
+//!   A 429's `Retry-After` is waited out (at most [`ntfy::RETRY_AFTER_MAX`]), by a `Forward`
+//!   event and the Termux poll too (the event's first try then goes on the wake, on a metered link
+//!   as well), and what a server writes on the 5B stream moves no wake. A flush that ends with nothing owed drops the wake, so a hub
+//!   that owes nothing has no timer ([`RuntimeStats::waiting`]). The wake is no re-post:
+//!   `forward_take` returns only what was never posted, answered `Retry` or re-armed.
 //! - **5A (§3.1, §6.2 "5A flush")**: a flush on a debounced address or route change (the §3.2
 //!   check is the flush's first drain: one request when nothing is owed), on
 //!   `FabricEvent::Forward` for a `carrier` pair, on "Flush now", on the Termux poll. A flush is:
@@ -35,21 +44,31 @@
 //!   task or timer (the 5A agent keeps no idle connection, P1).
 //! - **5B (§3.1, §6.2 "Held")**: the held stream on the one thread `111d-ntfy-5b` for the first
 //!   whole `carrier` pair (one held stream per carrier, P1), plus one post per `Forward` event for
-//!   it; the stream's frames go to `carrier_inbound` and `forward_take` runs only at a drain
+//!   it and one when the server accepts the stream (rows a server that was away refused); the
+//!   stream's frames go to `carrier_inbound` and `forward_take` runs only at a drain
 //!   boundary (the frames ready at once, mesh111's note). Refused on Termux (the settings run it
 //!   as 5A there). Further `carrier` pairs run as 5A. Every connection the server accepts is a
-//!   check (§3.2 (b): `record_check(Ok)`). The pair is assigned under the flush lock and a new
-//!   stream opens only once the thread of a dropped one has ended. A delivery the fabric did not
-//!   take whole leaves the cursor at the last commit, and the stream is held again from there
-//!   (C13). No hold while a refusal holds; past the metered cap the thread stops by itself (its
-//!   byte limit is the budget left) and the hold is looked at again on the next event or
-//!   settings write.
+//!   check (§3.2 (b): `record_check(Ok)`). Only a refused token ends the stream for good: any
+//!   other answer that is not the server's is a drop, and an address change (paced), a settings
+//!   write or a person's press buys a waiting stream one try at once ([`Hold::hurry`]). The pair is assigned
+//!   under the flush lock and a new stream opens only once the thread of a dropped one has
+//!   ended. A delivery the fabric did not take whole leaves the cursor at the last commit, and
+//!   the stream is held again from there (C13). No hold while a refusal holds; past the metered
+//!   cap the thread stops by itself (its byte limit is the budget left) and the hold is looked at
+//!   again on the next event or settings write.
+//! - **A corrected setting (§5.9)**: a carrier rebuilt from other settings runs one round at once,
+//!   with a re-post when the server or the topic key is another one (what was posted went where
+//!   nobody reads), and so does a settings write that lifts what refused a round (a metered cap,
+//!   a refused token). A first build and a carrier switched off and on ask nothing before an
+//!   event.
 //! - **Re-posts (§5.9, C6)**: `Taken` is the fabric's in-memory posted mark; the row commits only
 //!   on the far `CUSTODY_ACK` through `carrier_inbound`. Rule (1) is the fabric's own (it re-arms in
 //!   `forward_take` after a verified far frame); this runtime asks `forward_repost` on (2) "Flush
-//!   now" and (3) a `since` miss; (4) after a restart the posted marks are gone with the process
-//!   and the bound set at build raises the `Forward` events that post them once again. An ack
-//!   `forward_take` returned is consumed on take and never posted again (C7).
+//!   now", (3) a `since` miss and (5) a changed server or topic key (above); (4) after a restart
+//!   the posted marks are gone with the process and the bound set at build raises the `Forward`
+//!   events that post them once again. An ack `forward_take` returned is consumed on take and
+//!   never posted twice (C7); one whose batch was answered `Retry` was not posted, and goes back
+//!   to the fabric (`forward_unposted`), owed as the puts are.
 //! - **Before every flush (§6.1 rule 6, §12)**, before each pair of a round, and before a 5B
 //!   hold: the consent owed now, the metered budget ([`crate::daemon::relay::metered`]: carrier
 //!   bytes both ways, as the sockets count them, in a rolling 24 h `CLOCK_BOOTTIME` window,
@@ -57,6 +76,9 @@
 //!   that reaches it stops there) and the licensed-board rule (no override; v1 has
 //!   no sealed LoRa path, so the daemon's rule is structural and refuses nothing, a seam in
 //!   [`RuntimeOptions::licensed`]).
+//! - **A refused token (§5.9)**: a post answered 401 or 403 keeps its rows, is the `gateway` row's
+//!   error, and no post follows until a settings write or a person's "Check now" or "Flush now"
+//!   ([`Built::denied`]): a wrong token must not hammer the server. An address change still drains.
 //! - **What it saves (§6.2, C13)**: the last id per inbound topic in `state/relay.json`, only after
 //!   the fabric took every frame read (the cursors of topics no current pair reads removed), and
 //!   the metered window, also after a refused round and at a teardown; one
@@ -65,8 +87,7 @@
 //!   steps once the carrier is torn down.
 //! - **The `gateway` row (§3.5)**: `record_check` after every check (a fixed sentence on a
 //!   failure, never a URL, topic, token or server's words), `record_flush` after a flush that
-//!   moved frames (a failed drain or a bare check is none),
-//!   `set_pending` from the fabric's per-pair `pending`; then `relay::changed()` (the `relay`
+//!   moved frames (a failed drain or a bare check is none); then `relay::changed()` (the `relay`
 //!   frame).
 //!
 //! A frame from anyone but the pair fails `pair_mac` in the fabric, is dropped and counted there
@@ -96,7 +117,7 @@ use mesh111::fabric::{FabricError, FabricEvent, FabricSettings, PairVia};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
@@ -109,7 +130,8 @@ pub const TAKE_MAX: usize = 256;
 /// [`FabricHandOff`] over the running fabric; P1's tests implement it with a fake.
 pub trait HandOff: Send + Sync {
     /// Sealed frames owed to `target`, a `carrier` pair: forward puts and the `CUSTODY_ACK`s owed
-    /// to it. An ack is consumed by this call and never returned again (C7).
+    /// to it. An ack is consumed by this call (C7), unless handed back
+    /// ([`HandOff::forward_unposted`]).
     fn forward_take(
         &self,
         target: NodeId,
@@ -134,6 +156,20 @@ pub trait HandOff: Send + Sync {
     fn forward_repost(&self, _target: NodeId) -> BoxFuture<'_, Result<u32, CarrierError>> {
         async { Ok(0) }.boxed()
     }
+    /// How many frames [`HandOff::forward_take`] would return for `target` now (read-only; what
+    /// a `Retry` is tried again for). A hand-off that does not know answers 0.
+    fn forward_owed(&self, _target: NodeId) -> BoxFuture<'_, u32> {
+        async { 0 }.boxed()
+    }
+    /// Hand back the acks of a take whose batch was answered `Retry` (§5.9): owed again. A
+    /// hand-off that keeps none drops them (C7: the far hub's re-post heals it).
+    fn forward_unposted(
+        &self,
+        _target: NodeId,
+        _acks: Vec<Vec<u8>>,
+    ) -> BoxFuture<'_, Result<(), CarrierError>> {
+        async { Ok(()) }.boxed()
+    }
 }
 
 /// One `carrier` pair as a carrier sees it (§4.6, §6.2): this hub, the far hub, and the pairing's
@@ -154,7 +190,8 @@ pub struct Pair {
 pub enum CarrierError {
     /// Transient: no route, HTTP 429 or 5xx; the rows stay (`ForwardDone::Retry`).
     Retry(String),
-    /// Permanent: HTTP 413, 401 or 403 (`ForwardDone::Rejected`).
+    /// Refused: HTTP 413 (that message: `ForwardDone::Rejected`), or 401, 403 or an unexpected
+    /// status (the request: the rows stay, `ForwardDone::Retry`).
     Rejected(&'static str),
     /// The saved `since` id is gone (the server lost its cache): read again with `since=all`, and
     /// re-post trigger (3) of §5.9.
@@ -175,6 +212,37 @@ impl std::fmt::Display for CarrierError {
 }
 
 impl std::error::Error for CarrierError {}
+
+impl CarrierError {
+    /// The server refused the token (HTTP 401 or 403).
+    pub fn token_refused(&self) -> bool {
+        matches!(self, CarrierError::Rejected(w) if w.contains("401") || w.contains("403"))
+    }
+
+    /// How what this answer left owed is tried again (§5.9).
+    fn again(&self) -> Again {
+        match self {
+            CarrierError::Retry(_) => Again::Soon,
+            CarrierError::Rejected(_) if !self.token_refused() => Again::Late,
+            CarrierError::Rejected(_) | CarrierError::SinceMiss | CarrierError::HandOff(_) => {
+                Again::No
+            }
+        }
+    }
+}
+
+/// Whether the daemon's own wake tries again after a flush (module doc).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Again {
+    /// Nothing was refused, or only a person's change helps (a refused token).
+    #[default]
+    No,
+    /// The server or the route refused for now.
+    Soon,
+    /// The answer was not an ntfy server's (a sign-in page's redirect, a wrong address): it may
+    /// never be one, so the wait grows to the longest there is, for the held pair too.
+    Late,
+}
 
 /// A carrier (§5.9, the node111 side): ntfy in v1 (`ntfy.rs`), chatmail after the G10 log (§6.5,
 /// row D12).
@@ -292,6 +360,20 @@ impl HandOff for FabricHandOff {
     fn forward_repost(&self, target: NodeId) -> BoxFuture<'_, Result<u32, CarrierError>> {
         async move { on_fabric!(self, |f| f.forward_repost(target)) }.boxed()
     }
+
+    fn forward_owed(&self, target: NodeId) -> BoxFuture<'_, u32> {
+        async move { on_fabric!(self, |f| f.forward_owed(target)) }
+            .map(|n: Result<u32, CarrierError>| n.unwrap_or(0))
+            .boxed()
+    }
+
+    fn forward_unposted(
+        &self,
+        target: NodeId,
+        acks: Vec<Vec<u8>>,
+    ) -> BoxFuture<'_, Result<(), CarrierError>> {
+        async move { on_fabric!(self, |f| f.forward_unposted(target, acks)) }.boxed()
+    }
 }
 
 // ---------------------------------------------------------------- the runtime (row D11)
@@ -318,6 +400,11 @@ pub struct RuntimeOptions {
     /// Which metered rules match the carrier's path now (§12;
     /// [`metered::active_by_default_route`] in the daemon).
     pub metered_active: Arc<dyn Fn(&MeteredMatch) -> bool + Send + Sync>,
+    /// The shortest and the longest wait before a `Retry` is tried again (§5.9), for the pair
+    /// 5B holds.
+    pub retry_held: (Duration, Duration),
+    /// The same for a 5A pair.
+    pub retry_5a: (Duration, Duration),
 }
 
 impl RuntimeOptions {
@@ -333,6 +420,8 @@ impl RuntimeOptions {
             net_wait: (Duration::from_secs(5), Duration::from_secs(15 * 60)),
             licensed: Arc::new(|| false),
             metered_active: Arc::new(metered::active_by_default_route),
+            retry_held: (Duration::from_secs(5), Duration::from_secs(60)),
+            retry_5a: (Duration::from_secs(60), Duration::from_secs(15 * 60)),
         }
     }
 }
@@ -359,6 +448,21 @@ impl std::fmt::Debug for BuildKey {
     }
 }
 
+impl BuildKey {
+    /// The round a carrier built from this key runs at once, `last` being the key of the one
+    /// before it (§5.9): a setting was corrected. None for the same key: a carrier switched off
+    /// and on is asked nothing before an event (§3.1).
+    fn round_after(&self, last: &BuildKey) -> Option<Request> {
+        (self != last).then_some(Request::Settings)
+    }
+
+    /// What was posted under `last` is at another server or topic: it is posted once more
+    /// ([`CarrierRuntime::reposts`]).
+    fn moved_from(&self, last: &BuildKey) -> bool {
+        self.server != last.server || self.topic_secret != last.topic_secret
+    }
+}
+
 /// What the runtime did since it was made (tests, diagnostics; no secret, no address).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeStats {
@@ -372,10 +476,12 @@ pub struct RuntimeStats {
     pub rounds: u64,
     /// 5A flushes run (a drain, a post, a drain).
     pub flushes: u64,
-    /// Rounds refused before any request (consent, metered cap, licensed board).
+    /// Rounds refused before any request (consent, metered cap, licensed board, refused token).
     pub refused: u64,
     /// Re-posts asked (`forward_repost` on Flush now and on a `since` miss).
     pub reposts_asked: u64,
+    /// Pairs with a wake armed now (module doc): with none, the driver has no timer.
+    pub waiting: usize,
 }
 
 #[derive(Default)]
@@ -406,6 +512,15 @@ pub struct CarrierRuntime {
     /// The one 5B thread, across rebuilds: a carrier built while the thread of the one before is
     /// still closing holds its stream once that thread has ended.
     hold_slot: Arc<HoldSlot>,
+    /// What the last carrier was built from ([`BuildKey::round_after`]).
+    last: Mutex<Option<BuildKey>>,
+    /// The pairs whose posted puts went to a server or a topic corrected since: re-armed by the
+    /// first round that reaches the pair, however many rounds are refused, or carriers replaced,
+    /// before it.
+    reposts: Mutex<HashSet<NodeId>>,
+    /// [`Built::flush_lock`], across rebuilds: a round of a new carrier reads the posted marks
+    /// only once the old one's request in flight has set them.
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serialises the carrier bound's writes (each writes the state current when it runs).
     bound: Arc<tokio::sync::Mutex<()>>,
     counters: Counters,
@@ -447,6 +562,9 @@ impl CarrierRuntime {
             opts,
             state: Mutex::new(None),
             hold_slot: Arc::default(),
+            last: Mutex::new(None),
+            reposts: Mutex::default(),
+            flush_lock: Arc::default(),
             bound: Arc::new(tokio::sync::Mutex::new(())),
             counters: Counters::default(),
         })
@@ -456,8 +574,10 @@ impl CarrierRuntime {
     pub fn stats(&self) -> RuntimeStats {
         let c = &self.counters;
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let built = lock(&self.state).clone();
         RuntimeStats {
-            built: lock(&self.state).is_some(),
+            built: built.is_some(),
+            waiting: built.map_or(0, |b| lock(&b.waits).armed()),
             builds: g(&c.builds),
             teardowns: g(&c.teardowns),
             rounds: g(&c.rounds),
@@ -533,7 +653,8 @@ impl CarrierRuntime {
         })
     }
 
-    fn build(&self, key: BuildKey) -> Result<Arc<Built>, String> {
+    /// Build the carrier `key` asks for; its driver requests `first` once it looked at the hold.
+    fn build(&self, key: BuildKey, first: Option<Request>) -> Result<Arc<Built>, String> {
         let rt = tokio::runtime::Handle::try_current().map_err(|_| "no runtime".to_string())?;
         let fh = self
             .fabric
@@ -581,11 +702,16 @@ impl CarrierRuntime {
             queue: Mutex::new(Queue::default()),
             running: AtomicBool::new(false),
             net_pace: Mutex::new(Pace::new(self.opts.net_wait)),
-            flush_lock: tokio::sync::Mutex::new(()),
+            flush_lock: self.flush_lock.clone(),
             counted: AtomicU64::new(0),
             over: Mutex::new(Vec::new()),
             repaced: tokio::sync::Notify::new(),
+            denied: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            waits: Mutex::default(),
+            waits_moved: tokio::sync::Notify::new(),
             rehold: tokio::sync::Notify::new(),
+            corrected: Mutex::new(first),
             driver: Mutex::new(None),
         });
         let task = rt.spawn(drive(b.clone(), net, events));
@@ -661,9 +787,13 @@ impl CarrierRuntime {
         b.carrier.set_wire_limit(limit);
     }
 
-    fn request(&self, r: Request) -> bool {
+    /// A person's request: the server is asked again whatever it refused (§5.9).
+    fn ask(&self, r: Request) -> bool {
         let b = lock(&self.state).clone();
-        b.is_some_and(|b| b.request(r))
+        b.is_some_and(|b| {
+            b.rehold();
+            b.request(r)
+        })
     }
 
     /// Which metered rules hold now. What passed until here is saved for those that held before: a
@@ -697,18 +827,26 @@ impl CarrierRuntime {
         self.update_wire_limit(b);
     }
 
-    /// The carrier did not answer. A budget that was spent on the way is a refusal and shown as one.
-    fn unanswered(&self, b: &Built, e: &CarrierError) {
-        if self.refusal_of(Some(b)).is_none() {
-            gateway::record_check(Err(reason(e).to_string()));
-            relay::changed();
-        }
+    /// Record what the server answered (§3.2). A budget that was spent on the way is a refusal and
+    /// shown as one. A drain, a stream or the health route that answers does not clear a token
+    /// refused on a post: the rows are still owed.
+    fn checked(&self, b: &Built, outcome: Result<(), CarrierError>) {
+        gateway::record_check(match outcome {
+            Ok(()) if b.denied.load(Ordering::SeqCst) => Err(TOKEN_REFUSED.into()),
+            Ok(()) => Ok(()),
+            Err(_) if self.refusal_of(Some(b)).is_some() => return,
+            Err(e) => Err(reason(&e).into()),
+        });
+        relay::changed();
     }
 
     /// One round of queued work (module doc), under the built carrier's flush lock. Whether frames
     /// moved.
     async fn round(&self, b: &Arc<Built>, q: Queue) -> bool {
         bump(&self.counters.rounds);
+        if q.asked {
+            b.denied.store(false, Ordering::SeqCst);
+        }
         let pairs = b.carrier_pairs();
         b.forget_unpaired(&pairs);
         let held = *lock(&b.held);
@@ -716,7 +854,11 @@ impl CarrierRuntime {
         for p in &pairs {
             // the 5B pair is only posted to (its stream drains it); a 5A pair asked only for a
             // post (never in v1's requests) is flushed whole
-            if q.all || q.flush.contains(p) || q.post.contains(p) {
+            if q.all
+                || [&q.flush, &q.post, &q.drained, &q.wake]
+                    .iter()
+                    .any(|s| s.contains(p))
+            {
                 work.push((*p, held == Some(*p)));
             }
         }
@@ -726,9 +868,18 @@ impl CarrierRuntime {
         }
         let held_pair = held.and_then(|h| lock(&b.pairs).get(&h).cloned());
         self.look(b).await;
-        if let Some(r) = self.refusal_of(Some(b)) {
+        // with the token refused (§5.9) only a check asks the server anything
+        let denied = !q.check && b.denied.load(Ordering::SeqCst);
+        let refusal = self.refusal_of(Some(b));
+        if refusal.is_some() || denied {
             bump(&self.counters.refused);
-            eprintln!("111 carrier: no flush ({r:?})");
+            if refusal.is_some() {
+                b.refused.store(true, Ordering::SeqCst);
+            }
+            match refusal {
+                Some(r) => eprintln!("111 carrier: no flush ({r:?})"),
+                None => eprintln!("111 carrier: no flush (the token was refused)"),
+            }
             // what the held stream moved is still saved and counted (§12, C13)
             let touched: Vec<Arc<Pair>> = held_pair.into_iter().collect();
             self.persist(b, &touched).await;
@@ -738,10 +889,8 @@ impl CarrierRuntime {
         let mut touched: Vec<Arc<Pair>> = Vec::new();
         let mut moved = false;
         if health {
-            match b.carrier.health().await {
-                Ok(()) => gateway::record_check(Ok(())),
-                Err(e) => self.unanswered(b, &e),
-            }
+            let outcome = b.carrier.health().await;
+            self.checked(b, outcome);
         }
         for (peer, post_only) in work {
             // torn down meanwhile (the gateway or the carrier switched off): nothing more is sent
@@ -752,6 +901,7 @@ impl CarrierRuntime {
             // (its bytes are counted though not yet saved, `refusal_of`)
             if self.refusal_of(Some(b)).is_some() {
                 bump(&self.counters.refused);
+                b.refused.store(true, Ordering::SeqCst);
                 break;
             }
             let pair = match b.pair(peer).await {
@@ -761,16 +911,52 @@ impl CarrierRuntime {
                     continue;
                 }
             };
-            if q.repost {
+            if q.repost || lock(&self.reposts).contains(&peer) {
                 self.repost(b, peer).await;
             }
-            let m = if post_only {
-                b.post(&pair).await.posted > 0
+            // what was asked besides the wake; and is the wake's own work still there?
+            let event = q.all
+                || q.flush.contains(&peer)
+                || q.post.contains(&peer)
+                || (q.drained.contains(&peer) && !lock(&b.waits).due_later(&peer));
+            let run = if event {
+                q.through || !lock(&b.waits).closed(&peer, Instant::now())
             } else {
-                bump(&self.counters.flushes);
-                self.flush_5a(b, &pair).await
+                let untried = lock(&b.waits).untried(&peer);
+                lock(&b.waits).fired(&peer)
+                    && b.handoff.forward_owed(peer).await > 0
+                    && self.may_retry(b, post_only || untried)
             };
-            moved |= m;
+            if run {
+                let flushed = if post_only {
+                    let p = b.post(self, &pair).await;
+                    Flush {
+                        moved: p.posted > 0,
+                        again: p.again,
+                        more: p.more,
+                    }
+                } else {
+                    bump(&self.counters.flushes);
+                    self.flush_5a(b, &pair).await
+                };
+                moved |= flushed.moved;
+                self.wait_or_not(b, peer, post_only, flushed.again, true)
+                    .await;
+                if flushed.more {
+                    // the rest is a round of its own (its refusal checked again)
+                    b.request(if post_only {
+                        Request::Post(peer)
+                    } else {
+                        Request::Pair(Some(peer))
+                    });
+                }
+            } else if event {
+                // the server's `Retry-After` holds it back: what is owed goes on the wake after it
+                self.wait_or_not(b, peer, post_only, Again::Soon, false)
+                    .await;
+            } else {
+                b.set_wait(|w| w.drop_fired(&peer));
+            }
             touched.push(pair);
         }
         if let Some(p) = held_pair {
@@ -783,49 +969,111 @@ impl CarrierRuntime {
         if moved {
             gateway::record_flush();
         }
-        if let Some(n) = b.pending().await {
-            gateway::set_pending(n);
-        }
         relay::changed();
         moved
     }
 
     async fn repost(&self, b: &Built, peer: NodeId) {
         bump(&self.counters.reposts_asked);
-        if let Err(e) = b.handoff.forward_repost(peer).await {
-            eprintln!("111 carrier: re-post not armed: {e}");
+        match b.handoff.forward_repost(peer).await {
+            Ok(_) => {
+                lock(&self.reposts).remove(&peer);
+            }
+            Err(e) => eprintln!("111 carrier: re-post not armed: {e}"),
+        }
+    }
+
+    /// A `Retry` to this pair may be tried again on the daemon's own wake (module doc): not past
+    /// the metered cap, and in 5A not on a metered link at all. What stays owed then goes on the
+    /// next event, or on the settings write that lifts it ([`Built::refused`]).
+    fn may_retry(&self, b: &Built, held: bool) -> bool {
+        let may = self.refusal_of(Some(b)).is_none()
+            && (held
+                || self
+                    .settings()
+                    .is_some_and(|s| self.remaining(&s, Some(b)).is_none()));
+        if !may {
+            b.refused.store(true, Ordering::SeqCst);
+        }
+        may
+    }
+
+    /// After a flush of `peer`, or one the server's `Retry-After` held back (not `tried`: its wake
+    /// is a first try, which a metered link allows in 5A too): arm its wake when there is an
+    /// [`Again`] and frames are still owed, else drop it (module doc).
+    async fn wait_or_not(&self, b: &Built, peer: NodeId, held: bool, again: Again, tried: bool) {
+        let retry_after = b.carrier.take_retry_after();
+        let mut bounds = if held {
+            self.opts.retry_held
+        } else {
+            self.opts.retry_5a
+        };
+        if again == Again::Late {
+            bounds.1 = self.opts.retry_5a.1;
+        }
+        let owed = b.handoff.forward_owed(peer).await > 0;
+        let arm = again != Again::No && owed && self.may_retry(b, held || !tried);
+        let now = Instant::now();
+        b.set_wait(|w| {
+            match retry_after {
+                Some(t) => w.close(peer, now + t),
+                None if again == Again::No => w.open(&peer),
+                None => {}
+            }
+            if arm {
+                w.arm(peer, bounds, now, !tried);
+            } else {
+                w.drop_wake(&peer);
+            }
+        });
+        // torn down while its request was in flight: no wake here, and the carrier built since saw
+        // nothing owed when it started, so it is told
+        if owed && !b.alive.load(Ordering::SeqCst) {
+            let now = lock(&self.state).clone();
+            if let Some(now) = now {
+                now.request(Request::Pair(Some(peer)));
+            }
         }
     }
 
     /// The §6.2 5A flush of one pair: drain (the §3.2 check), post, drain once, stop. Stops
-    /// between its steps once the carrier is torn down. Returns whether frames moved (read in or
-    /// posted).
-    async fn flush_5a(&self, b: &Built, pair: &Pair) -> bool {
-        let mut moved = match b.carrier.drain_into(pair, &b.handoff).await {
+    /// between its steps once the carrier is torn down.
+    async fn flush_5a(&self, b: &Built, pair: &Pair) -> Flush {
+        let mut out = Flush::default();
+        let drained = b.carrier.drain_into(pair, &b.handoff).await;
+        // also when the read after the miss failed: what the server lost is owed again
+        if b.carrier.take_missed(pair) {
+            self.repost(b, pair.peer).await;
+        }
+        out.moved = match drained {
             Ok(d) => {
-                gateway::record_check(Ok(()));
-                if d.since_miss {
-                    self.repost(b, pair.peer).await;
-                }
+                self.checked(b, Ok(()));
                 d.frames > 0
             }
             Err(e) => {
-                self.unanswered(b, &e);
-                return false;
+                if e.token_refused() {
+                    // the next event drains again; a settings write asks at once
+                    b.refused.store(true, Ordering::SeqCst);
+                }
+                out.again = e.again();
+                self.checked(b, Err(e));
+                return out;
             }
         };
         if !b.alive.load(Ordering::SeqCst) {
-            return moved;
+            return out;
         }
-        let posted = b.post(pair).await;
-        moved |= posted.posted > 0;
+        let posted = b.post(self, pair).await;
+        out.moved |= posted.posted > 0;
+        out.again = posted.again;
+        out.more = posted.more;
         if posted.taken > 0 && b.alive.load(Ordering::SeqCst) {
             match b.carrier.drain_into(pair, &b.handoff).await {
-                Ok(d) => moved |= d.frames > 0,
-                Err(e) => self.unanswered(b, &e),
+                Ok(d) => out.moved |= d.frames > 0,
+                Err(e) => self.checked(b, Err(e)),
             }
         }
-        moved
+        out
     }
 
     /// Save what the round moved (§6.2, C13; §12): the drain cursors of `touched` the fabric took,
@@ -917,18 +1165,37 @@ impl relay::CarrierHook for CarrierRuntime {
         let want = self.wanted(settings);
         let mut st = lock(&self.state);
         if st.as_ref().map(|b| &b.key) == want.as_ref() {
-            // the same carrier: a 5B hold looks again at the refusal (a cap raised and consented)
-            if let Some(b) = st.as_ref().filter(|b| b.five_b) {
+            // the same carrier: what was refused is asked again (a cap raised and consented, a
+            // token accepted again at the server), and what waited for it goes at once
+            if let Some(b) = st.as_ref() {
+                let denied = b.denied.swap(false, Ordering::SeqCst);
+                if b.refused.swap(false, Ordering::SeqCst) || denied {
+                    *lock(&b.corrected) = Some(Request::Settings);
+                }
                 b.rehold.notify_one();
             }
             return;
         }
         let old = st.take();
-        let built = want.and_then(|k| match self.build(k) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("111 carrier: not built: {e}");
-                None
+        let built = want.and_then(|k| {
+            let last = lock(&self.last).clone();
+            let first = last.as_ref().and_then(|l| k.round_after(l));
+            if last.is_some_and(|l| k.moved_from(&l)) {
+                let pairs = self
+                    .fabric
+                    .upgrade()
+                    .map(|f| carrier_pairs_of(&f.persisted().fabric));
+                lock(&self.reposts).extend(pairs.unwrap_or_default());
+            }
+            match self.build(k, first) {
+                Ok(b) => {
+                    *lock(&self.last) = Some(b.key.clone());
+                    Some(b)
+                }
+                Err(e) => {
+                    eprintln!("111 carrier: not built: {e}");
+                    None
+                }
             }
         });
         *st = built;
@@ -949,13 +1216,13 @@ impl relay::CarrierHook for CarrierRuntime {
     /// is owed; a check that returns frames is the first step of a flush), or, with none paired,
     /// the server's health route. `false` while nothing is built.
     fn check(&self) -> bool {
-        self.request(Request::Check)
+        self.ask(Request::Check)
     }
 
     /// "Flush now" (§5.9 re-post trigger (2), §6.2): every `carrier` pair flushed, each posted and
     /// unacknowledged put posted once more. `false` while nothing is built.
     fn flush(&self) -> bool {
-        self.request(Request::FlushNow)
+        self.ask(Request::FlushNow)
     }
 
     fn metered_cap_reached(&self) -> bool {
@@ -967,18 +1234,30 @@ impl relay::CarrierHook for CarrierRuntime {
     fn licensed_board(&self) -> bool {
         (self.opts.licensed)()
     }
+
+    fn topics(&self, peer: NodeId) -> BoxFuture<'_, Option<(String, String)>> {
+        let b = lock(&self.state).clone();
+        Box::pin(async move {
+            let p = b?.pair(peer).await.ok()?;
+            Some((ntfy::outbound_topic(&p), ntfy::inbound_topic(&p)))
+        })
+    }
 }
+
+/// [`reason`] of a refused token.
+const TOKEN_REFUSED: &str = "The carrier refused the token.";
 
 /// A fixed sentence for the `gateway` row's `detail.error` (the agent's bearer reads it): never a
 /// URL, a topic, a token or the server's words.
 pub fn reason(e: &CarrierError) -> &'static str {
     match e {
         CarrierError::Retry(_) => "The carrier did not answer.",
-        CarrierError::Rejected(w) if w.contains("401") || w.contains("403") => {
-            "The carrier refused the token."
-        }
+        e if e.token_refused() => TOKEN_REFUSED,
         CarrierError::Rejected(w) if w.contains("413") => {
             "The carrier refused a message as too large."
+        }
+        CarrierError::Rejected(w) if w.contains("unexpected status") => {
+            "The answer was not an ntfy server's: a wrong address, or a sign-in page."
         }
         CarrierError::Rejected(_) => "The carrier refused the request.",
         CarrierError::SinceMiss => "The carrier lost the messages it held.",
@@ -993,51 +1272,184 @@ enum Request {
     Check,
     /// "Flush now".
     FlushNow,
-    /// A debounced address or route change, or the Termux poll.
+    /// A debounced address or route change.
     Net,
+    /// The Termux poll that could not see whether the network changed (§3.4): as
+    /// [`Request::Net`], but a timer of ours, so a `Retry-After` holds it back.
+    Poll,
     /// `FabricEvent::Forward` for a 5A pair, or the fabric's events lost (`pair = None`: all).
     Pair(Option<NodeId>),
-    /// One post for the 5B pair (a `Forward` event, or a drain boundary of its stream).
+    /// One post for the 5B pair (a `Forward` event, or the stream accepted).
     Post(NodeId),
+    /// A drain boundary of the 5B stream: as [`Request::Post`], but while the pair's wake is armed
+    /// what is owed goes with it, so what a server writes on the stream buys no request.
+    Drained(NodeId),
+    /// The pair's wake after a `Retry` ([`Waits`]).
+    Wake(NodeId),
+    /// A settings write corrected something ([`Built::corrected`]).
+    Settings,
 }
 
 /// Requests coalesced until the next round.
 #[derive(Debug, Default)]
 struct Queue {
     all: bool,
+    /// Something changed or a person asked: a `Retry-After` does not hold it back.
+    through: bool,
     check: bool,
+    /// A person asked: posts go again after a refused token (§5.9).
+    asked: bool,
     repost: bool,
     /// A change of the network is among them.
     net: bool,
     flush: HashSet<NodeId>,
     post: HashSet<NodeId>,
+    drained: HashSet<NodeId>,
+    wake: HashSet<NodeId>,
 }
 
 impl Queue {
     fn add(&mut self, r: Request) {
         match r {
-            Request::Check | Request::Net => {
+            Request::Check | Request::Net | Request::Poll | Request::FlushNow => {
                 self.all = true;
                 self.check = true;
                 self.net |= r == Request::Net;
-            }
-            Request::FlushNow => {
-                self.all = true;
-                self.check = true;
-                self.repost = true;
+                self.through |= r != Request::Poll;
+                self.asked |= matches!(r, Request::Check | Request::FlushNow);
+                self.repost |= r == Request::FlushNow;
             }
             Request::Pair(None) => self.all = true,
+            Request::Settings => {
+                self.all = true;
+                self.through = true;
+            }
             Request::Pair(Some(p)) => {
                 self.flush.insert(p);
             }
             Request::Post(p) => {
                 self.post.insert(p);
             }
+            Request::Drained(p) => {
+                self.drained.insert(p);
+            }
+            Request::Wake(p) => {
+                self.wake.insert(p);
+            }
         }
     }
 
     fn is_empty(&self) -> bool {
-        !self.all && !self.check && self.flush.is_empty() && self.post.is_empty()
+        !self.all
+            && !self.check
+            && self.flush.is_empty()
+            && self.post.is_empty()
+            && self.drained.is_empty()
+            && self.wake.is_empty()
+    }
+}
+
+/// One pair's wake after a `Retry`.
+#[derive(Debug)]
+struct Wake {
+    step: Duration,
+    /// When it is due; `None` once it fired (the round it asked for is on its way).
+    at: Option<Instant>,
+    /// It stands for an event that a `Retry-After` held back: a first try, not another one.
+    untried: bool,
+}
+
+/// The pairs a `Retry` is owed another try (module doc). The driver sleeps until the first of
+/// the wakes, on one single-shot timer; with none it has no timer.
+#[derive(Debug, Default)]
+struct Waits {
+    wakes: HashMap<NodeId, Wake>,
+    /// The server asked for no request before this (`Retry-After`), whether or not a wake is
+    /// armed: an instant to compare with, never a timer.
+    closed: HashMap<NodeId, Instant>,
+}
+
+impl Waits {
+    /// Arm `peer`'s wake: the wait doubles from `min` to `max` each time a wake was in vain (a
+    /// flush some event asked for meanwhile moves nothing), and never ends before the server's
+    /// `Retry-After`.
+    fn arm(&mut self, peer: NodeId, (min, max): (Duration, Duration), now: Instant, untried: bool) {
+        let untried = untried || (self.due_later(&peer) && self.untried(&peer));
+        let (step, at) = match self.wakes.get(&peer).map(|w| (w.step, w.at)) {
+            Some((step, Some(at))) => (step, at),
+            Some((step, None)) => {
+                let step = step.saturating_mul(2).min(max);
+                (step, now + step)
+            }
+            None => (min, now + min),
+        };
+        let at = Some(self.closed.get(&peer).map_or(at, |c| at.max(*c)));
+        self.wakes.insert(peer, Wake { step, at, untried });
+    }
+
+    /// No request to `peer`'s topics before `until`.
+    fn close(&mut self, peer: NodeId, until: Instant) {
+        self.closed.insert(peer, until);
+    }
+
+    /// The server answered: nothing holds `peer` back.
+    fn open(&mut self, peer: &NodeId) {
+        self.closed.remove(peer);
+    }
+
+    fn drop_wake(&mut self, peer: &NodeId) {
+        self.wakes.remove(peer);
+    }
+
+    /// Forget `peer`'s wake once it fired; one armed since stays.
+    fn drop_fired(&mut self, peer: &NodeId) {
+        if self.fired(peer) {
+            self.drop_wake(peer);
+        }
+    }
+
+    /// Forget every pair not in `pairs`.
+    fn keep(&mut self, pairs: &[NodeId]) {
+        self.wakes.retain(|id, _| pairs.contains(id));
+        self.closed.retain(|id, _| pairs.contains(id));
+    }
+
+    /// `peer`'s wake is armed and has not fired.
+    fn due_later(&self, peer: &NodeId) -> bool {
+        self.wakes.get(peer).is_some_and(|w| w.at.is_some())
+    }
+
+    fn untried(&self, peer: &NodeId) -> bool {
+        self.wakes.get(peer).is_some_and(|w| w.untried)
+    }
+
+    fn fired(&self, peer: &NodeId) -> bool {
+        self.wakes.get(peer).is_some_and(|w| w.at.is_none())
+    }
+
+    /// The server asked for no request yet.
+    fn closed(&self, peer: &NodeId, now: Instant) -> bool {
+        self.closed.get(peer).is_some_and(|c| now < *c)
+    }
+
+    fn armed(&self) -> usize {
+        self.wakes.values().filter(|w| w.at.is_some()).count()
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.wakes.values().filter_map(|w| w.at).min()
+    }
+
+    /// The pairs whose wake is due at `now`, marked fired.
+    fn fire(&mut self, now: Instant) -> Vec<NodeId> {
+        self.wakes
+            .iter_mut()
+            .filter(|(_, w)| w.at.is_some_and(|at| at <= now))
+            .map(|(p, w)| {
+                w.at = None;
+                *p
+            })
+            .collect()
     }
 }
 
@@ -1065,12 +1477,25 @@ struct Built {
     /// The metered rules the unsaved bytes count for ([`CarrierRuntime::look`]).
     over: Mutex<Vec<MeteredMatch>>,
     /// One round or 5B delivery at a time (a drain boundary is one unit).
-    flush_lock: tokio::sync::Mutex<()>,
+    flush_lock: Arc<tokio::sync::Mutex<()>>,
     /// `NtfyStats::wire_bytes` already counted in the metered window (moved on only by
     /// `persist`, under the settings cell's write lock).
     counted: AtomicU64,
-    /// A settings write that changed nothing built: the driver looks at the 5B hold again.
+    /// The server refused the token on a post (§5.9): no post until a settings write, a
+    /// person's request ([`Queue::asked`]) or a rebuild.
+    denied: AtomicBool,
+    /// A refusal ([`Refusal`]), a metered link, or a token refused on a drain held something back
+    /// since the last settings write: the next one asks again.
+    refused: AtomicBool,
+    waits: Mutex<Waits>,
+    /// [`Built::waits`] moved: the driver reads its next wake again.
+    waits_moved: tokio::sync::Notify,
+    /// A settings write that changed nothing built, or a person's "Check now" or "Flush now": the
+    /// driver looks at the 5B hold again.
     rehold: tokio::sync::Notify,
+    /// The round a settings write asks for (§5.9); the driver requests it once it looked at the
+    /// hold, so the round knows which pair the stream reads.
+    corrected: Mutex<Option<Request>>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -1081,6 +1506,22 @@ struct Posted {
     taken: usize,
     /// Of those, accepted by the server.
     posted: usize,
+    /// What the answer that stopped it leaves owed.
+    again: Again,
+    /// A whole [`TAKE_MAX`] was taken and nothing stopped it: more may be owed, and no event
+    /// comes for it.
+    more: bool,
+}
+
+/// What one flush of a pair did.
+#[derive(Debug, Clone, Copy, Default)]
+struct Flush {
+    /// Frames moved (read in or posted).
+    moved: bool,
+    /// [`Posted::again`], or a first drain the server did not answer.
+    again: Again,
+    /// [`Posted::more`].
+    more: bool,
 }
 
 impl Built {
@@ -1107,12 +1548,28 @@ impl Built {
         true
     }
 
+    /// The 5B hold looks again at what refused it.
+    fn rehold(&self) {
+        if self.five_b {
+            self.rehold.notify_one();
+        }
+    }
+
+    /// Request the round a settings write asked for, if one did.
+    fn after_settings(self: &Arc<Self>) {
+        let r = lock(&self.corrected).take();
+        if let Some(r) = r {
+            self.request(r);
+        }
+    }
+
     fn teardown(&self) {
         self.alive.store(false, Ordering::SeqCst);
         if let Some(t) = lock(&self.driver).take() {
             t.abort();
         }
         *lock(&self.held) = None;
+        *lock(&self.waits) = Waits::default();
         lock(&self.pairs).clear();
         *lock(&self.queue) = Queue::default();
     }
@@ -1127,6 +1584,19 @@ impl Built {
 
     fn forget_unpaired(&self, pairs: &[NodeId]) {
         lock(&self.pairs).retain(|id, _| pairs.contains(id));
+        self.set_wait(|w| w.keep(pairs));
+    }
+
+    /// Change the waits; the driver follows when the next wake moved. Nothing once torn down.
+    fn set_wait(&self, f: impl FnOnce(&mut Waits)) {
+        let mut w = lock(&self.waits);
+        let before = w.next();
+        if self.alive.load(Ordering::SeqCst) {
+            f(&mut w);
+        }
+        if w.next() != before {
+            self.waits_moved.notify_one();
+        }
     }
 
     /// The inbound topics of every whole `carrier` pair now; `None` (prune nothing) while the hub
@@ -1190,9 +1660,11 @@ impl Built {
     }
 
     /// Post what the fabric owes `pair` (`forward_take`, in custody order, batched), and report
-    /// each put's outcome (`forward_done`). Nothing once torn down.
-    async fn post(&self, pair: &Pair) -> Posted {
-        if !self.alive.load(Ordering::SeqCst) {
+    /// each put's outcome (`forward_done`); the acks whose batch was answered `Retry` go back to
+    /// the fabric (`forward_unposted`: owed as the puts are). Nothing once torn down, or while
+    /// the token is refused.
+    async fn post(&self, rt: &CarrierRuntime, pair: &Pair) -> Posted {
+        if !self.alive.load(Ordering::SeqCst) || self.denied.load(Ordering::SeqCst) {
             return Posted::default();
         }
         let out = match self.handoff.forward_take(pair.peer, TAKE_MAX).await {
@@ -1204,34 +1676,46 @@ impl Built {
         };
         let mut r = Posted {
             taken: out.len(),
-            posted: 0,
+            ..Posted::default()
         };
         if r.taken == 0 {
             return r;
         }
-        for (seq, done) in self.carrier.flush(pair, out).await {
+        let acks: Vec<Vec<u8>> = out
+            .iter()
+            .filter(|f| f.custody_seq.is_none())
+            .map(|f| f.bytes.clone())
+            .collect();
+        let (outcomes, stopped) = self.carrier.post(pair, out).await;
+        r.more = r.taken == TAKE_MAX && stopped.is_none();
+        if let Some(e) = stopped {
+            if e.token_refused() {
+                self.denied.store(true, Ordering::SeqCst);
+            }
+            r.again = e.again();
+            rt.checked(self, Err(e));
+        }
+        let mut acks = acks.into_iter();
+        let mut unposted = Vec::new();
+        for (seq, done) in outcomes {
             if done == ForwardDone::Taken {
                 r.posted += 1;
             }
-            if let Some(s) = seq {
-                if let Err(e) = self.handoff.forward_done(s, done).await {
-                    eprintln!("111 carrier: a put's outcome was not recorded: {e}");
+            match seq {
+                Some(s) => {
+                    if let Err(e) = self.handoff.forward_done(s, done).await {
+                        eprintln!("111 carrier: a put's outcome was not recorded: {e}");
+                    }
                 }
+                None => unposted.extend(acks.next().filter(|_| done == ForwardDone::Retry)),
+            }
+        }
+        if !unposted.is_empty() {
+            if let Err(e) = self.handoff.forward_unposted(pair.peer, unposted).await {
+                eprintln!("111 carrier: acks not posted and not kept: {e}");
             }
         }
         r
-    }
-
-    /// The frames waiting for the `carrier` pairs (the fabric's per-pair `pending`).
-    async fn pending(&self) -> Option<u32> {
-        let fh = self.fabric.upgrade()?;
-        let st = fh.fabric()?.status().await.ok()?;
-        Some(
-            st.paired
-                .iter()
-                .filter(|v| v.hub.via == PairVia::Carrier)
-                .fold(0u32, |a, v| a.saturating_add(v.pending)),
-        )
     }
 }
 
@@ -1288,13 +1772,25 @@ enum Step {
     Held(Option<Result<HoldEvent, CarrierError>>),
     /// The 5B thread of a dropped stream ended: the pending hold opens.
     Released,
-    /// A settings write that changed nothing built.
+    /// [`Built::rehold`].
     Rehold,
+    /// A wake after a `Retry` is due ([`Waits`]).
+    Wake,
+    /// The next wake moved.
+    WaitsMoved,
 }
 
 async fn next_net(n: Option<&Subscription>) -> NetEvent {
     match n {
         Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The next wake; with none, no timer.
+async fn next_wake(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
         None => std::future::pending().await,
     }
 }
@@ -1316,10 +1812,23 @@ struct Hold {
     /// the one's before it, is still closing (one [`HoldSlot`]): the stream opens once it has
     /// ended ([`Step::Released`]).
     pending: bool,
-    /// The server refused the stream (401, 403, …): no hold until a rebuild.
+    /// The server refused the token (401, 403): no hold until [`Step::Rehold`] or a rebuild.
     rejected: bool,
+    /// The stream was dropped and its thread waits out a back-off or tries again ([`Hold::hurry`]).
+    waiting: bool,
     /// Consecutive held deliveries the fabric did not take whole.
     failures: u32,
+}
+
+impl Hold {
+    /// The address changed, or a person or a settings write asks: a stream that waits out its
+    /// back-off (minutes, after a sign-in page) tries once now. The back-off goes on from where it
+    /// was, so that who can change the address (`daemon/pace.rs`) buys one connection with it.
+    fn hurry(&self, b: &Built) {
+        if self.waiting {
+            b.carrier.hurry();
+        }
+    }
 }
 
 /// 5B: hold the first whole `carrier` pair's stream unless it is held (or about to be) already;
@@ -1350,6 +1859,7 @@ async fn start_hold(b: &Built, h: &mut Hold, settings: Option<&FabricSettings>) 
     let one = b.flush_lock.lock().await;
     h.stream = None;
     h.pending = false;
+    h.waiting = false;
     *lock(&b.held) = None;
     let Some(peer) = want else {
         drop(one);
@@ -1403,7 +1913,8 @@ async fn rule_hold(b: &Built, h: &mut Hold) {
 }
 
 /// The driver of one built carrier (module doc): it waits on the netlink subscription, the fabric's
-/// events and, in 5B, the held stream; a timer is armed only while a change of the network waits.
+/// events and, in 5B, the held stream; a timer is armed only while a change of the network waits or
+/// a `Retry` is owed.
 async fn drive(
     b: Arc<Built>,
     net: Option<Subscription>,
@@ -1412,7 +1923,9 @@ async fn drive(
     let mut h = Hold::default();
     let mut waits: Option<tokio::time::Instant> = None;
     start_hold(&b, &mut h, None).await;
+    b.after_settings();
     loop {
+        let wake = lock(&b.waits).next();
         let step = tokio::select! {
             ev = next_net(net.as_ref()) => Step::Net(ev),
             _ = async { tokio::time::sleep_until(waits.unwrap()).await }, if waits.is_some() => Step::NetWaited,
@@ -1424,6 +1937,8 @@ async fn drive(
             item = next_held(&mut h.stream) => Step::Held(item),
             _ = b.carrier.released(), if h.pending => Step::Released,
             _ = b.rehold.notified() => Step::Rehold,
+            _ = next_wake(wake) => Step::Wake,
+            _ = b.waits_moved.notified() => Step::WaitsMoved,
         };
         match step {
             Step::Net(NetEvent::Changed) | Step::NetWaited => {
@@ -1431,6 +1946,7 @@ async fn drive(
                 let left = clock::since_boot().and_then(|now| lock(&b.net_pace).ask(now));
                 waits = left.map(|d| tokio::time::Instant::now() + d);
                 if waits.is_none() {
+                    h.hurry(&b);
                     // the hold first: the round then knows which pair the stream reads
                     start_hold(&b, &mut h, None).await;
                     b.request(Request::Net);
@@ -1438,7 +1954,7 @@ async fn drive(
             }
             Step::Net(NetEvent::Poll) => {
                 start_hold(&b, &mut h, None).await;
-                b.request(Request::Net);
+                b.request(Request::Poll);
             }
             // netwatch logs a failed bind once; on Termux its poll follows (§3.4)
             Step::Net(NetEvent::Failed) => {}
@@ -1452,8 +1968,24 @@ async fn drive(
                     b.request(Request::Pair(Some(target)));
                 }
             }
-            Step::Settings(s) => start_hold(&b, &mut h, Some(&s)).await,
-            Step::Rehold => start_hold(&b, &mut h, None).await,
+            Step::Settings(s) => {
+                let pairs = carrier_pairs_of(&s);
+                b.set_wait(|w| w.keep(&pairs));
+                start_hold(&b, &mut h, Some(&s)).await;
+            }
+            Step::Wake => {
+                let due = lock(&b.waits).fire(Instant::now());
+                for p in due {
+                    b.request(Request::Wake(p));
+                }
+            }
+            Step::WaitsMoved => {}
+            Step::Rehold => {
+                h.rejected = false;
+                h.hurry(&b);
+                start_hold(&b, &mut h, None).await;
+                b.after_settings();
+            }
             Step::Released => {
                 h.pending = false;
                 start_hold(&b, &mut h, None).await;
@@ -1498,13 +2030,15 @@ async fn held_step(b: &Arc<Built>, h: &mut Hold, first: Result<HoldEvent, Carrie
         }
     }
     let mut got = 0usize;
+    let mut opened = false;
     let mut failed = false;
     for item in items {
         match item {
             Ok(HoldEvent::Opened) => {
                 // §3.2 (b): a held stream's (re)connect is a check
-                gateway::record_check(Ok(()));
-                relay::changed();
+                opened = true;
+                h.waiting = false;
+                rt.checked(b, Ok(()));
             }
             Ok(HoldEvent::Frame(frame)) => {
                 if failed {
@@ -1516,12 +2050,11 @@ async fn held_step(b: &Arc<Built>, h: &mut Hold, first: Result<HoldEvent, Carrie
                 }
             }
             Err(CarrierError::SinceMiss) => rt.repost(b, peer).await,
-            Err(CarrierError::Rejected(w)) => {
-                h.rejected = true;
-                gateway::record_check(Err(reason(&CarrierError::Rejected(w)).into()));
-                relay::changed();
+            Err(e) => {
+                h.rejected |= e.token_refused();
+                h.waiting = true;
+                rt.checked(b, Err(e));
             }
-            Err(e) => rt.unanswered(b, &e),
         }
     }
     let pair = lock(&b.pairs).get(&peer).cloned();
@@ -1538,7 +2071,7 @@ async fn held_step(b: &Arc<Built>, h: &mut Hold, first: Result<HoldEvent, Carrie
         }
     } else if got > 0 {
         h.failures = 0;
-        gateway::record_check(Ok(()));
+        rt.checked(b, Ok(()));
         if let Some(p) = &pair {
             b.carrier.commit_drain(p);
         }
@@ -1554,10 +2087,12 @@ async fn held_step(b: &Arc<Built>, h: &mut Hold, first: Result<HoldEvent, Carrie
     if h.stream.is_none() {
         save_held(b).await;
     }
-    if got > 0 {
-        // a drain boundary: the answer to what came (acks owed, re-posts re-armed) and the
-        // cursor saved by that round
+    // the answer to what came (acks owed, re-posts re-armed) and the cursor saved by that round; a
+    // server that answers again gets what it is owed (its connections have their own back-off)
+    if opened {
         b.request(Request::Post(peer));
+    } else if got > 0 {
+        b.request(Request::Drained(peer));
     }
 }
 
@@ -1575,13 +2110,77 @@ mod tests {
         assert!(!q.all && !q.repost);
         q.add(Request::Post(NodeId::from([2; 32])));
         assert_eq!(q.post.len(), 1);
+        q.add(Request::Pair(None));
+        q.add(Request::Poll);
+        assert!(q.all && q.check && !q.through && !q.repost && !q.asked);
         q.add(Request::Net);
-        assert!(q.all && q.check && !q.repost);
+        assert!(q.through && !q.repost && !q.asked);
+        let mut s = Queue::default();
+        s.add(Request::Settings);
+        assert!(s.all && s.through && !s.check && !s.repost && !s.asked);
+        let mut d = Queue::default();
+        d.add(Request::Drained(NodeId::from([3; 32])));
+        assert!(!d.is_empty() && d.post.is_empty() && !d.all);
         q.add(Request::FlushNow);
-        assert!(q.repost);
+        assert!(q.repost && q.asked);
         let mut c = Queue::default();
         c.add(Request::Check);
-        assert!(c.all && c.check && !c.repost);
+        assert!(c.all && c.through && c.check && !c.repost && c.asked);
+    }
+
+    /// §5.9 (lab S3): one wake a pair, doubling only when a wake was in vain, never before a
+    /// `Retry-After`, and none left once dropped.
+    #[test]
+    fn a_retry_waits_longer_each_time_a_wake_was_in_vain() {
+        let s = Duration::from_secs;
+        let (p, bounds) = (NodeId::from([1; 32]), (s(5), s(60)));
+        let mut now = Instant::now();
+        let mut w = Waits::default();
+        assert_eq!((w.next(), w.armed()), (None, 0), "nothing owed: no timer");
+        w.arm(p, bounds, now, false);
+        assert_eq!(w.next(), Some(now + s(5)));
+        // an event's flush in between answered Retry too: the same wake
+        w.arm(p, bounds, now + s(2), false);
+        assert_eq!((w.next(), w.armed()), (Some(now + s(5)), 1));
+        assert!(w.fire(now + s(4)).is_empty());
+        for want in [10, 20, 40, 60, 60] {
+            now = w.next().unwrap();
+            assert_eq!(w.fire(now), [p]);
+            assert_eq!((w.next(), w.fired(&p)), (None, true), "one shot");
+            w.arm(p, bounds, now, false);
+            assert_eq!(w.next(), Some(now + s(want)));
+        }
+        // the server's wait is the longer one, and no event is asked before it is over
+        w.drop_wake(&p);
+        w.close(p, now + s(90));
+        w.arm(p, bounds, now, false);
+        assert_eq!(w.next(), Some(now + s(90)));
+        assert!(w.closed(&p, now + s(89)) && !w.closed(&p, now + s(90)));
+        // it holds with no wake armed too (nothing owed yet, a metered link)
+        w.drop_wake(&p);
+        assert!(w.closed(&p, now + s(89)) && w.armed() == 0);
+        w.open(&p);
+        assert!(!w.closed(&p, now));
+        // a shorter one does not shorten the back-off
+        w.close(p, now + s(1));
+        w.arm(p, bounds, now, false);
+        assert_eq!(w.next(), Some(now + s(5)));
+        assert!(!w.closed(&p, now + s(2)));
+        w.drop_fired(&p);
+        assert_eq!(w.armed(), 1, "armed since: stays");
+        w.fire(now + s(5));
+        w.drop_fired(&p);
+        assert!(w.wakes.is_empty());
+        w.keep(&[]);
+        assert!(w.closed.is_empty());
+        // an event held back stays a first try until its wake fired
+        w.arm(p, bounds, now, true);
+        w.arm(p, bounds, now, false);
+        assert!(w.untried(&p) && w.due_later(&p));
+        w.fire(now + s(5));
+        assert!(w.untried(&p) && !w.due_later(&p));
+        w.arm(p, bounds, now, false);
+        assert!(!w.untried(&p));
     }
 
     #[test]

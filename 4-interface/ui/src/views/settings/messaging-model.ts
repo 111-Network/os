@@ -150,6 +150,10 @@ export function offerAddressText(offer: Pick<HubOffer, "address">): string {
   return offer.address ? cleanPeerText(offer.address) : "This hub does not know its network address yet. Turn on the LAN listener so another node can reach it.";
 }
 
+/** The hub's other networks (additive; an older node sends none): a member there types that address with the code. */
+export const offerOtherAddresses = (offer: Pick<HubOffer, "addresses">): string[] =>
+  (offer.addresses ?? []).slice(1).map((a) => cleanPeerText(a.interface ? `${a.address} (${a.interface})` : a.address));
+
 export const OFFER_NOTE =
   "Give the other node the QR code, or send it the text. The code works once. After five wrong tries the hub locks it. It is shown here only now: dismiss it when you are done, or when it is lost.";
 

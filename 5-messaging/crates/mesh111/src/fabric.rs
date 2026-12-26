@@ -904,7 +904,8 @@ impl PairedHub {
 
 /// One sealed frame owed to a `carrier` pair (Layer 7 §5.9): a forward put
 /// (`custody_seq = Some`) or a `CUSTODY_ACK` owed to it (`None`; consumed
-/// by the [`Fabric::forward_take`] that returned it, C7).
+/// by the [`Fabric::forward_take`] that returned it, C7, unless the carrier
+/// hands it back, [`Fabric::forward_unposted`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarrierFrame {
     /// The forward row this put carries; `None` for an ack.
@@ -920,13 +921,14 @@ pub enum ForwardDone {
     /// row stays `committed = 0` until the far hub's `CUSTODY_ACK` arrives
     /// through [`Fabric::carrier_inbound`] (§5.6; §19 C5).
     Taken,
-    /// Permanent (HTTP 413, 401, 403 for ntfy): the row returns to the
+    /// Permanent (HTTP 413 for ntfy): the row returns to the
     /// other targets; with none left it is refused and counted (§5.8).
     Rejected {
         /// One plain phrase for the log.
         why: &'static str,
     },
-    /// Transient (no route, HTTP 429 or 5xx): the row stays for the next
+    /// Transient (no route, HTTP 429 or 5xx) or a refused request (HTTP 401
+    /// or 403: the token, not the message): the row stays for the next
     /// flush.
     Retry,
 }
@@ -1969,7 +1971,8 @@ impl Fabric {
     /// Sealed frames owed to `target`, a whole `carrier` pair (Layer 7
     /// §5.9), at most `max`: first the `CUSTODY_ACK`s owed to it
     /// (`custody_seq = None`, consumed by this call and never returned
-    /// again, C7), then forward puts whose turn it is (`Some`), in custody
+    /// again, C7, unless handed back: [`Fabric::forward_unposted`]), then
+    /// forward puts whose turn it is (`Some`), in custody
     /// order, each to be answered with [`Fabric::forward_done`]. A put
     /// already posted is returned again only once re-armed (§5.9 C6): by
     /// [`Fabric::forward_repost`], or by re-post rule (1), applied here
@@ -2009,6 +2012,26 @@ impl Fabric {
     /// re-post. Returns how many were re-armed.
     pub async fn forward_repost(&self, target: NodeId) -> Result<u32> {
         self.call(move |c| c.forward_repost(target)).await?
+    }
+
+    /// How many frames [`Fabric::forward_take`] would return to `target`
+    /// now (Layer 7 §5.9): the acks owed and the puts never posted,
+    /// answered [`ForwardDone::Retry`] or re-armed; a posted put that waits
+    /// for its ack is not one. Read-only: a carrier asks it before it tries
+    /// a `Retry` again. `Invalid` as `forward_take`.
+    pub async fn forward_owed(&self, target: NodeId) -> Result<u32> {
+        self.call(move |c| c.carrier_pair(&target).map(|_| c.fwd.owed(&target)))
+            .await?
+    }
+
+    /// Take back `CUSTODY_ACK`s a [`Fabric::forward_take`] returned and the
+    /// carrier did not post (their batch was answered
+    /// [`ForwardDone::Retry`], Layer 7 §5.9): owed to `target` again, before
+    /// the newer ones, at most [`CARRIER_ACK_QUEUE`] in all (oldest
+    /// dropped). No event, as for a put's `Retry`: a carrier that is down is
+    /// not asked again in a loop. `Invalid` as `forward_take`.
+    pub async fn forward_unposted(&self, target: NodeId, acks: Vec<Vec<u8>>) -> Result<()> {
+        self.call(move |c| c.forward_unposted(target, acks)).await?
     }
 
     /// Layer 7 §2.1 rule 4 (a code seam beside the twelve, §19 "Code seams"
@@ -8100,6 +8123,21 @@ impl Core {
                 self.fabric_changed();
             }
         }
+    }
+
+    /// [`Fabric::forward_unposted`].
+    fn forward_unposted(&mut self, target: NodeId, acks: Vec<Vec<u8>>) -> Result<()> {
+        self.carrier_pair(&target)?;
+        if acks.is_empty() {
+            return Ok(());
+        }
+        let q = self.fwd.acks.entry(target).or_default();
+        let room = CARRIER_ACK_QUEUE.saturating_sub(q.len());
+        for ack in acks.into_iter().rev().take(room) {
+            q.push_front(ack);
+        }
+        self.fabric_changed();
+        Ok(())
     }
 
     /// [`Fabric::forward_repost`].

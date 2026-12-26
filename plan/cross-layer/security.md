@@ -177,6 +177,11 @@ each time. One thing is not shown live: this box's kernel has no IPv6, so the ch
 **Gates on the landed tree:** all 61 test programs of the node's workspace (2,249 tests), clippy, fmt, the cross-layer lint, the live smoke. Reviewed twice, read-only,
 by the same independent reviewer; the repairs after the second look were read by the reviewers of S7 and S8.
 
+**The same server, by another way (2026-12-26, fixed with the retry of what is owed).** Each message on the held stream made the hub post what it owed at once.
+A server that refuses every post and writes rubbish on the stream got one new connection and up to 4 KB of body for each few bytes: 200 posts in 2.7 s in the
+reviewer's test. While a post waits out its back-off, a message on the stream buys none now (`carrier_flow.rs`,
+`five_b_a_delivery_buys_no_post_past_the_back_off`; it fails with the fix switched off).
+
 ### S7: neither the install nor the start waits for ever for a lock
 
 **The attack.** The environment of the presence reader is built under a lock, and whoever wants to build waited for it without an end. Its file belongs to the
