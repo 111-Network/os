@@ -2232,6 +2232,22 @@ covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
 
+# The first use of SQLCipher in a process by eight threads at once, in a hundred fresh processes (store::engine_ready).
+[[check]]
+id = "l5.mesh111.first_use"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "first_use"]
+tier = "slow"
+layers = [5]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test first_use -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
 [[check]]
 id = "l5.mesh111.flood"
 kind = "unit"

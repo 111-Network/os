@@ -539,6 +539,7 @@ pub fn open_encrypted(path: &Path, key: &StoreKey) -> Result<Connection> {
         }
         Err(e) => return Err(e.into()),
     }
+    engine_ready();
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -557,6 +558,17 @@ pub fn open_encrypted(path: &Path, key: &StoreKey) -> Result<Connection> {
         set_0600(Path::new(&name))?;
     }
     Ok(conn)
+}
+
+/// Start the engine whole, once in a process, before its first use. SQLite
+/// calls itself initialized, and lets other threads in, before SQLCipher's
+/// own start has run (`sqlite3_initialize`, `SQLITE_EXTRA_INIT`): a store that
+/// a second thread opened in between was refused as if it had no key. Every
+/// first use of a process goes through here, an in-memory one too.
+pub fn engine_ready() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    // An engine that cannot start says so to the open that follows.
+    STARTED.call_once(|| drop(Connection::open_in_memory()));
 }
 
 /// Layer 8 §2.2 rule 1: set `p` to 0600 when it is a regular file with

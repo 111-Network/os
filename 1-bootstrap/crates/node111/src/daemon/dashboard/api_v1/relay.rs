@@ -2264,6 +2264,7 @@ mod tests {
 
     #[test]
     fn the_window_is_the_newest_whole_messages_that_fit() {
+        mesh111::store::engine_ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::daemon::state::schema::V1).unwrap();
         let ms: Vec<Value> = (0..6)
@@ -2420,6 +2421,7 @@ mod tests {
 
     #[test]
     fn the_window_and_the_count_are_index_seeks() {
+        mesh111::store::engine_ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(crate::daemon::state::schema::V1).unwrap();
         for sql in [NEWEST, CONVERSATIONS] {

@@ -444,6 +444,10 @@ PBKDF2 at open), WAL, `synchronous = FULL` on sequence-allocating transactions, 
 are not encrypted), `auto_vacuum = INCREMENTAL` so pruning frees disk, `secure_delete = ON`, `journal_size_limit` = 4 MiB (Layer 8 §13.5), a clean-shutdown record
 (`settings.clean = 1` **and** the L2 `announce_last` value, written on close; the §4 epoch rules read both at open). One DB: `fabric/store.db`, 0600, owner `node111`. Layer 8 keeps a second file, `node/state.db`, for the node's own state (Layer 8 §2).
 
+**As built (2026-12-26):** SQLite reports itself ready before SQLCipher's own start has run, so a process whose first two opens come from two threads
+could refuse one of them. Every production open goes through `store::engine_ready`, which opens one in-memory database per process first, and lets no
+second thread by until it is done; a test that opens a raw connection calls it too (`tests/first_use.rs`).
+
 ### 10.2 Key custody (`KeyProvider` seam)
 
 - **Mode S (default; Cat 2/3/4 without a TPM; phones):** two keyed-BLAKE2b steps, the same primitive family as L2

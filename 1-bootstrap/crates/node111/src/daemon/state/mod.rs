@@ -91,7 +91,9 @@ use crate::identity::Identity;
 use crate::util::fs::fsync_dir;
 use mesh111::keys::{KeyProvider, StoreKey, NODE_STATE_KDF_TAG};
 use mesh111::store::schema::migrate_with;
-use mesh111::store::{copy_before_migration, open_encrypted, MigrationCopy, StoreError};
+use mesh111::store::{
+    copy_before_migration, engine_ready, open_encrypted, MigrationCopy, StoreError,
+};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
@@ -1141,6 +1143,7 @@ where
 /// An empty store in memory at the build's schema: what a read sees before anything was ever
 /// written (§2.2 rule 9: the read creates no file).
 fn empty_store(migrations: &[&str]) -> Result<Connection, StateError> {
+    engine_ready();
     let conn = Connection::open_in_memory()?;
     for sql in migrations {
         conn.execute_batch(sql)?;

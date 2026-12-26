@@ -237,6 +237,7 @@ mod tests {
 
     /// A v1 store in memory (the schema alone: no key, no file).
     fn mem() -> Connection {
+        mesh111::store::engine_ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .unwrap();
@@ -394,6 +395,7 @@ mod tests {
 
     #[test]
     fn held_tells_a_store_never_written_from_a_versioned_and_an_unversioned_one() {
+        mesh111::store::engine_ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
             .unwrap();
@@ -402,6 +404,7 @@ mod tests {
         assert_eq!(held(&c).unwrap(), Held::Versioned);
         c.pragma_update(None, "user_version", -1).unwrap();
         assert_eq!(held(&c).unwrap(), Held::Versioned, "migrate refuses it");
+        mesh111::store::engine_ready();
         let foreign = Connection::open_in_memory().unwrap();
         foreign
             .execute_batch("CREATE TABLE notes (x TEXT) STRICT;")

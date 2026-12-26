@@ -3418,6 +3418,7 @@ mod tests {
 
     #[test]
     fn every_statement_is_an_index_seek() {
+        mesh111::store::engine_ready();
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(super::super::schema::V1).unwrap();
         for sql in SEEKS {
