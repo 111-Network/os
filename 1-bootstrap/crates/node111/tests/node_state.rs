@@ -998,8 +998,8 @@ fn a_v4_fabric(root: &Path, keys: &ModeS) {
 }
 
 /// §13.6 (1) in the daemon's own start, `111 daemon` as the unit runs it: the heartbeat that extends
-/// the start beats before the first store's window opens, and `READY=1` comes after both windows have
-/// closed, the last release's fabric store copied and migrated in its own. In a network namespace of
+/// the start beats before the first window opens, and `READY=1` comes after every window has closed,
+/// the last release's fabric store copied and migrated in its own. In a network namespace of
 /// its own, so it binds and asks nothing outside; skipped (printed) only where the box offers none.
 #[test]
 fn the_daemon_beats_before_the_stores_windows_and_reports_health_after_them() {
@@ -1047,8 +1047,9 @@ fn the_daemon_beats_before_the_stores_windows_and_reports_health_after_them() {
     assert!(copied, "at READY=1: {sent:?}");
     let db = root.join("fabric").join(mesh111::store::DB_FILE);
     assert_eq!(version_of(&db, &keys.store_key().unwrap()), 5);
-    // each window extends as it opens and as it closes
-    assert_eq!(sent.iter().filter(extends).count(), 4, "{sent:?}");
+    // each window extends as it opens and as it closes: the presence reader's environment (security.md
+    // S7) and the two stores
+    assert_eq!(sent.iter().filter(extends).count(), 6, "{sent:?}");
     let beat = sent.iter().position(|m| m == "WATCHDOG=1").unwrap();
     assert!(
         beat < sent.iter().position(|m| extends(&m)).unwrap(),
