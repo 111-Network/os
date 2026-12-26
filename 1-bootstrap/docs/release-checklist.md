@@ -25,6 +25,12 @@ every pin flows from the signed channel manifest.
 - KB snapshot packaged as `kb.tar.gz` (immutable release asset — never a
   codeload pin; GitHub regenerates codeload bytes).
 
+## Without programs: a source-only pre-release
+
+A marked state for people who read or build the source, while there is no real signing key or no whole payload. It is a GitHub release with `prerelease` set, the tag
+`v<calver>-pre.<n>`, the notes from `docs/releases/<calver>-pre.<n>.md` and **no attached file**: never a program built with `--dev-key`. A node reads only the signed
+manifest of the `channel` release, so it never sees one. The preconditions above do not apply, but the notes say which checks ran and what was red.
+
 ## 1. Build
 
 ```sh
