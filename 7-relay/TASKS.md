@@ -161,5 +161,8 @@ machine · the owner's answers to D31 Q1–Q6 and to the numbers kept as default
 _after the security review (2026-12-26): I15 covers `DELETE /contacts/{id}` too when the contact is a hub paired here or being paired: 403 `loopback_only`
 off the node, and nothing changes. The home hub is still left from a session (§13.1 as built; `plan/cross-layer/security.md` S2)._
 _after the security review (2026-12-26): a change of the network starts a carrier check at once only the first time, the next ones wait (5 s to 15 min,
-`daemon/carrier/pace.rs`, one one-shot timer while a change waits); a held stream's back-off is earned by time; the metered count is taken at the sockets
+`daemon/pace.rs`, one one-shot timer while a change waits); a held stream's back-off is earned by time; the metered count is taken at the sockets
 and a connection stops at the cap (§3.2, §6.2, §12 as built; `plan/cross-layer/security.md` S5, S6). No new thread, listener or periodic timer._
+
+_after the security review (2026-12-26, S8): the home hub's origin is asked at most about thirty times a day, whatever its link does (§9.3 as built;
+`daemon/pace.rs`, shared with the carrier). No new thread, listener or periodic timer._

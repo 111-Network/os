@@ -361,26 +361,35 @@ pub fn verify_tree(tree: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The bytes an origin gave for a payload are not the pinned ones: the origin's fault, unlike everything
+/// else that can go wrong in [`stage_payload`] (a full disk, a `staging/` that cannot be written).
+#[derive(Debug)]
+pub struct NotThePayload(String);
+
+impl std::fmt::Display for NotThePayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotThePayload {}
+
 /// Stage a downloaded payload: pin-check the tarball bytes, unpack safely,
-/// verify the tree, atomic rename into `staging/<ver>/`.
+/// verify the tree, atomic rename into `staging/<ver>/`. [`NotThePayload`] when it is not the pinned one.
 pub fn stage_payload(
     tarball: &[u8],
     expected: &PinnedArtifact,
     staging_root: &Path,
     version: &Calver,
 ) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(
-        tarball.len() as u64 == expected.size,
-        "payload size {} != manifest {}",
-        tarball.len(),
-        expected.size
-    );
-    let got_sha = crate::util::hash::sha256_bytes(tarball);
-    anyhow::ensure!(
-        got_sha == expected.sha256,
-        "payload sha256 {got_sha} != manifest {}",
-        expected.sha256
-    );
+    let (len, size) = (tarball.len(), expected.size);
+    if len as u64 != size {
+        return Err(NotThePayload(format!("payload size {len} != manifest {size}")).into());
+    }
+    let (got, want) = (crate::util::hash::sha256_bytes(tarball), &expected.sha256);
+    if got != *want {
+        return Err(NotThePayload(format!("payload sha256 {got} != manifest {want}")).into());
+    }
 
     std::fs::create_dir_all(staging_root)?;
     let tmp = staging_root.join(format!(".{version}.tmp-{}", std::process::id()));

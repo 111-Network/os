@@ -37,7 +37,7 @@ use node111::daemon::housekeeping::{self, Housekeeping};
 use node111::daemon::origin::Origin as OriginStore;
 use node111::daemon::relay::settings::{self as rs, ConsentKind, RelaySettings};
 use node111::daemon::updater::fetch::{
-    check_origins_with, origin_records, FetchOutcome, Origin, UpdaterConfig, UNVERIFIED,
+    check_origins_with, origin_records, Answer, FetchOutcome, Origin, UpdaterConfig, UNVERIFIED,
 };
 use node111::daemon::updater::hub::{self, HubReads, HubWatch};
 use node111::daemon::updater::stage::{LockTake, LockWait, StagingLock};
@@ -404,6 +404,38 @@ async fn a_hub_without_the_origin_role_gets_no_request() {
     }
     assert!(hub.requests().is_empty(), "{:?}", hub.requests());
     assert!(!layout.state_dir().join("staging").exists());
+    assert!(origin_records(&layout.state_dir()).is_empty());
+}
+
+/// A payload of the right size and the wrong bytes (security.md S8): nothing is staged, and what the
+/// hub answered is on record with the reason, where the dashboard shows it.
+#[test]
+fn a_hub_whose_payload_is_not_the_pinned_one_is_on_record() {
+    let payload = common::build_payload();
+    let dir = origin_dir(RELEASE, &payload);
+    let (hub, served) = hub_server(dir.path());
+    let blob = served.path().join("origin/v1/blob").join(sha(&payload));
+    std::fs::write(&blob, vec![0u8; payload.len()]).unwrap();
+    let node = tempfile::tempdir().unwrap();
+    let layout = layout_at(node.path());
+    let check = updater::hub_check(cfg(&hub.base(), false), layout.clone(), dash(), None);
+    let base = format!("{}/origin/v1/", hub.base());
+    check(Origin::HomeHub { base });
+    assert!(!layout.state_dir().join("update-request.json").exists());
+    let record = &origin_records(&layout.state_dir())[0];
+    assert_eq!(record.answer, Answer::Refused);
+    assert_eq!(record.release.as_deref(), Some(RELEASE));
+    let detail = record.detail.as_deref().unwrap();
+    assert!(detail.starts_with("payload sha256"), "{detail}");
+
+    // the right bytes and a disk of our own that does not take them: not the hub's answer
+    std::fs::write(&blob, &payload).unwrap();
+    std::fs::remove_file(layout.state_dir().join("update-origins.json")).unwrap();
+    let staging = layout.state_dir().join("staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::write(&staging, "in the way").unwrap();
+    let base = format!("{}/origin/v1/", hub.base());
+    check(Origin::HomeHub { base });
     assert!(origin_records(&layout.state_dir()).is_empty());
 }
 
@@ -1281,6 +1313,9 @@ impl Drop for Flap {
     }
 }
 
+/// The watch's waits here: the link comes back within a second.
+const QUICK: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(1));
+
 /// A check that only counts the origins it is asked for.
 fn counting() -> (hub::Check, Arc<Mutex<Vec<Origin>>>) {
     let calls: Arc<Mutex<Vec<Origin>>> = Arc::default();
@@ -1313,7 +1348,7 @@ async fn the_watch_on_a_real_fabric_asks_its_hub_once_per_attribution() {
 
     let (check, calls) = counting();
     let n = || calls.lock().unwrap().len();
-    let watch = hub::spawn(&member.fabric, check).expect("the member's fabric runs");
+    let watch = hub::spawn(&member.fabric, check, QUICK).expect("the member's fabric runs");
     until(30, "the attribution is checked", || {
         let k = n();
         async move { k == 1 }
@@ -1367,7 +1402,7 @@ async fn a_real_hub_without_the_origin_role_is_never_asked() {
     let member = peer(false, false, None).await;
     let (check, calls) = counting();
     // watching before the enrolment: the enrolment and the attribution arrive as events
-    let watch = hub::spawn(&member.fabric, check).expect("the member's fabric runs");
+    let watch = hub::spawn(&member.fabric, check, QUICK).expect("the member's fabric runs");
     enrol(&member, &hub, hub.fabric.listen_addr().await.unwrap()).await;
     until(30, "the link to the hub attributes", || {
         attributed(&member, &hub)

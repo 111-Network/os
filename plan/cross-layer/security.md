@@ -19,7 +19,7 @@ note in the spec it changes.
 | S5 | medium | A neighbour could make a hub spend its owner's data plan on checks, without end | fixed 2026-12-26 |
 | S6 | medium | A server that says one line and hangs up was redialled twice a second, and most of what that cost was not counted | fixed 2026-12-26 |
 | S7 | low | Any local user could make `111 install` hang for good, and the daemon's start fail, by holding one lock | fixed 2026-12-26 |
-| – | one low | open | with the owner; next in the handoff's order |
+| S8 | low | A home hub, or who answers in its place, could make a member download a wrong release again and again | fixed 2026-12-26 |
 
 ### S1: every TOML text from outside is counted before it is parsed
 
@@ -150,7 +150,7 @@ seconds later, without a limit: some 40,000 a day, over what may be a phone's da
 
 **The fix.** The first change is checked at once. The next ones wait: 5 s, twice as long after each check that cost traffic for nothing, at most 15 minutes, and
 half as long after one that moved a message. A day of changes in any rhythm is at most about 170 checks. The last change of a burst is always checked;
-what a person asks for and a message to send never wait. As built: `7-relay/README.md` §3.2, `daemon/carrier/pace.rs`.
+what a person asks for and a message to send never wait. As built: `7-relay/README.md` §3.2, `daemon/pace.rs`.
 
 ### S6: a held stream earns its next connection, and every byte counts
 
@@ -200,5 +200,24 @@ the fixed one is ready after 7 s and says why the reader is off.
 daemon's start in `daemon/mod.rs`; `install_flow.rs` for the restart. Every part was switched off once, and a test failed each time.
 
 **What is left.** The limit is on the wait, not on the build: a `python3` or `pip` that hangs can hold a start for an hour, as any long start may.
-**Gates on the landed tree:** the unit tests (1,419) and the five suites the change reaches (82 tests), clippy, fmt, the cross-layer lint. Reviewed twice,
+**Gates on the landed tree:** the unit tests (1,419) and the five suites the change reaches (82 tests), clippy, fmt, the cross-layer lint. The full set ran with S8 only, and found
+one test, of the daemon's start signals, that S7 should have changed with it (corrected in `4985929`). Reviewed twice,
 read-only, by two reviewers; the repairs after the second look were tested and not reviewed a third time.
+
+### S8: a link that comes and goes does not buy a download each time
+
+**The attack.** A member asks its home hub for an update each time the link to it comes up. The update is signed, and a wrong one is never installed, but it was
+downloaded in full before that was known: the hub, or a machine on the LAN that answers in its place on the plain `http://` address, serves the real, public
+manifest of a newer release and zeros for the release itself, breaks the link, and is asked again seconds later. Tens of megabytes of traffic, memory and
+hashing each time, for as long as it likes, on a phone too; and the hourly check of the internet, which could bring the real one, waits meanwhile.
+
+**The fix.** The first link is checked at once, the next ones wait: two minutes, twice as long after each check, at most an hour, so at most about thirty checks a
+day whatever the link does. A link that came up too soon is checked when its time has come, so nothing is missed; another hub that the owner chooses is asked at once.
+A payload that is not the pinned one stands on the hub's record with the reason; a full disk of the node itself does not. As built: `7-relay/README.md` §9.3, `daemon/pace.rs`.
+
+**What is left.** Some thirty wrong downloads a day are still possible for a hub that lies, over the local network only. To remember a refused release for good would
+be stricter, and would lock out an honest hub after one damaged transfer.
+
+**Tests:** the unit tests of `updater/hub.rs` and `pace.rs`, `updater_origin.rs` with a real fabric whose link is cut.Every part was switched off once, and a test failed each time.
+**Gates on the landed tree:** all 61 test programs of the node's workspace (2,256 tests), clippy, fmt, the cross-layer lint, the live smoke. Reviewed twice, read-only,
+by two reviewers: both found it sound to land, and their small points are fixed.

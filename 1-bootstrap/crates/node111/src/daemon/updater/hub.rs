@@ -5,9 +5,14 @@
 //!   when the watch starts (an attribution that completed before it subscribed counts) and then
 //!   on each `FabricEvent::Fabric` (or `Settings`) batch. The edge falls when the link stops
 //!   attributing, the hub is forgotten or another hub is enrolled, so the next attribution checks
-//!   again. No gossip, no timer, no retry: a check that fails waits for the next edge (or the
+//!   again. No gossip, no poll, no retry: a check that fails waits for the next edge (or the
 //!   hourly internet loop, or `111 update --from`). A re-attribution while the hub's release is
 //!   already requested fetches the manifest only (`fetch::check_origins_with`).
+//! - **How often** (`os/plan/cross-layer/security.md` S8). The far side of a link, and whoever can
+//!   break it, makes edges at will, and one that answers in the hub's place on the plain `http`
+//!   origin can serve a payload that is not the pinned one, whole, each time. The first edge is
+//!   checked at once, the next ones wait ([`WAITS`], `daemon/pace.rs`): an edge that comes too soon
+//!   is looked at again when its time has come. Another hub enrolled starts anew.
 //! - **Only while it serves (§9.3, D9).** The hub counts only while its announce carries
 //!   `ROLE_ORIGIN` (bit 5, `sealer::ROLE_ORIGIN`), read from its contact's signed role bits at the
 //!   edge: a hub that serves nothing gets no request. A role learned after the edge waits for the
@@ -16,21 +21,30 @@
 //!   (`fetch::Origin::home_hub`), fetched under the typed `HomeHubOrigin` exception (T6); no
 //!   address, no check.
 //!
-//! Weight (§1 rule 2): one task blocked on the fabric's event channel (no timer, no poll, no
-//! socket); per `Fabric` batch one settings read, and while enrolled one `attributed_on` round
-//! trip, to the actor that runs anyway, and one `contact` read per rising edge (per batch while that read fails). The
+//! Weight (§1 rule 2): one task blocked on the fabric's event channel (no poll, no socket, a
+//! one-shot timer only while an edge waits); per `Fabric` batch one settings read, and while enrolled one `attributed_on` round
+//! trip, to the actor that runs anyway, and one `contact` read per rising edge (per batch while that
+//! read fails, and while an edge waits). The
 //! check runs on the blocking pool and is awaited, so at most one runs, and events that arrive
 //! meanwhile coalesce.
 
 use crate::daemon::fabric::sealer::ROLE_ORIGIN;
 use crate::daemon::fabric::FabricHandle;
+use crate::daemon::pace::Pace;
 use crate::daemon::updater::fetch::Origin;
+use crate::util::clock;
 use id111::keyset::NodeId;
 use mesh111::fabric::{FabricEvent, HomeHub};
 use std::future::Future;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::broadcast::Receiver;
+
+/// The bounds of the time between two checks of the same hub. Each check doubles it, so it is 2 min after
+/// the first and an hour after the sixth, and a day of edges is at most some thirty checks. An edge an
+/// hour after the last check never waits, and after four quiet hours the waits are short again.
+pub const WAITS: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(3_600));
 
 /// The check the watch runs for the origin it names (blocking; `updater::hub_check`).
 pub type Check = Arc<dyn Fn(Origin) + Send + Sync>;
@@ -67,18 +81,24 @@ impl HubReads for FabricHandle {
 #[derive(Debug, Default)]
 pub struct HubWatch {
     seen: Option<NodeId>,
+    /// A read failed at the last look: what it looked for is still open.
+    unread: bool,
 }
 
 impl HubWatch {
     /// Look once (on a `Fabric` batch): the origin to check when the home hub's link has just
     /// begun to attribute and its announce carries `ROLE_ORIGIN`; otherwise `None` (no request).
     pub async fn on_fabric<R: HubReads>(&mut self, r: &R) -> Option<Origin> {
+        self.unread = false;
         let Some(hub) = r.home_hub().await else {
             self.seen = None;
             return None;
         };
         match r.attributed(hub.node_id).await {
-            None => return None,
+            None => {
+                self.unread = true;
+                return None;
+            }
             Some(false) => {
                 self.seen = None;
                 return None;
@@ -89,7 +109,10 @@ impl HubWatch {
             return None;
         }
         // a failed read leaves the edge for the next look, as a failed `attributed` read does
-        let roles = r.roles(hub.node_id).await?;
+        let Some(roles) = r.roles(hub.node_id).await else {
+            self.unread = true;
+            return None;
+        };
         self.seen = Some(hub.node_id);
         if roles & ROLE_ORIGIN == 0 {
             return None;
@@ -113,44 +136,68 @@ pub async fn listed<R: HubReads>(r: &R) -> Option<Origin> {
 
 /// Watch the daemon's fabric (row L4): [`watch`] on its event channel, subscribed before the
 /// first look. `None` while the fabric is not running (nothing to watch).
-pub fn spawn(fabric: &Arc<FabricHandle>, check: Check) -> Option<tokio::task::JoinHandle<()>> {
+/// `waits`: the daemon's are [`WAITS`], a test sets its own.
+pub fn spawn(
+    fabric: &Arc<FabricHandle>,
+    check: Check,
+    waits: (Duration, Duration),
+) -> Option<tokio::task::JoinHandle<()>> {
     let rx = fabric.fabric()?.subscribe();
-    Some(watch(rx, Arc::downgrade(fabric), check))
+    Some(watch(rx, Arc::downgrade(fabric), check, waits))
 }
 
 /// The watch's task (row L4): one look at once, so an attribution that completed before `rx`
 /// was subscribed is checked without waiting for another event, then one look per batch of
 /// events that may move the link to the home hub (`Fabric`, `Settings`, or a lag), the batch
 /// coalesced; `check` runs (blocking, on the blocking pool, awaited) for the origin
-/// [`HubWatch::on_fabric`] names. The task ends with the channel or with `reads`.
+/// [`HubWatch::on_fabric`] names, no oftener than `waits` allow. The task ends with the channel or with `reads`.
 pub fn watch<R>(
     mut rx: Receiver<FabricEvent>,
     reads: Weak<R>,
     check: Check,
+    waits: (Duration, Duration),
 ) -> tokio::task::JoinHandle<()>
 where
     R: HubReads + Send + Sync + 'static,
 {
     tokio::spawn(async move {
         let mut watch = HubWatch::default();
+        let mut paced = (None, Pace::new(waits));
+        let mut early = None;
         loop {
             let Some(handle) = reads.upgrade() else {
                 return;
             };
             let origin = watch.on_fabric(&*handle).await;
             drop(handle);
+            // an edge that waits goes on waiting when this look could not read
+            early = early.filter(|_| watch.unread).map(|_| waits.0);
             if let Some(origin) = origin {
-                let check = Arc::clone(&check);
-                if let Err(e) = tokio::task::spawn_blocking(move || check(origin)).await {
-                    eprintln!("111 updater: the home hub's check ended early: {e}");
+                if paced.0 != watch.seen {
+                    paced = (watch.seen, Pace::new(waits));
+                }
+                early = clock::since_boot().and_then(|now| paced.1.ask(now));
+                if early.is_some() {
+                    watch.seen = None; // the edge waits: the next look finds it again
+                } else {
+                    let check = Arc::clone(&check);
+                    if let Err(e) = tokio::task::spawn_blocking(move || check(origin)).await {
+                        eprintln!("111 updater: the home hub's check ended early: {e}");
+                    }
+                    paced.1.ended(true, false);
                 }
             }
+            let time_has_come = tokio::time::sleep(early.unwrap_or_default());
+            tokio::pin!(time_has_come);
             loop {
-                match rx.recv().await {
-                    Ok(FabricEvent::Fabric | FabricEvent::Settings(_))
-                    | Err(RecvError::Lagged(_)) => break,
-                    Ok(_) => continue,
-                    Err(RecvError::Closed) => return,
+                tokio::select! {
+                    _ = &mut time_has_come, if early.is_some() => break,
+                    event = rx.recv() => match event {
+                        Ok(FabricEvent::Fabric | FabricEvent::Settings(_))
+                        | Err(RecvError::Lagged(_)) => break,
+                        Ok(_) => continue,
+                        Err(RecvError::Closed) => return,
+                    }
                 }
             }
             // coalesce what is queued: the look reads the state now
@@ -320,6 +367,87 @@ mod tests {
         assert_eq!(w.on_fabric(&f).await, None, "then once");
     }
 
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A link that comes and goes without end is checked at once, then ever more rarely, and the
+    /// attribution that lasts is checked without another event. Another hub does not wait for it.
+    #[tokio::test]
+    async fn a_flapping_link_is_checked_ever_more_rarely() {
+        let f = Arc::new(Fake::new());
+        let (tx, rx) = tokio::sync::broadcast::channel(64);
+        let calls: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
+        let check: Check = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |_| calls.lock().unwrap().push(std::time::Instant::now()))
+        };
+        let n = || calls.lock().unwrap().len();
+        let set = |up: bool| {
+            *f.attributed.lock().unwrap() = Some(up);
+            tx.send(FabricEvent::Fabric).unwrap();
+        };
+        let _task = watch(rx, Arc::downgrade(&f), check, (MS * 200, MS * 60_000));
+        let began = std::time::Instant::now();
+        while began.elapsed() < MS * 3_500 {
+            set(true);
+            tokio::time::sleep(MS * 10).await;
+            set(false);
+            tokio::time::sleep(MS * 10).await;
+        }
+        let at = calls.lock().unwrap().clone();
+        assert!(at[0] - began < MS * 200, "the first at once");
+        assert!(
+            (2..=5).contains(&at.len()),
+            "0, 0.4, 1.2, 2.8 s: {}",
+            at.len()
+        );
+
+        // the link stays up now: the check comes by itself, some 6 s after the first
+        set(true);
+        let was = n();
+        tokio::time::sleep(MS * 500).await;
+        assert_eq!(n(), was, "not yet");
+        until("the attribution that lasts", || n() == was + 1).await;
+        // and another hub is asked at once
+        f.hub.lock().unwrap().as_mut().unwrap().node_id = NodeId::from([8u8; 32]);
+        let chosen = std::time::Instant::now();
+        tx.send(FabricEvent::Fabric).unwrap();
+        until("the new hub", || n() == was + 2).await;
+        assert!(chosen.elapsed() < MS * 2_000);
+    }
+
+    /// The time of a waiting edge comes while the fabric cannot be read: it goes on waiting, and no
+    /// event is needed once it can.
+    #[tokio::test]
+    async fn an_edge_that_waits_outlasts_a_look_that_cannot_read() {
+        let f = Arc::new(Fake::new());
+        *f.attributed.lock().unwrap() = Some(true);
+        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        let calls: Arc<Mutex<Vec<Origin>>> = Arc::default();
+        let check: Check = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |o| calls.lock().unwrap().push(o))
+        };
+        let n = || calls.lock().unwrap().len();
+        let _task = watch(rx, Arc::downgrade(&f), check, (MS * 300, MS * 300));
+        until("the first check", || n() == 1).await;
+        for up in [false, true] {
+            *f.attributed.lock().unwrap() = Some(up);
+            let looks = reads_of(&f, "attributed");
+            tx.send(FabricEvent::Fabric).unwrap();
+            until("a look", || reads_of(&f, "attributed") > looks).await;
+        }
+        *f.roles.lock().unwrap() = None;
+        let failed = reads_of(&f, "roles");
+        until("two looks that fail", || reads_of(&f, "roles") > failed + 1).await;
+        assert_eq!(n(), 1);
+        *f.roles.lock().unwrap() = Some(ROLE_ORIGIN);
+        until("the check", || n() == 2).await;
+        // nothing waits now: nobody looks
+        let looks = reads_of(&f, "attributed");
+        tokio::time::sleep(MS * 700).await;
+        assert_eq!(reads_of(&f, "attributed"), looks);
+    }
+
     async fn until(what: &str, f: impl Fn() -> bool) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while !f() {
@@ -351,7 +479,7 @@ mod tests {
             let calls = Arc::clone(&calls);
             Arc::new(move |o| calls.lock().unwrap().push(o))
         };
-        let task = watch(rx, Arc::downgrade(&f), check);
+        let task = watch(rx, Arc::downgrade(&f), check, (MS, MS));
         let n = || calls.lock().unwrap().len();
         until("the look at start", || n() == 1).await;
         assert_eq!(calls.lock().unwrap()[0], hub_origin().unwrap());

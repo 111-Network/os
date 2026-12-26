@@ -43,6 +43,7 @@ pub mod intelligence;
 pub mod kb;
 pub mod meshtastic;
 pub mod origin;
+mod pace;
 pub mod panels;
 pub mod ports;
 pub mod registry;
@@ -1131,9 +1132,9 @@ async fn daemon_main() -> anyhow::Result<()> {
     // Layer 7 (`os/7-relay/README.md` §6.3): relay & presence; returns at once while every
     // switch is off (nothing read, spawned, bound or scheduled)
     relay::start(&dashboard.api, &fabric);
-    // Layer 7 §9.3 (row L4): the home hub's origin, checked once per attribution of the link
-    // to it while its announce carries `ROLE_ORIGIN` (one task on the fabric's event channel;
-    // no timer)
+    // Layer 7 §9.3 (row L4): the home hub's origin, checked when the link to it attributes, no
+    // oftener than `WAITS` allow, while its announce carries `ROLE_ORIGIN` (one task on the fabric's
+    // event channel; a timer only while an attribution that came too soon waits)
     let _hub_origin = updater::hub::spawn(
         &fabric,
         updater::hub_check(
@@ -1142,6 +1143,7 @@ async fn daemon_main() -> anyhow::Result<()> {
             Arc::clone(&state),
             Some(after_stage),
         ),
+        updater::hub::WAITS,
     );
     // G1 (Layer 6 §16): debug builds only — the StubAdapters `$NODE111_BRIDGE_STUBS`
     // declares; returns at once when the variable is unset (bridge::stub::scenario)

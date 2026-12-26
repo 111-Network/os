@@ -1,20 +1,23 @@
-//! How often a change of the network alone starts a round (`os/plan/cross-layer/security.md` S5).
+//! How often something a stranger can cause makes this node do work (`os/plan/cross-layer/security.md`
+//! S5, S8): a change of the network starts a round with the carrier's server (`daemon/carrier`), an
+//! attribution of the link to the home hub asks the hub for an update (`daemon/updater/hub.rs`).
 //!
-//! The change is no secret and no privilege: whoever is on the LAN makes one with a router
-//! advertisement or a DHCP answer, as often as they like, and a round is a TLS request to the owner's
-//! server, over the owner's data plan. So the first change gets its round at once, and the next ones
-//! wait: [`Pace::ask`] says how long. The wait doubles with each such round that cost traffic for
-//! nothing and halves with each that moved a frame, between the two bounds; after four times the
-//! longer one without a round it is the shorter one again. A round that sent nothing (no route yet, a
-//! refusal) cost nothing: the change that brings the route back waits only the shorter one, from the
-//! start of that round and at most to its end. A change that waited still gets its round, so the last one of a burst is never lost.
+//! Neither is a secret or a privilege. Whoever is on the LAN makes a change of the network with a router
+//! advertisement or a DHCP answer, and breaks a link that then attributes again, as often as they like;
+//! the work is a TLS request over the owner's data plan, or a release downloaded in vain. So the first
+//! one gets its round at once, and the next ones wait: [`Pace::ask`] says how long. The wait doubles
+//! with each round that cost traffic for nothing and halves with each that moved something, between the
+//! two bounds; after four times the longer one without a round it is the shorter one again. A round that
+//! sent nothing (no route yet, a refusal) cost nothing: the change that brings the route back waits only
+//! the shorter one, from the start of that round and at most to its end. A change that waited still gets
+//! its round, so the last one of a burst is never lost.
 //!
 //! What a person asks for, a message to send and the hub's own coarse poll are not asked here.
 
 use std::time::Duration;
 
 #[derive(Debug)]
-pub(super) struct Pace {
+pub(crate) struct Pace {
     shortest: Duration,
     longest: Duration,
     wait: Duration,
@@ -25,7 +28,7 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    pub(super) fn new((shortest, longest): (Duration, Duration)) -> Pace {
+    pub(crate) fn new((shortest, longest): (Duration, Duration)) -> Pace {
         Pace {
             shortest,
             longest,
@@ -37,7 +40,7 @@ impl Pace {
 
     /// A change at `now`: `None` starts its round, which is counted from here; otherwise the time
     /// until it may.
-    pub(super) fn ask(&mut self, now: Duration) -> Option<Duration> {
+    pub(crate) fn ask(&mut self, now: Duration) -> Option<Duration> {
         if let Some(last) = self.last {
             let gone = now.saturating_sub(last);
             if gone < self.gap {
@@ -52,8 +55,8 @@ impl Pace {
         None
     }
 
-    /// The round a change started has ended; `sent`: bytes passed, `moved`: frames came or went.
-    pub(super) fn ended(&mut self, sent: bool, moved: bool) {
+    /// The round a change started has ended; `sent`: bytes passed, `moved`: something came or went.
+    pub(crate) fn ended(&mut self, sent: bool, moved: bool) {
         if !sent {
             self.gap = self.shortest;
             return;

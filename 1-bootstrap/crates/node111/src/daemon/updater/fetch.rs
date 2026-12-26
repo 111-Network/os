@@ -620,8 +620,8 @@ fn check_origin(
     };
     let manifest_sha = crate::util::hash::sha256_bytes(&manifest_bytes);
     // The run this one waited for may have staged exactly this (§9.2: a
-    // concurrent run stages once). The home hub's origin, asked on every
-    // attribution of the link to it (§9.3), never fetches or stages again a
+    // concurrent run stages once). The home hub's origin, asked again and
+    // again as the link to it comes and goes (§9.3, `hub::WAITS`), never fetches or stages again a
     // release whose request already stands with its bundle in place (row L4): a
     // flapping link costs the manifest, never the payload, a staging rewrite or
     // a new run of the root helper (the request file is not touched).
@@ -670,7 +670,19 @@ fn check_origin(
             return Ok(Step::Next(format!("payload fetch failed: {detail}")));
         }
     };
-    let staged = stage::stage_payload(&tarball, payload, &state_dir.join("staging"), &release)?;
+    let staged = stage::stage_payload(&tarball, payload, &state_dir.join("staging"), &release);
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(e) => {
+            // the reason stands beside the origin, so nobody waits for a hub whose payload is wrong;
+            // a fault of this node's own disk is not the origin's answer
+            if e.is::<stage::NotThePayload>() {
+                let detail = Some(error_detail(&e));
+                note_origin(layout, origin, Answer::Refused, Some(release), detail)?;
+            }
+            return Err(e);
+        }
+    };
     // Layer 5 cross-check (os/5-messaging/README.md §19 L1): the staged tree's
     // bin/meshmud, panel bundles and presence lock against the manifest's pins.
     // Advisory here — the root helper repeats it on the tree it extracts itself

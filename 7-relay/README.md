@@ -920,7 +920,10 @@ The root helper stays the only flip actor (`1-bootstrap/README.md:155-156`). No 
 
 **9.3 Origin order and when it is checked.** The visible order is `[home hub, install.111.network, GitHub Releases]` (the bases,
 `N/updater/fetch.rs:18-20`); the home hub counts only while its announce carries `ROLE_ORIGIN`, so a node whose hub serves nothing makes no new request.
-The home hub's origin (`origin_base`, §9.1) is checked once when the fabric link to it attributes, and on `--from`: no gossip, no timer (M1). The internet
+The home hub's origin (`origin_base`, §9.1) is checked once when the fabric link to it attributes, and on `--from`: no gossip, no timer (M1). *As built
+(2026-12-26, `plan/cross-layer/security.md` S8):* the first attribution is checked at once and the next ones wait, 2 min after the first check and twice as long after each,
+at most an hour, and 2 min again after four hours without one; an attribution that came too soon is checked when its time has come, by a one-shot timer that exists only while one
+waits. A payload that is not the pinned one is on the origin's record with the reason. The internet
 bases keep the hourly loop (`N/updater/mod.rs:22-23`), started unconditionally today (`N/mod.rs:933-952`), which gains `updates.check_internet` (default
 `true`, today's behaviour; user-off, D30 Q2). `GET /api/v1/update/origins` lists the order and each origin's last answer.
 

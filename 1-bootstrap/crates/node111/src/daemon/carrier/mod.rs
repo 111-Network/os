@@ -25,7 +25,7 @@
 //! - **One driver task** that waits on the debounced netlink subscription (row D4,
 //!   `netwatch::Consumer::Carrier`; on a Termux hub whose bind failed, its coarse poll), the
 //!   fabric's events, and in 5B the held stream; no timer of its own but the one-shot wait of a
-//!   network change that came too soon after the last (`pace.rs`): anybody on the LAN can make one.
+//!   network change that came too soon after the last (`daemon/pace.rs`): anybody on the LAN can make one.
 //! - **5A (§3.1, §6.2 "5A flush")**: a flush on a debounced address or route change (the §3.2
 //!   check is the flush's first drain: one request when nothing is owed), on
 //!   `FabricEvent::Forward` for a `carrier` pair, on "Flush now", on the Termux poll. A flush is:
@@ -74,13 +74,13 @@
 //! ([`FabricHandOff::dropped`]); either way the drain's cursor moves past it.
 
 pub mod ntfy;
-mod pace;
 
 pub use mesh111::fabric::{CarrierFrame, ForwardDone};
 
 use crate::daemon::dashboard::api_v1::relay7;
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::fabric::FabricHandle;
+use crate::daemon::pace::Pace;
 use crate::daemon::relay::netwatch::{self, NetEvent, NetWatch, Subscription};
 use crate::daemon::relay::settings::{
     self as rs, CarrierKind, CarrierMode, ConsentKind, MeteredMatch, RelaySettings, SettingsError,
@@ -310,7 +310,7 @@ pub struct RuntimeOptions {
     /// 5A global timeout per request.
     pub request_timeout: Duration,
     /// The shortest and the longest wait between two rounds that only a change of the network asked
-    /// for (`pace.rs`).
+    /// for (`daemon/pace.rs`).
     pub net_wait: (Duration, Duration),
     /// The licensed-board rule (§12): `true` refuses every flush (no override). The daemon's is
     /// structural in v1 (no Layer 7 path rides a board: no sealed LoRa path), so it never refuses.
@@ -580,7 +580,7 @@ impl CarrierRuntime {
             held: Mutex::new(None),
             queue: Mutex::new(Queue::default()),
             running: AtomicBool::new(false),
-            net_pace: Mutex::new(pace::Pace::new(self.opts.net_wait)),
+            net_pace: Mutex::new(Pace::new(self.opts.net_wait)),
             flush_lock: tokio::sync::Mutex::new(()),
             counted: AtomicU64::new(0),
             over: Mutex::new(Vec::new()),
@@ -1059,7 +1059,7 @@ struct Built {
     queue: Mutex<Queue>,
     running: AtomicBool,
     /// When a change of the network may start the next round.
-    net_pace: Mutex<pace::Pace>,
+    net_pace: Mutex<Pace>,
     /// A round has told `net_pace` how it went: what waits for the next one asks again.
     repaced: tokio::sync::Notify,
     /// The metered rules the unsaved bytes count for ([`CarrierRuntime::look`]).
@@ -1279,7 +1279,7 @@ fn carrier_pairs_of(s: &FabricSettings) -> Vec<NodeId> {
 /// What woke the driver.
 enum Step {
     Net(NetEvent),
-    /// A change of the network has waited its time (`pace.rs`).
+    /// A change of the network has waited its time (`daemon/pace.rs`).
     NetWaited,
     Fabric(Result<FabricEvent, broadcast::error::RecvError>),
     /// New fabric settings (`FabricEvent::Settings`): the hold reads the pairs from them, since
