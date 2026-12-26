@@ -331,8 +331,10 @@ mod tests {
     use crate::daemon::dashboard::{ApiConfig, DashboardState};
     use crate::daemon::heal::incident::{Closing, Mark, Occurrence};
     use crate::daemon::DaemonLayout;
+    use std::future::{poll_fn, Future};
     use std::path::Path;
     use std::sync::{mpsc, RwLock};
+    use std::task::Poll;
     use std::time::Instant;
 
     /// A node whose playbook for `kb · verify_failed` has `causes` causes, the first satisfied.
@@ -541,7 +543,8 @@ mod tests {
 
     #[tokio::test]
     async fn one_closed_while_it_is_evaluated_keeps_what_the_person_saw() {
-        // the evaluation is over before the first poll returns only on a stalled box: try again
+        // one poll starts the evaluation on its own thread; it is over before that poll returns only on
+        // a stalled box: try again
         for _ in 0..50 {
             let tmp = tempfile::tempdir().unwrap();
             let api = node(tmp.path(), 1);
@@ -549,7 +552,8 @@ mod tests {
             let id = occur(&api);
             let mut changed = vec![id.clone()];
             let mut run = Box::pin(t0.run(&api, &mut changed));
-            if tokio::time::timeout(Duration::ZERO, &mut run).await.is_ok() {
+            let first = poll_fn(|cx| Poll::Ready(run.as_mut().poll(cx))).await;
+            if first.is_ready() {
                 continue;
             }
             dismiss(&api, &id);
