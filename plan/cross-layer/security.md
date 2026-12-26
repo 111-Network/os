@@ -16,7 +16,9 @@ note in the spec it changes.
 | S2 | high and low | A web page could act as the owner through a name a neighbour answers for; a second way to end a pairing from the LAN | fixed 2026-12-26 |
 | S3 | high | Anybody who reached a node could take away its ability to meet anyone new, for good | fixed 2026-12-26 |
 | S4 | medium, and high for what its review found | A wrong clock after an update rolled a healthy release back, data and all; a release that hung at its start called itself healthy | fixed 2026-12-26 |
-| – | two medium, two low | open | with the owner; next in the handoff's order |
+| S5 | medium | A neighbour could make a hub spend its owner's data plan on checks, without end | fixed 2026-12-26 |
+| S6 | medium | A server that says one line and hangs up was redialled twice a second, and most of what that cost was not counted | fixed 2026-12-26 |
+| – | two low | open | with the owner; next in the handoff's order |
 
 ### S1: every TOML text from outside is counted before it is parsed
 
@@ -138,3 +140,35 @@ scenario S5, not built yet (the handoff's item 5).
 **Left as it is:** the ten minutes also pass while the service is stopped, so a release that is stopped by hand before it was confirmed, and started more than ten
 minutes later, goes back. And a release whose daemon is healthy but whose own update helper never runs goes back at a start after twice the time, as it did
 before: it could never be updated again.
+
+### S5: a change of the network buys a check, not a stream of them
+
+**The attack.** A hub with an internet carrier asks its server for messages whenever an address or a route changes. Such a change is nobody's secret: any
+device on the LAN makes one with a router advertisement or a DHCP answer, as often as it likes. Each one became a TLS request to the owner's server two
+seconds later, without a limit: some 40,000 a day, over what may be a phone's data plan, with the radio kept awake.
+
+**The fix.** The first change is checked at once. The next ones wait: 5 s, twice as long after each check that cost traffic for nothing, at most 15 minutes, and
+half as long after one that moved a message. A day of changes in any rhythm is at most about 170 checks. The last change of a burst is always checked;
+what a person asks for and a message to send never wait. As built: `7-relay/README.md` §3.2, `daemon/carrier/pace.rs`.
+
+### S6: a held stream earns its next connection, and every byte counts
+
+**The attack.** In its second mode the carrier holds one connection open. One line from the server started its back-off over, so a server that sends a line
+and hangs up, or anybody who can answer in its place on a plain `http://` address, was dialled again about twice a second for as long as it liked. And the
+owner's daily cap for metered links did not see most of it: the bytes were estimates above TLS, so the handshake, whose size the server chooses, was not in
+them.
+
+**The fix.** The back-off goes from 0.5 s to 60 s and is counted from the start of one connection to the start of the next; only a connection that lasted
+ten minutes starts it over. The bytes are counted at the sockets, both ways, TLS included, for both modes, and a connection stops in the middle when
+the cap is reached: the count is exact to the byte in the test. As built: `7-relay/README.md` §6.2, §12.
+
+**What the two reviews found, all fixed.** In the new code: a held stream went on over a metered link whose cap was spent, because the check that would have
+stopped it was waiting; a link that comes back after ten seconds waited up to 15 minutes, and still did, after the first repair, when the check before it
+hung instead of failing at once; a connection cut every 50 s by a proxy was up less than half the time. Older: what had passed over a free link was charged
+to the metered one the node moved to, which could close it for a day; a server that sends a byte of its TLS handshake now and then held up every check of the hub for good, "Check now" included (the request has an
+end now, whatever happens below HTTP); and what a held stream had moved when it hit the cap was saved only with the next check, so a restart forgot it.
+
+**Tests of S5 and S6:** `carrier_flow.rs`, `carrier_ntfy.rs` and the unit tests of `pace.rs`, over real sockets. Every part was switched off once, and a test failed
+each time. One thing is not shown live: this box's kernel has no IPv6, so the change of the network comes from the test, not from a router advertisement.
+**Gates on the landed tree:** all 61 test programs of the node's workspace (2,249 tests), clippy, fmt, the cross-layer lint, the live smoke. Reviewed twice, read-only,
+by the same independent reviewer; the repairs after the second look were tested and not reviewed a third time.

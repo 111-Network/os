@@ -185,6 +185,12 @@ returns frames is the first step of a flush, so a netlink change costs one reque
 or route change, (b) every carrier attempt (a flush, a held stream's reconnect), (c) a user's "Check now". It never contacts `install.111.network`. The
 installer's one-time probe (`NI/install/preflight.rs:14-15`) is unchanged.
 
+*As built (2026-12-26, `plan/cross-layer/security.md` S5):* anybody on the LAN can make this node see (a), as often as they like, and each check is a TLS
+request over the owner's uplink. So the first change is checked at once and the next ones wait: 5 s, twice as long after each check that cost traffic for
+nothing, at most 15 min, half as long after one that moved a frame, 5 s again after an hour without one. A check that sent nothing (no route yet) does not
+make the change that brings the route back wait. A change that waited is still checked, by a one-shot timer that exists only while one waits. (b) and (c) and
+a frame to forward never wait, and the metered cap applies to a held stream at the change itself.
+
 ### 3.3 Netlink address and route groups (normative)
 
 - Today the spine subscribes to `RTMGRP_LINK` only (`N/transport/netlink.rs:18`, bound at `:42-49`) and debounces 2 s into the rnsd re-render
@@ -667,7 +673,9 @@ synchronous, and `Fetcher`'s one capped `get` and global timeout (`NI/util/http.
   Already-processed frames are dropped as stale by the L2 window (`L5:375-377`) before any `pkt_ref` check; nothing unprocessed is lost, because the id is
   saved only after the fabric took the batch (C13). A `since` miss is also re-post trigger (3) of §5.9.
 - Held (5B): the same `GET` without `poll=1`, kept open; the server streams new messages and its own keepalive events (interval set by the server, measured
-  at build); a drop reconnects with back-off.
+  at build); a drop reconnects with back-off. *As built (security.md S6):* 0.5 s to 60 s, counted from start to start, and over again only after a
+  connection of ten minutes: what a server sends before it hangs up earns it nothing. A 5A connection ends with the request's time (30 s), whatever the
+  server does below HTTP.
 
 **Retention and limits.** Default cache 12 h, in memory, lost on a restart; durability needs `cache-file` and `cache-duration` (R07g1 §3 item 3). Defaults:
 a burst of 60 requests, then one per 5 s, 30 open connections per visitor (§3 item 4); ntfy.sh's anonymous limit of 250 messages a day and its retention are
@@ -1025,7 +1033,9 @@ the verifier's use, the label's rendering and a Nostr readable-text Adapter are 
   `warning_text` and `metered` in `addons`.
 - **Metered links (a user setting in v1).** `metered = [{match: {iface | ssid}, daily_cap_bytes}]`, default `[]`. Carrier bytes (bodies and headers, both
   ways) count in a rolling 24 h window on `CLOCK_BOOTTIME`, persisted, never the wall clock. Past the cap no flush runs and the badge says "metered cap
-  reached". The SSID is a hint the user marks: Termux cannot read Android's metered flag (R05 §3.5 item 4).
+  reached". *As built (security.md S6):* the bytes are counted where they pass the carrier's sockets, the TLS handshake included, not the IP and TCP headers
+  or name lookups; a connection stops in the middle when the cap is reached, what a held stream moved is saved when it ends, and
+  when the route moves to another link the bytes until then are charged to the one they passed. The SSID is a hint the user marks: Termux cannot read Android's metered flag (R05 §3.5 item 4).
 - **Licensed boards: a hard block.** Every Layer 7 path (a flush, a forward, a heartbeat, a broadcast) refuses a link onto a board marked licensed (Layer 6
   reads `is_licensed` live, `6-transport/README.md` §5, §15 item 5), with no override in v1 (D30 Q8, until the regional legal read). v1 has no sealed LoRa
   path, so the block is structural today and stays a rule for v1.1.

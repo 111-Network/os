@@ -35,17 +35,18 @@ use node111::daemon::relay::pair::{self, pair_within, PairAttempts, PairPick};
 use node111::daemon::relay::settings::{
     self as rs, CarrierKind, CarrierMode, ConsentKind, MeteredLink, MeteredMatch, RelaySettings,
 };
-use node111::daemon::relay::{self, consent, gateway, CarrierHook};
+use node111::daemon::relay::{self, consent, gateway, metered, CarrierHook};
 use node111::daemon::transport::netlink::LinkEvents;
 use node111::daemon::DaemonLayout;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// One test at a time (threads counted by name; the `gateway` row is a process static).
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -283,6 +284,7 @@ fn options(watch: Option<&'static NetWatch>, licensed: Arc<AtomicBool>) -> Runti
         keepalive: Duration::from_secs(1),
         connect_timeout: Duration::from_secs(3),
         request_timeout: Duration::from_secs(10),
+        net_wait: (Duration::ZERO, Duration::ZERO),
         licensed: Arc::new(move || licensed.load(Ordering::SeqCst)),
         metered_active: Arc::new(|_m: &MeteredMatch| true),
     }
@@ -574,11 +576,25 @@ async fn world_at(
     metered_a: Vec<MeteredLink>,
     edit_a: impl FnOnce(&mut RelaySettings),
 ) -> World {
+    world_of(stub, server_a, mode_a, metered_a, edit_a, |_| {}).await
+}
+
+/// [`world_at`] with A's options changed.
+async fn world_of(
+    stub: &Stub,
+    server_a: &str,
+    mode_a: CarrierMode,
+    metered_a: Vec<MeteredLink>,
+    edit_a: impl FnOnce(&mut RelaySettings),
+    opts_a: impl FnOnce(&mut RuntimeOptions),
+) -> World {
     let (wa, net_a) = fired_watch();
     let off = Arc::new(AtomicBool::new(false));
+    let mut opts = options(Some(wa), off.clone());
+    opts_a(&mut opts);
     let mut sa = carrier_on(server_a, mode_a, metered_a);
     edit_a(&mut sa);
-    let a = node(true, Some(sa), Some(options(Some(wa), off.clone()))).await;
+    let a = node(true, Some(sa), Some(opts)).await;
     let b = node(
         true,
         Some(carrier_on(&stub.url(), CarrierMode::FiveA, vec![])),
@@ -766,6 +782,194 @@ async fn nothing_is_built_while_off_and_no_request_before_an_event() {
     assert_eq!((s, v["started"].as_bool()), (202, Some(false)), "{v}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(stub.requests().len(), n);
+}
+
+/// security.md S5: a neighbour's router advertisements, one after the other. The first change is a
+/// check at once, the ones after it share a few, and the last one still gets its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_of_the_network_one_after_the_other_share_their_checks() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let (watch, net) = fired_watch();
+    let mut opts = options(Some(watch), Arc::new(AtomicBool::new(false)));
+    opts.net_wait = (Duration::from_millis(400), Duration::from_secs(60));
+    let on = carrier_on(&stub.url(), CarrierMode::FiveA, vec![]);
+    let h = node(true, Some(on), Some(opts)).await;
+    let began = Instant::now();
+    net.send(()).unwrap();
+    until(3, "the first check", || async {
+        (stub.requests().len() == 1).then_some(())
+    })
+    .await;
+    // every change here is a burst of its own for the watch (30 ms of quiet end one)
+    let mut sent = 1;
+    while began.elapsed() < Duration::from_millis(2_000) {
+        net.send(()).unwrap();
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    // at 0, 0.8 and 2.4 s
+    let n = stub.requests().len();
+    assert!(
+        sent > 20 && (1..=3).contains(&n),
+        "{sent} changes, {n} checks"
+    );
+    until(5, "the last change's check", || async {
+        (stub.requests().len() == 3).then_some(())
+    })
+    .await;
+    // what a person asks for waits for nothing
+    let (s, v) = h.carrier("check");
+    assert_eq!((s, v["started"].as_bool()), (202, Some(true)), "{v}");
+    until(3, "Check now", || async {
+        (stub.requests().len() == 4).then_some(())
+    })
+    .await;
+}
+
+/// The bytes of the saved metered window, all links and slots.
+fn saved(h: &Node) -> u64 {
+    let w = h.settings().metered_window().clone();
+    let slots = w.links.iter().flat_map(|l| &l.slots);
+    slots.map(|s| s.bytes).sum()
+}
+
+/// The next change may start a round only in a while, and the default route moves to a metered link
+/// whose cap was spent before: the held stream stops at once all the same. What passed over the link
+/// without a cap is not charged to the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_stream_stops_when_the_route_moves_to_a_spent_link() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&["--keepalive", "0.2"]);
+    let moved = Arc::new(AtomicBool::new(false));
+    let on = moved.clone();
+    let cap = ssid_cap(10_000);
+    let spent = |s: &mut RelaySettings| {
+        let mut w = s.metered_window().clone();
+        let clock = metered::Clock::now().unwrap();
+        assert!(metered::count(
+            s.metered(),
+            &mut w,
+            &clock,
+            &|_| true,
+            10_000
+        ));
+        s.set_metered_window(w).unwrap();
+    };
+    let w = world_of(
+        &stub,
+        &stub.url(),
+        CarrierMode::FiveB,
+        cap,
+        spent,
+        move |o| {
+            o.net_wait = (Duration::from_secs(600), Duration::from_secs(900));
+            o.metered_active = Arc::new(move |_| on.load(Ordering::SeqCst));
+        },
+    )
+    .await;
+    until(10, "A holds the stream", || async {
+        (w.a.rt().held() == Some(w.b.id)).then_some(())
+    })
+    .await;
+    w.net_a.send(()).unwrap(); // the change that uses the wait up
+    until(20, "2,000 bytes over the free link", || async {
+        (w.a.rt().carrier_stats().unwrap().wire_bytes > 2_000).then_some(())
+    })
+    .await;
+    assert_eq!(w.a.rt().held(), Some(w.b.id));
+    moved.store(true, Ordering::SeqCst);
+    w.net_a.send(()).unwrap();
+    until(3, "the stream stopped", || async {
+        (w.a.rt().held().is_none() && threads_named(ntfy::THREAD_5B) == 0).then_some(())
+    })
+    .await;
+    w.a.idle().await;
+    let over = saved(&w.a) - 10_000;
+    assert!(over < 1_000, "{over} bytes of the free link are charged");
+}
+
+/// A round that hangs without a byte sent, and the change that brings the route back comes while it
+/// does: the next round starts when that one ends, not when the long wait before it would be over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_route_that_comes_back_during_a_failing_round_is_asked_when_it_ends() {
+    let _one = SERIAL.lock().await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (gone, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let backlog = {
+        let l = listener.try_clone().unwrap();
+        // SAFETY: `l` owns a valid open descriptor for the whole call.
+        move |n| assert_eq!(unsafe { libc::listen(l.as_raw_fd(), n) }, 0)
+    };
+    let (off, seen) = (gone.clone(), asked.clone());
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(5));
+        let Ok((mut c, _)) = (match off.load(Ordering::SeqCst) {
+            true => continue,
+            false => listener.accept(),
+        }) else {
+            continue;
+        };
+        c.set_nonblocking(false).unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        if c.read(&mut [0u8; 4096]).unwrap_or(0) > 0 {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+    let (watch, net) = fired_watch();
+    let mut opts = options(Some(watch), Arc::new(AtomicBool::new(false)));
+    opts.net_wait = (Duration::from_millis(100), Duration::from_secs(60));
+    opts.connect_timeout = Duration::from_millis(800);
+    let on = carrier_on(&format!("http://{addr}"), CarrierMode::FiveA, vec![]);
+    let h = node(true, Some(on), Some(opts)).await;
+    let n = || asked.load(Ordering::SeqCst);
+    // changes until the wait is 3.2 s, and the last of them has had its round
+    while n() < 4 {
+        net.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    net.send(()).unwrap();
+    until(10, "the round of the last change", || async {
+        (n() == 5).then_some(())
+    })
+    .await;
+    h.idle().await;
+    tokio::time::sleep(Duration::from_millis(3_400)).await;
+    assert_eq!(n(), 5);
+
+    // the route goes: a connection is not refused, it hangs
+    gone.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    backlog(0);
+    let quick = Duration::from_millis(50);
+    let full: Vec<_> = (0..3)
+        .map(|_| TcpStream::connect_timeout(&addr, quick))
+        .collect();
+    let began = Instant::now();
+    net.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!h.rt().idle(), "the round hangs");
+    // and comes back
+    drop(full);
+    backlog(128);
+    gone.store(false, Ordering::SeqCst);
+    net.send(()).unwrap();
+    until(10, "the round of the route that came back", || async {
+        (n() == 6).then_some(())
+    })
+    .await;
+    assert!(
+        began.elapsed() < Duration::from_millis(2_400),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 /// Integrated review (V10), carrier 6: §5.11 and §16 hold when the hub role changes, not only at
@@ -1349,6 +1553,12 @@ async fn five_b_stops_at_the_metered_cap_and_holds_again_when_it_is_raised() {
             && threads_named(ntfy::THREAD_5B) == 0)
             .then_some(())
     })
+    .await;
+    until(
+        3,
+        "what it moved is saved without another event",
+        || async { (saved(&w.a) == w.a.rt().carrier_stats().unwrap().wire_bytes).then_some(()) },
+    )
     .await;
     let n = streams_on(&stub, &w.t_ba);
     tokio::time::sleep(Duration::from_secs(2)).await;

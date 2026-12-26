@@ -8,11 +8,11 @@
 //! variable it returns at once (`7-relay/verify/carrier.sh --smoke` sets it).
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -809,6 +809,183 @@ async fn the_held_stream_stops_at_the_budget_on_over_long_lines() {
     .await;
 }
 
+/// A server of raw answers, one per connection (the last one again and again): what each request
+/// asked, and the bytes that passed its sockets.
+struct Scripted {
+    port: u16,
+    asked: Arc<Mutex<Vec<String>>>,
+    passed: Arc<AtomicU64>,
+}
+
+fn scripted(answers: Vec<Vec<u8>>) -> Scripted {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let passed = Arc::new(AtomicU64::new(0));
+    let (log, count) = (asked.clone(), passed.clone());
+    std::thread::spawn(move || {
+        for (i, conn) in listener.incoming().enumerate() {
+            let Ok(mut conn) = conn else { return };
+            // the whole of the request: its head and its body are two writes
+            let mut asked = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !whole(&asked) {
+                match conn.read(&mut buf) {
+                    Ok(n) if n > 0 => asked.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let line = String::from_utf8_lossy(&asked);
+            log.lock()
+                .unwrap()
+                .push(line.lines().next().unwrap_or("").to_string());
+            let answer = &answers[i.min(answers.len() - 1)];
+            let _ = conn.write_all(answer);
+            count.fetch_add((asked.len() + answer.len()) as u64, Ordering::SeqCst);
+        }
+    });
+    Scripted {
+        port,
+        asked,
+        passed,
+    }
+}
+
+/// All of an HTTP request, or the first bytes of a TLS client.
+fn whole(asked: &[u8]) -> bool {
+    if asked.first() == Some(&22) {
+        return true;
+    }
+    let text = String::from_utf8_lossy(asked).to_ascii_lowercase();
+    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let body = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+    asked.len() >= head.len() + 4 + body
+}
+
+fn answer(status: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}").into_bytes()
+}
+
+/// security.md S6: a server that hangs up at once, whatever it says first, is asked less and less
+/// often: at 0, 0.5, 1.5 and 3.5 s. One that never knows the last id is asked twice each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_hangs_up_is_not_redialled_at_its_pace() {
+    let _serial = SERIAL.lock().await;
+    let (_, pb) = pairs();
+    let ok = |body: &str| answer("200 OK", body);
+    let keepalive = ok("{\"event\":\"keepalive\"}\n");
+    let message = ok(&event(&pb, &[7; 9]));
+    let cases = [
+        ("a keepalive", vec![keepalive], 4),
+        ("a message", vec![message.clone()], 4),
+        (
+            "a message, then no such id",
+            std::iter::repeat_n(vec![message, answer("400 Bad Request", "")], 20)
+                .flatten()
+                .collect::<Vec<_>>(),
+            8,
+        ),
+    ];
+    let mut held = Vec::new();
+    for (what, answers, most) in cases {
+        let server = scripted(answers);
+        let c = carrier(
+            &format!("http://127.0.0.1:{}", server.port),
+            Duration::from_secs(45),
+        );
+        let (_, pb) = pairs();
+        held.push((
+            what,
+            most,
+            server,
+            tokio::spawn(async move {
+                let mut s = c.hold(&pb);
+                while next_item(&mut s, Duration::from_secs(30)).await.is_some() {}
+            }),
+        ));
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for (what, most, server, reader) in held {
+        let n = server.asked.lock().unwrap().len();
+        assert!((3..=most).contains(&n), "{what}: asked {n} times in 5 s");
+        reader.abort();
+    }
+    wait_for("the 5B threads to end", Duration::from_secs(8), || {
+        threads_5b() == 0
+    })
+    .await;
+}
+
+/// §12 counts what passes the sockets, to the byte, and that is all of it: a TLS handshake, whose
+/// size the server chooses, and an answer that breaks off are in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_metered_count_is_what_passed_the_sockets() {
+    let _serial = SERIAL.lock().await;
+    let (pa, pb) = pairs();
+    let server = scripted(vec![
+        answer("200 OK", &event(&pb, &[7; 9])),
+        answer("200 OK", "{}"),
+        answer("500 Oh", "no"),
+        b"HTTP/1.1 2".to_vec(),
+    ]);
+    let c = carrier(
+        &format!("http://127.0.0.1:{}", server.port),
+        Duration::from_secs(45),
+    );
+    assert_eq!(c.drain(&pb).await.unwrap(), vec![vec![7u8; 9]]);
+    c.flush(&pa, vec![put(1, 300)]).await;
+    let _ = c.health().await;
+    let _ = c.health().await;
+    assert_eq!(server.asked.lock().unwrap().len(), 4);
+    assert_eq!(c.stats().wire_bytes, server.passed.load(Ordering::SeqCst));
+
+    // The first flight of a server with a long chain: a message of 60,000 bytes in TLS records.
+    let mut flight = Vec::new();
+    let mut message = vec![11u8, 0, 0xea, 0x60];
+    message.resize(4 + 60_000, 0);
+    for part in message.chunks(16_000) {
+        flight.extend_from_slice(&[22, 3, 3]);
+        flight.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        flight.extend_from_slice(part);
+    }
+    let server = scripted(vec![flight]);
+    let url = format!("https://127.0.0.1:{}", server.port);
+    for five_b in [false, true] {
+        let c = carrier(&url, Duration::from_secs(45));
+        if five_b {
+            let mut s = c.hold(&pb);
+            assert!(matches!(
+                next_item(&mut s, Duration::from_secs(5)).await,
+                Some(Err(CarrierError::Retry(_)))
+            ));
+        } else {
+            assert!(matches!(c.drain(&pb).await, Err(CarrierError::Retry(_))));
+        }
+        let n = c.stats().wire_bytes;
+        assert!(n > 60_000, "5B {five_b}: {n}");
+
+        // With a budget the connection stops in the middle of it.
+        let c = carrier(&url, Duration::from_secs(45));
+        c.set_wire_limit(20_000);
+        if five_b {
+            let mut s = c.hold(&pb);
+            match next_item(&mut s, Duration::from_secs(5)).await {
+                Some(Err(CarrierError::Retry(why))) => assert!(why.contains("budget"), "{why}"),
+                other => panic!("unexpected {:?}", other.map(|r| r.map(|f| f.len()))),
+            }
+            assert!(next_item(&mut s, Duration::from_secs(5)).await.is_none());
+        } else {
+            assert!(matches!(c.drain(&pb).await, Err(CarrierError::Retry(_))));
+        }
+        assert_eq!(c.stats().wire_bytes, 20_000, "5B {five_b}");
+    }
+}
+
 // ---------------------------------------------------------------- the smoke log (§6.4)
 
 fn ms(d: Duration) -> String {
@@ -1183,4 +1360,34 @@ async fn smoke_log() {
     assert_eq!(threads_holding, 1);
     assert!(matches!(got5b, Some(Ok(_))));
     assert_eq!(rss_taken, 40);
+}
+
+/// A server that sends a byte of its TLS handshake now and then: the request ends when its time is
+/// over, and with it the round that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handshake_that_never_ends_ends_with_the_request() {
+    let _serial = SERIAL.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let _ = conn.read(&mut [0u8; 4096]);
+        // the head of a record of 16,000 bytes and of a message of 60,000
+        let _ = conn.write_all(&[22, 3, 3, 0x3e, 0x80, 2, 0, 0xea, 0x60]);
+        for _ in 0..150 {
+            if conn.write_all(&[0]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let (_, pb) = pairs();
+    let mut cfg = NtfyConfig::new(format!("https://127.0.0.1:{port}"));
+    cfg.connect_timeout = Duration::from_secs(1);
+    cfg.request_timeout = Duration::from_secs(2);
+    let c = NtfyCarrier::new(cfg).unwrap();
+    let began = Instant::now();
+    let end = tokio::time::timeout(Duration::from_secs(10), c.drain(&pb)).await;
+    assert!(matches!(end, Ok(Err(CarrierError::Retry(_)))), "{end:?}");
+    assert!(began.elapsed() >= Duration::from_millis(900));
 }

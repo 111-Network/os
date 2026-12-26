@@ -75,7 +75,8 @@ pub const THREAD_5B: &str = "111d-ntfy-5b";
 pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(45);
 /// 5A and 5B: TCP connect plus the TLS handshake.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// 5A: one whole request, from the DNS lookup to the end of the response body.
+/// 5A: one whole request, from the DNS lookup to the end of the response body; and at most this long
+/// from the connection on, whatever a server does below HTTP ([`CountedTcp`]).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One NDJSON line: a message event is ≈ 4,096 B of body plus ≈ 200 B of JSON.
@@ -96,14 +97,12 @@ const MAX_SERVER_URL: usize = 2048;
 /// 5B reconnect back-off bounds (the `tcp-lan` dial bounds, `M/link/tcp_lan.rs:128-129`).
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A 5B connection that lasted this long starts the back-off over.
+const BACKOFF_FRESH: Duration = Duration::from_secs(600);
 /// Deliveries the 5B thread queues ahead of the consumer (backpressure beyond: the socket).
 const HOLD_QUEUE: usize = 16;
 /// Request records kept when [`NtfyConfig::trace`] is on (the smoke log's instrument).
 const TRACE_CAP: usize = 64;
-/// The request header bytes ureq adds that this module does not see (`Host`, `User-Agent`,
-/// `Accept`, `Accept-Encoding`, `Content-Length`, the line ends): a fixed estimate for the
-/// metered count (§12), on the high side.
-pub const REQUEST_HEAD_EXTRA: u64 = 160;
 
 // ---------------------------------------------------------------- topics (§6.2 "Topic")
 
@@ -501,23 +500,6 @@ enum Line {
     Eof,
 }
 
-/// A response body whose every byte counts in [`NtfyStats::wire_bytes`] as it is read (§12): a
-/// line dropped as too long, and what came before an answer broke or went over its cap, too.
-struct Counted<'a, R> {
-    body: R,
-    wire: &'a AtomicU64,
-    read: usize,
-}
-
-impl<R: io::Read> io::Read for Counted<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.body.read(buf)?;
-        bump(self.wire, n as u64);
-        self.read += n;
-        Ok(n)
-    }
-}
-
 /// Read one `\n`-terminated line of at most `cap` bytes into `out`, never allocating past `cap`;
 /// a longer line is consumed and dropped ([`Line::TooLong`]); past [`MAX_DISCARD`] dropped bytes
 /// the read fails (a hostile stream never ends a line).
@@ -740,10 +722,9 @@ pub struct NtfyStats {
     pub keepalive_gap_ms: u64,
     /// 5B connections opened after the first.
     pub reconnects: u64,
-    /// Carrier bytes both ways (§12 metered budget): request lines and headers as sent (the
-    /// fixed headers ureq adds estimated at [`REQUEST_HEAD_EXTRA`]), request bodies, response
-    /// status lines, headers and every body byte read, a dropped line's or a broken answer's
-    /// included. Counted for failed requests too (fail closed).
+    /// Carrier bytes both ways (§12 metered budget), as they pass the socket ([`CountedTcp`]): the
+    /// TLS handshake, whose size the server chooses, and a failed request's too. What the kernel
+    /// adds (TCP and IP headers) and name lookups are not in it.
     pub wire_bytes: u64,
 }
 
@@ -759,7 +740,33 @@ struct Counters {
     keepalives: AtomicU64,
     keepalive_gap_ms: AtomicU64,
     reconnects: AtomicU64,
-    wire_bytes: AtomicU64,
+}
+
+/// What passes this carrier's sockets (§12).
+#[derive(Debug)]
+struct Wire {
+    /// [`NtfyStats::wire_bytes`].
+    bytes: AtomicU64,
+    /// No connection goes on once `bytes` is here: the metered budget the daemon has left
+    /// (`u64::MAX`: none). A buffer that is being written goes out whole, and two connections that
+    /// read at the same moment can each take what is left.
+    limit: AtomicU64,
+}
+
+impl Wire {
+    fn spent(&self) -> bool {
+        self.left().is_err()
+    }
+
+    /// The bytes that may still pass, never 0. Asked before every wait: a server can keep a
+    /// connection busy below HTTP, where no line and no answer ever ends.
+    fn left(&self) -> io::Result<usize> {
+        let limit = self.limit.load(Ordering::Acquire);
+        match limit.saturating_sub(self.bytes.load(Ordering::Relaxed)) {
+            0 => Err(io::Error::other("the metered budget is spent")),
+            n => Ok(n.try_into().unwrap_or(usize::MAX)),
+        }
+    }
 }
 
 fn bump(c: &AtomicU64, by: u64) {
@@ -787,9 +794,7 @@ struct Inner {
     counters: Counters,
     trace: Option<Mutex<VecDeque<RequestRecord>>>,
     slot: Arc<HoldSlot>,
-    /// The 5B thread stops once [`NtfyStats::wire_bytes`] reaches this (§12: the metered budget
-    /// the daemon has left; `u64::MAX`: none).
-    wire_limit: AtomicU64,
+    wire: Arc<Wire>,
 }
 
 /// What the 5B held stream of [`NtfyCarrier::hold_owned`] yields besides errors.
@@ -866,18 +871,31 @@ impl NtfyCarrier {
             .timeout_connect(Some(cfg.connect_timeout))
             .timeout_global(Some(cfg.request_timeout))
             .build();
+        let wire = Arc::new(Wire {
+            bytes: AtomicU64::new(0),
+            limit: AtomicU64::new(u64::MAX),
+        });
+        let agent = ureq::Agent::with_parts(
+            config,
+            tls_over(CountedTcp {
+                wire: wire.clone(),
+                stop: None,
+                within: Some(cfg.request_timeout),
+            }),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
         Ok(NtfyCarrier {
             inner: Arc::new(Inner {
                 server,
                 auth,
-                agent: ureq::Agent::new_with_config(config),
+                agent,
                 keepalive: cfg.keepalive,
                 connect_timeout: cfg.connect_timeout,
                 cursors: Mutex::new(HashMap::new()),
                 counters: Counters::default(),
                 trace: cfg.trace.then(|| Mutex::new(VecDeque::new())),
                 slot: cfg.hold_slot,
-                wire_limit: AtomicU64::new(u64::MAX),
+                wire,
             }),
         })
     }
@@ -942,7 +960,7 @@ impl NtfyCarrier {
             keepalives: g(&c.keepalives),
             keepalive_gap_ms: g(&c.keepalive_gap_ms),
             reconnects: g(&c.reconnects),
-            wire_bytes: g(&c.wire_bytes),
+            wire_bytes: g(&self.inner.wire.bytes),
         }
     }
 
@@ -972,11 +990,11 @@ impl NtfyCarrier {
         }
     }
 
-    /// The 5B thread stops (and its stream ends with `Err(Retry)`) once
-    /// [`NtfyStats::wire_bytes`] reaches `limit` (§12; the daemon sets it from the metered budget
-    /// left; `u64::MAX`: no limit). Checked before every connect and after every line read.
+    /// Nothing passes a socket any more once [`NtfyStats::wire_bytes`] reaches `limit` (§12; the
+    /// daemon sets it from the metered budget left; `u64::MAX`: no limit): a request under way fails
+    /// as if the route were gone, and the 5B thread ends, its stream with `Err(Retry)`.
     pub fn set_wire_limit(&self, limit: u64) {
-        self.inner.wire_limit.store(limit, Ordering::Release);
+        self.inner.wire.limit.store(limit, Ordering::Release);
     }
 
     /// The server's health route, `GET <server>/v1/health` (one request, in `spawn_blocking`):
@@ -1093,21 +1111,11 @@ fn base_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         .max_idle_connections_per_host(0)
 }
 
-/// The bytes of a request's line and headers (§12 metered count): `METHOD url HTTP/1.1`, the
-/// token header when set, and [`REQUEST_HEAD_EXTRA`].
-fn request_head_bytes(method: &str, url: &str, auth: Option<&Zeroizing<String>>) -> u64 {
-    let auth = auth.map_or(0, |a| "Authorization: ".len() + a.len() + 2);
-    (method.len() + 1 + url.len() + 11 + auth) as u64 + REQUEST_HEAD_EXTRA
-}
-
-/// The bytes of a response's status line and headers as received (§12 metered count).
-fn response_head_bytes<B>(resp: &ureq::http::Response<B>) -> u64 {
-    let headers: usize = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| k.as_str().len() + 2 + v.as_bytes().len() + 2)
-        .sum();
-    (17 + headers + 2) as u64
+/// ureq's default chain for this build (a CONNECT proxy, TCP, rustls) with our TCP step.
+fn tls_over(tcp: CountedTcp) -> impl Connector<(), Out = impl Transport> {
+    ().chain(ConnectProxyConnector::default())
+        .chain(tcp)
+        .chain(RustlsConnector::default())
 }
 
 impl Inner {
@@ -1159,24 +1167,12 @@ impl Inner {
         req.call()
     }
 
-    /// `body` with its bytes counted as they are read ([`Counted`]).
-    fn counted<R>(&self, body: R) -> Counted<'_, R> {
-        Counted {
-            body,
-            wire: &self.counters.wire_bytes,
-            read: 0,
-        }
-    }
-
     /// Read an answer whose body says nothing here, at most [`MAX_PUBLISH_ANSWER`] of it, and
     /// drop it: the bytes read.
     fn discard(&self, resp: ureq::http::Response<ureq::Body>) -> usize {
-        let mut body = self.counted(resp.into_body().into_reader());
-        let _ = io::copy(
-            &mut io::Read::take(&mut body, MAX_PUBLISH_ANSWER),
-            &mut io::sink(),
-        );
-        body.read
+        let mut body = io::Read::take(resp.into_body().into_reader(), MAX_PUBLISH_ANSWER);
+        let _ = io::copy(&mut body, &mut io::sink());
+        (MAX_PUBLISH_ANSWER - body.limit()) as usize
     }
 
     /// One publish (blocking).
@@ -1187,14 +1183,9 @@ impl Inner {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a.as_str());
         }
-        bump(
-            &self.counters.wire_bytes,
-            request_head_bytes("POST", &url, self.auth.as_ref()) + body.len() as u64 + 26,
-        );
         match req.send(body) {
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                bump(&self.counters.wire_bytes, response_head_bytes(&resp));
                 let received = self.discard(resp);
                 self.record(RequestRecord {
                     method: "POST",
@@ -1251,10 +1242,6 @@ impl Inner {
     fn health_blocking(&self) -> Result<(), CarrierError> {
         let url = format!("{}/v1/health", self.server);
         let started = Instant::now();
-        bump(
-            &self.counters.wire_bytes,
-            request_head_bytes("GET", &url, self.auth.as_ref()),
-        );
         let resp = match self.get(&self.agent, &url) {
             Ok(r) => r,
             Err(e) => {
@@ -1271,7 +1258,6 @@ impl Inner {
             }
         };
         let status = resp.status().as_u16();
-        bump(&self.counters.wire_bytes, response_head_bytes(&resp));
         let received = self.discard(resp);
         self.record(RequestRecord {
             method: "GET",
@@ -1297,10 +1283,6 @@ impl Inner {
             since.query()
         );
         let started = Instant::now();
-        bump(
-            &self.counters.wire_bytes,
-            request_head_bytes("GET", &url, self.auth.as_ref()),
-        );
         let resp = match self.get(&self.agent, &url) {
             Ok(r) => r,
             Err(e) => {
@@ -1317,7 +1299,6 @@ impl Inner {
             }
         };
         let status = resp.status().as_u16();
-        bump(&self.counters.wire_bytes, response_head_bytes(&resp));
         if let Some(err) = status_outcome(status).error() {
             self.record(RequestRecord {
                 method: "GET",
@@ -1334,14 +1315,14 @@ impl Inner {
             }
             return Err(err);
         }
-        let mut reader = BufReader::new(
-            self.counted(
-                resp.into_body()
-                    .into_with_config()
-                    .limit(MAX_DRAIN_BYTES)
-                    .reader(),
-            ),
-        );
+        // the whole of it, counted for the trace
+        let mut reader = BufReader::new(io::Read::take(
+            resp.into_body()
+                .into_with_config()
+                .limit(MAX_DRAIN_BYTES)
+                .reader(),
+            u64::MAX,
+        ));
         let mut polled = Polled::default();
         let mut line = Vec::new();
         let mut cut = None;
@@ -1372,7 +1353,7 @@ impl Inner {
             kind: "poll",
             status: Some(status),
             sent: 0,
-            received: reader.get_ref().read,
+            received: (u64::MAX - reader.get_ref().limit()) as usize,
             latency: started.elapsed(),
             error: cut.clone(),
         });
@@ -1538,7 +1519,7 @@ impl Drop for HoldFlag {
 
 /// The 5B thread's end when its stream is dropped (§6.3: no socket and no thread while off): the
 /// thread's blocked read has no other wake before the server's next line or the read timeout, so
-/// [`HeldTcp`] shows the socket it opens here and [`StreamStop::stop`] shuts it down.
+/// [`CountedTcp`] shows the socket it opens here and [`StreamStop::stop`] shuts it down.
 #[derive(Debug)]
 struct StreamStop(
     /// The socket of the open connection (dead while there is none); `None` once stopped.
@@ -1666,16 +1647,10 @@ enum StreamEnd {
     Rejected(&'static str),
     /// The saved id is gone: reconnect at once with `since=all`.
     SinceMiss,
-    /// A drop or a transient refusal: reconnect after the back-off. `progress`: an event arrived
-    /// after the open, so the back-off starts over.
-    Dropped { progress: bool, why: String },
-    /// [`Inner::wire_limit`] reached (§12): the thread ends.
+    /// A drop or a transient refusal: reconnect after the back-off.
+    Dropped(String),
+    /// [`Wire::limit`] reached (§12): the thread ends.
     Budget,
-}
-
-/// The metered budget the daemon left is spent ([`NtfyCarrier::set_wire_limit`]).
-fn over_budget(inner: &Inner) -> bool {
-    inner.counters.wire_bytes.load(Ordering::Relaxed) >= inner.wire_limit.load(Ordering::Acquire)
 }
 
 /// The 5B thread: hold, read, reconnect with back-off, until the stream is dropped or refused.
@@ -1691,11 +1666,12 @@ fn hold_thread(
         .build();
     let agent = ureq::Agent::with_parts(
         config,
-        // ureq's default chain for this build (a CONNECT proxy, TCP, rustls) with our TCP step
-        ().chain(ConnectProxyConnector::default())
-            .chain(HeldTcp(stop))
-            .chain(RustlsConnector::default())
-            .chain(ReadCap(inner.keepalive.saturating_mul(3))),
+        tls_over(CountedTcp {
+            wire: inner.wire.clone(),
+            stop: Some(stop),
+            within: None,
+        })
+        .chain(ReadCap(inner.keepalive.saturating_mul(3))),
         ureq::unversioned::resolver::DefaultResolver::default(),
     );
     let mut since = inner.since(topic);
@@ -1705,7 +1681,7 @@ fn hold_thread(
         if tx.is_closed() {
             return;
         }
-        if over_budget(inner) {
+        if inner.wire.spent() {
             let _ = tx.blocking_send(Err(CarrierError::Retry(
                 "ntfy: 5B: the metered budget is spent".into(),
             )));
@@ -1715,6 +1691,7 @@ fn hold_thread(
             bump(&inner.counters.reconnects, 1);
         }
         first = false;
+        let opened = Instant::now();
         match stream_once(inner, &agent, topic, &mut since, tx) {
             StreamEnd::Closed => return,
             // the next turn of the loop reports it and ends
@@ -1726,19 +1703,25 @@ fn hold_thread(
             StreamEnd::SinceMiss => {
                 inner.since_missed(topic);
                 since = Since::All;
-                backoff = BACKOFF_MIN;
                 if tx.blocking_send(Err(CarrierError::SinceMiss)).is_err() {
                     return;
                 }
             }
-            StreamEnd::Dropped { progress, why } => {
-                if progress {
+            // so does this one
+            StreamEnd::Dropped(_) if inner.wire.spent() => {}
+            StreamEnd::Dropped(why) => {
+                // Each connection is a TLS handshake, and all that comes over it is the server's
+                // to choose: only the time it lasted says that it was one worth having. The
+                // back-off is from start to start, so a server that cuts each after 50 s costs
+                // little of the stream.
+                let lasted = opened.elapsed();
+                if lasted >= BACKOFF_FRESH {
                     backoff = BACKOFF_MIN;
                 }
                 if tx.blocking_send(Err(CarrierError::Retry(why))).is_err() {
                     return;
                 }
-                match cancel.recv_timeout(backoff) {
+                match cancel.recv_timeout(backoff.saturating_sub(lasted).max(BACKOFF_MIN)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     _ => return,
                 }
@@ -1774,40 +1757,26 @@ fn stream_once(
         latency: started.elapsed(),
         error,
     };
-    bump(
-        &inner.counters.wire_bytes,
-        request_head_bytes("GET", &url, inner.auth.as_ref()),
-    );
     let resp = match inner.get(agent, &url) {
         Ok(r) => r,
         Err(e) => {
             inner.record(record(None, Some(e.to_string())));
-            return StreamEnd::Dropped {
-                progress: false,
-                why: format!("ntfy: 5B: {e}"),
-            };
+            return StreamEnd::Dropped(format!("ntfy: 5B: {e}"));
         }
     };
     let status = resp.status().as_u16();
-    bump(&inner.counters.wire_bytes, response_head_bytes(&resp));
     inner.record(record(Some(status), None));
     match status_outcome(status) {
         Outcome::Ok => {}
         _ if status == 400 && matches!(since, Since::Id(_)) => return StreamEnd::SinceMiss,
-        Outcome::Retry(why) => {
-            return StreamEnd::Dropped {
-                progress: false,
-                why,
-            }
-        }
+        Outcome::Retry(why) => return StreamEnd::Dropped(why),
         Outcome::Rejected(why) => return StreamEnd::Rejected(why),
     }
     if tx.blocking_send(Ok(Msg::Opened)).is_err() {
         return StreamEnd::Closed;
     }
-    let mut reader = BufReader::new(inner.counted(resp.into_body().into_reader()));
+    let mut reader = BufReader::new(resp.into_body().into_reader());
     let mut line = Vec::new();
-    let mut progress = false;
     let mut last_keepalive: Option<Instant> = None;
     loop {
         if tx.is_closed() {
@@ -1815,15 +1784,11 @@ fn stream_once(
         }
         match read_line_capped(&mut reader, &mut line, MAX_LINE) {
             Ok(Line::Eof) => {
-                return StreamEnd::Dropped {
-                    progress,
-                    why: "ntfy: 5B: the stream ended".into(),
-                }
+                return StreamEnd::Dropped("ntfy: 5B: the stream ended".into());
             }
             Ok(Line::TooLong) => bump(&inner.counters.malformed, 1),
             Ok(Line::Complete) => match parse_event(&line, topic) {
                 Event::Keepalive => {
-                    progress = true;
                     bump(&inner.counters.keepalives, 1);
                     let now = Instant::now();
                     if let Some(prev) = last_keepalive {
@@ -1836,7 +1801,6 @@ fn stream_once(
                     last_keepalive = Some(now);
                 }
                 Event::Message { id, frames } => {
-                    progress = true;
                     let frames = frames.unwrap_or_else(|_| {
                         bump(&inner.counters.malformed, 1);
                         Vec::new()
@@ -1859,11 +1823,11 @@ fn stream_once(
                 } else {
                     format!("ntfy: 5B: {e}")
                 };
-                return StreamEnd::Dropped { progress, why };
+                return StreamEnd::Dropped(why);
             }
         }
         // after the line was handed on: what was read is not read again
-        if over_budget(inner) {
+        if inner.wire.spent() {
             return StreamEnd::Budget;
         }
     }
@@ -1895,13 +1859,20 @@ impl<In: Transport> Connector<In> for ReadCap {
 /// Least time one address of a host is given to connect.
 const MIN_CONNECT: Duration = Duration::from_millis(10);
 
-/// The TCP step of the 5B chain: ureq's own keeps its socket to itself, this one shows it to
-/// [`StreamStop`]. A connection the proxy step already made (through this same step) passes.
+/// The TCP step of both chains: ureq's own keeps its socket to itself, this one counts what passes
+/// it and shows the held stream's to its [`StreamStop`]. A connection the proxy step already made
+/// (through this same step) passes.
 #[derive(Debug)]
-struct HeldTcp(Arc<StreamStop>);
+struct CountedTcp {
+    wire: Arc<Wire>,
+    stop: Option<Arc<StreamStop>>,
+    /// How long a connection may last. ureq gives every read inside a TLS handshake the same
+    /// timeout, so a server that sends a byte now and then never meets it.
+    within: Option<Duration>,
+}
 
-impl<In: Transport> Connector<In> for HeldTcp {
-    type Out = Either<In, HeldSocket>;
+impl<In: Transport> Connector<In> for CountedTcp {
+    type Out = Either<In, CountedSocket>;
 
     fn connect(
         &self,
@@ -1929,10 +1900,14 @@ impl<In: Transport> Connector<In> for HeldTcp {
                 Ok(s) => {
                     s.set_nodelay(details.config.no_delay())?;
                     let stream = Arc::new(s);
-                    self.0.opened(&stream)?;
+                    if let Some(stop) = &self.stop {
+                        stop.opened(&stream)?;
+                    }
                     let c = details.config;
-                    return Ok(Some(Either::B(HeldSocket {
+                    return Ok(Some(Either::B(CountedSocket {
                         stream,
+                        wire: self.wire.clone(),
+                        until: self.within.map(|d| Instant::now() + d),
                         buffers: LazyBuffers::new(c.input_buffer_size(), c.output_buffer_size()),
                     })));
                 }
@@ -1943,11 +1918,30 @@ impl<In: Transport> Connector<In> for HeldTcp {
     }
 }
 
-/// [`HeldTcp`]'s connection: a blocking socket whose every wait has ureq's timeout.
+/// [`CountedTcp`]'s connection: a blocking socket whose every wait has ureq's timeout.
 #[derive(Debug)]
-struct HeldSocket {
+struct CountedSocket {
     stream: Arc<TcpStream>,
+    wire: Arc<Wire>,
+    /// [`CountedTcp::within`], from the connect on.
+    until: Option<Instant>,
     buffers: LazyBuffers,
+}
+
+impl CountedSocket {
+    /// How long the next wait may be: ureq's timeout or what is left of the connection's time, the
+    /// shorter one.
+    fn patience(&self, timeout: NextTimeout) -> Result<Option<Duration>, ureq::Error> {
+        let asked = timeout.not_zero().map(|t| *t);
+        let Some(until) = self.until else {
+            return Ok(asked);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+        }
+        Ok(Some(asked.map_or(left, |a| a.min(left))))
+    }
 }
 
 /// A socket error as ureq names it: a wait that ran out is [`ureq::Error::Timeout`].
@@ -1958,32 +1952,46 @@ fn socket_error(e: io::Error, timeout: NextTimeout) -> ureq::Error {
     }
 }
 
-impl Transport for HeldSocket {
+impl Transport for CountedSocket {
     fn buffers(&mut self) -> &mut dyn Buffers {
         &mut self.buffers
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.stream
-            .set_write_timeout(timeout.not_zero().map(|t| *t))?;
-        let out = &self.buffers.output()[..amount];
-        io::Write::write_all(&mut &*self.stream, out).map_err(|e| socket_error(e, timeout))
+        self.wire.left()?;
+        // before the write: what of a failed one went out nobody tells
+        bump(&self.wire.bytes, amount as u64);
+        let mut sent = 0;
+        while sent < amount {
+            self.stream.set_write_timeout(self.patience(timeout)?)?;
+            let out = &self.buffers.output()[sent..amount];
+            match io::Write::write(&mut &*self.stream, out) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(socket_error(e, timeout)),
+            }
+        }
+        Ok(())
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.stream
-            .set_read_timeout(timeout.not_zero().map(|t| *t))?;
+        let left = self.wire.left()?;
+        self.stream.set_read_timeout(self.patience(timeout)?)?;
         let n = loop {
-            match io::Read::read(&mut &*self.stream, self.buffers.input_append_buf()) {
+            let room = self.buffers.input_append_buf();
+            let most = room.len().min(left);
+            match io::Read::read(&mut &*self.stream, &mut room[..most]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 r => break r.map_err(|e| socket_error(e, timeout))?,
             }
         };
+        bump(&self.wire.bytes, n as u64);
         self.buffers.input_appended(n);
         Ok(n > 0)
     }
 
-    /// Asked before a connection is used again: a held stream's never is.
+    /// Asked before a connection is used again: none ever is.
     fn is_open(&mut self) -> bool {
         false
     }

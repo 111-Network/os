@@ -714,5 +714,9 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
   length and version stay; an older release reads 0x02 as an unclean stop and jumps from the real value, which is safe. Rejected: writing
   every peer packet by packet until its floor ends (one silent peer kept that cost for good), and a new file version (an older release could
   not read it after a revert). `2-identity/README.md` §13.1, A12.
+- **The numbers of the carrier's new limits (2026-12-26; security.md S5, S6; built until the owner flips them):** between two checks that only a change of
+  the network asked for, 5 s to 15 min: a hub whose uplink flaps for hours with nothing to carry can take up to 15 min to fetch what waits for it, unless
+  somebody presses "Check now"; a shorter bound costs data whenever a neighbour plays with the network. And §12's "bodies and headers" now means every
+  byte at the socket, TLS included, so a cap is reached somewhat earlier than before (about 6 KB more for each connection).
 - **Layers 8 and 9 are locked (D38, D39)**: Layer 8's board is written (T0 next); Layer 9's board comes next; no Layer 9 code before its board.
 - **The cross-layer test system (D36, D37)**: building per `plan/cross-layer/test-system/TASKS.md`.

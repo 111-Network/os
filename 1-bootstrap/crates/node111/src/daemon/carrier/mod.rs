@@ -24,7 +24,8 @@
 //!   the writes are serialised and each writes the state current when it runs.
 //! - **One driver task** that waits on the debounced netlink subscription (row D4,
 //!   `netwatch::Consumer::Carrier`; on a Termux hub whose bind failed, its coarse poll), the
-//!   fabric's events, and in 5B the held stream; no timer of its own.
+//!   fabric's events, and in 5B the held stream; no timer of its own but the one-shot wait of a
+//!   network change that came too soon after the last (`pace.rs`): anybody on the LAN can make one.
 //! - **5A (§3.1, §6.2 "5A flush")**: a flush on a debounced address or route change (the §3.2
 //!   check is the flush's first drain: one request when nothing is owed), on
 //!   `FabricEvent::Forward` for a `carrier` pair, on "Flush now", on the Termux poll. A flush is:
@@ -51,8 +52,9 @@
 //!   `forward_take` returned is consumed on take and never posted again (C7).
 //! - **Before every flush (§6.1 rule 6, §12)**, before each pair of a round, and before a 5B
 //!   hold: the consent owed now, the metered budget ([`crate::daemon::relay::metered`]: carrier
-//!   bytes both ways in a rolling 24 h `CLOCK_BOOTTIME` window, persisted, plus the bytes moved
-//!   and not yet saved; past the cap no flush) and the licensed-board rule (no override; v1 has
+//!   bytes both ways, as the sockets count them, in a rolling 24 h `CLOCK_BOOTTIME` window,
+//!   persisted, plus the bytes moved and not yet saved; past the cap no flush, and a connection
+//!   that reaches it stops there) and the licensed-board rule (no override; v1 has
 //!   no sealed LoRa path, so the daemon's rule is structural and refuses nothing, a seam in
 //!   [`RuntimeOptions::licensed`]).
 //! - **What it saves (§6.2, C13)**: the last id per inbound topic in `state/relay.json`, only after
@@ -72,6 +74,7 @@
 //! ([`FabricHandOff::dropped`]); either way the drain's cursor moves past it.
 
 pub mod ntfy;
+mod pace;
 
 pub use mesh111::fabric::{CarrierFrame, ForwardDone};
 
@@ -83,6 +86,7 @@ use crate::daemon::relay::settings::{
     self as rs, CarrierKind, CarrierMode, ConsentKind, MeteredMatch, RelaySettings, SettingsError,
 };
 use crate::daemon::relay::{self, consent, gateway, metered};
+use crate::util::clock;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
@@ -305,6 +309,9 @@ pub struct RuntimeOptions {
     pub connect_timeout: Duration,
     /// 5A global timeout per request.
     pub request_timeout: Duration,
+    /// The shortest and the longest wait between two rounds that only a change of the network asked
+    /// for (`pace.rs`).
+    pub net_wait: (Duration, Duration),
     /// The licensed-board rule (§12): `true` refuses every flush (no override). The daemon's is
     /// structural in v1 (no Layer 7 path rides a board: no sealed LoRa path), so it never refuses.
     pub licensed: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -323,6 +330,7 @@ impl RuntimeOptions {
             keepalive: ntfy::DEFAULT_KEEPALIVE,
             connect_timeout: ntfy::DEFAULT_CONNECT_TIMEOUT,
             request_timeout: ntfy::DEFAULT_REQUEST_TIMEOUT,
+            net_wait: (Duration::from_secs(5), Duration::from_secs(15 * 60)),
             licensed: Arc::new(|| false),
             metered_active: Arc::new(metered::active_by_default_route),
         }
@@ -572,8 +580,11 @@ impl CarrierRuntime {
             held: Mutex::new(None),
             queue: Mutex::new(Queue::default()),
             running: AtomicBool::new(false),
+            net_pace: Mutex::new(pace::Pace::new(self.opts.net_wait)),
             flush_lock: tokio::sync::Mutex::new(()),
             counted: AtomicU64::new(0),
+            over: Mutex::new(Vec::new()),
+            repaced: tokio::sync::Notify::new(),
             rehold: tokio::sync::Notify::new(),
             driver: Mutex::new(None),
         });
@@ -633,12 +644,7 @@ impl CarrierRuntime {
         if s.metered().is_empty() {
             return None;
         }
-        let unsaved = b.map_or(0, |b| {
-            b.carrier
-                .stats()
-                .wire_bytes
-                .saturating_sub(b.counted.load(Ordering::SeqCst))
-        });
+        let unsaved = b.map_or(0, Built::unsaved);
         metered::remaining(
             s.metered(),
             s.metered_window(),
@@ -648,7 +654,7 @@ impl CarrierRuntime {
         )
     }
 
-    /// Hand the 5B thread the byte count it stops at (§12: the budget left; module doc).
+    /// Hand the carrier the byte count its sockets stop at (§12: the budget left; module doc).
     fn update_wire_limit(&self, b: &Built) {
         let left = self.settings().and_then(|s| self.remaining(&s, Some(b)));
         let limit = left.map_or(u64::MAX, |l| b.carrier.stats().wire_bytes.saturating_add(l));
@@ -660,8 +666,36 @@ impl CarrierRuntime {
         b.is_some_and(|b| b.request(r))
     }
 
-    /// One round of queued work (module doc), under the built carrier's flush lock.
-    async fn round(&self, b: &Arc<Built>, q: Queue) {
+    /// Which metered rules hold now. What passed until here is saved for those that held before: a
+    /// link is charged for what went over it, to the two seconds a change of the route is debounced.
+    async fn look(&self, b: &Built) {
+        let now: Vec<MeteredMatch> = self.settings().map_or_else(Vec::new, |s| {
+            let rules = s.metered().iter().map(|l| &l.matcher);
+            rules
+                .filter(|m| (self.opts.metered_active)(m))
+                .cloned()
+                .collect()
+        });
+        if *lock(&b.over) != now {
+            if b.unsaved() > 0 {
+                self.persist(b, &[]).await;
+            }
+            *lock(&b.over) = now;
+        }
+        self.update_wire_limit(b);
+    }
+
+    /// The carrier did not answer. A budget that was spent on the way is a refusal and shown as one.
+    fn unanswered(&self, b: &Built, e: &CarrierError) {
+        if self.refusal_of(Some(b)).is_none() {
+            gateway::record_check(Err(reason(e).to_string()));
+            relay::changed();
+        }
+    }
+
+    /// One round of queued work (module doc), under the built carrier's flush lock. Whether frames
+    /// moved.
+    async fn round(&self, b: &Arc<Built>, q: Queue) -> bool {
         bump(&self.counters.rounds);
         let pairs = b.carrier_pairs();
         b.forget_unpaired(&pairs);
@@ -676,9 +710,10 @@ impl CarrierRuntime {
         }
         let health = q.check && work.iter().all(|(_, post)| *post);
         if work.is_empty() && !health {
-            return;
+            return false;
         }
         let held_pair = held.and_then(|h| lock(&b.pairs).get(&h).cloned());
+        self.look(b).await;
         if let Some(r) = self.refusal_of(Some(b)) {
             bump(&self.counters.refused);
             eprintln!("111 carrier: no flush ({r:?})");
@@ -686,13 +721,15 @@ impl CarrierRuntime {
             let touched: Vec<Arc<Pair>> = held_pair.into_iter().collect();
             self.persist(b, &touched).await;
             relay::changed();
-            return;
+            return false;
         }
         let mut touched: Vec<Arc<Pair>> = Vec::new();
         let mut moved = false;
         if health {
-            let outcome = b.carrier.health().await;
-            gateway::record_check(outcome.map_err(|e| reason(&e).to_string()));
+            match b.carrier.health().await {
+                Ok(()) => gateway::record_check(Ok(())),
+                Err(e) => self.unanswered(b, &e),
+            }
         }
         for (peer, post_only) in work {
             // torn down meanwhile (the gateway or the carrier switched off): nothing more is sent
@@ -738,6 +775,7 @@ impl CarrierRuntime {
             gateway::set_pending(n);
         }
         relay::changed();
+        moved
     }
 
     async fn repost(&self, b: &Built, peer: NodeId) {
@@ -760,7 +798,7 @@ impl CarrierRuntime {
                 d.frames > 0
             }
             Err(e) => {
-                gateway::record_check(Err(reason(&e).to_string()));
+                self.unanswered(b, &e);
                 return false;
             }
         };
@@ -772,7 +810,7 @@ impl CarrierRuntime {
         if posted.taken > 0 && b.alive.load(Ordering::SeqCst) {
             match b.carrier.drain_into(pair, &b.handoff).await {
                 Ok(d) => moved |= d.frames > 0,
-                Err(e) => gateway::record_check(Err(reason(&e).to_string())),
+                Err(e) => self.unanswered(b, &e),
             }
         }
         moved
@@ -823,7 +861,7 @@ impl CarrierRuntime {
         }
         if !cursors.is_empty() || count {
             let state_dir = api.layout.state_dir();
-            let active = self.opts.metered_active.clone();
+            let over = lock(&b.over).clone();
             let written = tokio::task::spawn_blocking(move || {
                 rs::update(&state_dir, |s| {
                     for (topic, id) in &cursors {
@@ -835,7 +873,8 @@ impl CarrierRuntime {
                         if let Some(clock) = metered::Clock::now() {
                             let mut w = s.metered_window().clone();
                             let links = s.metered().to_vec();
-                            if metered::count(&links, &mut w, &clock, &*active, delta) {
+                            if metered::count(&links, &mut w, &clock, &|m| over.contains(m), delta)
+                            {
                                 s.set_metered_window(w)?;
                             }
                         }
@@ -956,6 +995,8 @@ struct Queue {
     all: bool,
     check: bool,
     repost: bool,
+    /// A change of the network is among them.
+    net: bool,
     flush: HashSet<NodeId>,
     post: HashSet<NodeId>,
 }
@@ -966,6 +1007,7 @@ impl Queue {
             Request::Check | Request::Net => {
                 self.all = true;
                 self.check = true;
+                self.net |= r == Request::Net;
             }
             Request::FlushNow => {
                 self.all = true;
@@ -1004,6 +1046,12 @@ struct Built {
     held: Mutex<Option<NodeId>>,
     queue: Mutex<Queue>,
     running: AtomicBool,
+    /// When a change of the network may start the next round.
+    net_pace: Mutex<pace::Pace>,
+    /// A round has told `net_pace` how it went: what waits for the next one asks again.
+    repaced: tokio::sync::Notify,
+    /// The metered rules the unsaved bytes count for ([`CarrierRuntime::look`]).
+    over: Mutex<Vec<MeteredMatch>>,
     /// One round or 5B delivery at a time (a drain boundary is one unit).
     flush_lock: tokio::sync::Mutex<()>,
     /// `NtfyStats::wire_bytes` already counted in the metered window (moved on only by
@@ -1024,6 +1072,12 @@ struct Posted {
 }
 
 impl Built {
+    /// The bytes at the sockets that the metered window does not have yet.
+    fn unsaved(&self) -> u64 {
+        let wire = self.carrier.stats().wire_bytes;
+        wire.saturating_sub(self.counted.load(Ordering::SeqCst))
+    }
+
     /// Queue `r` and start a round task unless one runs (it picks the request up).
     fn request(self: &Arc<Self>, r: Request) -> bool {
         if !self.alive.load(Ordering::SeqCst) {
@@ -1185,7 +1239,14 @@ async fn run_queue(rt: Arc<CarrierRuntime>, b: Arc<Built>) {
             continue;
         }
         let _one = b.flush_lock.lock().await;
-        rt.round(&b, q).await;
+        let net = q.net;
+        let before = b.carrier.stats().wire_bytes;
+        let moved = rt.round(&b, q).await;
+        if net {
+            let sent = b.carrier.stats().wire_bytes > before;
+            lock(&b.net_pace).ended(sent, moved);
+            b.repaced.notify_one();
+        }
     }
 }
 
@@ -1206,6 +1267,8 @@ fn carrier_pairs_of(s: &FabricSettings) -> Vec<NodeId> {
 /// What woke the driver.
 enum Step {
     Net(NetEvent),
+    /// A change of the network has waited its time (`pace.rs`).
+    NetWaited,
     Fabric(Result<FabricEvent, broadcast::error::RecvError>),
     /// New fabric settings (`FabricEvent::Settings`): the hold reads the pairs from them, since
     /// the daemon's persisted copy may not hold them yet when the event reaches this driver.
@@ -1261,30 +1324,30 @@ async fn start_hold(b: &Built, h: &mut Hold, settings: Option<&FabricSettings>) 
         None => b.carrier_pairs(),
     };
     let first = pairs.first().copied();
+    rt.look(b).await;
     let want = first.filter(|_| rt.refusal_of(Some(b)).is_none());
     let active = (h.stream.is_some() || h.pending)
         .then(|| *lock(&b.held))
         .flatten();
     if want == active {
-        if want.is_some() {
-            rt.update_wire_limit(b);
-        } else {
+        if want.is_none() {
             *lock(&b.held) = None;
         }
         return;
     }
-    let _one = b.flush_lock.lock().await;
+    let one = b.flush_lock.lock().await;
     h.stream = None;
     h.pending = false;
     *lock(&b.held) = None;
     let Some(peer) = want else {
+        drop(one);
+        save_held(b).await;
         relay::changed();
         return;
     };
     match b.pair(peer).await {
         Ok(p) => {
             *lock(&b.held) = Some(peer);
-            rt.update_wire_limit(b);
             if b.carrier.holding() {
                 h.pending = true;
             } else {
@@ -1305,18 +1368,43 @@ fn stop_hold(b: &Built, h: &mut Hold) {
     *lock(&b.held) = None;
 }
 
-/// The driver of one built carrier (module doc): no timer; it waits on the netlink subscription,
-/// the fabric's events and, in 5B, the held stream.
+/// What the held stream moved is saved when it ends: the next round may be hours away, and the 24 h of
+/// the metered window start when the bytes are saved (§12).
+async fn save_held(b: &Built) {
+    if let Some(rt) = b.rt.upgrade() {
+        rt.persist(b, &[]).await;
+    }
+}
+
+/// What a change of the network does at once, however soon it comes, since it asks the server
+/// nothing: the held stream may run over a metered link now.
+async fn rule_hold(b: &Built, h: &mut Hold) {
+    let Some(rt) = b.rt.upgrade() else { return };
+    rt.look(b).await;
+    if h.stream.is_some() && rt.refusal_of(Some(b)).is_some() {
+        let one = b.flush_lock.lock().await;
+        stop_hold(b, h);
+        drop(one);
+        save_held(b).await;
+        relay::changed();
+    }
+}
+
+/// The driver of one built carrier (module doc): it waits on the netlink subscription, the fabric's
+/// events and, in 5B, the held stream; a timer is armed only while a change of the network waits.
 async fn drive(
     b: Arc<Built>,
     net: Option<Subscription>,
     mut events: broadcast::Receiver<FabricEvent>,
 ) {
     let mut h = Hold::default();
+    let mut waits: Option<tokio::time::Instant> = None;
     start_hold(&b, &mut h, None).await;
     loop {
         let step = tokio::select! {
             ev = next_net(net.as_ref()) => Step::Net(ev),
+            _ = async { tokio::time::sleep_until(waits.unwrap()).await }, if waits.is_some() => Step::NetWaited,
+            _ = b.repaced.notified(), if waits.is_some() => Step::NetWaited,
             r = events.recv() => match r {
                 Ok(FabricEvent::Settings(s)) => Step::Settings(Box::new(s)),
                 r => Step::Fabric(r),
@@ -1326,8 +1414,17 @@ async fn drive(
             _ = b.rehold.notified() => Step::Rehold,
         };
         match step {
-            Step::Net(NetEvent::Changed | NetEvent::Poll) => {
-                // the hold first: the round then knows which pair the stream reads
+            Step::Net(NetEvent::Changed) | Step::NetWaited => {
+                rule_hold(&b, &mut h).await;
+                let left = clock::since_boot().and_then(|now| lock(&b.net_pace).ask(now));
+                waits = left.map(|d| tokio::time::Instant::now() + d);
+                if waits.is_none() {
+                    // the hold first: the round then knows which pair the stream reads
+                    start_hold(&b, &mut h, None).await;
+                    b.request(Request::Net);
+                }
+            }
+            Step::Net(NetEvent::Poll) => {
                 start_hold(&b, &mut h, None).await;
                 b.request(Request::Net);
             }
@@ -1357,6 +1454,7 @@ async fn drive(
             Step::Held(None) => {
                 // ended: refused, or the metered budget spent; held again on the next event
                 stop_hold(&b, &mut h);
+                save_held(&b).await;
             }
             Step::Held(Some(first)) => held_step(&b, &mut h, first).await,
         }
@@ -1411,13 +1509,7 @@ async fn held_step(b: &Arc<Built>, h: &mut Hold, first: Result<HoldEvent, Carrie
                 gateway::record_check(Err(reason(&CarrierError::Rejected(w)).into()));
                 relay::changed();
             }
-            Err(e) => {
-                // the budget spent is a refusal, not a carrier that did not answer
-                if rt.refusal_of(Some(b)).is_none() {
-                    gateway::record_check(Err(reason(&e).into()));
-                    relay::changed();
-                }
-            }
+            Err(e) => rt.unanswered(b, &e),
         }
     }
     let pair = lock(&b.pairs).get(&peer).cloned();
@@ -1447,6 +1539,9 @@ async fn held_step(b: &Arc<Built>, h: &mut Hold, first: Result<HoldEvent, Carrie
         relay::changed();
     }
     drop(one);
+    if h.stream.is_none() {
+        save_held(b).await;
+    }
     if got > 0 {
         // a drain boundary: the answer to what came (acks owed, re-posts re-armed) and the
         // cursor saved by that round
