@@ -668,8 +668,10 @@ impl CarrierRuntime {
 
     /// Which metered rules hold now. What passed until here is saved for those that held before: a
     /// link is charged for what went over it, to the two seconds a change of the route is debounced.
+    /// While nothing can be saved a metered link pays for the links after it too: too much, never too
+    /// little, and until the first save that works.
     async fn look(&self, b: &Built) {
-        let now: Vec<MeteredMatch> = self.settings().map_or_else(Vec::new, |s| {
+        let mut now: Vec<MeteredMatch> = self.settings().map_or_else(Vec::new, |s| {
             let rules = s.metered().iter().map(|l| &l.matcher);
             rules
                 .filter(|m| (self.opts.metered_active)(m))
@@ -677,10 +679,20 @@ impl CarrierRuntime {
                 .collect()
         });
         if *lock(&b.over) != now {
-            if b.unsaved() > 0 {
+            let saved = b.counted.load(Ordering::SeqCst);
+            let unsaved = b.unsaved() > 0;
+            if unsaved {
                 self.persist(b, &[]).await;
             }
-            *lock(&b.over) = now;
+            let failed = unsaved && b.counted.load(Ordering::SeqCst) == saved;
+            let mut over = lock(&b.over);
+            if failed {
+                // what they passed over still pays for them, at the next save that works
+                now.retain(|m| !over.contains(m));
+                over.extend(now);
+            } else {
+                *over = now;
+            }
         }
         self.update_wire_limit(b);
     }

@@ -889,6 +889,48 @@ async fn a_held_stream_stops_when_the_route_moves_to_a_spent_link() {
     assert!(over < 1_000, "{over} bytes of the free link are charged");
 }
 
+/// Bytes pass over a metered link and cannot be saved (`state/` is a link to itself: no read, no write), and the
+/// route leaves the link: they are charged to it once they can be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bytes_that_could_not_be_saved_are_charged_to_their_link_later() {
+    let _one = SERIAL.lock().await;
+    let stub = Stub::start(&[]);
+    let metered = Arc::new(AtomicBool::new(true));
+    let mut opts = options(None, Arc::new(AtomicBool::new(false)));
+    let on = metered.clone();
+    opts.metered_active = Arc::new(move |_| on.load(Ordering::SeqCst));
+    let carrier = carrier_on(&stub.url(), CarrierMode::FiveA, ssid_cap(100_000_000));
+    let h = node(true, Some(carrier), Some(opts)).await;
+    let wire = || h.rt().carrier_stats().unwrap().wire_bytes;
+    let round = || async {
+        assert!(h.rt().check());
+        h.idle().await;
+    };
+    let (state, aside) = (h.layout.state_dir(), h.layout.root.join("aside"));
+    std::fs::rename(&state, &aside).unwrap();
+    std::os::unix::fs::symlink(&state, &state).unwrap();
+    round().await;
+    let over_it = wire();
+    assert!(over_it > 0);
+    metered.store(false, Ordering::SeqCst);
+    round().await;
+    std::fs::remove_file(&state).unwrap();
+    std::fs::rename(&aside, &state).unwrap();
+    assert_eq!(saved(&h), 0);
+    let until_here = wire();
+    round().await;
+    assert!(
+        (over_it..=until_here).contains(&saved(&h)),
+        "{over_it} {}",
+        saved(&h)
+    );
+    round().await;
+    assert!(
+        saved(&h) <= until_here,
+        "what passes over the free link now is free"
+    );
+}
+
 /// A round that hangs without a byte sent, and the change that brings the route back comes while it
 /// does: the next round starts when that one ends, not when the long wait before it would be over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

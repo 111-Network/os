@@ -169,10 +169,13 @@ hung instead of failing at once; a connection cut every 50 s by a proxy was up l
 to the metered one the node moved to, which could close it for a day; a server that sends a byte of its TLS handshake now and then held up every check of the hub for good, "Check now" included (the request has an
 end now, whatever happens below HTTP); and what a held stream had moved when it hit the cap was saved only with the next check, so a restart forgot it.
 
+**After it landed** the next review read the last repairs too: bytes whose save failed (a full disk) when the route left the metered link were charged to nobody.
+They stay with that link now, and so does what passes over another link until a save works: too much rather than too little.
+
 **Tests of S5 and S6:** `carrier_flow.rs`, `carrier_ntfy.rs` and the unit tests of `pace.rs`, over real sockets. Every part was switched off once, and a test failed
 each time. One thing is not shown live: this box's kernel has no IPv6, so the change of the network comes from the test, not from a router advertisement.
 **Gates on the landed tree:** all 61 test programs of the node's workspace (2,249 tests), clippy, fmt, the cross-layer lint, the live smoke. Reviewed twice, read-only,
-by the same independent reviewer; the repairs after the second look were tested and not reviewed a third time.
+by the same independent reviewer; the repairs after the second look were read by the reviewers of S7 and S8.
 
 ### S7: neither the install nor the start waits for ever for a lock
 
