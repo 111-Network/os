@@ -104,15 +104,15 @@ describe("Overview: no pre-Layer-5 phrasing in any scenario", () => {
   });
 });
 
-describe("the two copy lines of Layer 9 (§14.3), word for word", () => {
+describe("the two copy lines of Layer 9 say what this version does (§14.3, as built)", () => {
   it("under the agent view's proposal cards", () => {
     const proposal = { id: "p-1", title: "t", schema: 1, node_id: null, task_id: null, kind: "repair" as const, created_at: "2026-11-16T09:00:00Z", body: "{}", decision: null };
     const out = renderToStaticMarkup(h(ProposalCards, { proposals: [proposal], onWhy: () => {}, onDecided: () => {} }));
-    expect(out).toContain(">Accepted repairs are applied with an automatic undo.</p>");
-    expect(out).not.toContain("arrives with Layer 9");
+    expect(out).toContain(">This version does not apply an accepted repair yet: follow the steps or ask the agent.</p>");
+    expect(out).not.toContain("automatic undo");
   });
 
   it("on the Layer 9 card", () => {
-    expect(layerBySlug("l9")!.description).toBe("The node watches every layer, explains failures and proposes fixes with an automatic undo; code changes are drafts a person sends.");
+    expect(layerBySlug("l9")!.description).toBe("The node watches its services, records what fails and shows a known cause; it does not apply repairs yet.");
   });
 });

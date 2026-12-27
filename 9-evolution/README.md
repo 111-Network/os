@@ -997,6 +997,8 @@ a reference only).
 The agent view's line "Applying accepted proposals arrives with Layer 9 (Repairs)" (`UI/src/views/agent/proposals.tsx:137`, committed tree) becomes true and
 reads "Accepted repairs are applied with an automatic undo." The layer card's "tests fixes in a sandbox" (`UI/src/lib/layers.ts:75`) reads "The node watches
 every layer, explains failures and proposes fixes with an automatic undo; code changes are drafts a person sends."
+*As built (2026-12-27):* until the rows that apply a repair and undo it are in (D16 to D27, D36), the two lines say so instead: "This version does not apply an accepted repair yet: follow the steps or ask the agent."
+and "The node watches its services, records what fails and shows a known cause; it does not apply repairs yet." The two sentences above go in with the last of those rows.
 
 **14.4 Phone notifications.** `heal.notify` defaults to `off`. `termux-notification` is in the `termux-api` deb, which the pinned closure does not carry
 (`L1:68`; the manifest test's minimum, `1-bootstrap/crates/node111/tests/manifest_parse.rs:74-83`); only the Termux:API app is pinned

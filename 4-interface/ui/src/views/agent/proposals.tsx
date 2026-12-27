@@ -264,7 +264,7 @@ export function ProposalCards({
           ))}
         </ul>
         <p className="mt-2 text-xs text-muted-foreground">
-          Accepted repairs are applied with an automatic undo.
+          This version does not apply an accepted repair yet: follow the steps or ask the agent.
         </p>
       </section>
     </>
