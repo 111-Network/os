@@ -31,7 +31,7 @@
 # l1.node111.{dashboard_auth,dashboard_http,api_v1_panels}. In a full run l1.gate already serialises them; the lock only
 # costs a targeted run that selects them beside a UI build.
 # `needs` lists the tool a check's cmd starts with (cargo, bash, pnpm, python3) so a box without it is SKIPPED, not RED.
-# A need that names no tool on this box (x5-log-to-scratch) keeps a check SKIPPED until its row lands.
+# A need that names no tool on this box keeps a check SKIPPED until its row lands.
 #
 # Per-unit rerun templates fill {test} with the failing test's own name; {check} and {root} are filled too.
 
@@ -53,6 +53,32 @@ rerun_cost = "fast, ~2 s"
 strength = "C"
 needs = ["python3"]
 
+# Hermetic gate test: the harnesses' shared emitter (verify/lib/result.sh) and the four files that call it.
+[[check]]
+id = "x.gates.result-sh"
+kind = "unit"
+cmd = ["bash", "verify/tests/result-sh-gate.sh"]
+tier = "fast"
+layers = ["X"]
+adapter = "okfail"
+timeout_s = 300
+rerun_cost = "fast, ~3 s"
+strength = "C"
+needs = ["bash", "python3"]
+
+# Hermetic gate test: the harnesses end red on a broken run (abort line, DONE marker, no SKIPPED after a FAIL).
+[[check]]
+id = "x.gates.harness-honesty"
+kind = "unit"
+cmd = ["bash", "verify/tests/harness-honesty-gate.sh"]
+tier = "fast"
+layers = ["X"]
+adapter = "okfail"
+timeout_s = 300
+rerun_cost = "fast, ~2 s"
+strength = "C"
+needs = ["bash", "python3"]
+
 # The Layer 0 validator (pre-commit and CI run it). Needs PyYAML; can go red by date alone (STALE_ERROR_DAYS).
 [[check]]
 id = "l0.kb.check"
@@ -68,7 +94,8 @@ rerun_cost = "fast, ~5 s"
 strength = "C"
 needs = ["python3"]
 
-# The validator's golden-fixture suite; run by no hook and no CI job until this catalog (N5).
+# The validator's golden-fixture suite (needs PyYAML); run by no hook and no CI job until this catalog (N5). It, and the three
+# vector legs below, were each seen green through this catalog and red on one flipped fixture or vector byte (N5).
 [[check]]
 id = "l0.kb.selftest"
 kind = "unit"
@@ -78,7 +105,7 @@ layers = [0]
 seams = ["L0-L1:index-gate"]
 timeout_s = 300
 env = { PYTHONDONTWRITEBYTECODE = "1" }
-rerun_cost = "fast, ~5 s"
+rerun_cost = "fast, ~1 s"
 strength = "C"
 needs = ["python3"]
 
@@ -107,7 +134,7 @@ tier = "fast"
 layers = [2]
 seams = ["L2-L5:test-vectors"]
 timeout_s = 300
-rerun_cost = "fast, ~10 s"
+rerun_cost = "fast, ~1 s"
 strength = "I"
 needs = ["python3"]
 
@@ -134,7 +161,7 @@ layers = [2]
 seams = ["L2-L5:test-vectors"]
 adapter = "table"
 timeout_s = 600
-rerun_cost = "fast, ~30 s"
+rerun_cost = "fast, ~3 s"
 strength = "I"
 needs = ["bash", "cc", "sha256sum"]
 
@@ -316,7 +343,7 @@ covered_by = "l1.gate"
 strength = "C"
 needs = ["python3"]
 
-# The LXMF helper's 128 tests on a fake RNS/LXMF surface (tests/_support.py, the first fake of L6-X:rns-lxmf-api, which
+# The LXMF helper's 130 tests on a fake RNS/LXMF surface (tests/_support.py, the first fake of L6-X:rns-lxmf-api, which
 # mirrors the libraries: the helper, side a, is under test, so a record reads it first). The same tests drive the helper's
 # stdio protocol as the daemon would, hence the second seam, whose first fake is node111's own fake sidecar (it belongs to
 # bridge_lxmf, which faces the seam from the other side: that is why the primary seam here is not the protocol one).
@@ -607,7 +634,9 @@ needs = ["cargo"]
 # the carrier with a member at each, the stub's request log read per topic. Nothing built while a switch is off; drain, post, drain on
 # a Forward event; commit on the far ack only; an ack posted once; the carrier bound set on build and cleared on teardown; the re-post
 # rule (never on a flush, Flush now, a since miss); 413 and 429; the metered stop; the licensed refusal; a foreign frame dropped and
-# counted; 5B on its one named thread. Both ends are real, so strength I.
+# counted; 5B on its one named thread. What is owed is tried again after a back-off, only while it is owed; a `Retry-After` waited out;
+# a delivery on the stream buys no post meanwhile; a corrected setting posts once more whatever came between. Both ends are real, so
+# strength I.
 [[check]]
 id = "l1.node111.carrier_flow"
 kind = "unit"
@@ -619,7 +648,7 @@ adapter = "libtest"
 cargo = true
 timeout_s = 1800
 rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test carrier_flow -- --exact {test}"
-rerun_cost = "slow, ~15 s warm"
+rerun_cost = "slow, ~2 min warm"
 covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
@@ -728,6 +757,52 @@ adapter = "libtest"
 cargo = true
 timeout_s = 1800
 rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test devices_core -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
+# Layer 9 row D19, the change engine's Action trait over the Layer 6 applier (9-evolution/README.md §7.1, §7.4, §7.5; G20
+# (1) and (14)'s one-shot half): the four device actions and the two one-shots through the real applier, spine and
+# decision records, each case held against the tape of the applier before the move (9-evolution/verify/tapes/applier-l6/):
+# files with their mode, the record read through J9's get, the report; the same four dispatched from the typed action, a †
+# action and identify refused in a repair or a fix (§7.2); a plan that writes nothing; the cold restore of a run that died,
+# twice, cut, and from a snapshot that does not read; the one node-wide lock. rnsd is a stand-in for its rnstatus and the
+# one-shots answer from the tape: strength F.
+[[check]]
+id = "l1.node111.heal_engine"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_engine"]
+tier = "slow"
+layers = [1, 6, 9]
+seams = ["L6-L9:typed-actions"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_engine -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
+# Layer 9 row D10 (9-evolution/README.md §3.1, §3.4 rules 2 and 3; G19 (1) and (9)): the observer over real supervised
+# children (killed by signal), the real Supervised and Components control lists and a real ApiState: a SIGKILL opens one
+# incident with signal 9, five kills are one incident at count 5 (from ExitFacts.seq) and severity error, closed
+# self_recovered after the window; the model child's subject is model; a requested restart, a stop, a component's disable
+# and the daemon's own stop open nothing; a component enabled and a child handed over at run time are observed; no socket
+# opened. The children are stand-ins and 111d's start and stop call sites are G19's (row V3), so strength F. Rows D11, D13,
+# D16 and D18 add their cases to this file.
+[[check]]
+id = "l1.node111.heal_observer"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_observer"]
+tier = "slow"
+layers = [1, 9]
+seams = ["L1-L9:observer-change-engine"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_observer -- --exact {test}"
 rerun_cost = "slow, ~20 s warm"
 covered_by = "l1.gate"
 strength = "F"
@@ -943,6 +1018,47 @@ rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test pro
 rerun_cost = "slow, ~20 s warm"
 covered_by = "l1.gate"
 strength = "I"
+needs = ["cargo"]
+
+# Layer 8 row D22, the Range arm (8-storage/README.md §7.1; G15 (3)'s Range half): one byte range of a file over real
+# loopback sockets, through a real panel listener and through the arm as the origin's and the tiles' routes call it: 206,
+# bytes=-n, 416 past the end and for two ranges with each caller's body, an If-Range mismatch 200, Content-Length always,
+# never compressed or chunked, HEAD, a file replaced or cut short while it is served. The primary seam is the panels' (its
+# side b holds the arm, daemon/panels/static.rs). No fake: strength I. It reads no dist, so it takes no ui-dist lock.
+[[check]]
+id = "l1.node111.range"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "range"]
+tier = "slow"
+layers = [1, 4, 5, 8]
+seams = ["L4-L5:panels", "L7-L8:move-datasets"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test range -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Layer 8 row D31, the pull of a dataset from node origins (8-storage/README.md §7.3 (3) to (5); G15 (5), (11), (12)): the
+# sidecar proven before any data byte, one block a request, a failed block again and then from the next source, the resume
+# after a stop or a SIGKILL at every step, the boot id, the name proven before the rename, a held file never replaced. The
+# hubs are hand-written origins on loopback sockets (side a), so the record reads the pull: strength F, like updater_origin.
+[[check]]
+id = "l1.node111.datasets_pull"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "datasets_pull"]
+tier = "slow"
+layers = [1, 7, 8]
+seams = ["L7-L8:move-datasets"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test datasets_pull -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
 needs = ["cargo"]
 
 # Row D6 (landed ffc1419; its review, row D6b, is open): pairing through the real dashboard app and the CLI, two hubs with
@@ -1205,6 +1321,31 @@ covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
 
+# Layer 9 row D8, the AGENT_OP codec (9-evolution/README.md §12.1; §24 D30; G23 (9)'s codec half): src/daemon/heal/delegate/
+# cbor.rs's encoding of a diagnose, a diagnosis and a refuse equals the deterministic encoding (RFC 8949 §4.2.1) the test
+# writes by hand; keys out of order, a duplicate key, an indefinite length and a non-shortest integer, at the top and nested,
+# each refused as its form though ciborium alone reads them; an unknown schema or op, a cut or 1,025 B payload refused; each
+# cap of §12.1 held at its value and refused one over by both directions (the reason at 32 B, the lead's default, and a
+# release at 14 B, a respin's calver); a literal or narrative holding a bidi, invisible or line-breaking character refused
+# both ways; a component id over 24 B and more than 8 ruled-out causes refused by name, never cut; req_id
+# 8 bytes from the OS random source; a full diagnose's size printed for G23 (1). Layer 9's side alone, no peer and no
+# send_op: strength C. Rows D42, D43 and D54 add the member, the consumer and the run to the same file.
+[[check]]
+id = "l1.node111.heal_delegate"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_delegate"]
+tier = "slow"
+layers = [1, 9]
+seams = ["L5/7-L9:fix-sharing-delegation"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_delegate -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "C"
+needs = ["cargo"]
+
 # Layer 9 row D3, the one vocabulary (9-evolution/README.md §3.4, §6.3; G25 (5)'s drift half): a source scan of the row
 # constructors in src/daemon/services/mod.rs finds every reason literal published in state error, and the test fails on one
 # the compiled table (src/daemon/heal/vocab.rs) lacks, on a row no constructor publishes any more and on a code that is not a
@@ -1227,6 +1368,47 @@ covered_by = "l1.gate"
 strength = "C"
 needs = ["cargo"]
 
+# Layer 9 row K3, what the shipped repair playbooks say and file (9-evolution/README.md §3.5, §6.2). Static, strength C.
+[[check]]
+id = "l1.node111.heal_repair_playbooks"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_repair_playbooks"]
+tier = "slow"
+layers = [0, 1, 9]
+seams = ["L0-L9:evolution"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_repair_playbooks -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
+covered_by = "l1.gate"
+strength = "C"
+needs = ["cargo"]
+
+# Layer 9 row D7, the fix/v1 body, the two tags and the vectors (9-evolution/README.md §10.2, §11.1, §11.2; G22 (1) and
+# G22 (10)'s parse half): 9-evolution/verify/vectors/fix-v1.json equals what the build writes from RFC 8032's two test keys
+# (UPDATE_FIX_VECTORS=1 rewrites it); each signed input and payload rebuilt from the spec and each signature verified with
+# id111's verify_strict_tagged (side a) and through src/daemon/heal/fix/body.rs (side b), a flipped body or attachment-hash
+# byte failing; the strict body parse (an unknown field, a duplicate key, an incident without cause_id or with a fourth
+# field refused; an unknown schema, another class or an attachment parked; 4,097 B refused); the PATCH payload's lengths,
+# the 105 B vouch and the two-hash attachment rule. Both ends real, no fake: strength I. Rows D36 to D39 add the send, the
+# consumer, the peer subset and the vouches to the same file.
+[[check]]
+id = "l1.node111.heal_fix"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "heal_fix"]
+tier = "slow"
+layers = [1, 2, 9]
+seams = ["L2-L9:fix-signing"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test heal_fix -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
 # Layer 8 row D2, the node-state store (8-storage/README.md §2.2; G13 (1) and (13)): node/state.db on a scratch root through
 # its public handle: node/ 0700 and its files 0600, the key through KeyProvider::key_for("111/node-state/v1") (the
 # layer8/node-state-kdf.json vector), a plaintext file and a wrong key refused with the file untouched, opened on use and
@@ -1240,12 +1422,141 @@ kind = "unit"
 cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "node_state"]
 tier = "slow"
 layers = [1, 8]
-seams = ["L1-L8:state-service", "L2-L8:dataset-signing"]
+seams = ["L1-L8:state-service", "L2-L8:dataset-signing", "L3-L8:agent-state"]
 adapter = "libtest"
 cargo = true
 timeout_s = 1800
 rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test node_state -- --exact {test}"
 rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Layer 8 row D7, the decision protocol over the node-state store (8-storage/README.md §2.4 rule 5, §3 J9; G13 (12)): the
+# real proposals routes and Layer 6's real applier over a real SQLCipher store: the pending record before the action and its
+# result after, read through GET /api/v1/proposals/{id}; a refused apply reopened; no file under agent/decisions/; a pending
+# decision kept by a reclaim; 503 store_unavailable with nothing applied; and the test binary run again as a daemon killed
+# (kill -9) inside the apply, its store reopened with its key: the record reads {pending: true} and a retried accept answers
+# already_decided (the crash half of Layer 6's G5, 6-transport/verify/devices.sh). The one-shot the proposals carry is a stub
+# and the store's key a fixed one: strength F.
+[[check]]
+id = "l1.node111.decision_store"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "decision_store"]
+tier = "slow"
+layers = [1, 3, 6, 8]
+seams = ["L3-L8:agent-state", "L1-L8:state-service"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test decision_store -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
+# Layer 8 row D14, GET /storage, PATCH /storage/settings, the export offer and the storage frame (8-storage/README.md §16.1 to
+# §16.3, §4.5; G14 (7) and (11)): one node with the real identity handle, fabric and node-state store, driven through the
+# real dashboard app and the real housekeeping steps, every answer and frame held to the contract digest: figures that add up
+# to keep.effective, no write on a GET, a frame on the listed changes only (the disk's figure is the test's), no directory of a
+# walked class opened by a pass (inotify), the fabric's history kept until its offer is answered, the budget written on
+# loopback only (403 to a paired session, 401 to the bearer). No fake: strength I.
+[[check]]
+id = "l1.node111.storage_budget"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "storage_budget"]
+tier = "slow"
+layers = [1, 4, 5, 8]
+seams = ["L4-L8:hub-content", "L1-L8:state-service"]
+requires = ["l4.contract.fresh"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test storage_budget -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Layer 8 row L3, 111 store export and 111 store import (8-storage/README.md §13.1, §13.2; G13 (9) but the unit's restart,
+# row V3's): the real binary on a scratch root with a real id111 identity and real SQLCipher stores. Both verbs refused
+# while node/lock is held; an export after a real SIGKILL carries the WALs' last commits and the attachments; a flipped
+# byte, a cut file and another node's export refused at the signature; a newer store refused; the replaced files kept as
+# <file>.replaced-<n>; a round trip that passes quick_check and mints a new epoch at the fabric store's first open; Ctrl-C
+# that leaves nothing. The import cut between any two of its steps is tested in store_export/mod.rs (side a of
+# L1-L8:updates-backup). No fake: strength I.
+[[check]]
+id = "l1.node111.export"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "export"]
+tier = "slow"
+layers = [1, 8]
+seams = ["L1-L8:updates-backup", "L2-L8:dataset-signing"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test export -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Routes that answer for a write, on a full disk (a small RLIMIT_FSIZE, so root meets it too): a sign-out, a forgotten device
+# and a component switched off are 500 when their file could not be written, never a success the next restart undoes; the
+# owed write goes out with the daemon's own tick once there is room (4-interface/README.md §11, §6.3; 6-transport §2.1).
+[[check]]
+id = "l1.node111.full_disk"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "full_disk"]
+tier = "slow"
+layers = [1, 4, 6]
+seams = ["L1-L4:pairing-auth", "L1-L4:devices-api", "L1-L6:component-cache"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test full_disk -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Layer 8 row L4, the update guard's store restore (8-storage/README.md §13.6 (3), (4), §2.5; G13 (5), (8)): the real guard
+# and the real root helper on scratch roots, on both ways back. A real fabric store migrated with its copy taken goes back
+# under the release before, mints a new epoch at its first open, and its next message is received by a second real fabric;
+# the newer store is kept as <file>.rolled-back-v<N> with its WAL, and its attachment's files stay; the node-state store and
+# the legacy files the same; a .pre-v<N>.tmp deleted; nothing moved while node/lock is held; and links, second names, FIFOs
+# and directories planted at every name root touches there, and swapped under it. The guard cut at every step is tested in
+# src/update_guard.rs (l1.node111.lib). Only systemctl is a stub: strength I.
+[[check]]
+id = "l1.node111.update_guard_store"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "update_guard_store"]
+tier = "slow"
+layers = [1, 8]
+seams = ["L1-L8:updates-backup"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test update_guard_store -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "I"
+needs = ["cargo"]
+
+# A log line stderr cannot take (under Termux it is a file, on the disk that is full) is dropped, never a panic: a sign-out
+# that could be neither saved nor logged leaves sign-in working, and the binary still answers (util/stderr.rs).
+[[check]]
+id = "l1.node111.stderr_full"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "stderr_full"]
+tier = "slow"
+layers = [1, 4]
+seams = ["L1-L4:pairing-auth"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test stderr_full -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
 covered_by = "l1.gate"
 strength = "I"
 needs = ["cargo"]
@@ -1801,6 +2112,27 @@ covered_by = "l3.gate"
 strength = "F"
 needs = ["cargo"]
 
+# Layer 9 row A2, the task route's `incident` input (9-evolution/README.md §5.2; G21 (3) in the crate): the incident reaches the
+# model in one labelled untrusted block under a response_format whose enums are the causes and the evidence ids, with no health,
+# journal or quote; a narrative drops the response_format; no hostile excerpt leaves the block; a request out of bounds is a 400 and
+# no task; a task without an incident sends the request recorded before the row, byte for byte. The real router, a scripted model,
+# hence strength F. Its seam is L3-L9:diagnosis-playbooks (side a); layers = [3, 9] so a Layer 9 run plans it.
+[[check]]
+id = "l3.agent111.incident_input"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "3-intelligence/Cargo.toml", "-p", "agent111", "--test", "incident_input"]
+tier = "slow"
+layers = [3, 9]
+seams = ["L3-L9:diagnosis-playbooks"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 3-intelligence/Cargo.toml -p agent111 --test incident_input -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l3.gate"
+strength = "F"
+needs = ["cargo"]
+
 # Layer 8 row A1, the agent's side of the store (8-storage/README.md §2.4 rule 1, §2.3 rule 2; G13 (2) and (4) in the crate):
 # proposals/ and tasks/ written through a .tmp- file, fsync and rename (a rewrite is a new inode, a reader listing <id>.json never
 # reads a torn file), every .tmp- of the two spool directories removed at the agent's start and never read as a task, and a chat turn
@@ -1902,6 +2234,22 @@ covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
 
+# The first use of SQLCipher in a process by eight threads at once, in a hundred fresh processes (store::engine_ready).
+[[check]]
+id = "l5.mesh111.first_use"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "first_use"]
+tier = "slow"
+layers = [5]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test first_use -- --exact {test}"
+rerun_cost = "slow, ~5 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
 [[check]]
 id = "l5.mesh111.flood"
 kind = "unit"
@@ -1997,6 +2345,24 @@ covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
 
+# A delivery ACK a member puts to its home hub is owed until the hub answers the put (5-messaging/README.md §9, as built
+# 2026-12-25): over a lost connection, a restart of the receiver from its store, a request accepted while the hub is away and
+# a sender that is connected directly. Each ends with one row in the thread and an idle second without a frame.
+[[check]]
+id = "l5.mesh111.receipts"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "receipts"]
+tier = "slow"
+layers = [5]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test receipts -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
 [[check]]
 id = "l5.mesh111.recovery"
 kind = "unit"
@@ -2024,6 +2390,46 @@ cargo = true
 timeout_s = 1800
 rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test requests -- --exact {test}"
 rerun_cost = "slow, ~20 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
+# Layer 9 row M2 (9-evolution/README.md §12.2, G23 (5)): Fabric::send_op, the sender of AGENT_OP and PATCH. The size gate
+# on the lossy link (a 160 B profile refuses a request and seals nothing, a 233 B one carries it in 16 signed fragments) and
+# one signed frame on tcp-lan; the commit before the seal; direct_only read at the wire, through a tap in front of the home
+# hub: no op in a put, in the hub's mailbox or among a paired hub's carrier frames, over retries, a new connection, a kill
+# and a restart, each beside a message that is there.
+[[check]]
+id = "l5.mesh111.send_op"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "send_op"]
+tier = "slow"
+layers = [5, 9]
+seams = ["L5/7-L9:fix-sharing-delegation"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test send_op -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l5.gate"
+strength = "I"
+needs = ["cargo"]
+
+# plan/cross-layer/security.md S3: whoever reaches a node can mint identities, so a sender nobody knows leaves no counter
+# record. Real TcpLan listeners over the real CounterStore: 1,100 minted senders directly and as mailbox items, wrong codes,
+# a node filled before the fix, a forgotten peer's old packets, a copied one; each time a new member and a new contact are served.
+[[check]]
+id = "l5.mesh111.strangers"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "5-messaging/Cargo.toml", "-p", "mesh111", "--test", "strangers"]
+tier = "slow"
+layers = [2, 5]
+seams = ["L2-L5:counters-epoch"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 5-messaging/Cargo.toml -p mesh111 --test strangers -- --exact {test}"
+rerun_cost = "slow, ~40 s warm"
 covered_by = "l5.gate"
 strength = "I"
 needs = ["cargo"]
@@ -2274,6 +2680,33 @@ strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
+# Layer 8 row U1 (8-storage/README.md §15.4): the Storage page's sections from the mock, the loopback-only controls, the chat
+# view's history notice and the `l8` chunk.
+[[check]]
+id = "l4.ui.layer8-views"
+kind = "unit"
+cmd = [
+  "pnpm",
+  "exec",
+  "vitest",
+  "run",
+  "test/layer8-views.test.ts",
+  "--reporter=default",
+  "--reporter=json",
+  "--outputFile={scratch}/vitest.json",
+]
+cwd = "4-interface/ui"
+tier = "slow"
+layers = [4, 8]
+seams = ["L4-L8:hub-content"]
+adapter = "vitest"
+timeout_s = 1800
+rerun = "pnpm --dir 4-interface/ui exec vitest run test/layer8-views.test.ts"
+rerun_cost = "slow, ~20 s"
+covered_by = "l4.ui"
+strength = "C"
+needs = ["pnpm"]
+
 # Layer 9 row C1 (9-evolution/README.md §18.1, §18.4): the Repairs contract, part 1 (the incidents): the routes, auth and
 # paging (the last.seq cursor, null on the last page, a store-closed node's seq-0 rows in one page), the shapes, the
 # `incident` SSE frame and the store's handling of it, the lazy repairs adapter and its mock; Layer 8's tails pinned as
@@ -2303,6 +2736,33 @@ covered_by = "l4.ui"
 strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
+
+# Layer 9 U2: the Repairs page from the mock: its sections, the store line, the repair card, the consent text byte for byte, the
+# display phases, the acts, when it reads and its own lazy chunk.
+[[check]]
+id = "l4.ui.repairs-view"
+kind = "unit"
+cmd = [
+  "pnpm",
+  "exec",
+  "vitest",
+  "run",
+  "test/repairs-view.test.ts",
+  "--reporter=default",
+  "--reporter=json",
+  "--outputFile={scratch}/vitest.json",
+]
+cwd = "4-interface/ui"
+tier = "slow"
+layers = [4, 9]
+seams = ["L4-L9:repairs-api"]
+adapter = "vitest"
+timeout_s = 1800
+rerun = "pnpm --dir 4-interface/ui exec vitest run test/repairs-view.test.ts"
+rerun_cost = "slow, ~10 s"
+covered_by = "l4.ui"
+strength = "C"
+needs = ["pnpm"]
 
 [[check]]
 id = "l4.ui.layer7-views"
@@ -2463,8 +2923,8 @@ strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
-# Replays the 11 recorded SSE tapes through the real UI parser: the recordings come from a real daemon (S1/S2),
-# which is why the matrix rates this seam R although vitest runs no daemon.
+# Replays the recorded SSE tapes (ui/test/tapes and the Layer 6 / 7 verify/tapes) through the real UI parser: the recordings
+# come from a real daemon (S1/S2, G1), which is why the matrix rates this seam R although vitest runs no daemon.
 [[check]]
 id = "l4.ui.tapes"
 kind = "unit"
@@ -2509,10 +2969,8 @@ needs = ["pnpm"]
 lock = "ui-dist"
 
 # G10-smoke: the ntfy carrier against stub-ntfy.py on loopback; no namespace, no root. It writes the smoke log
-# 7-relay/verify/logs/ntfy-smoke-<date>-stub.md into the TRACKED tree on every run (carrier.sh:127-130), which the runner's
-# tree hygiene reports as a FAIL, so a default run (slow is a default tier) could never be GREEN. Until row X5(e) moves
-# that log under $T111_SCRATCH, the check needs "x5-log-to-scratch": no such tool exists, so the runner reports it
-# SKIPPED "needs x5-log-to-scratch (missing)", which is the truth. Row X5 removes that need (and no other change).
+# 7-relay/verify/logs/ntfy-smoke-<date>-stub.md, under the runner under $T111_SCRATCH/logs/ instead (the tracked tree
+# is not written).
 [[check]]
 id = "l7.g10-smoke"
 kind = "unit"
@@ -2525,7 +2983,7 @@ cargo = true
 timeout_s = 1800
 rerun_cost = "slow, ~2 min warm"
 strength = "F"
-needs = ["bash", "python3", "cargo", "ss", "pgrep", "x5-log-to-scratch"]
+needs = ["bash", "python3", "cargo", "ss", "pgrep"]
 
 # ========================================================================
 # NS: unprivileged user/net/mount namespaces (or root); one at a time, lock "verify"
@@ -2540,6 +2998,7 @@ cmd = ["bash", "4-interface/verify/smoke.sh"]
 tier = "ns"
 layers = [4, 1, 3, 0]
 seams = [
+  "L3-L8:agent-state",
   "L1-L4:ui-embed",
   "L0-L1:kb-payload",
   "L0-L3:kb-grounding",
@@ -2570,7 +3029,7 @@ phases = { "4." = ["L1-L3:child-spawn"], "5a" = ["L1-L4:ui-embed", "L1-L4:bind-h
   "L2-L4:identity-display",
   "L1-L2:identity-dir",
   "L0-L1:kb-payload",
-], "5c" = ["L1-L4:events-bus"], "5d" = ["L1-L4:pairing-auth", "L1-L1:cli-config", "L1-L4:legacy-contract"], "5e" = ["L3-L4:chat-relay", "L0-L3:kb-grounding", "L1-L3:child-spawn"], "5f" = ["L3-L4:proposals-fs", "L3-L4:task-route", "L3-L4:agent-events"], "5g" = ["L1-L4:restart-update", "L1-L3:health-restart"], "5h" = ["L1-L4:restart-update", "L1-X:pi-floor"] }
+], "5c" = ["L1-L4:events-bus"], "5d" = ["L1-L4:pairing-auth", "L1-L1:cli-config", "L1-L4:legacy-contract"], "5e" = ["L3-L4:chat-relay", "L0-L3:kb-grounding", "L1-L3:child-spawn"], "5f" = ["L3-L4:proposals-fs", "L3-L4:task-route", "L3-L4:agent-events"], "5g" = ["L1-L4:restart-update", "L1-L3:health-restart"], "G7" = ["L1-X:pi-floor"], "3p" = ["L0-L1:kb-payload"], "5h" = ["L1-L4:restart-update", "L1-X:pi-floor"] }
 adapter = "okfail"
 cargo = true
 lock = "ui-dist"
@@ -2603,7 +3062,7 @@ seams = [
   "L4-L5:panels",
   "L4-L5:sse-fanout",
 ]
-phases = { "5." = ["L1-L5:fabric-start"], "6." = ["L1-L5:fabric-cli"], "7." = ["L2-L5:announce-cards", "L2-L4:identity-display"], "8." = ["L4-L5:messages-api", "L2-L5:sealer", "L4-L5:sse-fanout"], "9." = ["L2-L5:sealer"], "10." = ["L4-L5:messages-api"], "11." = ["L4-L5:messages-api"], "12." = ["L3-L5:daemon-tools", "L1-L3:daemon-token"], "14." = ["L2-L5:counters-epoch", "L2-L5:store-key", "L1-L3:health-restart"], "15." = ["L4-L5:panels"], "16." = ["L2-L5:counters-epoch"] }
+phases = { "3p" = ["L0-L1:kb-payload"], "5." = ["L1-L5:fabric-start"], "6." = ["L1-L5:fabric-cli"], "7." = ["L2-L5:announce-cards", "L2-L4:identity-display"], "8." = ["L4-L5:messages-api", "L2-L5:sealer", "L4-L5:sse-fanout"], "9." = ["L2-L5:sealer"], "10." = ["L4-L5:messages-api"], "11." = ["L4-L5:messages-api"], "12." = ["L3-L5:daemon-tools", "L1-L3:daemon-token"], "14." = ["L2-L5:counters-epoch", "L2-L5:store-key", "L1-L3:health-restart"], "15." = ["L4-L5:panels"], "16." = ["L2-L5:counters-epoch"] }
 adapter = "okfail"
 cargo = true
 lock = "ui-dist"
@@ -2641,8 +3100,8 @@ kind = "unit"
 cmd = ["bash", "6-transport/verify/bridge.sh"]
 tier = "ns"
 layers = [6, 1, 3, 4, 5]
-seams = ["L4-L6:networks-bridge-api", "L5-L6:foreign-tables", "L4-L5:sse-fanout", "L1-L3:daemon-token"]
-phases = { "4." = ["L5-L6:foreign-tables"], "5." = ["L1-L3:daemon-token"], "6." = ["L4-L6:networks-bridge-api"], "7." = ["L4-L6:networks-bridge-api"], "10." = ["L4-L5:sse-fanout"], "11." = ["L5-L6:foreign-tables"], "12." = ["L4-L6:networks-bridge-api"], "13." = ["L4-L5:sse-fanout"], "cargo" = ["L5-L6:foreign-tables"] }
+seams = ["L4-L6:networks-bridge-api", "L5-L6:foreign-tables", "L4-L5:sse-fanout", "L1-L3:daemon-token", "L3-L6:l6-tools"]
+phases = { "4." = ["L5-L6:foreign-tables"], "5." = ["L1-L3:daemon-token"], "6." = ["L4-L6:networks-bridge-api"], "7." = ["L4-L6:networks-bridge-api"], "10." = ["L4-L5:sse-fanout"], "11." = ["L5-L6:foreign-tables"], "12." = ["L4-L6:networks-bridge-api"], "13." = ["L4-L5:sse-fanout"], "13b" = ["L3-L6:l6-tools"], "cargo" = ["L5-L6:foreign-tables"] }
 adapter = "okfail"
 cargo = true
 lock = "verify"
@@ -2796,8 +3255,10 @@ rerun_cost = "ns, about 7 min (eight daemons, restarts of hubs with the redial b
 strength = "R"
 needs = ["bash", "userns", "netns", "python3", "ip", "nsenter", "curl", "jq", "nft", "ss", "git", "cargo"]
 
-# G10 the ntfy carrier through stub-ntfy.py in five namespaces. Row V4 (--smoke is l7.g10-smoke).
-# Two real `111 daemon` gateways G and G' (each with a member) in a user + net + pid namespace; the stub in a fifth netns; after the
+# G10 the ntfy carrier through stub-ntfy.py in seven namespaces. Row V4 (--smoke is l7.g10-smoke).
+# Two real `111 daemon` gateways G and G' (each with a member) and, for the leaf-hub phase, a leaf hub LH paired leaf to G with a
+# member M (relayed at hop 1 from LH alone, the far ACK back the same way), in a user + net + pid namespace; the stub in its own
+# netns; after the
 # one-off enrolment the two gateway ports are isolated on the bridge, so the stub is the only path. 5A (no request until an event; the
 # drain-post-drain on a Forward event, a route event and Flush now; idle afterwards), the commit on the far ack only, 5B (one stream, one
 # thread, a stub restart), re-posts counted, a dropped ack healed, 4,096 B / 2,937 B / 413 / 429, a third client, the metered cap, the
@@ -2813,7 +3274,7 @@ seams = ["L1-L7:carrier-ntfy", "L5-L7:forwarder-handoff"]
 adapter = "okfail"
 lock = "verify"
 timeout_s = 1800
-rerun_cost = "ns, about 8 min (four daemons, enrolment and pairing, a netlink debounce of 2 s after each route event, the 5B phase, the strace windows; needs a built 111)"
+rerun_cost = "ns, about 9 min (six daemons: four, then LH and M for the leaf-hub phase; enrolment and pairing, a netlink debounce of 2 s after each route event, the 5B phase, the strace windows; needs a built 111)"
 strength = "R"
 needs = ["bash", "userns", "netns", "python3", "ip", "nsenter", "curl", "jq", "ss", "strace"]
 
@@ -3116,6 +3577,41 @@ rerun_cost = "ns, T0 stub: SKIPPED today"
 strength = "N"
 needs = ["bash"]
 
+# The lab (plan/cross-layer/lab/design.md; verify/lab/README.md): 111 installed by the one command on real distros under a real
+# systemd, on isolated docker networks. One check per scenario; each builds and removes its own world, after the lab's isolation
+# check. SKIPPED without docker, root, the lab's images (`lab.py images`) or its releases (`lab.py release`).
+# S1: Debian 12, Fedora, Arch: the documented `curl ... | sh` against the signed lab channel, again, a power cut, 111-uninstall;
+# then umask 077, no sudo, and an older shim on a newer node.
+[[check]]
+id = "x.lab.s1-install"
+kind = "unit"
+cmd = ["python3", "-I", "-B", "verify/lab/lab.py", "run", "s1"]
+tier = "ns"
+layers = ["X", 1, 2, 3, 6]
+seams = ["L1-L1:install-state-tree", "L1-L1:manifest-trust", "L1-L4:install-print", "L1-L2:identity-dir", "L1-X:pi-floor"]
+adapter = "okfail"
+lock = "verify"
+timeout_s = 900
+rerun_cost = "ns, ~2 min, ~4 on a busy box (six machines at once, twelve installs)"
+strength = "R"
+needs = ["python3", "docker", "dockerd", "root", "nft", "iptables"]
+
+# S2: a hub (Debian) and two members (Fedora, Arch) enrolled with the lines the CLI prints, and a stranger: through the hub, its
+# custody over a power cut and a partition, directly with the hub off, a message request; each message once, in order, acknowledged.
+[[check]]
+id = "x.lab.s2-mesh"
+kind = "unit"
+cmd = ["python3", "-I", "-B", "verify/lab/lab.py", "run", "s2"]
+tier = "ns"
+layers = ["X", 5, 1, 2, 4]
+seams = ["L4-L5:messages-api", "L1-L5:fabric-cli", "L1-L5:fabric-start", "L2-L5:announce-cards", "L4-L5:sse-fanout"]
+adapter = "okfail"
+lock = "verify"
+timeout_s = 900
+rerun_cost = "ns, ~2 min, ~4 on a busy box (four machines)"
+strength = "R"
+needs = ["python3", "docker", "dockerd", "root", "nft", "iptables"]
+
 # ========================================================================
 # FAKES: stand-ins for one side of a seam. parity = "none" counts as a gap on every run.
 # ========================================================================
@@ -3126,7 +3622,7 @@ needs = ["bash"]
 path = "5-messaging/sidecars/meshtastic-presence/tests/test_presence.py"
 mirrors = "b"
 seam = "L5-L6:presence-file"
-parity = "none"
+parity = "l5.presence-sidecar"
 
 # a fake RNS + LXMF surface injected through sys.modules (Reticulum, Identity, Destination, Transport, LXMRouter, LXMessage),
 # semantics read from rns 1.5.7 / lxmf 1.2.1; nothing imports the real libraries (l6.lxmf-sidecar). Unverified against them: G3.
@@ -3158,6 +3654,14 @@ parity = "none"
 path = "1-bootstrap/crates/node111/tests/updater_stage.rs"
 mirrors = "b"
 seam = "L1-L7:origin"
+parity = "none"
+
+# hand-written origins on loopback sockets, honest or told how to misbehave request by request, that log what they are asked;
+# they stand in for the hub's origin routes (side a) under the pull (l1.node111.datasets_pull).
+[[fake]]
+path = "1-bootstrap/crates/node111/tests/datasets_pull.rs"
+mirrors = "a"
+seam = "L7-L8:move-datasets"
 parity = "none"
 
 # raw rustls peers (a wrong key, an X.509 certificate, TLS 1.2, an ECDSA key) and raw TCP peers that stand in for the far end
@@ -3217,12 +3721,13 @@ mirrors = "a"
 seam = "L3-L4:agent-events"
 parity = "none"
 
-# hand-written to the helper's README protocol; shares only that text with lxmf_sidecar.py (N6 adds a parity transcript)
+# hand-written to the helper's README protocol; the helper's tests/fixtures/protocol.jsonl is replayed against it and
+# against lxmf_sidecar.py (tests/test_protocol.py, N6)
 [[fake]]
 path = "1-bootstrap/crates/node111/tests/fake_lxmf_sidecar.py"
 mirrors = "b"
 seam = "L6-L6:lxmf-sidecar"
-parity = "none"
+parity = "l6.lxmf-sidecar"
 
 # hand-written from the netns spike notes; admits Madmail verbs the real core never ran
 [[fake]]
@@ -3257,7 +3762,15 @@ parity = "none"
 path = "4-interface/verify/stub-meshmud.py"
 mirrors = "a"
 seam = "L5-L6:presence-file"
-parity = "none"
+parity = "l5.presence-sidecar"
+
+# FakeReader and the loopback board of the daemon's own test: test_schema.py (RustFakeTests) runs the reader's text out of this
+# file and holds both its outputs, and the board's field names, to presence.schema.json
+[[fake]]
+path = "1-bootstrap/crates/node111/tests/api_v1_meshtastic.rs"
+mirrors = "a"
+seam = "L5-L6:presence-file"
+parity = "l5.presence-sidecar"
 
 # the stub meshmud and presence children the real daemon supervises in S2 and panel-lint
 [[fake]]
@@ -3412,14 +3925,14 @@ reason = "returns early as root (access(2) always succeeds), so a PASS here prov
 # ========================================================================
 
 [unmapped]
-"1-bootstrap/verify/local-smoke.sh" = "an aggregate that re-runs gates this catalog lists singly (F1-F6 as cargo tests, shim, termux, check.sh pieces, linux-e2e, smoke.sh); X5(d) fixes its one shared log and its exit-77 miscount"
+"1-bootstrap/verify/local-smoke.sh" = "an aggregate that re-runs gates this catalog lists singly (F1-F6 as cargo tests, shim, termux, check.sh pieces, linux-e2e, smoke.sh)"
 "6-transport/verify/lib.sh" = "sourced helper (ok/fail/skip_or_fail/finish), not a check; every L6 and L7 harness sources it"
 "6-transport/verify/rns-venv.sh" = "sourced helper that builds the hash-locked rnsd/LXMF venv for G3, G4 and G5; not a check"
 "6-transport/verify/devices/fake-rnodeconf.sh" = "G5's fake rnodeconf (also a [[fake]] on L1-L6:devices-hotplug): devices.sh installs a rendered copy as venvs/rns/bin/rnodeconf; not a check"
 "6-transport/verify/spine/node.sh" = "sourced helper of the G4 and G5 gates (spine.sh and devices.sh: ok/fail/note counting, req/jb/t/tw, nx/api, roots, daemons); not a check"
 "9-evolution/verify/record-applier-tape.sh" = "Layer 9 row P1: a one-off recorder of the Layer 6 applier tape (9-evolution/verify/tapes/applier-l6/), run once before Layer 8 row D7; not a check, its tapes are what G20 (1) compares the port against"
 "6-transport/verify/root.sh" = "sourced helper (g6_make_root, g6_identity) for G1 and the Layer 7 lib; not a check"
-"6-transport/verify/zero-weight.sh" = "G7 needs an already-running daemon (NODE111_ROOT) and prints SKIPPED alone; row N4 runs it inside smoke.sh against the harness's own daemon, then it gets a check"
+"6-transport/verify/zero-weight.sh" = "G7 needs an already-running daemon (NODE111_ROOT) and prints SKIPPED alone; l4.smoke runs it inside smoke.sh against the harness's own daemon"
 "7-relay/verify/lib.sh" = "sourced helper: port, namespace and address names for G7-extended to G12; creates nothing, not a check"
 "8-storage/verify/lib.sh" = "sourced helper: netns, veth, address and port names for G13 to G18; creates nothing, not a check"
 "9-evolution/verify/lib.sh" = "sourced helper: netns, veth, address and port names for G19 to G25; creates nothing, not a check"

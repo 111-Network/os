@@ -430,8 +430,8 @@ check passed, the sha256 of its name included (§7.3 (3)(e)); a half-written fil
 replaced by a pull, an import or a draft.
 
 **Paths** (owner `node111`; directories 0755, files 0644 unless noted). Every path is on the root's filesystem, except that `state/origin/` may be its own: an
-operator who keeps datasets on an attached disk mounts it at `<root>/state/origin/` (it lies under the unit's `StateDirectory`, so it stays writable under
-`ProtectSystem=strict`, `1-bootstrap/systemd/111node.service:35-36`). `incoming/` and `blob/` are always on one filesystem, checked by `st_dev` at job start
+operator who keeps datasets on an attached disk mounts it at `<root>/state/origin/` (it lies under the unit's `ReadWritePaths=/var/lib/111`, so it stays
+writable under `ProtectSystem=strict`; as built 2026-12-24, the unit no longer carries `StateDirectory`, `1-bootstrap/README.md` "On-disk layout"). `incoming/` and `blob/` are always on one filesystem, checked by `st_dev` at job start
 (a rename never crosses filesystems). §13.9 advises that layout for a Pi hub.
 
 | Path | What | Writer |
@@ -1000,8 +1000,8 @@ probation stays in the rolled-back file, its blob files kept (§2.7 S3), which t
 shipped (`NI/manifest.rs:140-143`), so no field store has migrated: Layer 7's V4 and V5 (`M/store/schema.rs:76`; committed, rows M1b and M1c) run on
 development nodes only. The copy exists before the first migration after the first signed release; if Layer 7's migration is that one, Layer 7's build
 takes this step (Q21, a cross-layer request, §21 L7). Likewise the guard's two rules of (3), the legacy files' trigger included, ship in the release
-before the first one that carries the node-state store; if that release is Layer 7's, its build carries them (the same cross-layer request). · (5) **The bound, before the flip.** A probation lasts 600 s from the flip (`NI/probation.rs:57`) and
-a health confirmation after the deadline is ignored (`NI/update_helper.rs:326-330`), so a copy that outlasts it leaves a revert at some later start. The
+before the first one that carries the node-state store; if that release is Layer 7's, its build carries them (the same cross-layer request). · (5) **The bound, before the flip.** A probation lasts 600 s of one boot from the flip (`NI/probation.rs`), and
+a start after them and before the health confirmation reverts, so a copy that outlasts them is one crash in that boot from a revert (as built 2026-12-26: a confirmation is never too late, security.md S4). The
 release manifest names the store schema versions each release writes (`[stores]`: `fabric`, `node_state`; additive, as `[source]`, §11.6). Release N−1's
 updater compares them with the versions it writes; an update that migrates a store whose copy does not fit above the floor (free − the store's size <
 floor), or cannot be copied inside the probation window at the rate measured on an SD card at build, is refused when its manifest is read, before anything is staged: no request waits on
@@ -1029,7 +1029,8 @@ files kept, §2.7 S3) and stays closed with that reason; the Storage page offers
 above `logs.max_file_bytes` (default 4 MiB, the drafter's) has its last half copied to `<name>.1`, replacing it, and is truncated to zero; the child keeps
 writing at the end, as its descriptor appends (`O_APPEND`) (§22 D15). Capped: every file `open_log` opens, that is `agent/111-agent.log`,
 `agent/llama-server.log` (`N/intelligence.rs:274-281`) and each component's and child's log; the `logs` class (§4.1) and its reserve (§4.2 item 3) count
-exactly the capped files that exist. The journald namespace keeps its own cap (`SystemMaxUse=100M`, `1-bootstrap/systemd/journald.111node.conf:6`).
+exactly the capped files that exist. The journald namespace keeps its own cap (`SystemMaxUse=100M`, `1-bootstrap/systemd/journald.111node.conf`, installed as
+`/etc/systemd/journald@111node.conf`).
 
 **13.9 SD guidance (informative).** Datasets belong on an attached SSD on a hub, never on the boot SD (R02 finding 13): mount it at `<root>/state/origin/`
 (§5.1); a register-in-place import copies no data (it writes the sidecar and the index only). An endurance-class card is the docs' advice for a Pi node (no TBW figure is published, R04 fork 4). F2FS

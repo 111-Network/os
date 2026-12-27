@@ -19,6 +19,7 @@ import {
 } from "../src/views/agent/state";
 import { TokenBuffer } from "../src/views/agent/token-buffer";
 import { FakeClock } from "./helpers/fakes";
+import { growth, LINEAR } from "./helpers/growth";
 
 /** Let every pending promise continuation (several per streamed frame) run. */
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
@@ -108,6 +109,12 @@ describe("agentState", () => {
     expect(queuedNotice(agentState([svc("agent", "live"), svc("model", "unset")], status()))).toMatch(/no local model/);
     expect(reasonClause("Done. ")).toBe("Done");
     expect(reasonClause(null)).toBe("");
+    expect(reasonClause("v1.2 . is old. .. ")).toBe("v1.2 . is old");
+    expect(reasonClause(" . ")).toBe("");
+  });
+
+  it("reads a reason full of dots and spaces once", { timeout: 60_000 }, () => {
+    expect(growth(reasonClause, (n) => `${" .".repeat(n / 2)}x`, 16_000)).toBeLessThan(LINEAR);
   });
 });
 

@@ -17,7 +17,7 @@ sources:
 relations:
   runs_on: ["[[heltec-wifi-lora-32-v3]]"]
   alternative_to: ["[[reticulum]]"]
-  required_by: ["[[install-meshtastic-on-heltec-wifi-lora-32-v3]]", "[[meshmud]]", "[[meshtastic-web]]", "[[meshtastic-python]]", "[[meshtastic-rust]]", "[[meshtasticator]]"]
+  required_by: ["[[install-meshtastic-on-heltec-wifi-lora-32-v3]]", "[[meshmud]]", "[[meshtastic-web]]", "[[meshtastic-python]]", "[[meshtastic-rust]]", "[[meshtasticator]]", "[[repair-meshtastic-binary-absent]]", "[[repair-meshtastic-child-exit]]", "[[repair-meshtastic-port-busy]]", "[[repair-meshtastic-presence-unavailable]]", "[[repair-meshtastic-uplink-lost]]"]
 ---
 
 LoRa mesh firmware using managed flooding; flooding scales poorly on busy channels.

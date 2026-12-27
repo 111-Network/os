@@ -60,7 +60,7 @@ export function hubLine(hub: FabricHub, contacts: readonly Contact[] | null): st
 export function custodyText(c: FabricCustody, hubRole: boolean): string {
   if (c.count === 0) return hubRole ? "Holding nothing for anyone right now." : "This node is not acting as a hub, so it holds nothing for anyone.";
   const items = c.count === 1 ? "1 sealed item" : `${c.count} sealed items`;
-  return `Holding ${items} (${formatBytes(c.bytes)}) for the nodes that use this one as their hub. They are encrypted for their owners; this node cannot read them.`;
+  return `Holding ${items} (${formatBytes(c.bytes)}) for the nodes that use this one as their hub and for passing on to paired hubs. They are encrypted for their owners; this node cannot read them.`;
 }
 
 // ---------------------------------------------------------------------------------------------- store
@@ -69,7 +69,7 @@ export const STORE_FULL_TEXT =
   "The store is full. This node refuses new messages and new mail for others until space is freed. It deletes nothing to make room: undelivered messages, mail it holds for members, pending requests, pinned items and contacts all stay.";
 export const STORE_CLOSED_TEXT = "The store is not open, so this node cannot save or send messages. Restarting the node tries to open it again; the agent can look at why it did not open.";
 export const STORE_PRUNE_TEXT =
-  "When the store passes its high-water mark it frees space in a fixed order: mail it held for others that has already been collected, then old data that newer data replaced. It never deletes a message that has not been delivered, mail it still holds for a member, a pending request, a pinned item or a contact. Your own conversation history is only ever pruned at hard capacity, and only after an export is offered.";
+  "When the store passes its high-water mark it frees space in a fixed order: mail it held for others that has already been collected, items a paired hub has taken over and items that no paired hub would take, then old data that newer data replaced. It never deletes a message that has not been delivered, except those paired-hub items. It also never deletes mail it still holds for a member, a pending request, a pinned item or a contact. Your own conversation history is only ever pruned at hard capacity, and only after an export is offered.";
 
 /** The sentence beside the gauge: "3.4 MB of 256 MB". */
 export function storeUsageText(used: number, watermark: number): string {

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Build time (the mirror stage of each distro): the wheels this distro's python takes from the release's locks,
+# checked against their hashes. usage: wheels OUT
+set -eu
+out=$1
+mkdir -p "$out"
+if [ -s /run/secrets/ca ]; then
+  PIP_CERT=/run/secrets/ca
+  export PIP_CERT
+fi
+python3 -m venv /tmp/wheels
+for lock in /locks/*.txt; do
+  /tmp/wheels/bin/pip --disable-pip-version-check download -q --require-hashes -r "$lock" -d "$out"
+done

@@ -312,7 +312,7 @@ impl Store {
             entry.meshtastic = Some(b.clone());
         }
         self.mark_dirty();
-        self.flush(true);
+        let _ = self.flush(true); // logged; a mirror, the caller reports it
         if same {
             return None;
         }
@@ -349,13 +349,15 @@ impl Store {
     }
 
     /// Persist when dirty, or when only `last_seen` moved and the throttle
-    /// elapsed. `force` writes now (user mutations).
-    pub fn flush(&mut self, force: bool) {
+    /// elapsed. `force` writes now (user mutations). A failure is logged once
+    /// and returned for a caller that answers a route on it; the store stays
+    /// dirty, so a later flush writes it.
+    pub fn flush(&mut self, force: bool) -> Result<(), String> {
         let due = self
             .last_persist
             .is_none_or(|t| t.elapsed() >= LAST_SEEN_PERSIST);
         if !(force || self.dirty || due) {
-            return;
+            return Ok(());
         }
         let file = StoreFile {
             schema: 1,
@@ -363,12 +365,13 @@ impl Store {
         };
         let body = match serde_json::to_vec_pretty(&file) {
             Ok(b) => b,
-            Err(_) => return,
+            Err(e) => return Err(e.to_string()),
         };
         match atomic_write(&self.path, &body, 0o600) {
             Ok(()) => {
                 self.dirty = false;
                 self.last_persist = Some(Instant::now());
+                Ok(())
             }
             Err(e) => {
                 if !self.warned {
@@ -380,6 +383,7 @@ impl Store {
                 }
                 // retry on the next throttle window, not every tick
                 self.last_persist = Some(Instant::now());
+                Err(format!("{e:#}"))
             }
         }
     }
@@ -435,7 +439,7 @@ mod tests {
         assert_eq!(alias.chars().count(), MAX_ALIAS);
         assert!(alias.starts_with("az"));
         s.mark_dirty();
-        s.flush(false);
+        s.flush(false).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let again = Store::load(&p);
@@ -486,7 +490,7 @@ mod tests {
         );
         s.devices.insert("abcd1234abcd1234".into(), e.clone());
         s.mark_dirty();
-        s.flush(true);
+        s.flush(true).unwrap();
         let again = Store::load(&p);
         assert_eq!(again.devices["abcd1234abcd1234"], e);
         assert_eq!(
@@ -594,7 +598,7 @@ mod tests {
             MeshtasticBinding::new(Uplink::tcp("10.0.0.6:4403").unwrap(), 6, None, None).unwrap();
         s.devices.get_mut("abcd1234abcd1234").unwrap().meshtastic = Some(other);
         s.mark_dirty();
-        s.flush(true);
+        s.flush(true).unwrap();
         let line = mirror_meshtastic_binding(&p, Some(("abcd1234abcd1234", &b))).unwrap();
         assert!(line.contains("10.0.0.6:4403"), "{line}");
         assert!(line.contains("!0a0a0a0a"), "{line}");

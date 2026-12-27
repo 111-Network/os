@@ -13,6 +13,8 @@
 //!   passphrase only here; `401` for the bearer and for an unpaired LAN peer;
 //! - `PATCH /bridge/settings` hands `order` to the spine (validated first).
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use node111::daemon::bridge::{Bridge, BridgeConfig};
 use node111::daemon::dashboard::api_v1::auth::DaemonToken;
@@ -23,9 +25,10 @@ use node111::daemon::dashboard::{
 use node111::daemon::devices::store;
 use node111::daemon::fabric::{self, FabricConfig};
 use node111::daemon::housekeeping;
+use node111::daemon::state::service::StateService;
 use node111::daemon::transport::config;
 use node111::daemon::transport::interfaces;
-use node111::daemon::transport::posture::{BoxFut, RnsdChild, Spine};
+use node111::daemon::transport::posture::{ApplyError, BoxFut, RnsdChild, Spine};
 use node111::daemon::transport::rnstatus::{FactsCache, InterfaceFacts, Rnstatus, TickConfig};
 use node111::daemon::DaemonLayout;
 use node111::install::categorize::Category;
@@ -555,6 +558,7 @@ async fn node(lan_sharing: bool) -> Node {
     acfg.persist_auth = false;
     acfg.trust_loopback = true;
     let api = ApiState::new(dash, acfg);
+    api.insert_ext(common::state_service(&layout.root));
     api.set_own_addrs(vec!["127.0.0.1".parse().unwrap(), OWN_LAN.parse().unwrap()]);
     api.insert_ext(Arc::new(TransportApi {
         spine: Arc::clone(&spine),
@@ -607,7 +611,7 @@ impl Node {
 
     /// The device core's applier in ext, as the daemon wires it (`Applier::production`'s
     /// parts, with no device registry): the spine, a probe over the spine and this rnsd,
-    /// the decision records under `agent/decisions`, a short probe window.
+    /// the decision records in the node-state store, a short probe window.
     fn install_applier(&self) {
         use node111::daemon::devices::applier::{Applier, ApplierConfig, DecisionFile, SpineProbe};
         let probe = SpineProbe::new(
@@ -620,7 +624,7 @@ impl Node {
             Arc::new(probe),
             Arc::new(NoDevices),
             Arc::new(NoShots),
-            Arc::new(DecisionFile::new(self.decisions())),
+            Arc::new(DecisionFile::production(&self.api)),
             ApplierConfig {
                 probe_window: Duration::from_secs(2),
                 probe_interval: Duration::from_millis(20),
@@ -629,8 +633,8 @@ impl Node {
         self.api.insert_ext(applier);
     }
 
-    fn decisions(&self) -> std::path::PathBuf {
-        self.spine.layout().root.join("agent/decisions")
+    fn state(&self) -> StateService {
+        self.api.ext::<StateService>().unwrap()
     }
 
     /// `interfaces.toml` and `rns/config` as they are on disk.
@@ -796,6 +800,106 @@ async fn posture_patches_go_through_the_spine_and_refuse_the_bearer() {
     assert_eq!(n.spine.file().radio.region.as_deref(), Some("EU_868"));
 }
 
+/// A PATCH whose `rns/config` cannot be written (a full disk; a directory in its
+/// place, for a box that runs as root) puts `interfaces.toml` back: what a restart
+/// would use is what the answer says. So do the preferred order and a join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_posture_patch_that_half_fails_changes_nothing() {
+    let path = "/api/v1/transport/posture";
+    let change = json!({"callsign": "W1AW", "posture": {"instance_name": "roof"}});
+    for applier in [false, true] {
+        let n = node(false).await;
+        if applier {
+            n.install_applier();
+        }
+        assert_eq!(n.patch(path, json!({"callsign": "N0CALL"})).status, 200);
+        let layout = n.spine.layout().clone();
+        let toml = interfaces::path(&layout.state_dir());
+        // byte for byte: the owner's own comment stays too
+        let mut before = std::fs::read(&toml).unwrap();
+        before.extend(b"# the owner's note\n");
+        std::fs::write(&toml, &before).unwrap();
+        let (file, status) = (n.spine.file(), n.get("/api/v1/transport").json());
+        n.take_log();
+
+        let cfg = config::config_path(&layout);
+        let aside = layout.root.join("aside");
+        std::fs::rename(&cfg, &aside).unwrap();
+        std::fs::create_dir_all(cfg.join("full")).unwrap();
+        let unchanged = |what: &str| {
+            assert!(std::fs::read(&toml).unwrap() == before, "{what}");
+            assert_eq!(n.spine.file(), file, "{what}");
+            assert_eq!(n.get("/api/v1/transport").json(), status, "{what}");
+            assert!(n.take_log().is_empty(), "{what}: rnsd is left alone");
+        };
+        let r = n.patch(path, change.clone());
+        check_op("patchTransportPosture", &r);
+        r.problem(500, "internal");
+        let detail = r.json()["detail"].as_str().unwrap().to_string();
+        assert!(detail.starts_with("Nothing changed: "), "{detail}");
+        unchanged("the posture");
+        let networks = vec!["lxmf".to_string(), "111".to_string()];
+        let e = n.spine.change(move |f| f.order.networks = networks).await;
+        assert!(matches!(e, Err(ApplyError::Write(_))), "{e:?}");
+        unchanged("the order");
+
+        // a config of a newer release is refused before anything is saved
+        std::fs::remove_dir_all(&cfg).unwrap();
+        std::fs::write(&cfg, "schema-version = 99\n").unwrap();
+        n.patch(path, change.clone()).problem(409, "bad_request");
+        unchanged("a newer config");
+
+        std::fs::rename(&aside, &cfg).unwrap();
+        let r = n.patch(path, change.clone());
+        assert_eq!(r.json()["applied"], true, "{}", r.body);
+        assert_eq!(n.spine.file().radio.callsign.as_deref(), Some("W1AW"));
+    }
+}
+
+/// A device apply that begins while a refused PATCH has not put `interfaces.toml` back yet
+/// (its rest runs outside the applier's lock) never takes that file for its snapshot: what
+/// it restores later is what held before both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_never_brings_back_a_change_that_was_refused() {
+    use node111::daemon::devices::applier::{Action, Applier};
+    let n = node(false).await;
+    n.install_applier();
+    let path = "/api/v1/transport/posture";
+    assert_eq!(n.patch(path, json!({"callsign": "N0CALL"})).status, 200);
+    let (file, (toml, _)) = (n.spine.file(), n.files());
+    let layout = n.spine.layout();
+    let cfg = config::config_path(layout);
+    std::fs::remove_file(&cfg).unwrap();
+    std::fs::create_dir_all(cfg.join("full")).unwrap();
+
+    // the spine mirrors the refused file's binding before it renders it: the apply starts there
+    let (started, first) = (Arc::new(Mutex::new(None)), AtomicBool::new(true));
+    let applier = n.api.ext::<Arc<Applier>>().unwrap();
+    let (slot, rt) = (Arc::clone(&started), tokio::runtime::Handle::current());
+    n.spine.set_binding_mirror(Arc::new(move |_| {
+        if first.swap(false, Ordering::SeqCst) {
+            let applier = Arc::clone(&applier);
+            let region = Action::RegionSet {
+                region: "US".into(),
+            };
+            // on a thread of its own: this one is a worker of the runtime, and it waits
+            let rt = rt.clone();
+            let apply = move || rt.block_on(applier.apply_unrecorded(vec![region]));
+            *slot.lock().unwrap() = Some(std::thread::spawn(apply));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        None
+    }));
+    n.patch(path, json!({"callsign": "W1AW"}))
+        .problem(500, "internal");
+    let apply = started.lock().unwrap().take().expect("the apply started");
+    let report = tokio::task::spawn_blocking(|| apply.join()).await.unwrap();
+    assert!(!report.unwrap().unwrap().applied);
+    assert_eq!(n.spine.file(), file);
+    let now = std::fs::read(interfaces::path(&layout.state_dir())).unwrap();
+    assert!(now == toml, "{}", String::from_utf8_lossy(&now));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_join_descriptor_is_a_post_for_trusted_sessions_only() {
     // LAN sharing off: no relay to join
@@ -904,6 +1008,29 @@ async fn the_bridge_settings_order_is_the_spines() {
         n.spine.file().order.networks,
         ["app:simplex", "111", "lxmf"]
     );
+    // an order that cannot be saved is put back; the answer names what the same request saved
+    let cfg = config::config_path(n.spine.layout());
+    let aside = n.spine.layout().root.join("aside");
+    std::fs::rename(&cfg, &aside).unwrap();
+    std::fs::create_dir_all(cfg.join("full")).unwrap();
+    for (body, says) in [
+        (json!({"order": ["111"]}), "Nothing changed: "),
+        (
+            json!({"order": ["111"], "announce": {"name": "Roof"}, "adapters": {"meshtastic": true}}),
+            "Applied and kept: adapters, announce. The rest: ",
+        ),
+    ] {
+        let r = n.patch("/api/v1/bridge/settings", body);
+        check_op("patchBridgeSettings", &r);
+        r.problem(500, "internal");
+        let detail = r.json()["detail"].as_str().unwrap().to_string();
+        assert!(detail.starts_with(says), "{detail}");
+    }
+    std::fs::remove_dir_all(&cfg).unwrap();
+    std::fs::rename(&aside, &cfg).unwrap();
+    let held = n.get("/api/v1/bridge/settings").json();
+    assert_eq!(held["announce"]["name"], "Roof");
+    assert_eq!(held["order"], json!(["app:simplex", "111", "lxmf"]));
     // GET /networks follows the order (networks it does not name keep release order after)
     let nets = n.get("/api/v1/networks").json()["networks"].clone();
     let ids: Vec<&str> = nets
@@ -1002,13 +1129,7 @@ async fn f3_posture_patches_go_through_the_applier_and_a_failed_restart_reverts(
     assert_eq!(n.spine.file().order.networks[..2], ["111", "lxmf"]);
 
     // the PATCH is no proposal: no decision record stays
-    let left: Vec<String> = std::fs::read_dir(n.decisions())
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let left = decisions(&n);
     assert!(left.is_empty(), "{left:?}");
 }
 
@@ -1029,15 +1150,10 @@ fn impatient(port: u16, method: &str, path: &str, body: &Value, patience: Durati
     let _ = conn.shutdown(std::net::Shutdown::Both);
 }
 
-/// Every file name under `agent/decisions` (none when the directory is absent).
-fn decision_names(n: &Node) -> Vec<String> {
-    std::fs::read_dir(n.decisions())
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+/// The id of every decision record in the node-state store.
+fn decisions(n: &Node) -> Vec<String> {
+    let page = n.state().list("agent/decisions", None, None, 100).unwrap();
+    page.items.into_iter().map(|r| r.id).collect()
 }
 
 /// Wait (bounded) until `interfaces.toml` and `rns/config` read `want` again.
@@ -1103,7 +1219,7 @@ async fn v5_1_a_client_that_disconnects_mid_apply_never_cancels_the_revert() {
     // the revert's own restart has run once the bytes are back; let it settle
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(n.files(), before);
-    assert!(decision_names(&n).is_empty(), "{:?}", decision_names(&n));
+    assert!(decisions(&n).is_empty(), "{:?}", decisions(&n));
     let v = n.get("/api/v1/transport").json();
     assert_eq!(v["posture"]["enable_transport"], true, "{v}");
 
@@ -1121,7 +1237,7 @@ async fn v5_1_a_client_that_disconnects_mid_apply_never_cancels_the_revert() {
         "{v}"
     );
     assert_eq!(n.files(), before);
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
 }
 
 /// V5-1: an accepted `device` proposal whose tab goes away mid-apply is applied, probed
@@ -1160,13 +1276,9 @@ async fn v5_1_a_device_proposal_accepted_from_a_tab_that_leaves_is_finished() {
         "reverted byte-exact"
     );
     // the record is finished once the loop ends (after the revert)
-    let rec_path = n.decisions().join(format!("{id}.json"));
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let rec = loop {
-        let rec: Value = std::fs::read_to_string(&rec_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(Value::Null);
+        let rec = common::decision(&n.state(), id).unwrap_or(Value::Null);
         if rec["applied"]["pending"].is_null() && !rec.is_null() {
             break rec;
         }
@@ -1245,7 +1357,7 @@ async fn item5_apply_unrecorded_runs_the_loop_and_writes_no_record() {
         .unwrap();
     assert!(r.applied && !r.reverted, "{r:?}");
     assert_eq!(n.spine.file().radio.region.as_deref(), Some("EU_868"));
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
     // not kept: the posture whose probe never sees the shared instance, reverted
     let before = {
         let _ = before;
@@ -1265,7 +1377,7 @@ async fn item5_apply_unrecorded_runs_the_loop_and_writes_no_record() {
         assert!(!r.applied && r.reverted, "{r:?}");
     }
     assert_eq!(n.files(), before, "byte-exact");
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
     // refused before anything runs
     n.take_log();
     assert!(matches!(
@@ -1278,5 +1390,5 @@ async fn item5_apply_unrecorded_runs_the_loop_and_writes_no_record() {
         Err(ApplyError::Refused(_))
     ));
     assert!(n.take_log().is_empty());
-    assert!(decision_names(&n).is_empty());
+    assert!(decisions(&n).is_empty());
 }

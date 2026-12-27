@@ -3,6 +3,7 @@
 
 pub mod categorize;
 pub mod context;
+pub mod layout;
 pub mod offer;
 pub mod packages;
 pub mod phone;
@@ -38,8 +39,9 @@ pub fn run(args: crate::cli::InstallArgs) -> anyhow::Result<()> {
                 .parse()
                 .expect("compiled-in MIN_INSTALLER_VERSION is a valid calver")
         }),
-        // Operator override (mirrors, air-gapped channels, e2e rigs):
-        // NODE111_MANIFEST_BASE (+ NODE111_PROBE_204, comma-separated).
+        // Operator override of where this install asks for the signed manifest (an https mirror,
+        // or loopback http in e2e rigs; http to a LAN host is refused, `util::http::check_url`):
+        // NODE111_MANIFEST_BASE (+ NODE111_PROBE_204, comma-separated). The daemon never reads it.
         manifest_base: std::env::var("NODE111_MANIFEST_BASE")
             .unwrap_or_else(|_| crate::daemon::updater::fetch::DEFAULT_MANIFEST_BASE.to_string()),
         manifest_fallback: Some(crate::daemon::updater::fetch::FALLBACK_MANIFEST_BASE.to_string()),
@@ -52,6 +54,7 @@ pub fn run(args: crate::cli::InstallArgs) -> anyhow::Result<()> {
                     preflight::PROBE_204_FALLBACK.to_string(),
                 ]
             }),
+        node_ids: crate::config::node111_ids,
         check_root: true,
     };
     let fetcher =
@@ -108,19 +111,16 @@ pub fn run_with_components(
     fetcher: &crate::util::http::Fetcher,
     components: &[crate::daemon::components::manifest::Component],
 ) -> anyhow::Result<Receipt> {
-    // 0. base tree + existing receipt (untrusted hint) + version gate
-    for d in [
-        ctx.layout.state_dir(),
-        ctx.layout.root.join("releases"),
-        ctx.layout.root.join("cache/packages"),
-    ] {
-        std::fs::create_dir_all(&d)?;
-    }
+    crate::util::fs::daemon_readable_umask();
+    // 0. base tree, root's part of it root's (again) + existing receipt (untrusted hint) + version gate
+    let re_owned = supervise::units_re_own_the_tree(ctx);
+    layout::claim(&ctx.layout, (ctx.node_ids)(), re_owned)?;
     let prior = Receipt::read(&ctx.layout.root.join("receipt.json"))?;
 
     // 1. preflight (fetches + verifies the channel manifest)
     let pre = preflight::run(ctx, fetcher)?;
-    stage::version_gate(prior.as_ref(), &pre.manifest)?;
+    let installed = stage::installed_release(&ctx.layout, prior.as_ref());
+    stage::version_gate(installed, &pre.manifest)?;
 
     // 2+3. probe + categorize (+ gateway overlay: internet proven by preflight)
     let (_facts, class) = {
@@ -171,15 +171,24 @@ pub fn run_with_components(
     // 6. stage (payload → releases/, flip current, initial floor, symlink,
     //    presence venv — never fatal; a venv it could not build is a degrade
     //    branch)
+    // (the presence reader starts with the daemon only, so an environment it did not have at its
+    // start is a change too)
+    let presence_env = crate::daemon::transport::venv::presence::venv_dir(&ctx.layout.root);
+    let runs_from = || {
+        let env = std::fs::read_link(&presence_env).ok();
+        (stage::installed_binary(ctx), env)
+    };
+    let before = runs_from();
     let release_dir = stage::run(ctx, fetcher, &pre.manifest)?;
+    let replaced = runs_from() != before;
     if let Some(branch) = presence_degrade(ctx, &pre.manifest, &release_dir) {
         receipt.degrade_branches.push(branch);
     }
 
-    // 7. supervise (user, units, udev, ownership, enable --now)
-    supervise::run(ctx, pre.degraded)?;
+    // 7. supervise (user, units, udev, ownership, enable; a running daemon is restarted on what changed)
+    supervise::run(ctx, pre.degraded, replaced)?;
 
-    // 8. verify (/health ≤60s + loopback assert)
+    // 8. verify (/health ≤60s, of the installed release + loopback assert)
     verify::wait_healthy(ctx, 60)?;
 
     // 9. receipt + offer (intent stub; downloads nothing)
@@ -242,7 +251,8 @@ pub fn fetch_components_with(
             chosen.push(c.clone());
         }
     }
-    std::fs::create_dir_all(ctx.layout.root.join("cache/packages"))?;
+    crate::util::fs::daemon_readable_umask();
+    layout::claim_cache(&ctx.layout)?;
     let before = receipt.degrade_branches.len();
     packages::fetch_components(ctx, &chosen, fetcher, &mut receipt, out);
     // a failed fetch is this command's error, not an install degrade branch

@@ -22,6 +22,7 @@
 use super::shim::ShimRegistry;
 use super::PANEL_PORTS;
 use crate::daemon::services::ServiceId;
+use crate::util::toml_text::{self, Limits, MARKS};
 use serde::Deserialize;
 use std::fmt;
 
@@ -382,7 +383,8 @@ pub fn parse(file: &str, bytes: &[u8], shims: &ShimRegistry) -> Result<Manifest,
         return Err(ManifestError::TooLarge(bytes.len()));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| ManifestError::Parse(e.to_string()))?;
-    let raw: Raw = toml::from_str(text).map_err(|e| ManifestError::Parse(e.message().into()))?;
+    let raw: Raw = toml_text::read(text, Limits::of(MAX_MANIFEST_BYTES, MARKS))
+        .map_err(|e| ManifestError::Parse(e.message()))?;
 
     let id = ServiceId::parse(&raw.id).ok_or_else(|| invalid("id", "not a service id"))?;
     let stem = file.strip_suffix(".toml").unwrap_or(file);

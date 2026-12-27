@@ -47,6 +47,7 @@ pub mod termux;
 use crate::calver::Calver;
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::fabric::FabricHandle;
+use crate::daemon::relay::settings as relay_settings;
 use crate::daemon::updater::fetch::PAYLOAD_MAX_BYTES;
 use crate::floor::Floor;
 use crate::manifest::{ChannelManifest, MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
@@ -309,8 +310,7 @@ impl Origin {
             pubkey: crate::daemon::updater::MANIFEST_PUBKEY.trim(),
             floor,
         };
-        let settings = crate::daemon::relay::settings::load(&self.state_dir).settings;
-        let targets = settings.origin_targets().to_vec();
+        let targets = served_targets(relay_settings::load(&self.state_dir))?;
         self.admit_with(&trust, &targets, manifest_bytes, signature, blobs)
     }
 
@@ -511,6 +511,39 @@ impl Origin {
         ChannelManifest::parse(std::str::from_utf8(&bytes).ok()?).ok()
     }
 
+    /// The release held for serving: `None` when no pair is held or the held one is torn
+    /// ([`Origin::pair_served`]). Blocking.
+    pub fn held_release(&self) -> Option<Calver> {
+        if !self.pair_served() {
+            return None;
+        }
+        self.held_manifest().map(|m| m.release())
+    }
+
+    /// The served targets, the own one aside, whose payload is held for the release served now
+    /// and would not be for the one of `manifest_bytes`, were it admitted with the own target's
+    /// payload alone (row L4's second try): their members would lose the update they can still
+    /// fetch here. `manifest_bytes` are only compared, [`Origin::admit`] verifies them. Blocking
+    /// (one `lstat` a pin).
+    pub fn left_without(&self, manifest_bytes: &[u8]) -> Result<Vec<String>, AdmitError> {
+        let targets = served_targets(relay_settings::load(&self.state_dir))?;
+        let next = std::str::from_utf8(manifest_bytes)
+            .ok()
+            .and_then(|t| ChannelManifest::parse(t).ok());
+        let held = self.held_manifest().filter(|_| self.pair_served());
+        let (Some(next), Some(held)) = (next, held) else {
+            return Ok(Vec::new());
+        };
+        let holds = |m: &ChannelManifest, t: &String| {
+            pins_for(m, std::slice::from_ref(t)).iter().any(|p| {
+                std::fs::symlink_metadata(self.dir.join(BLOB_DIR).join(&p.sha256))
+                    .is_ok_and(|f| f.is_file() && f.len() == p.size)
+            })
+        };
+        let lost = |t: &&String| holds(&held, t) && !holds(&next, t);
+        Ok(targets.iter().skip(1).filter(lost).cloned().collect())
+    }
+
     /// The size of `state/origin/` in bytes (`RelayStatus.origin.bytes`): the regular files in
     /// it and in `blob/`, walked on demand and cached until the directory changes. Blocking (a
     /// few `stat`s; a walk only after a change).
@@ -572,6 +605,14 @@ struct PairStamp([Option<FileStamp>; 2]);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `origin.targets` (the own target first) from the settings as loaded. Refused while
+/// `state/relay.json` cannot be read: its defaults name the own target alone, and an admission on
+/// them would remove the held payloads of the others.
+pub fn served_targets(loaded: relay_settings::Loaded) -> Result<Vec<String>, AdmitError> {
+    let s = loaded.known().map_err(AdmitError::Io)?;
+    Ok(s.origin_targets().to_vec())
 }
 
 /// Temporary blob files removed on a refusal.
@@ -903,7 +944,7 @@ fn walk_bytes(dir: &Path) -> u64 {
 }
 
 /// A regular file of at most `max` bytes, read whole (only the manifest, ≤ 1 MiB, transiently).
-fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
+pub(crate) fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
     let mut f = open_read(path).ok()?;
     let m = f.metadata().ok()?;
     if !m.is_file() || m.len() > max {
@@ -1190,6 +1231,28 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, AdmitError::Unverified(_)), "{e}");
         assert!(!o.dir().exists());
+    }
+
+    /// An admission never runs on the default targets of a `relay.json` nobody could read (it
+    /// would remove what the hub holds for the others); on an invalid one it does (§6.3: all
+    /// defaults).
+    #[test]
+    fn unknown_targets_admit_nothing() {
+        let loaded = |unreadable| relay_settings::Loaded {
+            settings: Default::default(),
+            invalid: Some(relay_settings::Invalid {
+                why: "Input/output error (os error 5)".into(),
+                moved_to: None,
+                unreadable,
+            }),
+        };
+        let e = served_targets(loaded(true)).unwrap_err();
+        assert!(matches!(&e, AdmitError::Io(_)), "{e:?}");
+        assert!(
+            e.to_string().contains("relay.json cannot be read now"),
+            "{e}"
+        );
+        assert_eq!(served_targets(loaded(false)).unwrap().len(), 1);
     }
 
     #[test]

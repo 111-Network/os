@@ -1291,6 +1291,51 @@ async fn forget_hides_until_hardware_reappears() {
     assert_eq!(n.store()["devices"][&f.id]["forgotten"], false);
 }
 
+/// A change `devices.json` (or the identify consents) could not take is `500`
+/// and changes nothing, so no restart undoes what a route said was done (this
+/// box may run as root: a directory in the file's place stands for a full disk).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_change_that_was_not_saved_changes_nothing() {
+    let n = node();
+    n.tick().await;
+    let port = n.serve(None).await;
+    let f = n.by_name(FTDI);
+    let path = format!("/api/v1/devices/{}", f.id);
+    let alias = |a: &str| send_json(port, "PATCH", &path, &format!(r#"{{"alias":"{a}"}}"#));
+    let forget = || {
+        let json = [("Content-Type", "application/json")];
+        request(port, "DELETE", &path, &json, None)
+    };
+    assert_eq!(alias("Bench").status, 200);
+    assert!(n.reg.remember_consent(&f.id));
+
+    for file in ["devices.json", "identify-consent.json"] {
+        let file = n.dir.path().join("state").join(file);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        if file.ends_with("devices.json") {
+            alias("Roof").problem(500, "internal");
+        }
+        forget().problem(500, "internal");
+        assert_eq!(get(port, &path).json()["alias"], "Bench");
+        std::fs::remove_dir(&file).unwrap();
+        n.tick().await;
+    }
+    assert_eq!(n.store()["devices"][&f.id]["alias"], "Bench");
+    assert_eq!(n.store()["devices"][&f.id]["forgotten"], false);
+    assert!(
+        n.reg.has_consent(&f.id),
+        "the consent stayed with the device"
+    );
+
+    assert_eq!(alias("Roof").json()["alias"], "Roof");
+    assert_eq!(forget().status, 204);
+    let again = DeviceRegistry::new(n.cfg.clone());
+    assert!(!again.has_consent(&f.id));
+    again.tick(&n.api).await;
+    assert!(again.get(&f.id).is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forget_companion_revokes_its_session() {
     let n = node();

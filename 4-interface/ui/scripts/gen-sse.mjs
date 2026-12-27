@@ -507,6 +507,40 @@ const ALIASES = [
   ["AuditKind", "AuditKind"],
   ["RepairAudit", "RepairAudit"],
   ["IncidentEvent", "SseIncident"],
+  ["IncidentTaskMode", "IncidentTaskMode"],
+  ["IncidentTask", "IncidentTask"],
+  ["IncidentTaskAccepted", "IncidentTaskAccepted"],
+  ["TaskIncident", "TaskIncident"],
+  ["TaskCause", "TaskCause"],
+  ["PlaybookState", "PlaybookState"],
+  ["Playbook", "Playbook"],
+  ["PlaybookList", "PlaybookList"],
+  ["DecisionApplied", "DecisionApplied"],
+  ["ChangeUndoReason", "ChangeUndoReason"],
+  ["Change", "Change"],
+  // part 4: the settings and the fixes
+  ["RepairsAutonomy", "RepairsAutonomy"],
+  ["FixesReceive", "FixesReceive"],
+  ["FixesSend", "FixesSend"],
+  ["RepairsNotify", "RepairsNotify"],
+  ["RepairsSettings", "RepairsSettings"],
+  ["RepairsSettingsPatch", "RepairsSettingsPatch"],
+  ["FixDirection", "FixDirection"],
+  ["FixState", "FixState"],
+  ["FixShown", "FixShown"],
+  ["FixShownAs", "FixShownAs"],
+  ["FixAction", "FixAction"],
+  ["FixAppliesTo", "FixAppliesTo"],
+  ["FixVouches", "FixVouches"],
+  ["Fix", "Fix"],
+  ["FixList", "FixList"],
+  ["FixSend", "FixSend"],
+  ["DraftClass", "DraftClass"],
+  ["DraftState", "DraftState"],
+  ["Draft", "Draft"],
+  ["DraftList", "DraftList"],
+  ["ChangeList", "ChangeList"],
+  ["RestoreRequest", "RestoreRequest"],
 ];
 
 // Runtime enum tuples. [exportedName, schemaName, path inside the schema to the enum array]
@@ -565,6 +599,7 @@ const ENUMS = [
   ["COMPONENT_STARTS", "Component", ["properties", "start"]],
   // Layer 9 (part 1: the incidents)
   ["REPAIRS_VERDICTS", "RepairsVerdict", []],
+  ["CHANGE_UNDO_REASONS", "ChangeUndoReason", []],
   ["NEEDS_YOU_KINDS", "NeedsYouKind", []],
   ["REPAIRS_STORE_STATES", "RepairsStoreState", []],
   ["INCIDENT_STATES", "IncidentState", []],
@@ -575,6 +610,19 @@ const ENUMS = [
   ["ATTEMPT_STATES", "AttemptState", []],
   ["ATTEMPT_CONFIRM_BY", "AttemptConfirmBy", []],
   ["AUDIT_KINDS", "AuditKind", []],
+  // Layer 9 (part 2: the incident task and the playbooks)
+  ["INCIDENT_TASK_MODES", "IncidentTaskMode", []],
+  ["PLAYBOOK_STATES", "PlaybookState", []],
+  ["REPAIRS_AUTONOMY", "RepairsAutonomy", []],
+  ["FIXES_RECEIVE", "FixesReceive", []],
+  ["FIXES_SEND", "FixesSend", []],
+  ["REPAIRS_NOTIFY", "RepairsNotify", []],
+  ["FIX_DIRECTIONS", "FixDirection", []],
+  ["FIX_STATES", "FixState", []],
+  ["FIX_SHOWN", "FixShown", []],
+  ["FIX_SHOWN_AS", "FixShownAs", []],
+  ["DRAFT_CLASSES", "DraftClass", []],
+  ["DRAFT_STATES", "DraftState", []],
 ];
 
 function schemaRefName(ref, schemas) {
@@ -653,6 +701,7 @@ export function buildContract(doc) {
       const req = jsonSchemaOf(op.requestBody?.content);
       operations[id] = {
         method: method.toUpperCase(),
+        ...(op["x-bearer"] === "refused" ? { bearerRefused: true } : {}),
         path,
         success: Number(okStatus),
         contentType: ok.contentType,
@@ -686,7 +735,7 @@ export function renderContract(doc) {
   let out = BANNER("components.schemas + paths");
   out += `// Test-only digest: imported by vitest to validate fixtures and adapter calls. Not part of the app bundle.\n\n`;
   out += `export type JsonSchema = { [key: string]: unknown };\n\n`;
-  out += `export interface ContractOperation {\n  method: string;\n  path: string;\n  success: number;\n  contentType: string | null;\n  schema: JsonSchema | null;\n  schemasByType: Record<string, JsonSchema | null>;\n  requestSchema: JsonSchema | null;\n  query: { name: string; required: boolean }[];\n  pathParams: string[];\n  errors: number[];\n}\n\n`;
+  out += `export interface ContractOperation {\n  method: string;\n  bearerRefused?: boolean;\n  path: string;\n  success: number;\n  contentType: string | null;\n  schema: JsonSchema | null;\n  schemasByType: Record<string, JsonSchema | null>;\n  requestSchema: JsonSchema | null;\n  query: { name: string; required: boolean }[];\n  pathParams: string[];\n  errors: number[];\n}\n\n`;
   out += `export const schemas: Record<string, JsonSchema> = ${compactJson(schemas)};\n\n`;
   out += `export const operations: Record<string, ContractOperation> = ${compactJson(operations)};\n\n`;
   out += `/** SSE event name -> payload schema name, from x-sse-events. */\nexport const sse: { events: Record<string, string>; chat: Record<string, string> } = ${compactJson(sse)};\n`;

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Build time, the same on every distro: the person, the site mirror, and nothing two machines would share.
+set -eu
+here=/usr/local/lib/lab111
+chmod 0755 "$here/boot" "$here/detect-virt"
+useradd --create-home --shell /bin/sh lab
+install -m 0440 "$here/sudoers" /etc/sudoers.d/lab111
+visudo -cq
+install -m 0644 "$here/pip.conf" /etc/pip.conf
+install -m 0644 "$here/lab111-mirror.socket" "$here/lab111-mirror.service" /etc/systemd/system/
+systemctl enable lab111-mirror.socket
+# Journals survive a power cut, as on the real distro.
+mkdir -p /var/log/journal
+# Each machine makes its own machine-id at its first boot.
+: >/etc/machine-id
+rm -f /var/lib/dbus/machine-id "$here/sudoers" "$here/pip.conf" "$here/lab111-mirror.socket" \
+  "$here/lab111-mirror.service" "$here/prepare"

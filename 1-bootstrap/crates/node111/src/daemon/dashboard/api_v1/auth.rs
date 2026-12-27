@@ -1,13 +1,22 @@
 //! Dashboard pairing auth (spec §11, D15 "token auth now").
 //!
 //! - **Loopback = trusted, by policy** ([`loopback_trusted`], read once at
-//!   start): a request whose peer address is loopback (incl.
-//!   `::ffff:127.0.0.1`) bypasses auth — except under Termux, where Android
-//!   gives apps no per-app loopback isolation (any app on the phone could
-//!   drive the node through `127.0.0.1:11180`), so loopback peers pair like
-//!   LAN peers. `DASHBOARD_TRUST_LOOPBACK=true|false` overrides the detection.
-//!   Either way a loopback peer still *is* loopback for the `loopback_only`
-//!   field checks, and `/health` and `POST /auth/pair` stay open.
+//!   start): a request made on the node itself bypasses auth — except under
+//!   Termux, where Android gives apps no per-app loopback isolation (any app on
+//!   the phone could drive the node through `127.0.0.1:11180`), so loopback
+//!   peers pair like LAN peers. `DASHBOARD_TRUST_LOOPBACK=true|false` overrides
+//!   the detection. Either way a loopback peer still *is* loopback for the
+//!   `loopback_only` field checks, and `/health` and `POST /auth/pair` stay open.
+//! - **"On the node" is the peer and the Host** ([`on_node`], the one check
+//!   behind the trust, the loopback-only rules and the bearer): the peer
+//!   address is loopback (incl. `::ffff:127.0.0.1`) *and* `Host` is
+//!   `127.0.0.1`, `[::1]` or `localhost`. A `.local` name is whatever a LAN
+//!   neighbour says it is: resolved to `127.0.0.1` (DNS rebinding) its page is
+//!   same-origin with the dashboard from a loopback peer, so it is a LAN
+//!   visitor here. So is `111.localhost`: a browser that leaves it to a
+//!   resolver which knows only `localhost` (glibc without `nss-myhostname`)
+//!   asks the network's DNS. The listener sends it on to `127.0.0.1` first
+//!   ([`localhost_location`](crate::daemon::dashboard::routes::localhost_location)).
 //! - **Everyone else needs a session**: cookie `s111=<64 hex>` whose sha256 is in
 //!   `<root>/state/dashboard-sessions.json` (`{schema, sessions:[{hash, created,
 //!   last_seen, peer, user_agent?}]}`), obtained by `POST /api/v1/auth/pair {code}` with the
@@ -46,7 +55,8 @@
 //! Nothing in production inserts `MockConnectInfo`, and `ConnectInfo` wins.
 
 use super::{ApiRouter, ApiState, Problem};
-use crate::util::fs::atomic_write_owned;
+use crate::daemon::dashboard::routes::parse_host;
+use crate::util::fs::{atomic_write_owned, fsync_dir};
 use axum::extract::connect_info::{ConnectInfo, MockConnectInfo};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
@@ -59,14 +69,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PAIR_FILE: &str = "dashboard-pair.json";
 pub const SESSIONS_FILE: &str = "dashboard-sessions.json";
+/// Stands while [`SESSIONS_FILE`] may still hold a session that was signed out:
+/// a start that finds it accepts none of that file's. Empty, so a full disk
+/// takes it.
+pub const SIGN_OUT_OWED_FILE: &str = "dashboard-sign-out-owed";
 pub const COOKIE: &str = "s111";
 /// Cookie + server-side session lifetime (180 days).
 pub const SESSION_MAX_AGE_SECS: u64 = 15_552_000;
@@ -144,14 +159,23 @@ pub fn peer_addr(ext: &Extensions) -> Option<SocketAddr> {
         .or_else(|| ext.get::<MockConnectInfo<SocketAddr>>().map(|m| m.0))
 }
 
-/// Loopback peer (fails closed: unknown peer = not loopback).
-pub fn peer_is_loopback(ext: &Extensions) -> bool {
+/// Was this request made on the node itself (§11)? A loopback peer *and* exactly
+/// one `Host`, which no name server has a say in: `127.0.0.1`, `[::1]` or
+/// `localhost` (any port: an `ssh -L` forward has its own). Every "loopback"
+/// rule goes through here; the peer address alone never answers it (module
+/// docs). Fails closed: an unknown peer or a missing, repeated or malformed
+/// `Host` is not on the node.
+pub fn on_node(headers: &HeaderMap, ext: &Extensions) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
     peer_addr(ext).is_some_and(|a| a.ip().to_canonical().is_loopback())
-}
-
-/// Is this request from a loopback peer (R2 uses it for loopback-only fields).
-pub fn is_loopback(req: &Request) -> bool {
-    peer_is_loopback(req.extensions())
+        && host
+            .to_str()
+            .ok()
+            .and_then(parse_host)
+            .is_some_and(|(name, _)| matches!(name.as_str(), "127.0.0.1" | "::1" | "localhost"))
 }
 
 /// Extractor for loopback-only routes: rejects with `403 loopback_only`.
@@ -161,7 +185,7 @@ impl<S: Send + Sync> FromRequestParts<S> for LoopbackOnly {
     type Rejection = Problem;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if peer_is_loopback(&parts.extensions) {
+        if on_node(&parts.headers, &parts.extensions) {
             Ok(LoopbackOnly)
         } else {
             Err(loopback_only())
@@ -349,8 +373,9 @@ fn new_pair_file() -> PairFile {
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> std::io::Result<Option<T>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+    use crate::util::fs::{read_regular, SMALL_FILE_MAX}; // `sudo 111 dashboard` reads it too
+    match read_regular(path, SMALL_FILE_MAX) {
+        Ok((bytes, _)) => Ok(serde_json::from_slice(&bytes).ok()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -446,8 +471,28 @@ struct Inner {
     failures: HashMap<IpAddr, VecDeque<Instant>>,
     total_failures: u32,
     last_persist: Option<Instant>,
+    /// Hashes revoked in this run that the sessions file may still hold (it
+    /// could not be written, a full disk, or not be read): never accepted
+    /// again, and dropped here with the next write that succeeds. At most
+    /// [`MAX_SESSIONS`]: while the file cannot be read any cookie may name one.
+    revoked_unsaved: Vec<String>,
+    /// A revocation found `revoked_unsaved` full, or an earlier run left one
+    /// ([`SIGN_OUT_OWED_FILE`]), so which session it meant is not known: the
+    /// next read of the file accepts none, until a write that succeeds.
+    revocation_lost: bool,
+    /// [`SIGN_OUT_OWED_FILE`] stands.
+    owed_on_disk: bool,
     warned_write: bool,
     warned_read: bool,
+}
+
+/// A revocation holds in this run, but the sessions file may still have the
+/// session ([`Inner::revoked_unsaved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationNotSaved {
+    /// A restart ends every session ([`SIGN_OUT_OWED_FILE`]); without it, it
+    /// would accept this one again.
+    pub owed_on_disk: bool,
 }
 
 /// Pair code + sessions + rate limiter. File-backed under `<root>/state/` in the
@@ -474,12 +519,20 @@ impl AuthStore {
                 failures: HashMap::new(),
                 total_failures: 0,
                 last_persist: None,
+                revoked_unsaved: Vec::new(),
+                revocation_lost: false,
+                owed_on_disk: false,
                 warned_write: false,
                 warned_read: false,
             }),
         };
         {
             let mut inner = store.inner.lock().unwrap();
+            // fails closed: only a name that is not there owes nothing
+            inner.owed_on_disk = store.owed_path().is_some_and(|p| {
+                !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == ErrorKind::NotFound)
+            });
+            inner.revocation_lost = inner.owed_on_disk;
             store.refresh(&mut inner);
             if let Some(dir) = &store.dir {
                 // First start (or an unreadable/corrupt file): persist a code.
@@ -517,11 +570,17 @@ impl AuthStore {
         self.dir.as_ref().map(|d| d.join(SESSIONS_FILE))
     }
 
+    fn owed_path(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(SIGN_OUT_OWED_FILE))
+    }
+
     /// Re-read whichever file changed on disk since we last saw it. The stamp
     /// is recorded only when the read itself succeeded: a transient I/O error
     /// must not mark a version as seen (the next call retries it). An absent
-    /// or garbled file is a successful read of nothing usable.
-    fn refresh(&self, inner: &mut Inner) {
+    /// or garbled file is a successful read of nothing usable. Returns whether
+    /// `inner.sessions` could be brought up to date.
+    fn refresh(&self, inner: &mut Inner) -> bool {
+        let mut read = true;
         if let Some(p) = self.pair_path() {
             let st = stamp(&p);
             if st.is_some() && st != inner.pair_stamp {
@@ -551,16 +610,70 @@ impl AuthStore {
                         inner.sessions = f.map(|f| f.sessions).unwrap_or_default();
                         inner.sessions_stamp = st;
                         inner.warned_read = false;
+                        if inner.revocation_lost {
+                            self.revoke_every_session(inner);
+                            return read;
+                        }
+                        let Inner {
+                            sessions,
+                            revoked_unsaved: revoked,
+                            ..
+                        } = inner;
+                        let held = sessions.len();
+                        sessions.retain(|s| !revoked.contains(&s.hash));
+                        if sessions.len() == held {
+                            self.nothing_owed(inner);
+                        }
                     }
                     Err(e) => {
                         // fail closed for this call (a rotation may have revoked
                         // everything), unstamped so the next call re-reads
                         inner.sessions.clear();
                         Self::warn_read(inner, &p, &e);
+                        read = false;
                     }
                 }
             }
         }
+        read
+    }
+
+    /// One of the sessions just read was signed out and which is not known
+    /// ([`Inner::revocation_lost`]): none is accepted, and the empty list is
+    /// written (by the tick, [`Self::sessions`], when it cannot be now).
+    fn revoke_every_session(&self, inner: &mut Inner) {
+        inner.sessions.clear();
+        eprintln!(
+            "111 daemon: dashboard auth: a sign-out came while the sessions file could not be read \
+             or written, and which one is not known any more: every browser has to pair again"
+        );
+        self.persist_sessions(inner);
+    }
+
+    /// The sessions file holds no session that was signed out.
+    fn nothing_owed(&self, inner: &mut Inner) {
+        inner.revoked_unsaved.clear();
+        inner.revocation_lost = false;
+        if let Some(p) = self.owed_path().filter(|_| inner.owed_on_disk) {
+            inner.owed_on_disk =
+                std::fs::remove_file(p).is_err_and(|e| e.kind() != ErrorKind::NotFound);
+        }
+    }
+
+    /// The sessions file may hold a session that was signed out: leave
+    /// [`SIGN_OUT_OWED_FILE`], so that a restart does not accept it.
+    fn not_saved(&self, inner: &mut Inner) -> RevocationNotSaved {
+        let owed_on_disk = self.dir.as_ref().is_some_and(|dir| {
+            let made = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join(SIGN_OUT_OWED_FILE));
+            let there = made.map_or_else(|e| e.kind() == ErrorKind::AlreadyExists, |_| true);
+            inner.owed_on_disk |= there;
+            there && fsync_dir(dir).is_ok()
+        });
+        RevocationNotSaved { owed_on_disk }
     }
 
     /// One stderr line per failing stretch (a persistently unreadable file
@@ -593,7 +706,9 @@ impl AuthStore {
         }
     }
 
-    fn persist_sessions(&self, inner: &mut Inner) {
+    /// Returns whether the sessions file now holds `inner.sessions` (a failure
+    /// is logged).
+    fn persist_sessions(&self, inner: &mut Inner) -> bool {
         inner.last_persist = Some(Instant::now());
         if let Some(p) = self.sessions_path() {
             let file = SessionsFile {
@@ -602,9 +717,14 @@ impl AuthStore {
             };
             match write_json(&p, &file) {
                 Ok(()) => inner.sessions_stamp = stamp(&p),
-                Err(e) => Self::warn_write(inner, "sessions", &e),
+                Err(e) => {
+                    Self::warn_write(inner, "sessions", &e);
+                    return false;
+                }
             }
         }
+        self.nothing_owed(inner);
+        true
     }
 
     /// Current code (display form). For tests and in-process callers; the CLI
@@ -668,10 +788,14 @@ impl AuthStore {
 
     /// Valid (unexpired) sessions as stored — read-only view for the device
     /// registry (paired browsers are `companion` devices). Does not touch
-    /// `last_seen`.
+    /// `last_seen`. Its tick is also what writes a revocation again that could
+    /// not be saved.
     pub fn sessions(&self) -> Vec<SessionRec> {
         let mut inner = self.inner.lock().unwrap();
-        self.refresh(&mut inner);
+        if self.refresh(&mut inner) && (inner.revocation_lost || !inner.revoked_unsaved.is_empty())
+        {
+            self.persist_sessions(&mut inner);
+        }
         let now = time::OffsetDateTime::now_utc();
         inner
             .sessions
@@ -685,19 +809,32 @@ impl AuthStore {
     }
 
     /// Revoke the session whose stored hash is `hash` (forgetting a companion
-    /// device). Returns whether one was removed.
-    pub fn revoke_hash(&self, hash: &str) -> bool {
+    /// device), off the disk before it returns; after a write that failed the
+    /// same call writes again (once a revocation was lost, a call for any hash
+    /// does: it may be that one). Returns whether one was removed.
+    pub fn revoke_hash(&self, hash: &str) -> Result<bool, RevocationNotSaved> {
         let mut inner = self.inner.lock().unwrap();
-        self.refresh(&mut inner);
+        let read = self.refresh(&mut inner);
         let before = inner.sessions.len();
         inner
             .sessions
             .retain(|s| !ct_eq(s.hash.as_bytes(), hash.as_bytes()));
         let removed = inner.sessions.len() != before;
-        if removed {
-            self.persist_sessions(&mut inner);
+        let known = inner.revoked_unsaved.iter().any(|h| h == hash);
+        if (removed || !read) && !known {
+            if inner.revoked_unsaved.len() < MAX_SESSIONS {
+                inner.revoked_unsaved.push(hash.to_string());
+            } else {
+                inner.revocation_lost = true;
+            }
         }
-        removed
+        let owed = known || inner.revocation_lost;
+        // never over a file that could not be read: it may hold other sessions
+        if read && (!(removed || owed) || self.persist_sessions(&mut inner)) {
+            Ok(removed)
+        } else {
+            Err(self.not_saved(&mut inner))
+        }
     }
 
     /// [`Self::pair`], recording the browser's `User-Agent` on the session
@@ -773,24 +910,13 @@ impl AuthStore {
                 .expect("non-empty");
             inner.sessions.remove(idx);
         }
-        self.persist_sessions(&mut inner);
+        self.persist_sessions(&mut inner); // lost: the browser pairs again
         Ok(NewSession { token, created })
     }
 
     /// Revoke the session behind `token` (no-op if unknown).
-    pub fn logout(&self, token: &str) -> bool {
-        let want = sha256_hex(token.to_ascii_lowercase().as_bytes());
-        let mut inner = self.inner.lock().unwrap();
-        self.refresh(&mut inner);
-        let before = inner.sessions.len();
-        inner
-            .sessions
-            .retain(|s| !ct_eq(s.hash.as_bytes(), want.as_bytes()));
-        let removed = inner.sessions.len() != before;
-        if removed {
-            self.persist_sessions(&mut inner);
-        }
-        removed
+    pub fn logout(&self, token: &str) -> Result<bool, RevocationNotSaved> {
+        self.revoke_hash(&sha256_hex(token.to_ascii_lowercase().as_bytes()))
     }
 
     /// New code + revoke all sessions (in-process equivalent of `rotate_files`).
@@ -991,9 +1117,10 @@ fn unauthenticated() -> Problem {
     .detail("Run `111 dashboard` on the node and enter its pair code.")
 }
 
-/// A loopback peer *and* loopback is trusted by policy: no session needed.
-pub fn trusted_loopback(api: &ApiState, ext: &Extensions) -> bool {
-    api.auth.loopback_trusted() && peer_is_loopback(ext)
+/// Made on the node ([`on_node`]) *and* loopback is trusted by policy: no
+/// session needed.
+pub fn trusted_loopback(api: &ApiState, headers: &HeaderMap, ext: &Extensions) -> bool {
+    api.auth.loopback_trusted() && on_node(headers, ext)
 }
 
 /// The companion `DeviceRecord.id` of the session behind `token` (the device
@@ -1014,7 +1141,7 @@ pub fn session_label(api: &ApiState, headers: &HeaderMap, ext: &Extensions) -> S
     if let Some((token, _)) = api.auth.session_in(headers) {
         return format!("paired:{}", companion_device_id(&token));
     }
-    if trusted_loopback(api, ext) {
+    if trusted_loopback(api, headers, ext) {
         return "loopback".into();
     }
     "unknown".into()
@@ -1037,14 +1164,14 @@ pub async fn require_session(
     let token = api.ext::<DaemonToken>();
     match bearer_verdict(
         req.headers(),
-        peer_is_loopback(req.extensions()),
+        on_node(req.headers(), req.extensions()),
         token.as_ref(),
     ) {
         BearerVerdict::Accepted => return next.run(req).await,
         BearerVerdict::Refused => return bearer_refused().into_response(),
         BearerVerdict::Absent => {}
     }
-    if trusted_loopback(&api, req.extensions()) {
+    if trusted_loopback(&api, req.headers(), req.extensions()) {
         return next.run(req).await;
     }
     match api.auth.session_in(req.headers()) {
@@ -1143,11 +1270,11 @@ async fn session(
     let session = api.auth.session_in(&headers);
     let device_id = session
         .as_ref()
-        .filter(|_| !trusted_loopback(&api, &ext))
+        .filter(|_| !trusted_loopback(&api, &headers, &ext))
         .map(|(token, _)| companion_device_id(token));
     Json(AuthSession {
         schema: 1,
-        loopback: peer_is_loopback(&ext),
+        loopback: on_node(&headers, &ext),
         paired: session.is_some(),
         lan_enabled: lan_effective(&api),
         created: session.map(|(_, created)| created),
@@ -1184,12 +1311,13 @@ async fn pair(
             );
             let mut resp = Json(AuthSession {
                 schema: 1,
-                loopback: peer_is_loopback(&ext),
+                loopback: on_node(&headers, &ext),
                 paired: true,
                 lan_enabled: lan_effective(&api),
                 created: Some(s.created),
                 loopback_trusted: api.auth.loopback_trusted(),
-                device_id: (!trusted_loopback(&api, &ext)).then(|| companion_device_id(&s.token)),
+                device_id: (!trusted_loopback(&api, &headers, &ext))
+                    .then(|| companion_device_id(&s.token)),
             })
             .into_response();
             if let Ok(v) = HeaderValue::from_str(&cookie) {
@@ -1220,17 +1348,39 @@ async fn pair(
 }
 
 async fn logout(State(api): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    let mut saved = Ok(());
     for tok in session_cookies(&headers) {
-        api.auth.logout(&tok);
+        if let Err(e) = api.auth.logout(&tok) {
+            saved = Err(e);
+        }
     }
     (
-        StatusCode::NO_CONTENT,
         [(
             header::SET_COOKIE,
             format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
         )],
+        match saved {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => revocation_problem(&e).into_response(),
+        },
     )
         .into_response()
+}
+
+/// `500 internal`: the browser is signed out in this run, and what a restart does.
+pub fn revocation_problem(e: &RevocationNotSaved) -> Problem {
+    Problem::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "The sign-out could not be saved.",
+    )
+    .detail(if e.owed_on_disk {
+        "The browser is signed out. Free disk space: the node saves the sign-out as soon as it \
+         can. If it restarts before that, every browser has to pair again."
+    } else {
+        "The browser is signed out, but a restart of the node would accept its session again. \
+         Free disk space: the node saves the sign-out as soon as it can."
+    })
 }
 
 pub fn router() -> ApiRouter {
@@ -1455,6 +1605,94 @@ mod tests {
         );
     }
 
+    const NOT_SAVED: Result<bool, RevocationNotSaved> =
+        Err(RevocationNotSaved { owed_on_disk: true });
+
+    /// A restart before the file could be read or written forgets which session
+    /// was signed out, never that one was.
+    #[test]
+    fn a_restart_never_undoes_a_sign_out_that_was_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let open = || AuthStore::open(Some(dir.path().to_path_buf()));
+        let pair = |s: &AuthStore| s.pair(peer, &s.pair_code()).unwrap().token;
+        let writer = open();
+        let (lost_phone, laptop) = (pair(&writer), pair(&writer));
+
+        // a directory in the file's place cannot be read or replaced, by root either
+        let sessions = dir.path().join(SESSIONS_FILE);
+        let aside = dir.path().join("aside");
+        let owed = dir.path().join(SIGN_OUT_OWED_FILE);
+        std::fs::rename(&sessions, &aside).unwrap();
+        std::fs::create_dir(&sessions).unwrap();
+        assert_eq!(open().logout(&lost_phone), NOT_SAVED);
+        assert!(owed.exists());
+        // restarted while the file is still away, then again once it is back
+        let run = open();
+        assert_eq!(run.session_for(&lost_phone), None);
+        std::fs::remove_dir(&sessions).unwrap();
+        std::fs::rename(&aside, &sessions).unwrap();
+        for store in [&run, &open()] {
+            for token in [&lost_phone, &laptop] {
+                assert_eq!(store.session_for(token), None);
+            }
+        }
+
+        // over with the write: a browser pairs, and a restart keeps it
+        assert!(!owed.exists());
+        let again = pair(&open());
+        assert!(open().session_for(&again).is_some());
+
+        // the file away for good: the tick writes a new one
+        std::fs::write(&owed, "").unwrap();
+        std::fs::remove_file(&sessions).unwrap();
+        open().sessions();
+        assert!(!owed.exists() && sessions.is_file());
+    }
+
+    /// While the file cannot be read a sign-out of any cookie is remembered,
+    /// a made-up one too. Up to the list's end only the sessions signed out
+    /// are refused afterwards; past it, every session is.
+    #[test]
+    fn a_sign_out_past_what_is_remembered_is_never_undone() {
+        for (made_up, others_stay) in [(MAX_SESSIONS - 1, true), (MAX_SESSIONS, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let peer: IpAddr = "10.0.0.2".parse().unwrap();
+            let open = || AuthStore::open(Some(dir.path().to_path_buf()));
+            let writer = open();
+            let lost_phone = writer.pair(peer, &writer.pair_code()).unwrap().token;
+            let laptop = writer.pair(peer, &writer.pair_code()).unwrap().token;
+
+            // a directory in the file's place cannot be read or replaced, by root either
+            let sessions = dir.path().join(SESSIONS_FILE);
+            let aside = dir.path().join("aside");
+            std::fs::rename(&sessions, &aside).unwrap();
+            std::fs::create_dir(&sessions).unwrap();
+            let store = open();
+            for i in 0..made_up {
+                assert_eq!(store.logout(&format!("{i:064x}")), NOT_SAVED);
+            }
+            assert_eq!(store.logout(&lost_phone), NOT_SAVED);
+            assert_eq!(store.logout(&lost_phone), NOT_SAVED);
+            assert!(store.inner.lock().unwrap().revoked_unsaved.len() <= MAX_SESSIONS);
+
+            std::fs::remove_dir(&sessions).unwrap();
+            std::fs::rename(&aside, &sessions).unwrap();
+            assert_eq!(store.session_for(&lost_phone), None, "{made_up}");
+            assert_eq!(store.session_for(&laptop).is_some(), others_stay);
+            // the tick writes it, so a restart undoes nothing
+            store.sessions();
+            let next = open();
+            assert_eq!(next.session_for(&lost_phone), None, "{made_up}");
+            assert_eq!(next.session_for(&laptop).is_some(), others_stay);
+
+            // over: a browser pairs, and signing one out touches no other
+            let again = store.pair(peer, &store.pair_code()).unwrap().token;
+            assert_eq!(store.logout(&laptop), Ok(others_stay));
+            assert!(store.session_for(&again).is_some());
+        }
+    }
+
     #[test]
     fn memory_store_pair_logout_and_rate_limit() {
         let store = AuthStore::open(None);
@@ -1464,7 +1702,7 @@ mod tests {
         assert_eq!(s.token.len(), 64);
         assert!(store.session_for(&s.token).is_some());
         assert!(store.session_for(&"0".repeat(64)).is_none());
-        assert!(store.logout(&s.token));
+        assert_eq!(store.logout(&s.token), Ok(true));
         assert!(store.session_for(&s.token).is_none());
         for _ in 0..FAILS_PER_PEER {
             assert!(matches!(

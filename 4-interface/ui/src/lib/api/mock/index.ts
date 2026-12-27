@@ -50,7 +50,7 @@ import type { StorageAdapter } from "../storage";
 import { createRepairsMock, type RepairsRoutes } from "./repairs";
 import { createStorageMock, type StorageRoutes } from "./storage";
 import { buildFixtures, iso, layersRunning, logLine } from "./fixtures";
-import { HUB, MOCK_HUB_ADDRESS, MOCK_REASONS, buildNearby, buildPanels, cancelQueued, fabricRow, hex64, hubBundleText, makeContact, meshtasticLiveRow, pageOf, threadsOf } from "./messaging";
+import { HUB, MOCK_HUB_ADDRESS, mockTransitQuota, MOCK_REASONS, buildNearby, buildPanels, cancelQueued, fabricRow, hex64, hubBundleText, makeContact, meshtasticLiveRow, pageOf, threadsOf } from "./messaging";
 import { cardFor } from "./qr";
 import { MOCK_PAIR_CODE, SCENARIO_NAMES, resolveScenario, scenarios, type MockData, type Scenario, type ScenarioName, type ScriptContext } from "./scenarios";
 
@@ -444,7 +444,7 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
   };
 
   // --- Layer 9: the Repairs status, the incidents and their dismissal, the audit trail (mock/repairs.ts) --------------------------
-  const RP = createRepairsMock({ publish: (f) => bus.publish(f) });
+  const RP = createRepairsMock({ publish: (f) => bus.publish(f), loopback: () => state.auth.loopback });
   const repairs: RepairsAdapter = {
     kind: "mock",
     status: () => rest(() => RP.status()),
@@ -452,6 +452,21 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
     incident: (id) => rest(() => RP.incident(id)),
     dismissIncident: (id) => rest(() => RP.dismissIncident(id)).then(() => undefined),
     audit: (query) => rest(() => RP.audit(query)),
+    incidentTask: (id, mode) => rest(() => RP.incidentTask(id, mode)),
+    playbooks: () => rest(() => RP.playbooks()),
+    changes: (query) => rest(() => RP.changes(query)),
+    undoChange: (id) => rest(() => RP.undoChange(id)).then(() => undefined),
+    confirmAttempt: (id) => rest(() => RP.confirmAttempt(id)).then(() => undefined),
+    restoreAttempt: (id, hash) => rest(() => RP.restoreAttempt(id, hash)).then(() => undefined),
+    dismissAttempt: (id) => rest(() => RP.dismissAttempt(id)).then(() => undefined),
+    settings: () => rest(() => RP.settings()),
+    patchSettings: (patch) => rest(() => RP.patchSettings(patch)),
+    fixes: (query) => rest(() => RP.fixes(query)),
+    fix: (id) => rest(() => RP.fix(id)),
+    sendFix: (id, send) => rest(() => RP.sendFix(id, send)).then(() => undefined),
+    drafts: (query) => rest(() => RP.drafts(query)),
+    draftMbox: (id, includeNodeId) => rest(() => RP.draftMbox(id, includeNodeId)),
+    draftPr: (id, includeNodeId) => rest(() => RP.draftPr(id, includeNodeId)),
   };
 
   const ctx: ScriptContext = {
@@ -1088,7 +1103,7 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
           M.offer = { code };
           M.fabric.hub = { ...M.fabric.hub, offer_active: true };
           publishFabric();
-          return { schema: 1, code, address, card: M.card, bundle: cardFor(hubBundleText(M.card.text, code, address)) };
+          return { schema: 1, code, address, addresses: [{ address, interface: "eth0" }], card: M.card, bundle: cardFor(hubBundleText(M.card.text, code, address)) };
         }),
       dismissHubOffer: () =>
         rest(() => {
@@ -1123,6 +1138,7 @@ export function createMockAdapter(opts: MockOptions = {}): MockAdapter {
               if (v === null) delete quotas[k];
               else quotas[k] = v;
             }
+            quotas.transit ??= mockTransitQuota(quotas.custody, M.fabric.store.watermark);
             next.quotas = quotas;
           }
           M.fabric.settings = next;

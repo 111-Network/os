@@ -48,6 +48,7 @@ The agent's only curated knowledge source is the local KB snapshot at `/var/lib/
 - **Offload ← Layers 5/7.** A model-less node's `111-agent` points its model base URL at a nearby hub discovered via the Service Discovery Registry (Layer 7's registry: the hub role as a signed bit, model and load by a sealed query, Layer 7 §7); in v1 offload rides the LAN binding with pairing and a private IP literal. Layer 3 invents no mesh protocol, and a hub never proxies inference to the WAN. *[In v1 (Layer 5, D20) offload stays on the LAN binding + pairing auth — not v1 fabric traffic.]*
 - **Identity ← Layer 2.** The agent signs its outbound artifacts (proposals, patch PRs) with the node key; hub offload endpoints authenticate peers by node identity. Until Layer 2 lands, the provisional secp256k1 identity (D9) sits behind the same seam.
 - **State ← Layer 8.** Conversations, task journal, and proposals live under `/var/lib/111/agent/` in the encrypted local store — capacity-pruned, never policy-expired.
+  *[As built by Layer 8: conversations, proposals, tasks and decisions live in `111d`'s encrypted `node/state.db`; the agent holds no key, sends nothing but GETs, and spools proposals and tasks under `agent/` until `111d` ingests them (Layer 8 §2). That sentence and the plaintext window below hold for proposals, tasks and decisions only from rows D6 and D7 of `8-storage/TASKS.md`: until both are ✅ there, those three stay plaintext files under `agent/`, with no time limit. Conversation files written before row D5 likewise stay until row D8 imports them. The plaintext window: a proposal or task is plaintext on flash from the agent's rename until `111d` ingests it, sub-second while the relay is subscribed, otherwise until the next sweep (a resubscription, a proposals list, a daemon start). A deleted file may leave remnants on flash (there is no RAM-backed writable path). "Encrypted" covers the durable copy (Layer 8 §2.4 rule 6).]*
 - **Health ← Layer 1, → Layer 9.** Both children expose `/health` (200/503); `111d` restarts a dead child ≤10 s and owns the watchdog. Agent state is honest and distinct: `local | offloaded | unavailable`.
 
 ## Refusals & boundaries (v1)
@@ -188,3 +189,16 @@ every non-GET, and names and evidence reach the model only as untrusted text. Of
 offload target only as the guarded model base admits (typed by the user in v1, a query reply in v1.1), never from a DNS-SD record, and a hub never
 proxies inference to the WAN. The count pins are 20 (`tests/daemon_tools.rs`, `tests/chat_loop.rs`, `tests/layer6_tools.rs`); new tests:
 `tests/layer7_tools.rs`. No dependency, resident process or timer is added.
+
+## Appendix — a chat template's markers in what the model reads (as built, 2026-12-25)
+
+A model server reads a chat template's control markers wherever they stand in a prompt, so a stranger's text could end its turn and open a
+system turn. `Client::chat_stream_as` therefore puts a space after a `<` or `[` that could open one, in every message but the system prompt
+(`src/model.rs`, `break_markers`); opencode's prompt gets the same (`src/tasks.rs`). What is stored, shown and proposed is not altered.
+
+- **The cost.** The model reads `Vec< String>`, `[ Service]` and `< b>` where the text has `Vec<String>`, `[Service]` and `<b>`, and may write
+  the space back into a message, a proposal or a patch. Nothing in a reply tells that space from one the text had, so it is not taken out again.
+  The system prompts of a chat and of a `diagnose` or `propose` task, and opencode's prompt, say what the space is and to leave it out
+  (`BROKEN_NOTE`). How well a model follows that is not measured: a human who accepts a proposal reads it as it is.
+- **The person's own newest message is no exception.** The messages the UI prepares carry a log's lines and device facts
+  (`4-interface/ui/src/lib/prompts.ts`), and the agent cannot tell them from typed words.

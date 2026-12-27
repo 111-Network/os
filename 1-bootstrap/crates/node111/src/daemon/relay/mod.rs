@@ -43,6 +43,8 @@ pub mod tls;
 use crate::daemon::dashboard::api_v1::relay7;
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::fabric::FabricHandle;
+use futures_util::future::BoxFuture;
+use id111::keyset::NodeId;
 use mesh111::fabric::FabricEvent;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -64,6 +66,9 @@ pub fn start(api: &Arc<ApiState>, fabric: &Arc<FabricHandle>) {
     // builds the carrier only while its switches hold.
     crate::daemon::carrier::install(api, fabric);
     carrier_hook(api).reconfigure(&s);
+    // §9.1 (L4): the release this hub runs, when its origin missed it; nothing while it does not
+    // serve.
+    crate::daemon::updater::readmit_running(api);
     // §13.1 (D10): the `relay` frame follows this daemon's fabric (no task until a change).
     relay7::bind(api, fabric);
 }
@@ -96,9 +101,9 @@ pub fn changed() {
 /// not the one owed now, the metered cap is reached ([`CarrierHook::metered_cap_reached`]) or a licensed board would carry it
 /// ([`CarrierHook::licensed_board`]).
 pub trait CarrierHook: Send + Sync {
-    /// The relay settings at [`start`] and after every write of them: build, rebuild or tear down
-    /// what the switches say (§6.3: nothing while `carrier.kind` is `none` or `gateway.enabled`
-    /// is off).
+    /// The relay settings at [`start`], after every write of them and after a fabric settings
+    /// write (the hub role): build, rebuild or tear down what the switches say (§6.3: nothing
+    /// while `carrier.kind` is `none` or `gateway.enabled` is off; §5.11: nor without the role).
     fn reconfigure(&self, settings: &settings::RelaySettings);
     /// Run the carrier's check now (§3.1). Returns whether a request was started.
     fn check(&self) -> bool;
@@ -108,6 +113,11 @@ pub trait CarrierHook: Send + Sync {
     fn metered_cap_reached(&self) -> bool;
     /// The carrier's path would ride a board marked licensed (§12: a hard block, no override).
     fn licensed_board(&self) -> bool;
+    /// The two topic names of the pair with `peer` on the carrier's server, this hub's to it and
+    /// back: what the server's access list grants (§6.2). `None` while no carrier is built.
+    fn topics(&self, _peer: NodeId) -> BoxFuture<'_, Option<(String, String)>> {
+        Box::pin(std::future::ready(None))
+    }
 }
 
 /// The hook of an `ApiState` used without [`start`] (and of tests): it records each request (a

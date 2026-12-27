@@ -38,8 +38,11 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
   second part adds the `dataset` frame, coalesced per job (at most one per 5 s tick while it runs, plus one on each state change and at its end). Layer 9 adds `incident` (one `Incident` on change, §18.2); after `reset` the Repairs view refetches `/repairs` and `/repairs/incidents` (a loaded slice only), and no timer sends a frame.
 - **Layer 5 additions (Messaging & Data; `os/5-messaging/README.md` §15, D20) — additive under `/api/v1`:**
   - *Routes:* `GET /messages/threads`, `GET /messages/threads/{peer}`, `POST /messages`, `POST /messages/{id}/retry`,
-    `GET|POST /contacts`, `GET|PATCH|DELETE /contacts/{id}`, `GET /contacts/me/card`, `GET /fabric`,
-    `POST /fabric/hub/enroll`, `POST /fabric/hub/offer`, `PATCH /fabric/settings`, `GET /nearby`, `GET /panels`,
+    `GET|POST /contacts`, `GET|PATCH|DELETE /contacts/{id}` (`DELETE` of the home hub or a paired hub: 500 `internal` when
+    it could not be saved, and the same request retries), `GET /contacts/me/card`, `GET /fabric`,
+    `POST /fabric/hub/enroll` (500 `internal` when it could not be saved: enrolled until the next restart),
+    `POST /fabric/hub/offer`, `PATCH /fabric/settings` (500 `internal` when it could not be saved: no switch changed),
+    `GET /nearby`, `GET /panels`,
     `POST /panels/{id}/session`, `POST /devices/{id}/identify`. Lists use the `{schema, <plural>}` envelope; single
     resources are returned bare.
   - *Ids and order:* a peer is always its `NodeId` (64 lowercase hex) in paths and bodies; `node1…` is accepted only as
@@ -52,8 +55,9 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     (`kind: message`) and the human accepts in the UI. Peer-authored strings (`Message.text`, `NearbyNode.*` names) are
     untrusted: text-only rendering.
   - *Writes that are loopback-only* (403 `loopback_only` otherwise): `PATCH /fabric/settings`, `POST /fabric/hub/offer`; Layer 7 adds
-    `POST /relay/pair/offer`, `POST /relay/pair`, `DELETE /relay/paired/{node_id}` (below); Layer 8 adds `PATCH /storage/settings`,
-    `DELETE /storage/set-aside/{file}`, `POST /storage/start-empty` and `POST /datasets/adopt` (below). The rest follow the usual rule (loopback or a paired session).
+    `POST /relay/pair/offer`, `POST /relay/pair`, `DELETE /relay/paired/{node_id}` (below) and `DELETE /contacts/{id}` when the
+    contact is a paired hub's (it ends the pairing; the home hub's is not); Layer 8 adds `PATCH /storage/settings`,
+    `DELETE /storage/set-aside/{file}`, `POST /storage/start-empty` and `POST /datasets/adopt` (below); Layer 9 adds `PATCH /repairs/settings`. The rest follow the usual rule (loopback or a paired session).
   - *Problem codes:* `port_busy` (409 on `identify` when the port has another owner), `panel_ticket_expired` (403, sent
     by a **panel listener** on its own port, not by `/api/v1`: a spent or expired ticket without a cookie),
     `upstream_error` (502: a panel shim whose upstream is down, a hub that is unreachable or refuses, meshmud that did not
@@ -71,7 +75,9 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     `GET /networks/{net}/conversations/{conv}` (`?limit&since_seq`); `POST /networks/{net}/conversations/{conv}/messages`
     (`{text, size_mode?}` → 202 `{id, plan}`); `POST /messages/fanout/preview`, `POST /messages/fanout` (→ `{group_id, items}`);
     `GET|POST /bridge/edges`, `GET|PATCH|DELETE /bridge/edges/{id}`; `GET|PATCH /bridge/settings`; `GET /bridge/components`,
-    `POST /bridge/components/{id}/enable|disable|remove-files`; `GET /transport`, `PATCH /transport/posture`,
+    `POST /bridge/components/{id}/enable|disable|remove-files`; `GET /transport`, `PATCH /transport/posture`
+    (500 `internal` when it could not be saved: nothing changed, or `detail` names what holds; `PATCH /settings` and
+    `PATCH /bridge/settings` too),
     `POST /transport/join`. `{net}` is a network id (`meshtastic`, `lxmf`, `app:deltachat`, `app:simplex`; the colon is
     percent-encoded), `{conv}` an `fc-…` id. Lists use the `{schema, <plural>}` envelope; single resources are bare.
   - *Ids and order:* `fc-…` conversations, `fm-…` foreign messages (one per stored row; a split send is one row per part),
@@ -113,7 +119,7 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     only, never the header badge.
   - *Problem codes:* `consent_required` (409), `oversize` (409), `component_unavailable` (409: the optional component is not
     enabled, its payload is missing from the cache or fails its pin, or `[requires]` is unmet; nothing is installed),
-    `unsupported_action` (a `device` proposal action outside the four applied and two one-shot actions). `not_supervised`
+    `unsupported_action` (a `device` proposal action outside the closed vocabulary, which is the applied actions and the one-shots `identify` and `service.restart`). `not_supervised`
     already exists (Layer 4/5) and is what `service.restart` on an unsupervised child answers.
   - *Enum growth (all additive; unknown values render as `unknown`):* `Proposal.kind` + `bridge_message`, `bridge_edge`,
     `device`; `NearbySource.kind` + `reticulum`; `Problem.code` as above; new schemas `ForeignMessageState`, `ForeignAuth`
@@ -150,7 +156,8 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
 - **Layer 7 additions (Relay & Presence; `os/7-relay/README.md` §13, D30–D32) — additive under `/api/v1`:**
   - *Routes:* `GET /relay` (`RelayStatus`), `PATCH /relay/settings` (a partial merge; the same keys, secrets as write-only strings),
     `POST /relay/pair/offer` (`{role, via}` → `{bundle, code, link_spki}`; dismissed with `DELETE /fabric/hub/offer`), `POST /relay/pair`
-    (`{bundle, role, via, lan?, accept_warning?}` → 202 `PairedHub`), `DELETE /relay/paired/{node_id}` (204, idempotent),
+    (`{bundle, role, via, lan?, accept_warning?}` → 202 `PairedHub`; 500 `internal` when it could not be saved),
+    `DELETE /relay/paired/{node_id}` (204, idempotent; 500 `internal` when it could not be saved: the same request retries),
     `POST /relay/carrier/check`, `POST /relay/carrier/flush` (202 `{schema, started}`), `GET /registry` (`{schema, rows}`),
     `POST /registry/browse` (202, a DNS-SD browse of at most 5 s), `POST /nearby/hops` (202; a program spawn, so a POST), `GET /update/origins`
     (`{schema, origins}` in the order they are tried). Lists use the `{schema, <plural>}` envelope; single resources are bare.
@@ -322,6 +329,61 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
     `device` one included) answer **409 `busy`** at once where today they wait on the applier's lock. The problem's `detail` carries that attempt's id (`att-…`, the family above); nothing is armed, the
     proposal stays open and the call changes nothing. A client shows `busy` (the Layer 6 posture control, the proposal card) and lets the person try again; it never retries by itself. A dismissal of a
     proposal is not an accept and is not refused. No route is added. `ui/src/lib/api/sse.gen.ts` lists `busy` in `PROBLEM_CODES` after `range_not_satisfiable` (and `types.gen.ts` in the `Problem.code` union); the guard itself lands with D20.
+- **Layer 9 additions, part 2 (the incident task and the playbooks; `os/9-evolution/README.md` §5, §6.3, §18, D35, D39) — additive under `/api/v1` and to Layer 3's task request:**
+  - *Routes:* `POST /repairs/incidents/{id}/task` (`IncidentTask {mode}`, `mode` ∈ `diagnose`, `explain`, `kb_draft`, `patch`) → 202 `IncidentTaskAccepted {schema, task_id}`, or 204 where no agent runs and the mode is
+    `diagnose` (the checks run again, the ledger block is cleared, a delegation is re-sent); and `GET /repairs/playbooks` → `PlaybookList {schema, playbooks: [{slug, schema, state, reason}]}`, `state` ∈ `loaded`, `refused`,
+    no cursor. `Playbook.schema` is null when the file's block has no integer grammar number; `reason` is null for a loaded one.
+  - *Codes of the task route:* 400 `bad_request` (another mode); 404 `not_found`; 409 `busy` (a task runs for that incident), `needs_hub` or `component_unavailable` (a mode this node cannot run), `heal_full` (the `heal`
+    storage class is full, §4.1); 503 `store_unavailable`. `Problem.code` gains `heal_full`, appended after `busy`. The enum is append-only, so Layer 9's codes stand in the order their rows land, not in §18.2's list order.
+  - *Who may call:* the task is a human's (a loopback or paired session; the agent's bearer 401); the agent's bearer reads the playbooks.
+  - *`TaskRequest`* gains the optional `incident` (`TaskIncident`: §3.5's record without `attempts` and `explanation`), `causes` (`[{id, text}]`, at most 17), `narrative` and `kb_draft` (absent reads `false`). The shapes and
+    bounds are what `111-agent` checks before a task exists: `incident` only with `diagnose`, `causes` and `narrative` only with `incident`, causes required unless `narrative`; a refused request is 400 and repeats no value.
+    The task record is narrower than `Incident`: evidence ids and check ids are `[A-Za-z0-9_.-]` only and the arrays are bounded (8, 16, 16), so `111d` must submit nothing outside that.
+    `kb_draft` is refused until the task that writes the draft is built. `111d` submits these itself; its relay on `POST /agent/task` forwards `kind`, `refs` and `note` only.
+  - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `INCIDENT_TASK_MODES` and `PLAYBOOK_STATES`, `PROBLEM_CODES` grown by `heal_full`. (4) no new SSE event. (5) `test/gen.test.ts`,
+    `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors sit beside their routes (D24); until then the task route is in `UNROUTED` of `tests/dashboard_auth.rs`.
+- **Layer 9 additions, part 3 (the engine; `os/9-evolution/README.md` §7, §16 rows 10 and 17, §18, D35, D39) — additive under `/api/v1`:**
+  - *Routes:* `GET /repairs/changes` (`ChangeList {schema, changes, next_after_seq}`, `?after_seq&limit`, the cursor being `kept_seq`; the bearer reads); `POST /repairs/changes/{id}/undo` (`id` = the change's `attempt_id`;
+    202, no body; 409 `busy`, `nothing_to_undo`, `changed_since`); `POST /repairs/attempts/{id}/confirm` (204; 409 `confirm_window_closed`, `refused`); `…/restore` (`RestoreRequest {accept_warning?}`; 202; 409
+    `consent_required`, `busy`) and `…/dismiss` (204). 404 `not_found` for an id the node holds nothing for. All four writes are a human's (the agent's bearer 401): the confirm only the accept's session or, with
+    loopback trusted and no session, its peer address; restore and dismiss any session or loopback.
+  - *The decision route:* an accept of an action on a loopback-only key from a peer off loopback is **403 `loopback_only`** (§16 row 17); a `repair`, `fix` or `human_step` accept whose record is missing or no
+    longer matches its `action_hash` is **409 `refused`**; a removal asks `consent_required` with `consent.action` = `heal_remove`.
+  - *Codes and enums, appended:* `Problem.code` + `nothing_to_undo`, `changed_since`, `confirm_window_closed`, `refused` (`would_lock_out` is not added); `ConsentRequired.action` + `heal_remove`; `Proposal.kind` +
+    `repair`, `fix`, `human_step`, `kb_draft`; the `device` vocabulary + `bridge.edge.pause`, `bridge.edge.set`, `bridge.order.set`.
+  - *Shapes:* `Change {attempt_id, incident_id|null, action, target, kept_seq, undo_available, undo_reason|null, issue_url|null}`, `undo_reason` ∈ `changed_since`, `not_kept`, `one_shot`. `Proposal.decision.applied`
+    is `DecisionApplied`, a `oneOf`: `{pending: true}` (a `device` record also carries `actions`), `{message_id}`, `{group_id, items}`, `{edge_id}`, a relay's `{actions, flush_started?}`, the applier's `ApplyReport`,
+    `{attempt_id, state}`, `{withdrawn: true}`, and last any object none of these names, so `applied` stays open as it was. Fixed here from prose: the routes' 404s, the 409 `refused` of a confirm by someone else,
+    the 404 of a restore or dismissal of an attempt in another state, the empty 202s, and the edge, relay and open members of `applied`.
+  - *Untrusted text:* a `repair`, `fix`, `human_step` or `kb_draft` body renders as a card from the parsed JSON, never as Markdown; a body that is not its kind's shape renders as plain text.
+  - *Pin list for these items:* (1) `Proposal.kind` 10 → 14: the UI's card (`views/agent/proposal-body.tsx`); `KINDS` is node111's (D25), the agent's writer (`kb_draft` only) Layer 3's. (3) `pnpm gen:types`, then
+    `node scripts/gen-sse.mjs --check`; the tuple `CHANGE_UNDO_REASONS`. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors
+    sit beside their routes (D25, D26 and later); until then the four writes are in `UNROUTED` of `tests/dashboard_auth.rs`.
+- **Layer 9 additions, part 4 (the settings and the fixes; `os/9-evolution/README.md` §11, §17, §18, D35, D39) — additive under `/api/v1`:**
+  - *Routes:* `GET`/`PATCH /repairs/settings` (`RepairsSettings` · `RepairsSettingsPatch` → `RepairsSettings`; read by a session or loopback, **not** the agent's bearer; written on loopback only, 403 `loopback_only`);
+    `GET /repairs/fixes` (`FixList {schema, fixes, next_after_seq}`, `?after_seq&limit`) and `/{id}` (`Fix`; the bearer reads); `POST /repairs/fixes/{id}/send` (`FixSend {to, accept_warning?}`; 202, no body; a human's,
+    the agent's bearer 401).
+  - *Codes:* the PATCH: 400 `bad_request`, 409 `consent_required`, `needs_hub`, `component_unavailable`. The send: 400, 404 `not_found`, 409 `consent_required` (every send asks), `refused` (sending is off, or `to`
+    is outside the set it names), 409 `heal_full` and 503 `store_unavailable` (§4.1: no fix is sent). `needs_hub` also answers `heal.ask_hub: true` with no enrolled home hub. No `Problem.code` is added. `ConsentRequired.action` + `fix_send`, `heal_delegate`, `heal_serve`.
+  - *Fixed here from prose:* the send's `{id}` is the kept change's `attempt_id` (no fix exists before the first send), while `GET /repairs/fixes/{id}` takes the 64-hex `fix_id`; `actions[].action` is the action
+    object `{action, …args}`, so a sender's words have a field; `fingerprint`, `cause_id` and `applies_to` are null for a body of a later schema; `heal.fixes.senders` holds at most 8.
+  - *Untrusted text:* everything a peer wrote in a `Fix` is rendered preformatted, never as Markdown; a `their_words` action gets no button. The agent has no tool over the fixes routes and none is added (§11.4);
+    `applies_to`, `fingerprint` and an action's name are the sender's claim, bounded by the 4,096 B body and not by this release's vocabulary.
+  - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `REPAIRS_AUTONOMY`, `FIXES_RECEIVE`, `FIXES_SEND`, `REPAIRS_NOTIFY`, `FIX_DIRECTIONS`, `FIX_STATES`,
+    `FIX_SHOWN`, `FIX_SHOWN_AS`, and `CONSENT_ACTIONS` grown by three. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`, `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors
+    sit beside their routes (D35, D36, D40); until then the PATCH and the send are in `UNROUTED` of `tests/dashboard_auth.rs`.
+- **Layer 9 additions, part 5 (the drafts; `os/9-evolution/README.md` §4.2, §9, §13 item 1, §18, D35, D39) — additive under `/api/v1`:**
+  - *Routes:* `GET /repairs/drafts` (`DraftList {schema, drafts, next_after_seq}`, `?state&after_seq&limit`; the bearer reads); `GET /repairs/drafts/{id}/mbox` and `…/pr` (`text/plain` attachments, `fix-<id>.mbox`
+    and `PR.md`; a session only). The two downloads are GETs the agent's bearer is refused (401), an exception to "the bearer reads". The first mbox fetch moves the draft `open` → `exported`; `PR.md` changes nothing.
+    Both operations carry `x-bearer: refused`, as do `GET /repairs/audit` and `GET /repairs/settings` (the same exception, parts 1 and 4), and `tests/dashboard_auth.rs` holds every routed GET so marked to the 401.
+  - *The fetch is the export:* no preview leaves a draft `open`; the client says so first and saves the text it shows. The mbox GET writes, so a cross-origin or cross-site call is 403.
+  - *The node id:* both downloads take `?include_node_id` (boolean, default `false`): §9 item 1 names the person's tick and no parameter. Without it the author is the node's short label.
+  - *Codes:* 400 `bad_request`; 404 `not_found`; 403 `bad_request` (cross-origin) on the mbox; 503 `store_unavailable` on the list and the two downloads; 409 `oversize` on the accept of a proposal whose rendering would pass the file bound. No `Problem.code` is added. The `agent` service row's reason codes gain `prompts_invalid`.
+  - *Shapes:* `Draft {id, class, state, incident_id|null, title, issue_url|null}`, `class` ∈ `code`, `kb`; `state` ∈ `open`, `exported`. A draft row's cursor is the store's `seq` of its newest write (an export moves it).
+  - *Untrusted text and bounds:* a title (at most 256 characters), an mbox and a `PR.md` (at most 1,048,576 bytes each) hold what a model or a peer wrote: shown preformatted, never as Markdown or HTML, no link followed.
+    The person reads both files before they are saved.
+  - *Pin list for these items:* (3) `pnpm gen:types`, then `node scripts/gen-sse.mjs --check`; the tuples `DRAFT_CLASSES`, `DRAFT_STATES`. (4) no new SSE event. (5) `test/gen.test.ts`, `test/http.test.ts`,
+    `test/layer9-contract.test.ts` and the mock repairs. (6) node111's mirrors sit beside their routes (D47, D48); until then the three operations are in `UNROUTED` of `tests/dashboard_auth.rs`.
 - **Not gated:** `/`, static assets, `/health` (body is booleans), `/origin/v1/*` (Layer 7, §9.1: the hub's verified update files, GET only,
   404 unless the hub serves them; outside `openapi.yaml`; Layer 8 adds `/origin/v1/catalogue/*` and `/origin/v1/notice/*`, §16.7: GET and HEAD only, 405
   otherwise, served only while `hub_role`, LAN sharing and `origin.datasets` (or `origin.components`, or `origin.serve` for the release's source, for a notice) are on, outside `API`) and `/api/v1/auth/*`. Everything

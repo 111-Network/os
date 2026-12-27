@@ -678,6 +678,7 @@ fn install_prints_and_records_every_notice_before_any_download() {
         manifest_fallback: None,
         health_base: String::new(),
         probe_204: Vec::new(),
+        node_ids: || None,
         check_root: false,
     };
     let mut receipt = Receipt::new("2026.10.19");
@@ -818,6 +819,7 @@ notice = "Nope. You install it."
         manifest_fallback: None,
         health_base: String::new(),
         probe_204: Vec::new(),
+        node_ids: || None,
         check_root: false,
     };
     let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

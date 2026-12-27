@@ -35,10 +35,10 @@ function ComponentCard({ c, networks }: { c: BridgeComponent; networks: readonly
     try {
       await fn(await getAdapter());
       announce(say);
-      refresh();
     } catch (err) {
       setError(problemText(err));
     } finally {
+      refresh(); // also after a refusal: a component whose switch was not saved is off all the same
       setBusy(false);
     }
   };

@@ -1,0 +1,2638 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/fabric/mod.rs b/1-bootstrap/crates/node111/src/daemon/fabric/mod.rs
+index 00e1a54..bd9fe0c 100644
+--- a/1-bootstrap/crates/node111/src/daemon/fabric/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/fabric/mod.rs
+@@ -143,6 +143,13 @@
+ //! file written then would carry `announce_last = 0` and read as state
+ //! present at the next start — a counter reset, never a floor).
+ //!
++//! **The integrity check** (Layer 8 §13.7; [`integrity`]): a store that held data and whose clean
++//! record is absent at its open is checked once, on a second connection taken before the fabric
++//! writes, while the fabric runs, or while it is down for what the open met in the store. A damaged
++//! one is closed as [`FabricHandle::shutdown`] closes it and set aside, its blob files kept, and the
++//! handle is down from then on; at the next starts too, until a person starts an empty store or
++//! imports one.
++//!
+ //! Any failure leaves the handle **down** (`running() == false`, the reason
+ //! logged once): routes answer `503`, `GET /fabric` reports `store.open:
+ //! false`, and the `fabric` service row reads ERROR.
+@@ -160,8 +167,11 @@ use crate::daemon::relay::settings::{
+ };
+ use crate::daemon::services::probe::Provider;
+ use crate::daemon::services::FabricFacts;
++use crate::daemon::state::{companion, Reason};
++use crate::daemon::storage::integrity::{self, Checker, Pinned};
+ use crate::daemon::storage::migrate;
+ use crate::daemon::storage::settings::StorageStore;
++use crate::daemon::storage::Check;
+ use crate::daemon::{watchdog, DaemonLayout};
+ use crate::identity::Identity;
+ use axum::http::StatusCode;
+@@ -171,19 +181,21 @@ use mesh111::fabric::{
+     ContactChange, Fabric, FabricError, FabricEvent, FabricSettings, FabricStatus, ForeignChange,
+     ForeignGroupPart, ForeignQueue, MessageChange, MessageView, PairView, MAX_PAIRED_HUBS,
+ };
+-use mesh111::keys::ModeS;
++use mesh111::keys::{KeyProvider, ModeS};
+ use mesh111::link::tcp_lan::{TcpLan, TcpLanConfig, DEFAULT_PORT};
+ use mesh111::link::{Dialer, LinkId, PeerAddr};
+ use mesh111::sealer::Sealer;
+ use mesh111::store::{
+-    Class, DiskSpace, ForeignInsert, ForeignMessageRow, OpenParams, Store, StoreError, Trust,
++    Class, DiskSpace, EpochDecision, ForeignInsert, ForeignMessageRow, OpenParams, Store,
++    StoreError, Trust,
+ };
+ use sealer::{AnnounceOutcome, IdentitySealer};
+ use serde_json::{json, Value};
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+ use std::path::{Path, PathBuf};
+-use std::sync::{Arc, Mutex, RwLock, Weak};
++use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+ use std::time::{Duration, Instant};
+ use tokio::sync::broadcast;
+ use tokio::task::JoinHandle;
+@@ -279,6 +291,11 @@ pub struct FabricHandle {
+     cfg: FabricConfig,
+     live: Option<Live>,
+     down: Option<String>,
++    /// Layer 8 §13.7: the check of the store after an unclean shutdown.
++    check: Checker,
++    /// The check found the store damaged: nothing uses `live` any more. What became of the file.
++    damaged: AtomicBool,
++    set_aside: OnceLock<String>,
+     persisted: Mutex<settings::Persisted>,
+     facts: RwLock<FabricFacts>,
+     times: Mutex<times::DisplayTimes>,
+@@ -374,8 +391,8 @@ pub struct PairViews {
+ impl std::fmt::Debug for FabricHandle {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("FabricHandle")
+-            .field("running", &self.live.is_some())
+-            .field("down", &self.down)
++            .field("running", &self.running())
++            .field("down", &self.down_reason())
+             .finish_non_exhaustive()
+     }
+ }
+@@ -697,6 +714,9 @@ fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+ }
+ 
++/// Layer 8 §13.7: the check a store owes: its connection, or how the check ends without one.
++type Owed = Option<Result<Pinned, integrity::Found>>;
++
+ async fn boot(
+     cfg: &FabricConfig,
+     identity: Option<Identity>,
+@@ -704,6 +724,7 @@ async fn boot(
+     recover: Option<&settings::Recover>,
+     pairs: &settings::PairTable,
+     extra: (&RelayRoles, bool),
++    owed: &mut Owed,
+ ) -> Result<Live, String> {
+     let identity = identity.ok_or("no identity is loaded")?;
+     let (counters, how) = sealer::open_counters(&cfg.identity_dir)
+@@ -715,7 +736,7 @@ async fn boot(
+         );
+     }
+     let sealer = Arc::new(IdentitySealer::new(identity, counters));
+-    match boot_with(cfg, &sealer, persisted, recover, pairs, extra).await {
++    match boot_with(cfg, &sealer, persisted, recover, pairs, extra, owed).await {
+         Ok(l) => Ok(l),
+         Err(e) => {
+             // a no-op while restore-pending (no counter reset, L2 §8.4)
+@@ -795,6 +816,48 @@ fn recover_settings(
+     }
+ }
+ 
++/// What is said of a store set aside as `name` (Layer 8 §13.7).
++fn damaged_as(name: &str) -> String {
++    format!("fabric/store.db is damaged: it was set aside as fabric/{name}")
++}
++
++/// The store in `dir` opened, its copy and migration included (Layer 8 §13.6 (1)), and in `owed` the
++/// check it owes (§13.7), pinned before anything writes to the store: it held data and was not closed
++/// cleanly, or a check of an earlier run is owed. One that something in it kept from opening is
++/// checked too, its WAL the signal: a start commits to it at once, a clean stop leaves none.
++fn open_store(
++    dir: &Path,
++    root: &Path,
++    keys: &ModeS,
++    params: &OpenParams,
++    owed: &mut Owed,
++) -> Result<(Store, EpochDecision), String> {
++    let db = dir.join(mesh111::store::DB_FILE);
++    // never a silent re-creation
++    if let Some(name) = integrity::closed_by(&db).map_err(|e| format!("store open: {e}"))? {
++        return Err(damaged_as(&name));
++    }
++    let holds = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > 0);
++    let (held, crashed) = (holds(&db), holds(&companion(&db, "-wal")));
++    let copy = migrate::copy_for(root, StorageStore::Fabric);
++    let opened = Store::open_with_copy(dir, keys, params, copy);
++    let due = match &opened {
++        Ok((_, decision)) => {
++            let unclean = matches!(decision, EpochDecision::Mint(r) if r.unclean);
++            held && unclean || integrity::is_marked(&db)
++        }
++        Err(e) => Reason::of_open(e).is_broken() && (crashed || integrity::is_marked(&db)),
++    };
++    if due {
++        if let Err(e) = integrity::mark(&db) {
++            eprintln!("111 fabric: store.db: a check cut short will not be repeated: {e}");
++        }
++        let key = keys.store_key().map_err(integrity::Found::unknown);
++        *owed = Some(key.and_then(|key| integrity::pin(&db, &key)));
++    }
++    opened.map_err(|e| format!("store open: {e}"))
++}
++
+ async fn boot_with(
+     cfg: &FabricConfig,
+     sealer: &Arc<IdentitySealer>,
+@@ -802,6 +865,7 @@ async fn boot_with(
+     recover: Option<&settings::Recover>,
+     pairs: &settings::PairTable,
+     (relay, lan): (&RelayRoles, bool),
++    owed: &mut Owed,
+ ) -> Result<Live, String> {
+     let node_id = sealer.node_id();
+     let secret = Zeroizing::new(
+@@ -818,21 +882,26 @@ async fn boot_with(
+     // Layer 8 §13.6 (1): the copy and the migration run in here, inside the daemon's start.
+     let root = cfg.state_dir.parent().unwrap_or(&cfg.state_dir).to_owned();
+     let want_hubs = recover.is_some() && persisted.fabric.home_hub.is_none();
+-    let (store, decision, enrolled) = tokio::task::spawn_blocking(move || {
++    let (check, opened) = tokio::task::spawn_blocking(move || {
+         let _window = watchdog::start_window();
+         let _one = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+-        let copy = migrate::copy_for(&root, StorageStore::Fabric);
+-        let (store, decision) = Store::open_with_copy(&dir, &provider, &params, copy)?;
+-        let enrolled = if want_hubs {
+-            enrolled_contacts(&store)
+-        } else {
+-            Vec::new()
+-        };
+-        Ok::<_, StoreError>((store, decision, enrolled))
++        let mut check = None;
++        let opened = open_store(&dir, &root, &provider, &params, &mut check);
++        let opened = opened.map(|(store, decision)| {
++            let enrolled = if want_hubs {
++                enrolled_contacts(&store)
++            } else {
++                Vec::new()
++            };
++            (store, decision, enrolled)
++        });
++        (check, opened)
+     })
+     .await
+-    .map_err(|e| format!("store open task: {e}"))?
+-    .map_err(|e| format!("store open: {e}"))?;
++    .map_err(|e| format!("store open task: {e}"))?;
++    // also of a store whose fabric does not start
++    *owed = check;
++    let (store, decision, enrolled) = opened?;
+     if let Some(r) = recover {
+         // Read before `ensure_announce` below re-mints it.
+         let announced = if want_hubs {
+@@ -910,6 +979,7 @@ pub async fn start(
+     api: &Arc<ApiState>,
+ ) -> Arc<FabricHandle> {
+     let mut down = None;
++    let mut owed = None;
+     let mut persisted = settings::Persisted::default();
+     let pairs: settings::PairTable = Arc::default();
+     let no_identity = identity.is_none();
+@@ -936,6 +1006,7 @@ pub async fn start(
+                 loaded.recover.as_ref(),
+                 &pairs,
+                 (&relay, lan),
++                &mut owed,
+             )
+             .await
+             {
+@@ -968,6 +1039,9 @@ pub async fn start(
+         cfg,
+         live,
+         down,
++        check: Checker::new(StorageStore::Fabric),
++        damaged: AtomicBool::new(false),
++        set_aside: OnceLock::new(),
+         persisted: Mutex::new(persisted.clone()),
+         times: Mutex::new(times),
+         foreign_times: Mutex::new(foreign_times),
+@@ -1003,6 +1077,9 @@ pub async fn start(
+             t.push(pump);
+         }
+     }
++    if let Some(pinned) = owed {
++        handle.check_store(pinned, api);
++    }
+     handle
+ }
+ 
+@@ -1018,6 +1095,9 @@ impl FabricHandle {
+             cfg,
+             live: None,
+             down: Some("detached (test)".into()),
++            check: Checker::new(StorageStore::Fabric),
++            damaged: AtomicBool::new(false),
++            set_aside: OnceLock::new(),
+             persisted: Mutex::new(persisted),
+             times: Mutex::new(times::DisplayTimes::memory()),
+             foreign_times: Mutex::new(times::DisplayTimes::memory()),
+@@ -1063,12 +1143,17 @@ impl FabricHandle {
+     /// read, not when it arrived. Reads and state changes may use the raw
+     /// fabric.
+     pub fn fabric(&self) -> Option<&Fabric> {
+-        self.live.as_ref().map(|l| &l.fabric)
++        self.live().map(|l| &l.fabric)
++    }
++
++    /// What runs: nothing any more once the store was found damaged.
++    fn live(&self) -> Option<&Live> {
++        self.live.as_ref().filter(|_| !self.damaged.load(SeqCst))
+     }
+ 
+     /// The identity handle (tests, diagnostics).
+     pub fn sealer(&self) -> Option<&Arc<IdentitySealer>> {
+-        self.live.as_ref().map(|l| &l.sealer)
++        self.live().map(|l| &l.sealer)
+     }
+ 
+     /// How long `POST /fabric/hub/enroll` waits for `ENROLL_OK`.
+@@ -1086,15 +1171,18 @@ impl FabricHandle {
+ 
+     /// Is the fabric running?
+     pub fn running(&self) -> bool {
+-        self.live.is_some()
++        self.live().is_some()
++    }
++
++    /// `integrity.fabric` of `GET /api/v1/storage` (Layer 8 §16.2): `None` while no check was due.
++    pub fn integrity(&self) -> Option<Check> {
++        self.check.state()
+     }
+ 
+     /// The identity holder reports a restore floor (§4): nothing is sealed,
+     /// no link runs.
+     pub fn restore_pending(&self) -> bool {
+-        self.live
+-            .as_ref()
+-            .is_some_and(|l| l.sealer.restore_pending())
++        self.live().is_some_and(|l| l.sealer.restore_pending())
+     }
+ 
+     /// The `tcp-lan` adapter refuses loopback peers (production, §2).
+@@ -1104,20 +1192,20 @@ impl FabricHandle {
+ 
+     /// Why it is not running.
+     pub fn down_reason(&self) -> Option<&str> {
+-        self.down.as_deref()
++        let why = self.set_aside.get().or(self.down.as_ref());
++        why.map(String::as_str)
+     }
+ 
+     /// This node's stored announce (empty when none).
+     pub fn own_announce(&self) -> Vec<u8> {
+-        self.live
+-            .as_ref()
++        self.live()
+             .map(|l| l.sealer.own_announce())
+             .unwrap_or_default()
+     }
+ 
+     /// The `tcp-lan` adapter (tests, diagnostics).
+     pub fn tcp(&self) -> Option<&TcpLan> {
+-        self.live.as_ref().and_then(|l| l.tcp.as_ref())
++        self.live().and_then(|l| l.tcp.as_ref())
+     }
+ 
+     /// The bound `tcp-lan` listener, if any.
+@@ -1656,7 +1744,7 @@ impl FabricHandle {
+     /// address. Nothing without a running `tcp-lan`; nothing at all while
+     /// no pair is recorded (no dial, no task).
+     async fn reconcile_pair_dials(&self) {
+-        let Some(l) = &self.live else { return };
++        let Some(l) = self.live() else { return };
+         let Some(tcp) = &l.tcp else { return };
+         let mut held = self.pair_dials.lock().await;
+         let p = self.persisted();
+@@ -1714,7 +1802,7 @@ impl FabricHandle {
+     /// (M5c S2). A half that goes to the file takes effect only once it is
+     /// there ([`SyncError::NotSaved`]: nothing changed).
+     pub async fn set_pair_link(&self, link: settings::PairLink) -> Result<(), SyncError> {
+-        let l = self.live.as_ref().ok_or(FabricError::Stopped)?;
++        let l = self.live().ok_or(FabricError::Stopped)?;
+         if let Some(why) =
+             settings::pair_link_refusal(&link, &l.sealer.node_id(), self.cfg.tcp.refuse_loopback)
+         {
+@@ -1843,7 +1931,7 @@ impl FabricHandle {
+         address: SocketAddr,
+         wait: Duration,
+     ) -> Result<bool, FabricError> {
+-        let l = self.live.as_ref().ok_or(FabricError::Stopped)?;
++        let l = self.live().ok_or(FabricError::Stopped)?;
+         let tcp = l.tcp.as_ref().ok_or(FabricError::NoLink)?;
+         if let Some(why) = settings::dial_refusal(&address, self.cfg.tcp.refuse_loopback) {
+             return Err(FabricError::Invalid(why));
+@@ -2013,7 +2101,7 @@ impl FabricHandle {
+     /// [`FabricHandle::refresh_announce`] with the re-mint lock already held
+     /// by the caller.
+     async fn refresh_announce_locked(&self) -> Result<(), ReannounceError> {
+-        let Some(l) = &self.live else { return Ok(()) };
++        let Some(l) = self.live() else { return Ok(()) };
+         let Some(tcp) = &l.tcp else { return Ok(()) };
+         let app = self.current_appdata();
+         let (handle, dir) = (Arc::clone(&l.sealer), self.cfg.fabric_dir.clone());
+@@ -2502,14 +2590,71 @@ impl FabricHandle {
+         })
+     }
+ 
+-    /// Clean stop (module doc).
++    /// Clean stop (module doc). A check still running ends first, with no verdict (Layer 8 §13.7: it is
++    /// owed to the next start); one that found damage closes the store itself, and is waited for.
+     pub async fn shutdown(&self) {
++        if let Some(check) = self.check.halt() {
++            let _ = tokio::task::spawn_blocking(move || check.join()).await;
++        }
++        if let Some(l) = self.live() {
++            self.close(l).await;
++        }
++    }
++
++    /// Start the store's check (Layer 8 §13.7) on the connection the boot took.
++    fn check_store(
++        self: &Arc<Self>,
++        pinned: Result<Pinned, integrity::Found>,
++        api: &Arc<ApiState>,
++    ) {
++        let (me, api) = (Arc::downgrade(self), Arc::downgrade(api));
++        let rt = tokio::runtime::Handle::current();
++        let db = self.cfg.fabric_dir.join(mesh111::store::DB_FILE);
++        let end = move |found| match found {
++            integrity::Found::Sound => integrity::unmark(&db),
++            integrity::Found::Unknown(_) => {}
++            integrity::Found::Damaged(_) => {
++                if let Some(me) = me.upgrade() {
++                    rt.block_on(me.close_damaged(&db, &api));
++                }
++            }
++        };
++        self.check.start(move || pinned, end);
++    }
++
++    /// The store at `db` is damaged (Layer 8 §13.7): the handle is down from now on, a fabric that runs
++    /// is shut down cleanly, and the file is set aside; its blob files stay (`sweep_blob_orphans` keeps
++    /// them while it does). Where it cannot be, the next start checks it again.
++    async fn close_damaged(&self, db: &Path, api: &Weak<ApiState>) {
++        if let Some(l) = self.live() {
++            self.damaged.store(true, SeqCst);
++            self.close(l).await;
++        }
++        *self.listener.lock().await = None;
++        let why = match integrity::move_aside(db) {
++            Ok(name) => {
++                integrity::unmark(db);
++                damaged_as(&name)
++            }
++            Err(e) => format!("fabric/store.db is damaged: it could not be set aside: {e}"),
++        };
++        eprintln!("111 fabric: not running: {why}");
++        let _ = self.set_aside.set(why);
++        if let Ok(mut x) = self.facts.write() {
++            *x = FabricFacts::default();
++        }
++        if let Some(api) = api.upgrade() {
++            self.publish_fabric(&api).await;
++        }
++    }
++
++    /// The pump, the link, the store and the identity's counters closed (module doc).
++    async fn close(&self, l: &Live) {
+         if let Ok(mut t) = self.tasks.lock() {
+             for h in t.drain(..) {
+                 h.abort();
+             }
+         }
+-        let Some(l) = &self.live else { return };
+         if let Some(t) = &l.tcp {
+             t.shutdown();
+         }
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/store.rs b/1-bootstrap/crates/node111/src/daemon/heal/store.rs
+index f4e0a76..cf862c2 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/store.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/store.rs
+@@ -751,6 +751,7 @@ fn reason_code(reason: &Reason) -> &'static str {
+         Reason::Refused(_) => "refused",
+         Reason::OpenFailed(_) => "open_failed",
+         Reason::NotMigrated(_) => "not_migrated",
++        Reason::Damaged(_) => "damaged",
+     }
+ }
+ 
+diff --git a/1-bootstrap/crates/node111/src/daemon/state/mod.rs b/1-bootstrap/crates/node111/src/daemon/state/mod.rs
+index 6306479..41b90de 100644
+--- a/1-bootstrap/crates/node111/src/daemon/state/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/state/mod.rs
+@@ -1,6 +1,6 @@
+ //! Layer 8 (`os/8-storage/README.md` §2.1, §2.2 rules 1 to 9, §3 J1, J4, J8; §22 D2; row D2): the
+-//! node-state store `<root>/node/state.db`, and its migration window (§13.6 (1); row D17). Row D18
+-//! adds the integrity checks the unclean signal starts (§13.7).
++//! node-state store `<root>/node/state.db`, its migration window (§13.6 (1); row D17) and its
++//! integrity check after an unclean shutdown (§13.7; row D18).
+ //!
+ //! **What it is** (§2.2 rules 1 and 6): a second SQLCipher file beside the fabric's, `node/` 0700
+ //! and its files 0600, owned by the daemon's user (`node111`), which only `111d` opens while it
+@@ -45,8 +45,15 @@
+ //!
+ //! **No clean record** (rule 9): unlike the fabric store, nothing marks a clean close; a non-empty
+ //! `state.db-wal` found by a `stat` before an open is the unclean signal
+-//! ([`NodeState::take_unclean`], handed to row D18's checks). [`UNCLEAN_FILE`] stands in for it once a
+-//! migration's copy has emptied that WAL.
++//! ([`NodeState::take_unclean`]). [`UNCLEAN_FILE`] stands in for it once a migration's copy or the
++//! check has emptied that WAL.
++//!
++//! **The integrity check** (§13.7; [`integrity`]): the daemon's store ([`start`]) checks itself once
++//! a run, from the first open that found the signal and after any migration, on a second connection
++//! while it serves; the check is a [`Hold`]. A damaged store is closed as it is and set aside, and
++//! stays closed ([`Reason::Damaged`]), at the next starts too, until a person starts an empty one
++//! ([`NodeState::start_empty`]) or imports one: an absent `state.db` with a damaged one beside it is
++//! never written anew.
+ //!
+ //! **The migration window** (§13.6 (1); §2.2 rule 7; [`NodeState::migrate_at_start`], from
+ //! [`start`]). A start opens a `state.db` that stands, reads `PRAGMA user_version` and, when it is
+@@ -84,11 +91,12 @@ pub mod spool;
+ 
+ use crate::daemon::fabric::{disk_space, sealer};
+ use crate::daemon::housekeeping::PassCtx;
++use crate::daemon::storage::integrity::{self, Checker, Pinned};
+ use crate::daemon::storage::migrate;
+ use crate::daemon::storage::settings::StorageStore;
++use crate::daemon::storage::Check;
+ use crate::daemon::{watchdog, DaemonLayout};
+ use crate::identity::Identity;
+-use crate::util::fs::fsync_dir;
+ use mesh111::keys::{KeyProvider, StoreKey, NODE_STATE_KDF_TAG};
+ use mesh111::store::schema::migrate_with;
+ use mesh111::store::{copy_before_migration, open_encrypted, MigrationCopy, StoreError};
+@@ -98,24 +106,29 @@ use std::collections::BTreeMap;
+ use std::fmt;
+ use std::fs;
+ use std::io::Read;
+-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
++use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
++use std::time::Duration;
+ 
+ /// The store's directory under the node root (§2.2 rule 1), 0700.
+ pub const DIR: &str = "node";
+ /// The store's file inside [`DIR`] (§2.2 rule 1), 0600.
+ pub const DB_FILE: &str = "state.db";
+-/// Beside [`DB_FILE`], an empty 0600 file: the last run ended uncleanly, and a migration's copy has
+-/// emptied the WAL that said so (§13.6 (1), §13.7). It stands until the store's next clean close, as
+-/// the WAL would have: a kill in the window never hides a check that is due.
++/// Beside [`DB_FILE`], an empty 0600 file ([`integrity::mark`]): a run ended uncleanly, and a
++/// migration's copy or the check has emptied the WAL that said so (§13.6 (1), §13.7). It stands until
++/// the check gave its verdict, so a kill never hides one that is due; where no check runs, until the
++/// store's next clean close, as the WAL would have.
+ pub const UNCLEAN_FILE: &str = "state.db.unclean";
+ /// The kernel's id of this boot (§2.2 rule 4: `boot_id` beside `seq`).
+ pub const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+ /// The most of [`BOOT_ID_PATH`] read (a UUID is 36 characters and a newline).
+ const BOOT_ID_MAX: u64 = 64;
+ 
++/// How long a statement waits for a lock another connection has (rusqlite's default).
++const BUSY_WAIT: Duration = Duration::from_secs(5);
++
+ /// The store's path under `root`: `<root>/node/state.db` (§2.2 rule 1).
+ pub fn db_path(root: &Path) -> PathBuf {
+     root.join(DIR).join(DB_FILE)
+@@ -162,16 +175,24 @@ pub enum Reason {
+     /// An older release's file that this start could not migrate, for a reason the next one may not
+     /// meet (§13.6 (1): only a start migrates it). The file is whole.
+     NotMigrated(String),
++    /// The check after an unclean shutdown found it damaged (§13.7): what became of the file.
++    Damaged(String),
+ }
+ 
+ impl Reason {
+     /// Whether the store stays closed with this reason for the rest of the daemon's run (no key, a
+-    /// newer schema, a file that does not open, one not migrated), or retries the open at its next
+-    /// use.
++    /// newer schema, a file that does not open, one not migrated, a damaged one), or retries the open
++    /// at its next use.
+     pub fn is_sticky(&self) -> bool {
+         !matches!(self, Reason::OpenFailed(_))
+     }
+ 
++    /// Whether the key opened the file and something in it kept it closed: the check after an unclean
++    /// shutdown says whether that is damage (§13.7).
++    pub(crate) fn is_broken(&self) -> bool {
++        matches!(self, Reason::Refused(why) if why != WRONG_KEY && why != UNVERSIONED)
++    }
++
+     /// The reason a failed open gives (§2.2 rule 8).
+     pub fn of_open(e: &StoreError) -> Reason {
+         match e {
+@@ -180,11 +201,7 @@ impl Reason {
+                 found: *found,
+                 supported: *supported,
+             },
+-            StoreError::WrongKey => Reason::Refused(
+-                "it does not open with this node's key (a damaged file, a plaintext one, or \
+-                 another node's)"
+-                    .into(),
+-            ),
++            StoreError::WrongKey => Reason::Refused(WRONG_KEY.into()),
+             // the store is as it was: only damage the copy met in it is the file's
+             StoreError::CopyFailed(inner) => match &**inner {
+                 StoreError::Sql(rusqlite::Error::SqliteFailure(f, _)) if !transient(f.code) => {
+@@ -226,6 +243,11 @@ impl Reason {
+     }
+ }
+ 
++/// [`Reason::Refused`]'s text for a file whose first page the key does not open.
++const WRONG_KEY: &str =
++    "it does not open with this node's key (a damaged file, a plaintext one, or \
++                         another node's)";
++
+ /// [`Reason::Refused`]'s text for a file at `user_version` 0 that holds schema objects
+ /// ([`schema::Held::Unversioned`]): not a store this schema wrote (§2.2 rule 8).
+ const UNVERSIONED: &str = "it holds tables but no schema version (not a store this release wrote)";
+@@ -264,6 +286,7 @@ impl fmt::Display for Reason {
+                 "node/state.db could not be migrated to this release: {why}; the next start tries \
+                  again"
+             ),
++            Reason::Damaged(what) => write!(f, "node/state.db is damaged: {what}"),
+         }
+     }
+ }
+@@ -493,8 +516,14 @@ pub struct NodeState {
+     used: AtomicBool,
+     holds: AtomicUsize,
+     unclean: AtomicBool,
+-    /// [`UNCLEAN_FILE`] stands: the next clean close removes it.
++    /// [`UNCLEAN_FILE`] stands: the next clean close removes it, but while a check is owed.
+     marked: AtomicBool,
++    /// The check after an unclean shutdown (§13.7), and the store itself for its thread: only the
++    /// daemon's store has it, and checks ([`NodeState::check_itself`]).
++    check: Checker,
++    me: OnceLock<Weak<NodeState>>,
++    /// The check is due and has no verdict yet.
++    owed: AtomicBool,
+     stopping: AtomicBool,
+     boot_id: OnceLock<Vec<u8>>,
+ }
+@@ -556,6 +585,9 @@ impl NodeState {
+             holds: AtomicUsize::new(0),
+             unclean: AtomicBool::new(false),
+             marked: AtomicBool::new(false),
++            check: Checker::new(StorageStore::NodeState),
++            me: OnceLock::new(),
++            owed: AtomicBool::new(false),
+             stopping: AtomicBool::new(false),
+             boot_id: OnceLock::new(),
+         }
+@@ -599,6 +631,11 @@ impl NodeState {
+         self.is_open.load(SeqCst)
+     }
+ 
++    /// `integrity.node_state` of `GET /api/v1/storage` (§16.2): `None` while no check was due.
++    pub fn integrity(&self) -> Option<Check> {
++        self.check.state()
++    }
++
+     /// `state.db`'s size from one `stat`; `None` with no file.
+     pub fn file_bytes(&self) -> Option<u64> {
+         fs::metadata(&self.path)
+@@ -751,22 +788,114 @@ impl NodeState {
+     }
+ 
+     /// Whether an open since the last call found a non-empty `state.db-wal` (§2.2 rule 9: the
+-    /// unclean signal, row D18's), clearing it.
++    /// unclean signal, which starts the check), clearing it.
+     pub fn take_unclean(&self) -> bool {
+         self.unclean.swap(false, SeqCst)
+     }
+ 
+     /// The daemon stops (§2.2 rule 9): close the store now, and from here on close it after every
+     /// use, so the process leaves no `state.db-wal` behind and the next start finds no unclean
+-    /// signal.
++    /// signal. A check still running ends first, with no verdict: it is owed to the next start.
+     pub fn stop(&self) {
+         self.stopping.store(true, SeqCst);
+         blocking(|| {
++            self.check.stop();
+             let mut slot = self.lock_conn();
+             self.close(&mut slot);
+         });
+     }
+ 
++    /// §13.7: from now on this store checks itself after an unclean shutdown.
++    pub(crate) fn check_itself(self: &Arc<Self>) {
++        let _ = self.me.set(Arc::downgrade(self));
++    }
++
++    /// §13.7: the store is open, migrated, and this use holds its lock, or it is closed for the run by
++    /// what an open met in it ([`Reason::is_broken`]): start the check if the open found the unclean
++    /// signal and none ran in this run. The signal is kept in [`UNCLEAN_FILE`] first, for the check
++    /// empties the WAL. Its [`Hold`] keeps the store open to the verdict.
++    fn check_if_unclean(&self) {
++        let Some(me) = self.me.get().and_then(Weak::upgrade) else {
++            return;
++        };
++        if !self.take_unclean() || self.check.state().is_some() {
++            return;
++        }
++        self.owed.store(true, SeqCst);
++        if let Err(e) = integrity::mark(&self.path) {
++            eprintln!("111 state: node/state.db: a check cut short will not be repeated: {e}");
++        }
++        let hold = me.hold();
++        self.check
++            .start(move || me.pin(), move |found| hold.store.checked(&found));
++    }
++
++    /// The check's connection, taken between two uses: nothing writes meanwhile, and the copy and the
++    /// migration are done. A checkpoint that meets the check (a reclaim's) then fails at once, instead
++    /// of holding every use up for [`BUSY_WAIT`].
++    fn pin(&self) -> Result<Pinned, integrity::Found> {
++        let slot = self.lock_conn();
++        if let Some(conn) = slot.as_ref() {
++            let _ = conn.busy_timeout(Duration::ZERO);
++        }
++        let _one = OPEN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++        let no_key = || integrity::Found::unknown("no key was derived");
++        let key = self.key.as_ref().ok_or_else(no_key)?;
++        integrity::pin(&self.path, key)
++    }
++
++    /// The check ended (§13.7). Damaged, the store is closed as it is, nothing folded into it, and set
++    /// aside; where that fails it is as closed, and the next start checks it again.
++    fn checked(&self, found: &integrity::Found) {
++        let mut slot = self.lock_conn();
++        if let Some(conn) = slot.as_ref() {
++            let _ = conn.busy_timeout(BUSY_WAIT);
++        }
++        let done = match found {
++            integrity::Found::Unknown(_) => return,
++            integrity::Found::Sound => true,
++            integrity::Found::Damaged(_) => {
++                if let Some(conn) = slot.take() {
++                    self.is_open.store(false, SeqCst);
++                    close_untouched(conn, true);
++                }
++                let moved = integrity::move_aside(&self.path);
++                let done = moved.is_ok();
++                let what = match moved {
++                    Ok(name) => format!("it was set aside as node/{name}"),
++                    Err(e) => format!("it could not be set aside: {e}"),
++                };
++                let mut m = self.meta();
++                m.totals = None;
++                m.unavailable = Some(Reason::Damaged(what));
++                done
++            }
++        };
++        if done {
++            self.owed.store(false, SeqCst);
++            self.marked.store(false, SeqCst);
++            integrity::unmark(&self.path);
++        }
++    }
++
++    /// §13.7 `start-empty` (row D20, once a person consented): the closed state of a store set aside as
++    /// damaged is lifted, and its next write creates an empty one; the damaged file is kept. `false`,
++    /// and nothing done, for any other store.
++    pub fn start_empty(&self) -> std::io::Result<bool> {
++        blocking(|| {
++            {
++                let _slot = self.lock_conn();
++                if integrity::closed_by(&self.path)?.is_none() {
++                    return Ok(false);
++                }
++                integrity::make_empty(&self.path)?;
++                self.meta().unavailable = None;
++            }
++            self.check.forget();
++            Ok(true)
++        })
++    }
++
+     /// A call in progress (§2.2 rule 7: an operation still running is a use): a use on every pass
+     /// it spans, from before it waits for the store to after it is done.
+     fn busy(&self) -> Busy<'_> {
+@@ -811,8 +940,9 @@ impl NodeState {
+     }
+ 
+     /// The store ready for a use: open, or (but for a write) absent; else the reason it does not
+-    /// open. A sticky reason is answered without touching the file. A use that only reads opens
+-    /// no file that holds nothing (absent or empty, one `stat`) and migrates none (§2.2 rule 9).
++    /// open, a damaged one set aside included (§13.7). A sticky reason is answered without touching the
++    /// file. A use that only reads opens no file that holds nothing (absent or empty, one `stat`) and
++    /// migrates none (§2.2 rule 9).
+     fn prepare(&self, slot: &mut Option<Connection>, why: Use) -> Result<Found, StateError> {
+         if let Some(r) = self.sticky() {
+             return Err(StateError::Unavailable(r));
+@@ -820,7 +950,19 @@ impl NodeState {
+         if slot.is_some() {
+             return Ok(Found::Open);
+         }
+-        if why != Use::Write && self.on_disk() != OnDisk::Present {
++        let on_disk = self.on_disk();
++        if on_disk == OnDisk::Absent {
++            // §13.7: never a silent re-creation
++            match integrity::closed_by(&self.path) {
++                Ok(None) => {}
++                Ok(Some(name)) => {
++                    let what = format!("it was set aside as node/{name}");
++                    return Err(self.fail(Reason::Damaged(what)));
++                }
++                Err(e) => return Err(self.fail(Reason::OpenFailed(format!("node/: {e}")))),
++            }
++        }
++        if why != Use::Write && on_disk != OnDisk::Present {
+             return Ok(Found::Absent);
+         }
+         let Some(key) = self.key.as_ref() else {
+@@ -836,6 +978,8 @@ impl NodeState {
+                 if let Some(t) = totals {
+                     m.totals = Some(t);
+                 }
++                drop(m);
++                self.check_if_unclean();
+                 Ok(Found::Open)
+             }
+             Ok(Opened::Unwritten) => {
+@@ -846,7 +990,14 @@ impl NodeState {
+                 self.meta().unavailable = None;
+                 Ok(Found::Current)
+             }
+-            Err(r) => Err(self.fail(r)),
++            Err(r) => {
++                let broken = r.is_broken();
++                let e = self.fail(r);
++                if broken {
++                    self.check_if_unclean();
++                }
++                Err(e)
++            }
+         }
+     }
+ 
+@@ -884,7 +1035,7 @@ impl NodeState {
+         }
+         let wal = companion(&self.path, "-wal");
+         let crashed = fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
+-        let marked = fs::symlink_metadata(self.unclean_file()).is_ok();
++        let marked = integrity::is_marked(&self.path);
+         self.marked.store(marked, SeqCst);
+         let opened = self.open_as(key, want_totals, why, crashed);
+         if (crashed || marked) && !matches!(opened, Ok(Opened::Current)) {
+@@ -963,7 +1114,7 @@ impl NodeState {
+         let copy = migrate::copy_for(self.root(), StorageStore::NodeState);
+         if copy == MigrationCopy::Take {
+             let first = self.room_for_copy().and_then(|()| match crashed {
+-                true => self.mark_unclean(),
++                true => integrity::mark(&self.path).inspect(|()| self.marked.store(true, SeqCst)),
+                 false => Ok(()),
+             });
+             if let Err(why) = first {
+@@ -997,27 +1148,6 @@ impl NodeState {
+         ))
+     }
+ 
+-    /// [`UNCLEAN_FILE`] made, and made to last.
+-    fn mark_unclean(&self) -> Result<(), String> {
+-        let file = self.unclean_file();
+-        let made = fs::OpenOptions::new()
+-            .write(true)
+-            .create_new(true)
+-            .mode(0o600)
+-            .open(&file);
+-        match made {
+-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+-                return Err(format!("{UNCLEAN_FILE}: {e}"));
+-            }
+-            _ => self.marked.store(true, SeqCst),
+-        }
+-        fsync_dir(file.parent().unwrap_or(&file)).map_err(|e| format!("node/: {e:#}"))
+-    }
+-
+-    fn unclean_file(&self) -> PathBuf {
+-        self.path.with_file_name(UNCLEAN_FILE)
+-    }
+-
+     /// After a use: a stopping daemon closes the store at once.
+     fn settle(&self, slot: &mut Option<Connection>) {
+         if self.stopping.load(SeqCst) {
+@@ -1032,10 +1162,11 @@ impl NodeState {
+         }
+     }
+ 
+-    /// A clean close ([`close_conn`]), which takes [`UNCLEAN_FILE`] with it as it does the WAL.
++    /// A clean close ([`close_conn`]), which takes [`UNCLEAN_FILE`] with it as it does the WAL, but
++    /// while a check is owed.
+     fn close_clean(&self, conn: Connection) {
+-        if close_conn(conn) && self.marked.swap(false, SeqCst) {
+-            let _ = fs::remove_file(self.unclean_file());
++        if close_conn(conn) && !self.owed.load(SeqCst) && self.marked.swap(false, SeqCst) {
++            integrity::unmark(&self.path);
+         }
+     }
+ }
+@@ -1312,6 +1443,7 @@ pub fn start_as(
+         }
+         None => NodeState::without_key(&layout.root, "no identity is loaded"),
+     });
++    store.check_itself();
+     *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&store));
+     migrate::at_start(layout);
+     store.migrate_at_start();
+diff --git a/1-bootstrap/crates/node111/src/daemon/storage/integrity.rs b/1-bootstrap/crates/node111/src/daemon/storage/integrity.rs
+index 84df600..0bdcef5 100644
+--- a/1-bootstrap/crates/node111/src/daemon/storage/integrity.rs
++++ b/1-bootstrap/crates/node111/src/daemon/storage/integrity.rs
+@@ -1,20 +1,1760 @@
+-//! Layer 8 (§13.7; §2.2 rule 9; §3 J4): T0 stub; filled by row D18.
++//! Layer 8 (`os/8-storage/README.md` §13.7; §2.2 rule 9; §3 J4; §16.2 `integrity`; row D18): the
++//! integrity checks after an unclean shutdown.
+ //!
+-//! The integrity checks after an unclean shutdown: `PRAGMA quick_check` and `PRAGMA
+-//! cipher_integrity_check` run once when a store's unclean signal is present at its open (the
+-//! fabric store's absent clean record; the node-state store's non-empty `state.db-wal`), never on a
+-//! clean boot, on a second, read-only connection on a blocking thread while the store already
+-//! serves; `integrity.<store>` reads `checking`, then `ok` or `failed`. On failure the store is
+-//! closed and moved aside to `<file>.damaged-<n>`; never a silent re-creation.
++//! **When.** `PRAGMA cipher_integrity_check` (the HMAC of every page) and `PRAGMA quick_check` run
++//! once when a store's unclean signal is present at its open: the fabric store's clean record is
++//! absent, the node-state store has a non-empty `state.db-wal`. A clean boot runs nothing.
++//! [`mark`] keeps the signal in `<file>.unclean` from then until the check gave its verdict, so a
++//! daemon that is stopped or killed in the middle owes the check to its next start.
+ //!
+-//! T0: [`status`] is empty: no check runs.
+-#![allow(dead_code)]
++//! **How.** [`pin`] opens the second connection, read-only, while nobody writes and never beside a
++//! migration or its copy: the WAL is folded into the file, then one read transaction is held to the
++//! end of the check. A reader of a file with nothing left in its WAL keeps every checkpoint off it
++//! (SQLite's read lock 0), so the file stands still while the store serves and its new commits wait
++//! in the WAL. `cipher_integrity_check` needs that: it reads the file past SQLite's locks, and a page
++//! half written by a checkpoint would read as damage. The checks run on a thread of their own that
++//! ends with them ([`Checker::start`]).
++//!
++//! **Only a verdict moves a store** ([`Found`]). Damage is a page whose HMAC is wrong, a file that
++//! ends before its last page, or a structure `quick_check` finds broken once every page was read, and
++//! each only when the store is read a second time and still says so. A page that could not be read, a
++//! busy lock, no memory and a stopping daemon are none: the store goes on serving and the next start
++//! checks again. The reads of the file go through [`Watch`]: `quick_check` tells a failed one as it
++//! tells damage, and [`Checker::stop`] ends a check at once. A store that something in it kept from
++//! opening is checked all the same, closed as it is; one whose first page the key does not open is
++//! neither checked nor moved: it may be another node's, and its reason says so.
++//!
++//! **Damaged.** The store's owner closes it, then [`move_aside`] renames it to `<file>.damaged-<n>`.
++//! It stays closed, also at the next start: [`closed_by`] finds the damaged file where the store
++//! should be. Only a person ends that ([`make_empty`], or an import): never a silent re-creation.
++//!
++//! **The frame** (§16.3): each change of `integrity` is published at once ([`publish`]).
++//!
++//! **Never adds** (§1 rule 2): anything on a clean boot, a read on the pass, a resident thread. After a
++//! check SQLite keeps two descriptors of the file until the store itself closes: closing one would
++//! drop the store's own lock.
++
++use super::{lock, Check};
++use crate::daemon::state::companion;
++use crate::daemon::storage::settings::StorageStore;
++use crate::util::fs::fsync_dir;
++use mesh111::keys::StoreKey;
++use rusqlite::config::DbConfig;
++use rusqlite::{ffi, Connection, ErrorCode, OpenFlags};
++use std::ffi::{c_int, c_void, OsStr};
++use std::fmt::Write as _;
++use std::fs;
++use std::io;
++use std::marker::PhantomData;
++use std::os::unix::fs::OpenOptionsExt;
++use std::path::Path;
++use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++use std::sync::{Arc, Mutex};
++use std::thread::{self, JoinHandle};
++use std::time::{Duration, Instant};
++use zeroize::Zeroizing;
++
++/// `integrity.<store>` reads `now` from here on, and a `storage` frame says so (§16.3). Never inside an
++/// operation of a store: the frame may open the node-state store.
++fn publish(store: StorageStore, now: Option<Check>) {
++    if let Some(check) = now {
++        return super::publish_now(store, check);
++    }
++    {
++        let mut all = lock(&super::INTEGRITY);
++        match store {
++            StorageStore::Fabric => all.fabric = None,
++            StorageStore::NodeState => all.node_state = None,
++        }
++    }
++    let current = lock(&super::CURRENT).clone();
++    if let Some(storage) = current {
++        storage.publish_changes(None);
++    }
++}
++
++/// The store's file under the node root.
++fn file_of(store: StorageStore) -> &'static str {
++    match store {
++        StorageStore::Fabric => "fabric/store.db",
++        StorageStore::NodeState => "node/state.db",
++    }
++}
++
++/// What a check found.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Found {
++    /// Every page is what the store wrote, and the structure holds.
++    Sound,
++    /// Damage, and the first the check named (page numbers and names of tables, never content).
++    Damaged(String),
++    /// No verdict, and why: the check is still owed.
++    Unknown(String),
++}
++
++impl Found {
++    pub fn unknown<E: ToString>(why: E) -> Found {
++        Found::Unknown(why.to_string())
++    }
++}
++
++/// One store's check, at most one a run (§13.7). Its owner's drop ends it.
++pub struct Checker {
++    store: StorageStore,
++    run: Arc<Run>,
++    thread: Mutex<Option<JoinHandle<()>>>,
++}
++
++#[derive(Default)]
++struct Run {
++    state: Mutex<Option<Check>>,
++    stop: AtomicBool,
++}
++
++impl Checker {
++    pub fn new(store: StorageStore) -> Checker {
++        Checker {
++            store,
++            run: Arc::default(),
++            thread: Mutex::new(None),
++        }
++    }
++
++    /// `integrity.<store>` (§16.2).
++    pub fn state(&self) -> Option<Check> {
++        *lock(&self.run.state)
++    }
++
++    /// Check the store `pin` hands out, on a thread of its own that ends with the check: `checking`
++    /// from now on, then `end` (the second connection is closed by then), then `ok` or `failed`.
++    /// Nothing when a check ran in this run already, or the daemon stops.
++    pub fn start(
++        &self,
++        pin: impl FnOnce() -> Result<Pinned, Found> + Send + 'static,
++        end: impl FnOnce(Found) + Send + 'static,
++    ) {
++        let mut thread = lock(&self.thread);
++        if thread.is_some() || self.run.stop.load(SeqCst) {
++            return;
++        }
++        *lock(&self.run.state) = Some(Check::Checking);
++        let (run, store) = (Arc::clone(&self.run), self.store);
++        let spawned = thread::Builder::new()
++            .name("111-integrity".into())
++            .spawn(move || run.whole(store, pin, end));
++        match spawned {
++            Ok(t) => *thread = Some(t),
++            Err(e) => {
++                *lock(&self.run.state) = None;
++                let store = file_of(self.store);
++                eprintln!("111 storage: {store}: not checked, the next start does: {e}");
++            }
++        }
++    }
++
++    /// A person started an empty store: no check is due. Never inside an operation of a store
++    /// ([`publish`]).
++    pub fn forget(&self) {
++        *lock(&self.run.state) = None;
++        publish(self.store, None);
++    }
++
++    /// The daemon stops, or the store's handle goes: a check still running ends now, with no verdict,
++    /// and none starts any more. Its thread, to wait for before the store closes.
++    pub fn halt(&self) -> Option<JoinHandle<()>> {
++        self.run.stop.store(true, SeqCst);
++        lock(&self.thread).take()
++    }
++
++    /// [`Checker::halt`], and wait for the thread (never for itself: it may drop the store last).
++    pub fn stop(&self) {
++        let running = self.halt();
++        if let Some(t) = running.filter(|t| t.thread().id() != thread::current().id()) {
++            let _ = t.join();
++        }
++    }
++}
++
++impl Drop for Checker {
++    fn drop(&mut self) {
++        self.stop();
++    }
++}
++
++impl Run {
++    /// The check's thread.
++    fn whole(
++        self: Arc<Self>,
++        which: StorageStore,
++        pin: impl FnOnce() -> Result<Pinned, Found>,
++        end: impl FnOnce(Found),
++    ) {
++        publish(which, Some(Check::Checking));
++        let store = file_of(which);
++        let began = Instant::now();
++        let found = pin().map_or_else(|found| found, |p| p.check(&self));
++        let took = began.elapsed().as_secs_f64();
++        let state = match &found {
++            Found::Sound => {
++                eprintln!(
++                    "111 storage: {store}: checked after an unclean shutdown, ok ({took:.1} s)"
++                );
++                Some(Check::Ok)
++            }
++            Found::Damaged(why) => {
++                eprintln!("111 storage: {store} is damaged ({took:.1} s): {why}");
++                Some(Check::Failed)
++            }
++            Found::Unknown(why) => {
++                eprintln!("111 storage: {store}: not checked, the next start does: {why}");
++                None
++            }
++        };
++        end(found);
++        *lock(&self.state) = state;
++        publish(which, state);
++    }
++}
++
++/// A store's second connection (§13.7), read-only, its read transaction open over a file no
++/// checkpoint writes until it is dropped ([`pin`]).
++pub struct Pinned {
++    conn: Connection,
++    /// The store's last page; `None` when its schema does not read.
++    pages: Option<i64>,
++    #[cfg(test)]
++    probe: Option<testing::Probe>,
++}
++
++/// Open the second connection to the store at `db` (module doc, "How"). The caller has the store's lock
++/// and keeps every write off it until this returns, and [`mark`]ed it: the fold empties the WAL.
++/// Without a connection the check ends with what this found instead.
++pub fn pin(db: &Path, key: &StoreKey) -> Result<Pinned, Found> {
++    let sql = Found::unknown::<rusqlite::Error>;
++    let fold = keyed(db, key, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql)?;
++    // nobody it would be worth waiting for
++    fold.busy_timeout(Duration::ZERO).map_err(sql)?;
++    // a close folds nothing of what `fold_wal` did not: a WAL is not ours until its key is proven
++    fold.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
++        .map_err(sql)?;
++    reads(&fold).map_err(sql)?;
++    fold_wal(&fold).map_err(|e| match e.sqlite_error_code() {
++        // the file ends far before the pages the WAL does not hold
++        Some(ErrorCode::DatabaseCorrupt) => Found::Damaged(format!("its WAL: {e}")),
++        Some(ErrorCode::DatabaseBusy) => Found::unknown("another connection reads its WAL"),
++        _ => sql(e),
++    })?;
++    let conn = keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
++    conn.execute_batch("BEGIN").map_err(sql)?;
++    reads(&conn).map_err(sql)?;
++    let last = |c: &Connection| c.pragma_query_value(None, "page_count", |r| r.get(0));
++    // asked twice, as every damage is, and never of `conn`: SQLCipher hands out nothing more after a
++    // page it could not decrypt
++    let pages = last(&fold)
++        .or_else(|_| last(&keyed(db, key, OpenFlags::SQLITE_OPEN_READ_ONLY)?))
++        .map(Some)
++        .or_else(|e| match e.sqlite_error_code() {
++            Some(ErrorCode::DatabaseCorrupt) => Ok(None),
++            _ => Err(sql(e)),
++        })?;
++    // the caller's word, looked at once more: a commit since the fold, and a checkpoint could write to
++    // the file under the check
++    let wal = companion(Path::new(conn.path().unwrap_or_default()), "-wal");
++    if fs::metadata(wal).is_ok_and(|m| m.len() > 0) {
++        return Err(Found::unknown("it was written to meanwhile"));
++    }
++    Ok(Pinned {
++        conn,
++        pages,
++        #[cfg(test)]
++        probe: testing::probe(db),
++    })
++}
++
++/// A connection to the store at `db`, which stands: no `mesh111` open, whose first read is the schema,
++/// and that may be what is damaged.
++fn keyed(db: &Path, key: &StoreKey, how: OpenFlags) -> rusqlite::Result<Connection> {
++    let conn = Connection::open_with_flags(db, how | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
++    let mut sql = Zeroizing::new(String::with_capacity(96));
++    sql.push_str("PRAGMA key = \"x'");
++    for b in key.as_bytes() {
++        let _ = write!(sql, "{b:02x}");
++    }
++    sql.push_str("'\";");
++    conn.execute_batch(&sql)?;
++    conn.execute_batch("PRAGMA cipher_compatibility = 4;")?;
++    Ok(conn)
++}
++
++/// A first read of `conn`, of its first page alone: its key opens the file.
++fn reads(conn: &Connection) -> rusqlite::Result<i64> {
++    conn.pragma_query_value(None, "user_version", |r| r.get(0))
++}
++
++/// `PRAGMA wal_checkpoint(TRUNCATE)`, which would read the schema first.
++fn fold_wal(conn: &Connection) -> rusqlite::Result<()> {
++    let none = std::ptr::null_mut();
++    // SAFETY: the connection is open and this thread's alone; both counts may be null.
++    let rc = unsafe {
++        ffi::sqlite3_wal_checkpoint_v2(
++            conn.handle(),
++            c"main".as_ptr(),
++            ffi::SQLITE_CHECKPOINT_TRUNCATE,
++            none,
++            none,
++        )
++    };
++    match rc {
++        ffi::SQLITE_OK => Ok(()),
++        rc => Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None)),
++    }
++}
++
++impl Pinned {
++    fn check(self, run: &Arc<Run>) -> Found {
++        let watch = match Watch::over(&self, run) {
++            Ok(w) => w,
++            Err(e) => return Found::unknown(e),
++        };
++        match judge(&self.conn, self.pages, &watch) {
++            // read once more before a store is taken away for it: a disk may answer wrongly once, and
++            // SQLCipher hands out nothing more after a page it could not decrypt for `quick_check`
++            Found::Damaged(why) => match judge(&self.conn, self.pages, &watch) {
++                Found::Sound => Found::Unknown(format!("read again it is whole: {why}")),
++                again => again,
++            },
++            found => found,
++        }
++    }
++}
++
++/// How `quick_check` says that it was not given a page, of a tree or of a list.
++const NO_PAGE: [&str; 2] = ["unable to get the page.", "failed to get page "];
++
++/// The two pragmas, and what their answers say (module doc, "Only a verdict moves a store").
++fn judge(conn: &Connection, pages: Option<i64>, watch: &Watch<'_>) -> Found {
++    let stopped = || Found::unknown("the daemon stopped");
++    let (mut wrong, mut first, mut unread) = (0u64, None, None);
++    let ran = each(conn, "PRAGMA cipher_integrity_check", |row| {
++        let bad = page_of(&row, "HMAC verification failed for page ", "")
++            .or_else(|| page_of(&row, "page ", " has an invalid size of "));
++        match bad {
++            // what stands past the store's last page is none of it
++            Some(n) if pages.is_some_and(|last| n > last) => {}
++            Some(_) => {
++                wrong += 1;
++                first.get_or_insert(row);
++            }
++            None => {
++                unread.get_or_insert(row);
++            }
++        }
++    });
++    if watch.stopped() {
++        return stopped();
++    }
++    if let Some(row) = first {
++        return Found::Damaged(match wrong {
++            1 => row,
++            n => format!("{row} (and {} more)", n - 1),
++        });
++    }
++    if let Some(why) = ran.err().map(|e| e.to_string()).or(unread.take()) {
++        return Found::Unknown(why);
++    }
++
++    let (mut ok, mut broken) = (false, None);
++    let ran = each(conn, "PRAGMA quick_check", |row| match row.as_str() {
++        "ok" => ok = true,
++        // every page is there and whole: what kept it from one is no damage (no memory for it)
++        _ if NO_PAGE.iter().any(|no| row.contains(no)) => {
++            unread.get_or_insert(row);
++        }
++        _ => {
++            let named = row.lines().find(|l| !l.starts_with("***")).unwrap_or(&row);
++            broken.get_or_insert(named.to_string());
++        }
++    });
++    if watch.stopped() {
++        return stopped();
++    }
++    if watch.failed() || unread.is_some() {
++        return Found::unknown("a page could not be read");
++    }
++    match (ran, broken) {
++        (Err(e), _) if e.sqlite_error_code() != Some(ErrorCode::DatabaseCorrupt) => {
++            Found::unknown(e)
++        }
++        (_, Some(row)) => Found::Damaged(row),
++        (Err(e), None) => Found::Damaged(e.to_string()),
++        (Ok(()), None) if ok => Found::Sound,
++        (Ok(()), None) => Found::unknown("quick_check gave no answer"),
++    }
++}
++
++/// `f` over each row of a one-column pragma.
++fn each(conn: &Connection, sql: &str, mut f: impl FnMut(String)) -> rusqlite::Result<()> {
++    let mut st = conn.prepare(sql)?;
++    let mut rows = st.query([])?;
++    while let Some(row) = rows.next()? {
++        f(row.get(0)?);
++    }
++    Ok(())
++}
++
++/// The page number in `row` between `before` and `after`, with which it starts.
++fn page_of(row: &str, before: &str, after: &str) -> Option<i64> {
++    let rest = row.strip_prefix(before)?;
++    let end = rest.find(|c: char| !c.is_ascii_digit());
++    let (n, rest) = rest.split_at(end.unwrap_or(rest.len()));
++    rest.starts_with(after).then(|| n.parse().ok())?
++}
++
++/// The reads of a [`Pinned`] connection's file: SQLite's own, but one that failed is remembered, and
++/// after [`Checker::stop`] every further one fails at once. `cipher_integrity_check` looks at no
++/// interrupt while it reads the whole file, a minute on an SD card. SQLite finds it where it finds
++/// every method of an open file, so it stands before the connection's own table until it is dropped.
++struct Watch<'c> {
++    file: *mut ffi::sqlite3_file,
++    methods: *mut Methods,
++    _conn: PhantomData<&'c Connection>,
++}
++
++/// SQLite reads `table`, the first field, and hands [`read`] the file it came from.
++#[repr(C)]
++struct Methods {
++    table: ffi::sqlite3_io_methods,
++    own: *const ffi::sqlite3_io_methods,
++    run: Arc<Run>,
++    failed: AtomicBool,
++    #[cfg(test)]
++    probe: Option<testing::Probe>,
++}
++
++impl<'c> Watch<'c> {
++    fn over(pinned: &'c Pinned, run: &Arc<Run>) -> Result<Watch<'c>, &'static str> {
++        let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
++        // SAFETY: the connection is open and this thread's alone; FILE_POINTER writes the address of
++        // its database file into `file` and does nothing else.
++        let rc = unsafe {
++            ffi::sqlite3_file_control(
++                pinned.conn.handle(),
++                c"main".as_ptr(),
++                ffi::SQLITE_FCNTL_FILE_POINTER,
++                (&raw mut file).cast::<c_void>(),
++            )
++        };
++        // SAFETY: a file SQLite returned, which lives as long as the connection; its method table is
++        // null or a static of SQLite's.
++        let own = match rc {
++            ffi::SQLITE_OK if !file.is_null() => unsafe { (*file).pMethods },
++            _ => std::ptr::null(),
++        };
++        // SAFETY: as above.
++        let Some(mut table) = (unsafe { own.as_ref() }).copied() else {
++            return Err("the store's file has no methods");
++        };
++        table.xRead = Some(read);
++        let methods = Box::into_raw(Box::new(Methods {
++            table,
++            own,
++            run: Arc::clone(run),
++            failed: AtomicBool::new(false),
++            #[cfg(test)]
++            probe: pinned.probe.clone(),
++        }));
++        // SAFETY: no call of this connection runs, and `methods` stays until `drop` puts `own` back.
++        unsafe { (*file).pMethods = methods.cast() };
++        Ok(Watch {
++            file,
++            methods,
++            _conn: PhantomData,
++        })
++    }
++
++    fn methods(&self) -> &Methods {
++        // SAFETY: `over` made it, and only `drop` frees it.
++        unsafe { &*self.methods }
++    }
++
++    fn stopped(&self) -> bool {
++        self.methods().run.stop.load(SeqCst)
++    }
++
++    /// Whether a read of the file failed.
++    fn failed(&self) -> bool {
++        self.methods().failed.load(SeqCst)
++    }
++}
++
++impl Drop for Watch<'_> {
++    fn drop(&mut self) {
++        // SAFETY: the connection outlives this borrow of it and runs no call now; `methods` is the
++        // box `over` leaked, which nothing points to once the file has its own table back.
++        unsafe {
++            (*self.file).pMethods = (*self.methods).own;
++            drop(Box::from_raw(self.methods));
++        }
++    }
++}
++
++/// `xRead` of a watched file.
++///
++/// # Safety
++/// SQLite calls it as `file`'s own `xRead`, while the file's table is a [`Methods`].
++unsafe extern "C" fn read(
++    file: *mut ffi::sqlite3_file,
++    buf: *mut c_void,
++    len: c_int,
++    at: ffi::sqlite3_int64,
++) -> c_int {
++    // SAFETY: the caller's word: the table is the first field of a live `Methods`.
++    let m = unsafe { &*(*file).pMethods.cast::<Methods>() };
++    if m.run.stop.load(SeqCst) {
++        return ffi::SQLITE_IOERR_READ;
++    }
++    // SAFETY: `own` is SQLite's static table for this file, and the arguments are its own.
++    let own = || unsafe {
++        match (*m.own).xRead {
++            Some(f) => f(file, buf, len, at),
++            None => ffi::SQLITE_IOERR_READ,
++        }
++    };
++    #[cfg(test)]
++    let own = || match (&m.probe, own()) {
++        // SAFETY: SQLite's buffer of `len` bytes, which `own` filled.
++        (Some(f), rc) => match f(at, unsafe {
++            std::slice::from_raw_parts_mut(buf.cast(), len as usize)
++        }) {
++            true => rc,
++            false => ffi::SQLITE_IOERR_READ,
++        },
++        (None, rc) => rc,
++    };
++    let rc = own();
++    // a read past the end of the file is an answer
++    if rc != ffi::SQLITE_OK && rc != ffi::SQLITE_IOERR_SHORT_READ {
++        m.failed.store(true, SeqCst);
++    }
++    rc
++}
++
++/// Beside a store, an empty 0600 file: a check is owed (module doc, "When").
++const MARK: &str = ".unclean";
++
++/// Whether `db` owes a check of an earlier run.
++pub fn is_marked(db: &Path) -> bool {
++    fs::symlink_metadata(companion(db, MARK)).is_ok()
++}
++
++/// `db` owes a check, from now until [`unmark`]: made, and made to last.
++pub fn mark(db: &Path) -> Result<(), String> {
++    let mark = companion(db, MARK);
++    match create_empty(&mark) {
++        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
++            Err(format!("{}: {e}", name_of(&mark)))
++        }
++        _ => fsync_dir(dir_of(db)).map_err(|e| format!("{e:#}")),
++    }
++}
++
++/// The check gave its verdict.
++pub fn unmark(db: &Path) {
++    let _ = fs::remove_file(companion(db, MARK));
++}
++
++fn create_empty(path: &Path) -> io::Result<fs::File> {
++    fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(path)
++}
++
++fn dir_of(db: &Path) -> &Path {
++    db.parent().unwrap_or(db)
++}
++
++fn name_of(path: &Path) -> String {
++    let name = path.file_name().unwrap_or(path.as_os_str());
++    name.to_string_lossy().into_owned()
++}
++
++const DAMAGED: &str = ".damaged-";
++/// What SQLite keeps beside a store.
++const COMPANIONS: [&str; 2] = ["-wal", "-shm"];
++
++/// The `n` of `<file>.damaged-<n>`, or of its `-wal` or `-shm`, and which of the three it is.
++fn damaged_number<'n>(name: &'n OsStr, file: &str) -> Option<(u64, &'n str)> {
++    let n = name.to_str()?.strip_prefix(file)?.strip_prefix(DAMAGED)?;
++    let end = n.find(|c: char| !c.is_ascii_digit()).unwrap_or(n.len());
++    let (n, rest) = n.split_at(end);
++    (rest.is_empty() || COMPANIONS.contains(&rest)).then_some((n.parse().ok()?, rest))
++}
++
++/// Every damaged file beside `db`, by its number and suffix. One `readdir`.
++fn damaged_beside(db: &Path) -> io::Result<Vec<(u64, bool)>> {
++    let file = name_of(db);
++    let mut found = Vec::new();
++    for entry in fs::read_dir(dir_of(db))? {
++        let name = entry?.file_name();
++        if let Some((n, rest)) = damaged_number(&name, &file) {
++            found.push((n, rest.is_empty()));
++        }
++    }
++    Ok(found)
++}
++
++/// §13.7: the closed store at `db` renamed to `<file>.damaged-<n>`, with its `-wal` and `-shm`, `n`
++/// above every one there, so nothing is replaced. The store's file goes first: its `-wal` holds
++/// commits of its own, and a store left without it would open as if they never were. Answers the
++/// name; an error means the store is where it was.
++pub fn move_aside(db: &Path) -> io::Result<String> {
++    let last = damaged_beside(db)?.iter().map(|(n, _)| *n).max();
++    let n = last.unwrap_or(0).checked_add(1);
++    let n = n.ok_or_else(|| io::Error::other("no free .damaged-<n> name"))?;
++    let aside = companion(db, &format!("{DAMAGED}{n}"));
++    fs::rename(db, &aside)?;
++    take_companions(db, &aside);
++    if let Err(e) = fsync_dir(dir_of(db)) {
++        eprintln!("111 storage: {e:#}");
++    }
++    Ok(name_of(&aside))
++}
++
++/// `db`'s `-wal` and `-shm` moved to `aside`, where it already is.
++fn take_companions(db: &Path, aside: &Path) {
++    for suffix in COMPANIONS {
++        let (from, to) = (companion(db, suffix), companion(aside, suffix));
++        let free = fs::symlink_metadata(&to).is_err();
++        match fs::rename(&from, &to) {
++            _ if !free => {}
++            Err(e) if e.kind() != io::ErrorKind::NotFound => {
++                eprintln!("111 storage: {} not moved: {e}", name_of(&from));
++            }
++            _ => {}
++        }
++    }
++}
++
++/// The damaged file that keeps the store at `db` closed (§13.7), when a check set it aside and nobody
++/// has started an empty one or imported an export since: there is no `db`. A move a crash cut short
++/// is finished. Costs one `stat` while the store stands, a `readdir` more when it does not.
++pub fn closed_by(db: &Path) -> io::Result<Option<String>> {
++    match fs::symlink_metadata(db) {
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
++        _ => return Ok(None),
++    }
++    let last = match damaged_beside(db) {
++        Ok(all) => all
++            .iter()
++            .filter(|(_, store)| *store)
++            .map(|(n, _)| *n)
++            .max(),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
++        Err(e) => return Err(e),
++    };
++    Ok(last.map(|n| {
++        let aside = companion(db, &format!("{DAMAGED}{n}"));
++        take_companions(db, &aside);
++        name_of(&aside)
++    }))
++}
++
++/// Start an empty store (§13.7; row D20, once a person consented) where a damaged one stood: an empty
++/// file, which the next open makes a store of, and which owes no check. One that stands is left as it
++/// is.
++pub fn make_empty(db: &Path) -> io::Result<()> {
++    match create_empty(db) {
++        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
++        made => {
++            made?;
++            unmark(db);
++        }
++    }
++    fsync_dir(dir_of(db)).map_err(io::Error::other)
++}
++
++#[cfg(test)]
++mod testing {
++    //! What a test puts into a check.
++    use super::*;
++    use std::path::PathBuf;
++
++    /// Called with the offset and the bytes of every read of a store's file by its check, which it may
++    /// change: `false` fails the read.
++    pub(super) type Probe = Arc<dyn Fn(i64, &mut [u8]) -> bool + Send + Sync>;
++
++    static PROBES: Mutex<Vec<(PathBuf, Probe)>> = Mutex::new(Vec::new());
++
++    pub(super) fn probe(db: &Path) -> Option<Probe> {
++        let all = lock(&PROBES);
++        all.iter().rfind(|(p, _)| p == db).map(|(_, f)| f.clone())
++    }
++
++    /// The checks of `db` that start from now on read through `f`.
++    pub(super) fn reads_through(
++        db: &Path,
++        f: impl Fn(i64, &mut [u8]) -> bool + Send + Sync + 'static,
++    ) {
++        lock(&PROBES).push((db.to_path_buf(), Arc::new(f)));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::daemon::dashboard::api_v1::{ApiConfig, ApiState};
++    use crate::daemon::dashboard::DashboardState;
++    use crate::daemon::fabric::{self, FabricConfig, FabricHandle};
++    use crate::daemon::state::{self, Durability, NodeState, Reason, StateError, StoreState};
++    use crate::daemon::storage;
++    use crate::daemon::DaemonLayout;
++    use crate::identity::{self, Identity};
++    use mesh111::keys::{KeyProvider, ModeS, NODE_STATE_KDF_TAG};
++    use mesh111::store::open_encrypted;
++    use serde_json::Value;
++    use std::path::PathBuf;
++    use std::sync::atomic::AtomicUsize;
++    use std::sync::RwLock;
++    use Check::{Checking, Failed, Ok as Checked};
++
++    /// `mesh111`'s page.
++    const PAGE: usize = 4096;
++
++    fn keys() -> ModeS {
++        ModeS::new(Zeroizing::new([7; 32]), [8; 32])
++    }
++
++    fn state_key() -> StoreKey {
++        keys().key_for(NODE_STATE_KDF_TAG).unwrap()
++    }
++
++    /// The daemon's store under `root`, as a start of its own makes it.
++    fn daemons(root: &Path) -> Arc<NodeState> {
++        let s = Arc::new(NodeState::new(root, &keys()));
++        s.check_itself();
++        s
++    }
++
++    fn put(s: &NodeState, n: usize, bytes: usize) -> Result<(), StateError> {
++        s.write(Durability::Normal, |w| {
++            for _ in 0..n {
++                let seq = w.next_seq()?;
++                w.tx().execute(
++                    "INSERT INTO entries (ns, stream, seq, body)
++                         VALUES ('heal/log', 'heal/log', ?1, randomblob(?2))",
++                    rusqlite::params![seq, bytes as i64],
++                )?;
++            }
++            Ok(())
++        })
++    }
++
++    fn rows(s: &NodeState) -> Result<i64, StateError> {
++        s.read(|c| Ok(c.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))?))
++    }
++
++    fn copy(from: &Path, to: &Path) {
++        fs::create_dir_all(to).unwrap();
++        for e in fs::read_dir(from).unwrap() {
++            let e = e.unwrap();
++            let to = to.join(e.file_name());
++            match e.file_type().unwrap().is_dir() {
++                true => copy(&e.path(), &to),
++                false if e.file_name().to_string_lossy().ends_with("-shm") => {}
++                false => drop(fs::copy(e.path(), to).unwrap()),
++            }
++        }
++    }
++
++    /// A root whose `state.db` is as a power cut left it: 200 rows in the file, 10 more in its WAL.
++    fn cut_off() -> (tempfile::TempDir, PathBuf) {
++        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
++        let s = NodeState::new(from.path(), &keys());
++        put(&s, 200, 3000).unwrap();
++        s.on_pass();
++        s.on_pass();
++        assert!(!s.is_open());
++        put(&s, 10, 3000).unwrap();
++        copy(&from.path().join(state::DIR), &to.path().join(state::DIR));
++        let db = state::db_path(to.path());
++        assert!(fs::metadata(companion(&db, "-wal")).unwrap().len() > 0);
++        (to, db)
++    }
++
++    /// One bit of the page in the middle of `db` flipped.
++    fn spoil(db: &Path) {
++        let pages = fs::metadata(db).unwrap().len() as usize / PAGE;
++        spoil_page(db, pages / 2 + 1);
++    }
++
++    /// One bit of page `n` (from 1) of `db` flipped.
++    fn spoil_page(db: &Path, n: usize) {
++        let mut bytes = fs::read(db).unwrap();
++        bytes[(n - 1) * PAGE + PAGE / 2] ^= 1;
++        fs::write(db, bytes).unwrap();
++    }
++
++    fn names(dir: &Path) -> Vec<String> {
++        let all = fs::read_dir(dir).unwrap();
++        let mut all: Vec<_> = all.map(|e| name_of(&e.unwrap().path())).collect();
++        all.retain(|n| !n.ends_with("-shm"));
++        all.sort();
++        all
++    }
++
++    #[track_caller]
++    fn until(what: &str, f: impl Fn() -> bool) {
++        let from = Instant::now();
++        while !f() {
++            assert!(from.elapsed() < Duration::from_secs(60), "{what}");
++            thread::sleep(Duration::from_millis(2));
++        }
++    }
++
++    /// What a check, or a thread, waits for: open once it is dropped, and whether one stands at it.
++    struct Gate(Arc<AtomicBool>, Arc<AtomicBool>);
++
++    impl Gate {
++        /// The check of `db` stands still at its first read.
++        fn before(db: &Path) -> Gate {
++            Gate::on(db, true)
++        }
++
++        /// The same, and whether the disk answers after it.
++        fn on(db: &Path, reads: bool) -> Gate {
++            let gate = Gate(Arc::default(), Arc::default());
++            let (open, there) = (Arc::clone(&gate.0), Arc::clone(&gate.1));
++            testing::reads_through(db, move |_, _| {
++                there.store(true, SeqCst);
++                until("the gate", || open.load(SeqCst));
++                reads
++            });
++            gate
++        }
++    }
++
++    impl Drop for Gate {
++        fn drop(&mut self) {
++            self.0.store(true, SeqCst);
++        }
++    }
++
++    /// G13 (10): after a power cut the first open checks the store once, while it serves, and the file
++    /// stands still meanwhile, whatever is written.
++    #[test]
++    fn an_unclean_node_state_store_is_checked_once_while_it_serves() {
++        let (t, db) = cut_off();
++        let gate = Gate::before(&db);
++        let s = daemons(t.path());
++        assert_eq!(s.integrity(), None);
++        assert_eq!(rows(&s).unwrap(), 210, "the open serves at once");
++        assert_eq!(s.integrity(), Some(Checking));
++        assert!(is_marked(&db), "the fold takes the WAL that said so");
++        until("the fold", || {
++            fs::metadata(companion(&db, "-wal")).is_ok_and(|m| m.len() == 0)
++        });
++        let still = fs::read(&db).unwrap();
++        // far more than what SQLite checkpoints a WAL at
++        put(&s, 2000, 3000).unwrap();
++        assert_eq!(rows(&s).unwrap(), 2210);
++        let from = Instant::now();
++        let fold = "PRAGMA wal_checkpoint(TRUNCATE)";
++        let busy = s.read(|c| Ok::<i64, StateError>(c.query_row(fold, [], |r| r.get(0))?));
++        assert_eq!(busy.unwrap(), 1, "a reclaim's fold meets the check");
++        assert!(
++            from.elapsed() < Duration::from_secs(4),
++            "and waits for none"
++        );
++        for _ in 0..3 {
++            s.on_pass();
++        }
++        assert!(s.is_open(), "a check is a use");
++        assert!(fs::read(&db).unwrap() == still, "written under the check");
++        assert_eq!(s.integrity(), Some(Checking));
++        drop(gate);
++        until("the verdict", || s.integrity() == Some(Checked));
++        assert!(!is_marked(&db));
++        s.on_pass();
++        until("idle", || {
++            s.on_pass();
++            !s.is_open()
++        });
++        assert_eq!(names(db.parent().unwrap()), ["state.db"]);
++        assert_eq!(rows(&s).unwrap(), 2210);
++        assert_eq!(s.integrity(), Some(Checked));
++    }
++
++    #[test]
++    fn a_clean_stop_and_a_first_write_owe_no_check() {
++        let t = tempfile::tempdir().unwrap();
++        for n in 1..4 {
++            let s = daemons(t.path());
++            put(&s, 1, 10).unwrap();
++            assert_eq!(rows(&s).unwrap(), n);
++            assert_eq!(s.integrity(), None);
++            s.stop();
++            assert_eq!(names(&t.path().join(state::DIR)), ["state.db"]);
++        }
++    }
++
++    /// G13 (10): a damaged page closes the store and sets it aside, whole; it stays closed at the next
++    /// start, and only a person's empty store ends that.
++    #[test]
++    fn a_damaged_node_state_store_is_set_aside_and_never_made_anew() {
++        let (t, db) = cut_off();
++        let dir = db.parent().unwrap();
++        spoil(&db);
++        let whole = fs::metadata(&db).unwrap().len();
++        let s = daemons(t.path());
++        put(&s, 1, 10).unwrap();
++        until("the verdict", || s.integrity() == Some(Failed));
++        assert_eq!(names(dir), ["state.db.damaged-1", "state.db.damaged-1-wal"]);
++        assert!(fs::metadata(companion(&db, ".damaged-1")).unwrap().len() >= whole);
++        let closed = "node/state.db is damaged: it was set aside as node/state.db.damaged-1";
++        let next = daemons(t.path());
++        for (s, integrity) in [(&s, Some(Failed)), (&next, None)] {
++            assert!(matches!(
++                put(s, 1, 10),
++                Err(StateError::Unavailable(Reason::Damaged(_)))
++            ));
++            assert!(matches!(
++                rows(s),
++                Err(StateError::Unavailable(Reason::Damaged(_)))
++            ));
++            assert!(s.load_totals().is_err());
++            let st = s.status();
++            assert_eq!(st.state, StoreState::Unavailable);
++            assert_eq!(st.reason.as_deref(), Some(closed));
++            assert_eq!(st.file_bytes, None);
++            assert_eq!(s.integrity(), integrity);
++            assert_eq!(names(dir), ["state.db.damaged-1", "state.db.damaged-1-wal"]);
++        }
++
++        assert!(s.start_empty().unwrap());
++        assert_eq!((s.unavailable(), rows(&s).unwrap()), (None, 0));
++        assert_eq!(s.integrity(), None, "the empty one was not checked");
++        put(&s, 1, 10).unwrap();
++        assert!(!s.start_empty().unwrap(), "one that stands is left");
++        assert_eq!(rows(&s).unwrap(), 1);
++        s.stop();
++        // what was committed while the check ran went with the file
++        let kept = open_encrypted(&companion(&db, ".damaged-1"), &state_key()).unwrap();
++        let last = "SELECT length(body) FROM entries
++                        WHERE ns = 'heal/log' AND stream = 'heal/log' AND seq = 211";
++        let n: i64 = kept.query_row(last, [], |r| r.get(0)).unwrap();
++        assert_eq!(n, 10);
++    }
++
++    /// The lead's rule: only the check's own verdict moves a store. Each of these ends without one, the
++    /// store goes on serving, and the next start checks it.
++    #[test]
++    fn what_is_no_verdict_moves_nothing_and_the_check_stays_owed() {
++        type Hinder = fn(&Path) -> Option<Connection>;
++        /// The reads of page `page` go through `f`, with the time the store is read through and the
++        /// number of the read in it, both from 0: `cipher_integrity_check` reads each page once,
++        /// from the first on, then `quick_check` does.
++        fn page(
++            db: &Path,
++            page: i64,
++            f: fn(usize, usize, &mut [u8]) -> bool,
++        ) -> Option<Connection> {
++            let (time, n) = (AtomicUsize::new(0), AtomicUsize::new(0));
++            testing::reads_through(db, move |at, bytes| {
++                if at == 16 {
++                    time.fetch_add(1, SeqCst);
++                    n.store(0, SeqCst);
++                }
++                at != (page - 1) * PAGE as i64
++                    || f(time.load(SeqCst) - 1, n.fetch_add(1, SeqCst), bytes)
++            });
++            None
++        }
++        let hindered: [(&str, Hinder); 6] = [
++            ("the disk fails one read of the whole", |db| {
++                page(db, 90, |time, _, _| time != 0)
++            }),
++            ("the disk fails quick_check a page", |db| {
++                page(db, 41, |_, n, _| n == 0)
++            }),
++            ("the disk fails quick_check its map", |db| {
++                page(db, 2, |_, n, _| n == 0)
++            }),
++            ("the disk answers wrongly once", |db| {
++                page(db, 41, |time, n, bytes| {
++                    bytes[7] ^= u8::from((time, n) == (0, 0));
++                    true
++                })
++            }),
++            ("the disk answers quick_check wrongly", |db| {
++                page(db, 41, |_, n, bytes| {
++                    bytes[7] ^= u8::from(n > 0);
++                    true
++                })
++            }),
++            ("another reader holds the WAL", |db| {
++                let c = open_encrypted(db, &state_key()).unwrap();
++                c.execute_batch("BEGIN").unwrap();
++                reads(&c).unwrap();
++                Some(c)
++            }),
++        ];
++        for (what, hinder) in hindered {
++            let (t, db) = cut_off();
++            let s = daemons(t.path());
++            let held = hinder(&db);
++            assert_eq!(rows(&s).unwrap(), 210);
++            until(what, || s.integrity().is_none());
++            put(&s, 1, 10).unwrap();
++            assert_eq!(rows(&s).unwrap(), 211, "{what}");
++            assert_eq!(s.integrity(), None, "{what}: not again in this run");
++            drop(held);
++            s.stop();
++            assert_eq!(
++                names(db.parent().unwrap()),
++                ["state.db", "state.db.unclean"]
++            );
++            testing::reads_through(&db, |_, _| true);
++            let next = daemons(t.path());
++            assert_eq!(rows(&next).unwrap(), 211, "{what}");
++            until(what, || next.integrity() == Some(Checked));
++            next.stop();
++            assert_eq!(names(db.parent().unwrap()), ["state.db"], "{what}");
++        }
++    }
++
++    /// A stop ends a check at once, also inside the pragma that asks for no interrupt; so does a kill.
++    #[test]
++    fn a_stop_in_the_middle_of_a_check_moves_nothing_and_the_next_start_checks() {
++        let (t, db) = cut_off();
++        spoil(&db);
++        let begun = Arc::new(AtomicBool::new(false));
++        let b = Arc::clone(&begun);
++        testing::reads_through(&db, move |_, _| {
++            b.store(true, SeqCst);
++            thread::sleep(Duration::from_millis(200));
++            true
++        });
++        let s = daemons(t.path());
++        rows(&s).unwrap();
++        until("a read", || begun.load(SeqCst));
++        let from = Instant::now();
++        s.stop();
++        assert!(from.elapsed() < Duration::from_secs(5), "160 pages to go");
++        assert_eq!(s.integrity(), None);
++        assert_eq!(rows(&s).unwrap(), 210, "a late use opens it, and closes it");
++        assert_eq!(s.integrity(), None);
++        assert_eq!(
++            names(db.parent().unwrap()),
++            ["state.db", "state.db.unclean"]
++        );
++        testing::reads_through(&db, |_, _| true);
++        let next = daemons(t.path());
++        rows(&next).unwrap();
++        until("the verdict", || next.integrity() == Some(Failed));
++        assert!(!db.exists() && companion(&db, ".damaged-1").exists());
++    }
++
++    /// A process of its own that runs the test `name` with `env` set to `run` in the folder `at`, and
++    /// what it said.
++    fn alone(name: &str, env: &str, run: &str, at: &Path) -> (bool, String) {
++        let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
++        let out = std::process::Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", &name, "--nocapture"])
++            .env(env, run)
++            .current_dir(at)
++            .output()
++            .unwrap();
++        let said = String::from_utf8_lossy(&out.stderr).into_owned();
++        (out.status.success(), said)
++    }
++
++    /// SQLite's allocator in a process of its own: the `n`th call from [`starve`] on fails, and every later
++    /// one for as many bytes as `later` says.
++    mod memory {
++        use super::*;
++        use std::sync::atomic::AtomicI64;
++        use std::sync::OnceLock;
++
++        /// Whether an allocation of so many bytes after the `n`th fails too.
++        pub type Later = fn(c_int) -> bool;
++        type Malloc = unsafe extern "C" fn(c_int) -> *mut c_void;
++        type Realloc = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
++
++        static OWN: OnceLock<(Malloc, Realloc)> = OnceLock::new();
++        static LEFT: AtomicI64 = AtomicI64::new(i64::MAX);
++        static LATER: Mutex<Later> = Mutex::new(|_| false);
++
++        fn refused(len: c_int) -> bool {
++            let left = LEFT.fetch_sub(1, SeqCst);
++            left == 0 || left < 0 && lock(&LATER)(len)
++        }
++
++        unsafe extern "C" fn malloc(len: c_int) -> *mut c_void {
++            match OWN.get() {
++                // SAFETY: SQLite's own arguments, to its own allocator.
++                Some((own, _)) if !refused(len) => unsafe { own(len) },
++                _ => std::ptr::null_mut(),
++            }
++        }
++
++        unsafe extern "C" fn realloc(was: *mut c_void, len: c_int) -> *mut c_void {
++            match OWN.get() {
++                // SAFETY: as above.
++                Some((_, own)) if !refused(len) => unsafe { own(was, len) },
++                _ => std::ptr::null_mut(),
++            }
++        }
++
++        /// Before the library's first use in the process.
++        pub fn watch() {
++            // SAFETY: nothing of the library runs yet; it copies the table it is given.
++            unsafe {
++                let mut m: ffi::sqlite3_mem_methods = std::mem::zeroed();
++                let got = ffi::sqlite3_config(ffi::SQLITE_CONFIG_GETMALLOC, &raw mut m);
++                assert_eq!(got, ffi::SQLITE_OK);
++                let own = (m.xMalloc.unwrap(), m.xRealloc.unwrap());
++                assert!(OWN.set(own).is_ok());
++                m.xMalloc = Some(malloc);
++                m.xRealloc = Some(realloc);
++                let set = ffi::sqlite3_config(ffi::SQLITE_CONFIG_MALLOC, &raw mut m);
++                assert_eq!(set, ffi::SQLITE_OK);
++            }
++        }
++
++        /// `f`, and how many allocations it asked for.
++        pub fn starve<T>(n: i64, later: Later, f: impl FnOnce() -> T) -> (T, i64) {
++            *lock(&LATER) = later;
++            LEFT.store(n, SeqCst);
++            let res = f();
++            (res, n - LEFT.swap(i64::MAX, SeqCst))
++        }
++    }
++
++    /// Whichever allocation of a check fails, alone, with every one after it, or with every one of a page
++    /// (its bytes and what SQLite keeps beside them): never damage.
++    #[test]
++    fn no_memory_is_no_verdict() {
++        const RUN: &str = "NODE111_TEST_NO_MEMORY";
++        if std::env::var_os(RUN).is_none() {
++            let t = tempfile::tempdir().unwrap();
++            let (ok, said) = alone("no_memory_is_no_verdict", RUN, "1", t.path());
++            assert!(ok, "{said}");
++            return;
++        }
++        memory::watch();
++        let t = tempfile::tempdir().unwrap();
++        let s = NodeState::new(t.path(), &keys());
++        put(&s, 30, 3000).unwrap();
++        put(&s, 5, 9000).unwrap();
++        let check = |n, later| {
++            memory::starve(n, later, || match pin(s.path(), &state_key()) {
++                Ok(pinned) => pinned.check(&Arc::default()),
++                Err(found) => found,
++            })
++        };
++        let (found, all) = check(i64::MAX / 2, |_| false);
++        assert_eq!(found, Found::Sound);
++        let of_a_page = |len| (PAGE as c_int + 1..PAGE as c_int + 512).contains(&len);
++        let later: [(&str, memory::Later); 3] =
++            [("none", |_| false), ("all", |_| true), ("pages", of_a_page)];
++        for (what, later) in later {
++            let mut starved = 0;
++            for n in 0..all {
++                match check(n, later).0 {
++                    Found::Damaged(why) => {
++                        panic!("allocation {n} of {all}, then {what}: {why}")
++                    }
++                    Found::Unknown(_) => starved += 1,
++                    Found::Sound => {}
++                }
++            }
++            assert!(starved > 0);
++        }
++    }
++
++    /// What a store lives through leaves no page the check takes for damage: rows of every size come
++    /// and go, free pages are given back or kept, a copy is taken at any moment as a power cut would.
++    #[test]
++    fn a_store_that_grew_and_shrank_is_sound() {
++        let mut n = 0x9e37_79b9_7f4a_7c15_u64;
++        let mut roll = move |below: u64| {
++            n ^= n << 13;
++            n ^= n >> 7;
++            n ^= n << 17;
++            n % below
++        };
++        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
++        let s = NodeState::new(from.path(), &keys());
++        for round in 0..60 {
++            for _ in 0..roll(4) + 1 {
++                let bytes = [20, 900, 5000, 60_000][roll(4) as usize];
++                put(&s, roll(30) as usize + 1, bytes).unwrap();
++            }
++            let (of, at) = (roll(4) + 2, roll(2));
++            s.write(Durability::Normal, |w| {
++                let gone = "DELETE FROM entries WHERE seq % ?1 = ?2";
++                w.tx().execute(gone, [of as i64, at as i64])?;
++                Ok::<_, StateError>(())
++            })
++            .unwrap();
++            if roll(3) == 0 {
++                let vacuum = format!("PRAGMA incremental_vacuum({})", roll(40));
++                let _ = s.write(Durability::Normal, |w| {
++                    let mut st = w.tx().prepare(&vacuum)?;
++                    let mut rows = st.query([])?;
++                    while rows.next()?.is_some() {}
++                    Ok::<_, StateError>(())
++                });
++            }
++            if roll(5) == 0 {
++                s.on_pass();
++                s.on_pass();
++            }
++            let root = to.path().join(round.to_string());
++            copy(&from.path().join(state::DIR), &root.join(state::DIR));
++            let found = pin(&state::db_path(&root), &state_key()).map(|p| p.check(&Arc::default()));
++            assert_eq!(found.unwrap(), Found::Sound, "round {round}");
++            fs::remove_dir_all(root).unwrap();
++        }
++    }
++
++    /// The end of the file lost, a little or much of it.
++    #[test]
++    fn a_file_cut_short_is_damage() {
++        for lost in [PAGE / 2, 3 * PAGE, 90 * PAGE] {
++            let (t, db) = cut_off();
++            let file = fs::OpenOptions::new().write(true).open(&db).unwrap();
++            let len = file.metadata().unwrap().len() - lost as u64;
++            file.set_len(len).unwrap();
++            drop(file);
++            let s = daemons(t.path());
++            let first = "SELECT count(*) FROM entries
++                             WHERE ns = 'heal/log' AND stream = 'heal/log' AND seq = 1";
++            let n = s.read(|c| Ok::<i64, StateError>(c.query_row(first, [], |r| r.get(0))?));
++            assert_eq!(n.unwrap(), 1);
++            until("the verdict", || s.integrity() != Some(Checking));
++            assert_eq!(s.integrity(), Some(Failed), "{lost} bytes");
++            assert!(!db.exists() && companion(&db, ".damaged-1").exists());
++        }
++    }
++
++    /// Where a file ends with nothing in its WAL to set it right (a check cut short, then the disk): a
++    /// last page cut short is damage, what follows the last page is none of the store.
++    #[test]
++    fn a_file_ends_with_its_last_page() {
++        for (cut, more, verdict) in [(PAGE / 2, 0, Failed), (0, 2 * PAGE + 100, Checked)] {
++            let t = tempfile::tempdir().unwrap();
++            let s = NodeState::new(t.path(), &keys());
++            put(&s, 100, 3000).unwrap();
++            drop(s);
++            let db = state::db_path(t.path());
++            let mut bytes = fs::read(&db).unwrap();
++            bytes.truncate(bytes.len() - cut);
++            bytes.resize(bytes.len() + more, 0x5a);
++            fs::write(&db, bytes).unwrap();
++            mark(&db).unwrap();
++            let s = daemons(t.path());
++            assert_eq!(rows(&s).unwrap(), 100);
++            until("the verdict", || s.integrity() != Some(Checking));
++            assert_eq!(
++                s.integrity(),
++                Some(verdict),
++                "{cut} bytes less, {more} more"
++            );
++        }
++    }
++
++    /// [`pin`]'s caller keeps every write off the store. Were one not to, a checkpoint could write to the
++    /// file while it is read: such a store is not checked.
++    #[test]
++    fn a_store_written_to_while_it_is_pinned_is_not_checked() {
++        let t = tempfile::tempdir().unwrap();
++        let s = NodeState::new(t.path(), &keys());
++        put(&s, 1, 10).unwrap();
++        thread::scope(|scope| {
++            let done = Gate(Arc::default(), Arc::default());
++            let stop = Arc::clone(&done.0);
++            let s = &s;
++            scope.spawn(move || {
++                while !stop.load(SeqCst) {
++                    let _ = put(s, 1, 10);
++                    thread::sleep(Duration::from_micros(300));
++                }
++            });
++            until("a commit right after the fold", || {
++                match pin(s.path(), &state_key()).map(|_| ()) {
++                    Err(Found::Unknown(why)) => why == "it was written to meanwhile",
++                    Ok(()) => false,
++                    Err(found) => panic!("{found:?}"),
++                }
++            });
++        });
++    }
++
++    /// A damaged store that cannot be renamed stays where it is, closed for the run, and is checked and
++    /// set aside at the next start.
++    #[test]
++    fn a_damaged_store_that_cannot_be_moved_is_closed_all_the_same() {
++        let (t, db) = cut_off();
++        spoil(&db);
++        let taken = companion(&db, &format!(".damaged-{}", u64::MAX));
++        fs::write(&taken, "").unwrap();
++        let s = daemons(t.path());
++        put(&s, 1, 10).unwrap();
++        until("the verdict", || s.integrity() == Some(Failed));
++        assert!(db.exists() && is_marked(&db));
++        assert_eq!(
++            s.status().reason.as_deref(),
++            Some("node/state.db is damaged: it could not be set aside: no free .damaged-<n> name")
++        );
++        assert!(put(&s, 1, 10).is_err() && !s.start_empty().unwrap());
++        s.stop();
++        fs::remove_file(&taken).unwrap();
++        let next = daemons(t.path());
++        put(&next, 1, 10).unwrap();
++        until("the verdict", || next.integrity() == Some(Failed));
++        assert!(!db.exists() && !is_marked(&db));
++    }
++
++    /// One start of the daemon's stores under `root`, to its clean stop (the start "killed" has none):
++    /// `integrity` and the `storage` frames that tell it.
++    async fn one_run(root: &Path, run: &str) {
++        let (api, layout) = (api(root), layout(root));
++        let dbs = [
++            root.join("fabric").join(mesh111::store::DB_FILE),
++            state::db_path(root),
++        ];
++        let gates = dbs.each_ref().map(|db| Gate::on(db, run != "unread"));
++        let started = state::start(&layout, Some(&identity_of(root)));
++        let s = started.store();
++        let h = messaging(root, &api).await;
++        let budget = storage::budget::start(&layout, s, None, &h);
++        storage::start(&api, root, budget, s, &h).await;
++        let head = api.events.head();
++        let frames = || -> Vec<Value> {
++            let sent = api.events.subscribe(Some(head)).replay;
++            let sent = sent.iter().filter(|f| f.event == "storage");
++            sent.map(|f| serde_json::from_str(&f.data).unwrap())
++                .collect()
++        };
++        match run {
++            "clean" => put(s, 50, 3000).unwrap(),
++            "killed" => {
++                put(s, 1, 3000).unwrap();
++                // SAFETY: ends this process, a child the test started.
++                unsafe { libc::raise(libc::SIGKILL) };
++            }
++            "closed" => assert!(rows(s).is_err() && !h.running()),
++            _ => assert_eq!(rows(s).unwrap(), 51),
++        }
++        let both = |c| storage::Integrity {
++            fabric: c,
++            node_state: c,
++        };
++        let told = |all| {
++            let last = frames().pop();
++            last.is_some_and(|f| f["integrity"] == serde_json::to_value(both(all)).unwrap())
++        };
++        let verdict = match run {
++            "checked" => Some(Checked),
++            "damaged" => Some(Failed),
++            _ => None,
++        };
++        let due = !["clean", "closed"].contains(&run);
++        if due {
++            until("both are checked", || told(Some(Checking)));
++            assert!(h.running() && rows(s).is_ok(), "they serve");
++        }
++        drop(gates);
++        if due {
++            until("the verdicts", || told(verdict));
++        }
++        assert_eq!(*lock(&storage::INTEGRITY), both(verdict));
++        h.shutdown().await;
++        for (store, own) in [("fabric", h.integrity()), ("node_state", s.integrity())] {
++            assert_eq!(own, verdict, "{store}");
++            let mut told: Vec<_> = frames()
++                .iter()
++                .map(|f| f["integrity"][store].clone())
++                .collect();
++            told.dedup();
++            told.retain(|c| due || !c.is_null());
++            let want = [Some(Checking), verdict].map(|c| serde_json::to_value(c).unwrap());
++            let from = usize::from(told.first().is_some_and(Value::is_null));
++            assert_eq!(&told[from..], if due { &want[..] } else { &[] }, "{store}");
++        }
++        if run == "damaged" {
++            let mut all = frames().into_iter();
++            let f = all
++                .find(|f| f["integrity"]["node_state"] == "failed")
++                .unwrap();
++            assert_eq!(f["node_state"]["state"], "unavailable");
++            let why = f["node_state"]["reason"].as_str().unwrap();
++            assert!(
++                why.ends_with("set aside as node/state.db.damaged-1"),
++                "{why}"
++            );
++        }
++    }
++
++    /// G13 (10) with the daemon's own starts, each a process of its own: one is killed while it writes,
++    /// the next checks both stores once and tells every change, the one after a clean stop checks none.
++    #[test]
++    fn the_start_after_a_kill_checks_both_stores_and_tells_each_change() {
++        const RUN: &str = "NODE111_TEST_STORES_RUN";
++        if let Ok(run) = std::env::var(RUN) {
++            let root = std::env::current_dir().unwrap();
++            let rt = tokio::runtime::Runtime::new().unwrap();
++            return rt.block_on(one_run(&root, &run));
++        }
++        let roots = [(); 3].map(|()| tempfile::tempdir().unwrap());
++        let [whole, hurt, unread] = roots.each_ref().map(|t| t.path());
++        let run = |run: &str, at: &Path| {
++            let name = "the_start_after_a_kill_checks_both_stores_and_tells_each_change";
++            let (ok, said) = alone(name, RUN, run, at);
++            assert_eq!(ok, run != "killed", "{run}: {said}");
++            let ok = "checked after an unclean shutdown, ok";
++            let of = if run == "checked" { 2 } else { 0 };
++            assert_eq!(said.matches(ok).count(), of, "{run}: {said}");
++            names(&at.join(state::DIR))
++        };
++        run("clean", whole);
++        run("killed", whole);
++        copy(whole, hurt);
++        copy(whole, unread);
++        let aside = ["state.db.damaged-1", "state.db.damaged-1-wal"];
++        thread::scope(|s| {
++            s.spawn(|| {
++                assert_eq!(run("checked", whole), ["state.db"]);
++                assert_eq!(run("clean", whole), ["state.db"]);
++            });
++            s.spawn(|| {
++                spoil(&hurt.join("fabric").join(mesh111::store::DB_FILE));
++                spoil(&state::db_path(hurt));
++                assert_eq!(run("damaged", hurt)[0], aside[0]);
++                assert_eq!(run("closed", hurt)[0], aside[0]);
++            });
++            s.spawn(|| {
++                assert_eq!(run("unread", unread), ["state.db", "state.db.unclean"]);
++                assert_eq!(run("checked", unread), ["state.db"]);
++            });
++        });
++    }
++
++    /// §13.6 (1): the copy and the migration are done before the second connection opens.
++    #[test]
++    fn a_migration_and_its_copy_come_before_the_check() {
++        let mut next = state::schema::MIGRATIONS.to_vec();
++        next.push("CREATE TABLE of_the_next (x INTEGER) STRICT;");
++        let next: &'static [&'static str] = next.leak();
++        let (t, db) = cut_off();
++        let copy = companion(&db, &format!(".pre-v{}", next.len()));
++        let (kept, tmp) = (copy.clone(), companion(&copy, ".tmp"));
++        let after = Arc::new(AtomicBool::new(true));
++        let a = Arc::clone(&after);
++        testing::reads_through(&db, move |_, _| {
++            if !kept.exists() || tmp.exists() {
++                a.store(false, SeqCst);
++            }
++            true
++        });
++        let s = Arc::new(NodeState::new_as(t.path(), &keys(), next));
++        s.check_itself();
++        s.migrate_at_start();
++        until("the verdict", || s.integrity() == Some(Checked));
++        assert!(copy.exists() && after.load(SeqCst));
++        let version = |c: &Connection| Ok::<_, StateError>(state_version(c));
++        assert_eq!(s.read(version).unwrap(), next.len() as i64);
++        s.stop();
++        assert!(!is_marked(&db));
++    }
++
++    fn state_version(c: &Connection) -> i64 {
++        c.pragma_query_value(None, "user_version", |r| r.get(0))
++            .unwrap()
++    }
++
++    /// Damage where an open reads: the store does not open, and is checked and set aside all the same,
++    /// but with nothing that says the last stop was unclean, or a key that is not its own.
++    #[test]
++    fn a_store_that_damage_keeps_from_opening_is_set_aside_too() {
++        let t = tempfile::tempdir().unwrap();
++        let db = state::db_path(t.path());
++        let s = NodeState::new(t.path(), &keys());
++        put(&s, 100, 3000).unwrap();
++        let totals = "SELECT rootpage FROM sqlite_master WHERE name = 'ns_totals'";
++        let page = s.read(|c| Ok::<i64, StateError>(c.query_row(totals, [], |r| r.get(0))?));
++        drop(s);
++        spoil_page(&db, page.unwrap() as usize);
++        let bytes = fs::read(&db).unwrap();
++        let (other, theirs) = cut_off();
++        let not_ours = ModeS::new(Zeroizing::new([9; 32]), [8; 32]);
++        let two = ["state.db", "state.db-wal"];
++        for (root, keys, all) in [(&t, keys(), &two[..1]), (&other, not_ours, &two[..])] {
++            let s = Arc::new(NodeState::new(root.path(), &keys));
++            s.check_itself();
++            for _ in 0..2 {
++                let why = put(&s, 1, 10).unwrap_err();
++                assert!(matches!(why, StateError::Unavailable(Reason::Refused(_))));
++                assert_eq!(s.integrity(), None);
++            }
++            s.stop();
++            assert_eq!(names(&root.path().join(state::DIR)), all);
++        }
++        assert!(fs::read(&db).unwrap() == bytes);
++        let key = ModeS::new(Zeroizing::new([9; 32]), [8; 32]).key_for(NODE_STATE_KDF_TAG);
++        let found = pin(&theirs, &key.unwrap()).err();
++        assert!(matches!(found, Some(Found::Unknown(_))), "{found:?}");
++        assert_eq!(names(theirs.parent().unwrap()), two, "its WAL too");
++
++        mark(&db).unwrap();
++        let s = daemons(t.path());
++        assert!(put(&s, 1, 10).is_err());
++        until("the verdict", || s.integrity() == Some(Failed));
++        assert!(!db.exists() && !is_marked(&db) && companion(&db, ".damaged-1").exists());
++        assert!(matches!(s.unavailable(), Some(Reason::Damaged(_))));
++        assert!(s.start_empty().unwrap());
++        assert_eq!(rows(&s).unwrap(), 0);
++    }
++
++    /// Whichever page of the fabric store is damaged, one messaging runs without, one it does not start
++    /// with or one the store does not open with: the store is set aside, unless its WAL held the page
++    /// whole. The first page is the key's: nothing tells its damage from another node's file.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn any_damaged_page_of_the_fabric_store_sets_it_aside() {
++        let (t, db) = cut_off_fabric().await;
++        let pages = fs::metadata(&db).unwrap().len() as usize / PAGE;
++        let mut met = [0; 4];
++        for n in 1..=pages {
++            let to = tempfile::tempdir().unwrap();
++            copy(t.path(), to.path());
++            let db = to.path().join("fabric").join(mesh111::store::DB_FILE);
++            spoil_page(&db, n);
++            let h = messaging(to.path(), &api(to.path())).await;
++            let was = h.down_reason().unwrap_or_default().to_string();
++            until("the verdict", || h.integrity() != Some(Checking));
++            h.shutdown().await;
++            let now = h.down_reason();
++            if n == 1 {
++                assert_eq!((h.integrity(), now), (None, Some(was.as_str())));
++                assert!(db.exists() && !is_marked(&db));
++                continue;
++            }
++            if h.integrity() == Some(Checked) {
++                assert!(now.is_none() && db.exists(), "page {n}: {now:?}");
++                met[0] += 1;
++                continue;
++            }
++            assert_eq!(h.integrity(), Some(Failed), "page {n}: {now:?}");
++            assert!(now.unwrap().contains("set aside as"), "page {n}: {now:?}");
++            assert!(!db.exists() && companion(&db, ".damaged-1").exists());
++            let how = ["", "fabric start: ", "store open: "];
++            met[how.iter().rposition(|h| was.starts_with(h)).unwrap() + 1] += 1;
++        }
++        assert!(met.iter().all(|n| *n > 0), "{met:?}");
++    }
++
++    /// Damage under a whole page's HMAC (a page written to the wrong place, a bug) is `quick_check`'s.
++    #[test]
++    fn a_broken_structure_is_damage_too() {
++        let t = tempfile::tempdir().unwrap();
++        let db = t.path().join("x.db");
++        let c = open_encrypted(&db, &state_key()).unwrap();
++        c.execute_batch(
++            "CREATE TABLE a (x); CREATE TABLE b (x); INSERT INTO b VALUES (1);
++             PRAGMA writable_schema = ON;
++             UPDATE sqlite_master SET rootpage = (SELECT rootpage FROM sqlite_master WHERE name = 'a')
++                 WHERE name = 'b';",
++        )
++        .unwrap();
++        drop(c);
++        let run = Arc::default();
++        let found = pin(&db, &state_key()).unwrap().check(&run);
++        let Found::Damaged(why) = &found else {
++            panic!("{found:?}");
++        };
++        assert!(why.contains("page"), "{why}");
++    }
++
++    #[test]
++    fn a_set_aside_store_takes_its_own_number_and_a_cut_move_is_finished() {
++        let t = tempfile::tempdir().unwrap();
++        let file = |n: &str| t.path().join(n);
++        let db = file("s.db");
++        assert_eq!(closed_by(&db).unwrap(), None);
++        assert_eq!(closed_by(&file("none/s.db")).unwrap(), None);
++        for n in ["s.db.damaged-3", "s.db.damaged-7-wal", "s.db.damaged-x"] {
++            fs::write(file(n), "old").unwrap();
++        }
++        for n in ["s.db", "s.db-wal", "s.db-shm", "s.db.damaged-9.keep"] {
++            fs::write(file(n), "new").unwrap();
++        }
++        assert_eq!(closed_by(&db).unwrap(), None, "it stands");
++        assert_eq!(move_aside(&db).unwrap(), "s.db.damaged-8");
++        for n in ["s.db.damaged-8", "s.db.damaged-8-wal", "s.db.damaged-8-shm"] {
++            assert_eq!(fs::read(file(n)).unwrap(), b"new");
++        }
++        for n in ["s.db.damaged-3", "s.db.damaged-7-wal"] {
++            assert_eq!(fs::read(file(n)).unwrap(), b"old");
++        }
++        // cut between the two renames: the store's WAL is still there, and is none of the next one's
++        fs::rename(file("s.db.damaged-8-wal"), file("s.db-wal")).unwrap();
++        assert_eq!(closed_by(&db).unwrap().as_deref(), Some("s.db.damaged-8"));
++        assert!(file("s.db.damaged-8-wal").exists() && !file("s.db-wal").exists());
++        mark(&db).unwrap();
++        make_empty(&db).unwrap();
++        assert_eq!(closed_by(&db).unwrap(), None);
++        assert!(!is_marked(&db), "a new store owes no check");
++        // an error leaves the store where it is
++        assert!(move_aside(&file("none.db")).is_err());
++    }
++
++    fn api(root: &Path) -> Arc<ApiState> {
++        fs::create_dir_all(root.join("state")).unwrap();
++        let mut cfg = ApiConfig::new(layout(root), false);
++        cfg.persist_auth = false;
++        ApiState::new(Arc::new(RwLock::new(DashboardState::new("t"))), cfg)
++    }
++
++    fn layout(root: &Path) -> DaemonLayout {
++        DaemonLayout {
++            root: root.to_path_buf(),
++            etc: root.join("etc"),
++        }
++    }
++
++    fn identity_of(root: &Path) -> Identity {
++        let dir = root.join("identity");
++        match dir.exists() {
++            true => identity::load(&dir).unwrap(),
++            false => identity::generate(&dir).unwrap(),
++        }
++    }
++
++    async fn messaging(root: &Path, api: &Arc<ApiState>) -> Arc<FabricHandle> {
++        let mut cfg = FabricConfig::production(&layout(root), None);
++        cfg.listen.set_port(0);
++        fabric::start(cfg, Some(identity_of(root)), api).await
++    }
++
++    /// A root whose fabric store is as a power cut left it, one blob file beside it.
++    async fn cut_off_fabric() -> (tempfile::TempDir, PathBuf) {
++        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
++        let api = api(from.path());
++        for cut in [false, true] {
++            let h = messaging(from.path(), &api).await;
++            assert!(h.running(), "{:?}", h.down_reason());
++            assert_eq!(h.integrity(), None);
++            if cut {
++                copy(from.path(), to.path());
++            }
++            h.shutdown().await;
++        }
++        let db = to.path().join("fabric").join(mesh111::store::DB_FILE);
++        (to, db)
++    }
++
++    /// G13 (10) for the fabric store: `checking` while messaging runs, then `ok`; a clean stop owes none.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn an_unclean_fabric_store_is_checked_while_messaging_runs() {
++        let (t, db) = cut_off_fabric().await;
++        let api = api(t.path());
++        let gate = Gate::before(&db);
++        let h = messaging(t.path(), &api).await;
++        assert!(h.running());
++        assert_eq!(h.integrity(), Some(Checking));
++        assert!(is_marked(&db));
++        assert!(h.fabric().unwrap().contacts().await.is_ok());
++        drop(gate);
++        until("the verdict", || h.integrity() == Some(Checked));
++        assert!(h.running() && !is_marked(&db));
++        h.shutdown().await;
++        let h = messaging(t.path(), &api).await;
++        assert!(h.running());
++        assert_eq!(h.integrity(), None, "a clean stop owes none");
++        h.shutdown().await;
++        assert!(!is_marked(&db));
++    }
++
++    /// The damaged fabric store: messaging is closed cleanly, the file set aside, its blob files kept;
++    /// it stays down until a person starts an empty store.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_damaged_fabric_store_closes_messaging_and_is_set_aside() {
++        let (t, db) = cut_off_fabric().await;
++        let dir = db.parent().unwrap();
++        let blob = dir.join("blobs").join("00").join("0".repeat(64));
++        fs::create_dir_all(blob.parent().unwrap()).unwrap();
++        spoil(&db);
++        let api = api(t.path());
++        let gate = Gate::before(&db);
++        let h = messaging(t.path(), &api).await;
++        assert!(h.running());
++        // after the start, whose sweep takes what no row names
++        fs::write(&blob, "a chunk").unwrap();
++        let head = api.events.head();
++        drop(gate);
++        until("the verdict", || h.integrity() == Some(Failed));
++        h.shutdown().await;
++        let closed = "fabric/store.db is damaged: it was set aside as fabric/store.db.damaged-1";
++        assert_eq!(h.down_reason(), Some(closed));
++        assert!(!h.running() && h.fabric().is_none() && h.sealer().is_none());
++        assert!(h.tcp().is_none() && h.listen_addr().await.is_none());
++        assert!(!h.provider()().unwrap().store_open, "its row in Services");
++        let told = api.events.subscribe(Some(head)).replay;
++        assert!(
++            told.iter()
++                .any(|f| f.event == "fabric" && f.data.contains(r#""open":false"#)),
++            "{told:?}"
++        );
++        assert!(!db.exists() && !companion(&db, "-wal").exists() && !is_marked(&db));
++        assert!(
++            !companion(&db, ".damaged-1-wal").exists(),
++            "a clean close folds its WAL"
++        );
++
++        let h = messaging(t.path(), &api).await;
++        assert!(!h.running() && !db.exists(), "never a silent re-creation");
++        assert_eq!(h.down_reason(), Some(closed));
++        assert_eq!(h.integrity(), None);
++        h.shutdown().await;
+ 
+-/// One store's check (§16.2 `integrity`: `checking`, `ok` or `failed`; a store with no check due has
+-/// none). T0: the name only.
+-pub struct StoreIntegrity;
++        make_empty(&db).unwrap();
++        let h = messaging(t.path(), &api).await;
++        assert!(h.running(), "{:?}", h.down_reason());
++        assert_eq!(h.integrity(), None, "a new store owes no check");
++        h.shutdown().await;
++        assert!(blob.exists(), "the damaged store's rows may still list it");
++        assert!(companion(&db, ".damaged-1").exists());
++    }
+ 
+-/// The checks due or run since this start (§13.7). T0: none.
+-pub fn status() -> Vec<StoreIntegrity> {
+-    Vec::new()
++    /// The daemon stops while its fabric store is checked: it ends at once, cleanly, and the check is
++    /// the next start's.
++    #[tokio::test(flavor = "multi_thread")]
++    async fn a_daemon_that_stops_ends_the_fabrics_check() {
++        let (t, db) = cut_off_fabric().await;
++        spoil(&db);
++        let api = api(t.path());
++        let gate = Gate::before(&db);
++        let h = messaging(t.path(), &api).await;
++        assert_eq!(h.integrity(), Some(Checking));
++        until("a read", || gate.1.load(SeqCst));
++        let (from, stopping) = (Instant::now(), Arc::clone(&h));
++        let stop = tokio::spawn(async move { stopping.shutdown().await });
++        tokio::time::sleep(Duration::from_millis(300)).await;
++        let open = h.fabric().unwrap().contacts().await;
++        assert!(open.is_ok(), "the store closes after its check: {open:?}");
++        drop(gate);
++        stop.await.unwrap();
++        assert!(from.elapsed() < Duration::from_secs(4));
++        assert_eq!(h.integrity(), None);
++        assert!(db.exists() && is_marked(&db));
++        assert!(!companion(&db, "-wal").exists(), "closed cleanly");
++        testing::reads_through(&db, |_, _| true);
++        let h = messaging(t.path(), &api).await;
++        until("the verdict", || h.integrity() == Some(Failed));
++        h.shutdown().await;
++        assert!(!db.exists());
++    }
+ }

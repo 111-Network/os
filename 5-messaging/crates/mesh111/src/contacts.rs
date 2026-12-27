@@ -274,6 +274,11 @@ impl KeyCache {
             .and_then(|v| v.iter().find(|k| k.node_id == *node).copied())
     }
 
+    /// Every cached contact's NodeId.
+    pub fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.by_prefix.values().flatten().map(|k| k.node_id)
+    }
+
     /// Number of cached contacts.
     pub fn len(&self) -> usize {
         self.by_prefix.values().map(Vec::len).sum()

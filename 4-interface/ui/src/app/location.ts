@@ -8,7 +8,7 @@ import { useHashLocation } from "wouter/use-hash-location";
 export function cleanPath(raw: string): string {
   const cut = raw.search(/[?#]/);
   const path = cut < 0 ? raw : raw.slice(0, cut);
-  const trimmed = path.replace(/\/+$/, "");
+  const trimmed = path.replace(/(^|[^/])\/+$/, "$1"); // the match starts before the run of slashes, so a link full of them is read once
   if (trimmed === "") return "/";
   return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }

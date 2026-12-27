@@ -51,10 +51,10 @@ function AdapterRow({ n }: { n: Network }) {
         await adapter.bridge.patchSettings({ adapters: { [n.id]: next } });
         announce(`${n.label} is ${next ? "on" : "off"}.`);
       }
-      refresh();
     } catch (err) {
       setError(problemText(err));
     } finally {
+      refresh(); // also after a refusal: a component whose switch was not saved is off all the same
       setBusy(false);
     }
   };

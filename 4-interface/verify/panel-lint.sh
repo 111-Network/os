@@ -33,6 +33,7 @@
 # Checks are condition strings eval'd by t() at check time (the same idiom as smoke.sh):
 # shellcheck disable=SC2016,SC2034,SC2317
 set -euo pipefail
+set -E # the ERR trap (below) is inherited by functions
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OS=$(cd "$HERE/../.." && pwd)
@@ -49,20 +50,37 @@ B=http://127.0.0.1:11180
 DWELL=${PANEL_LINT_DWELL:-10}
 KNOWN_GAPS=${PANEL_LINT_KNOWN_GAPS:-0}
 
+# shellcheck source=verify/lib/result.sh
+. "$OS/verify/lib/result.sh"
 FAILS=0
 OKS=0
 ok() {
   printf 'ok: %s\n' "$*"
+  t111_result ok "$*"
   OKS=$((OKS + 1))
 }
 fail() {
   printf 'FAIL: %s\n' "$*"
+  t111_result FAIL "$*"
   FAILS=$((FAILS + 1))
 }
 note() { printf 'note: %s\n' "$*"; }
 T0=${PANEL_LINT_T0:-${EPOCHREALTIME/,/.}}
 elapsed() { awk -v a="$T0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN{printf "%.1f", b-a}'; }
-phase() { printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"; }
+T111_PHASE=
+phase() {
+  T111_PHASE=$*
+  printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"
+}
+# A command that `set -e` is about to kill the run on: say so, or the run ends without a FAIL line. Not in subshells
+# (their failure reaches the parent's trap). ABORT_FD: where the line goes even from inside a redirected block.
+ABORT_FD=1
+aborted() {
+  [ "$BASH_SUBSHELL" = 0 ] || return 0
+  fail "aborted in ${T111_PHASE:-start} at line $1" >&"$ABORT_FD"
+  exit 1
+}
+trap 'aborted $LINENO' ERR
 
 # ------------------------------------------------------------------ helpers (inner)
 
@@ -129,6 +147,8 @@ panel_policy() {
 
 inner() {
   : "${PL_WORK:?}" "${BIN111:?}"
+  exec {ABORT_FD}>&1 # everything of the inner run dies with its pid namespace
+  INNER_DONE=0
   W=$PL_WORK/http
   ROOT=$PL_WORK/root
   REL=$ROOT/releases/${PL_VER:?}
@@ -143,7 +163,10 @@ inner() {
       done
     fi
     # leaving pid 1 of the namespace kills whatever is left (board, attacker server, chrome, stubs)
-    printf 'FAILS=%s OKS=%s\n' "$FAILS" "$OKS" >"$PL_WORK/inner.result"
+    {
+      printf 'FAILS=%s OKS=%s\n' "$FAILS" "$OKS"
+      if [ "$INNER_DONE" = 1 ]; then printf 'DONE=1\n'; fi
+    } >"$PL_WORK/inner.result"
   }
   trap cleanup_inner EXIT
   trap 'exit 130' INT TERM
@@ -390,6 +413,15 @@ inner() {
     --bundle-kind "$([ -n "${PANEL_LINT_BUNDLE:-}" ] && echo real || echo placeholder)" \
     --bundle-label "${PANEL_LINT_BUNDLE:-placeholder (4-interface/verify/cdp/placeholder-bundle)}" \
     2>&1 | tee "$W/cdp.out" || cdp_rc=$?
+  # the driver prints its own result and header lines, past ok/fail: emit them too, or the runner loses its passes
+  local line
+  while IFS= read -r line; do
+    case $line in
+      "== "*) T111_PHASE=${line#== } ;;
+      "ok: "*) t111_result ok "${line#ok: }" ;;
+      "FAIL: "*) t111_result FAIL "${line#FAIL: }" ;;
+    esac
+  done <"$W/cdp.out"
   t "the CDP driver ran to the end (exit $cdp_rc)" '[ "$(grep -c "^DRIVER FAILS=" "$W/cdp.out")" = 1 ]'
   local left=""
   for _ in $(seq 1 25); do
@@ -424,6 +456,7 @@ inner() {
   t "the daemon stopped meshmud and the reader (left: ${kids:-none})" '[ -z "$kids" ]'
   note "daemon log tail:"
   tail -6 "$ROOT/daemon.log" | sed 's/^/  daemon| /'
+  INNER_DONE=1
 }
 
 # ------------------------------------------------------------------ outer
@@ -564,7 +597,7 @@ PL_WORK=$WORK BIN111=$BIN111 PL_VER=$VER PL_T0=$T0 BUNDLE_SERVED=$BUNDLE_SERVED 
   unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc \
   "${RESET_SIG[@]}" bash "$HERE/panel-lint.sh" --inner 2>&1 | tee "$INNER_LOG" || true
 inner_fails=$(grep -c '^FAIL:' "$INNER_LOG" || true)
-if ! grep -q '^FAILS=' "$WORK/inner.result" 2>/dev/null; then
+if ! grep -q '^DONE=1$' "$WORK/inner.result" 2>/dev/null; then
   fail "the namespace run did not finish (killed or crashed — see above)"
 fi
 FAILS=$((FAILS + inner_fails))

@@ -41,20 +41,23 @@
 //! **When nothing is written** ([`Outcome::Kept`]): the store does not open (§2.2 rule 8: no key,
 //! a newer schema, a damaged file): the files stay as they stood (nothing set aside), the start
 //! goes on, and `node_state.reason` ([`NodeState::status`]) names the reason, which the Repairs
-//! page shows (J2); the `heal` class is `full` (§4.5: J9 writes nothing to it), and the files wait
-//! (the flags live in memory and the budget's pass sets them, so at start they read `false`;
-//! were one set before a fold, the hook's bound would drop the oldest exits past 256 while it
-//! lasts); the folder refused, or SQLite did (the transaction rolled back; an inbox already set
-//! aside stays a batch, under its id, for the next start). With no folder registered (Layer 9 not
-//! built), or one that declines what stands, nothing is read and the files stay.
+//! page shows (J2); the disk has no room for a round's files ([`Why::NoRoom`]: three times their
+//! sizes and 4 MiB, the legacy import's rule, `state/legacy.rs`: a full disk keeps a WAL no
+//! checkpoint can empty), and they wait as they stood; the folder refused, or SQLite did (the
+//! transaction rolled back; an inbox already set aside stays a batch, under its id, for the next
+//! start). The `heal` class's `full` (§4.5) is not read: the budget's pass sets it, in memory, and
+//! none has run at a start. With no folder registered (Layer 9 not built), or one that declines
+//! what stands, nothing is read and the files stay.
 //!
 //! **Never adds** (§1 rule 2): a read of `state/heal/` beyond one `lstat` per file at start (four:
-//! the three and a batch; a file that stands there is read once; nothing is read at any other
-//! time), a timer, a write while the files are absent (no store open, no transaction, no rename,
-//! no unlink, no sync: the only writes with no file present are the directory's creation at the
-//! first start and its mode's reset when it differs).
-use super::service::{Class, Ops, ServiceError, StateService, MAX_BODY};
+//! the three and a batch; a file that stands there is read once, after one `statvfs` for the round
+//! that folds it; nothing is read at any other time), a timer, a write while the files are absent
+//! (no store open, no transaction, no rename, no unlink, no sync: the only writes with no file
+//! present are the directory's creation at the first start and its mode's reset when it differs).
+use super::legacy::room_for;
+use super::service::{Ops, ServiceError, MAX_BODY};
 use super::{Durability, NodeState, Reason, StateError};
+use crate::daemon::fabric::disk_space;
 use crate::daemon::DaemonLayout;
 use crate::util::fs::{atomic_write, fsync_dir};
 use std::fmt;
@@ -313,7 +316,7 @@ pub trait Folder: Send + Sync {
     /// commit. An error rolls the transaction back: nothing is written and every file stays (an
     /// inbox already set aside stays a batch, under its id). Called only with a file present. The
     /// store's I/O lock is held across the call: the folder reaches the store through `ops` only
-    /// (a [`StateService`] call from inside it would wait on that lock).
+    /// (a [`super::service::StateService`] call from inside it would wait on that lock).
     fn fold(&self, found: &Found, ops: &Ops<'_>) -> Result<Settled, ServiceError>;
 }
 
@@ -344,9 +347,9 @@ pub enum Why {
     /// The store does not open (§2.2 rule 8): `node_state.reason` names the same reason
     /// ([`NodeState::status`]).
     Unavailable(Reason),
-    /// The `heal` class is `full` (§4.5): J9 writes nothing to it until its export offer is
-    /// answered.
-    Full,
+    /// The free space cannot hold the round's transaction (`legacy::room_for`): nothing set aside,
+    /// nothing read.
+    NoRoom,
     /// The folder refused, or SQLite did: the transaction rolled back.
     Failed(ServiceError),
     /// The inbox could not be set aside as a batch, or the batch's id not read or written: the
@@ -358,10 +361,7 @@ impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Why::Unavailable(r) => r.fmt(f),
-            Why::Full => f.write_str(
-                "the heal class is full: nothing is written to it until its export offer is \
-                 answered on the Storage page",
-            ),
+            Why::NoRoom => f.write_str("the disk has no room to fold them"),
             Why::Failed(e) => write!(f, "the fold was not written: {e}"),
             Why::SetAside(e) => write!(f, "the inbox was not set aside for its fold: {e}"),
         }
@@ -437,9 +437,20 @@ pub fn fold_at_start(layout: &DaemonLayout) {
 /// nothing more; else one round (two when a [`BATCH`] stands beside a newer inbox), each one
 /// `FULL` transaction that sets the inbox aside, reads the files and hands them to the folder,
 /// and, after its commit, removes the settled ones and syncs `dir`. A store that does not open, a
-/// `full` `heal` class, a folder or SQLite error: nothing written, every file kept
+/// disk with no room for the round, a folder or SQLite error: nothing written, every file kept
 /// ([`Outcome::Kept`]).
 pub fn fold(dir: &Path, store: &Arc<NodeState>, folder: Option<&dyn Folder>) -> Outcome {
+    fold_within(dir, store, folder, &|| disk_space(dir).map(|d| d.free))
+}
+
+/// [`fold`] with the disk's free bytes from `free`, asked once as each round begins and never
+/// before (`None`: `statvfs` did not answer, which holds nothing back).
+fn fold_within(
+    dir: &Path,
+    store: &Arc<NodeState>,
+    folder: Option<&dyn Folder>,
+    free: &dyn Fn() -> Option<u64>,
+) -> Outcome {
     let Some(folder) = folder else {
         return Outcome::NoFolder;
     };
@@ -450,9 +461,6 @@ pub fn fold(dir: &Path, store: &Arc<NodeState>, folder: Option<&dyn Folder>) -> 
     }
     if !folder.wants(&files) {
         return Outcome::Declined;
-    }
-    if StateService::of(Arc::clone(store)).is_full(Class::Heal) {
-        return Outcome::Kept(Why::Full);
     }
     let batch = standing.batch != At::Absent;
     let inbox = standing.inbox != At::Absent;
@@ -466,7 +474,7 @@ pub fn fold(dir: &Path, store: &Arc<NodeState>, folder: Option<&dyn Folder>) -> 
         },
     };
     let mut done = Done::default();
-    if let Err(why) = round(dir, store, folder, first, &mut done) {
+    if let Err(why) = round(dir, store, folder, first, free, &mut done) {
         return Outcome::Kept(why);
     }
     let mut later = None;
@@ -478,7 +486,7 @@ pub fn fold(dir: &Path, store: &Arc<NodeState>, folder: Option<&dyn Folder>) -> 
             lines: Lines::Inbox(standing.inbox),
         };
         let waits = if done.batch_cleared {
-            match round(dir, store, folder, second, &mut done) {
+            match round(dir, store, folder, second, free, &mut done) {
                 Ok(()) => false,
                 Err(why) => {
                     later = Some(why);
@@ -599,15 +607,38 @@ struct Done {
     batch_cleared: bool,
 }
 
-/// One round: one `FULL` transaction in which the inbox is set aside, the files read and handed
-/// to the folder; after its commit, the settled files removed and `dir` synced.
+/// The bytes of the files `hand` names, one `lstat` each: what the round's transaction may take.
+fn hand_len(dir: &Path, hand: Hand) -> u64 {
+    let lines = match hand.lines {
+        Lines::None => None,
+        Lines::Batch => Some(BATCH),
+        Lines::Inbox(_) => Some(J2File::Inbox.name()),
+    };
+    let run = hand.run.then_some(J2File::Run.name());
+    let undo = hand.undo.then_some(J2File::Undo.name());
+    [run, lines, undo]
+        .into_iter()
+        .flatten()
+        .filter_map(|name| fs::symlink_metadata(dir.join(name)).ok())
+        // a larger file is not read
+        .map(|m| m.len().min(FILE_MAX))
+        .sum()
+}
+
+/// One round: one `FULL` transaction, begun only with room for it (`free`), in which the inbox is
+/// set aside, the files read and handed to the folder; after its commit, the settled files removed
+/// and `dir` synced.
 fn round(
     dir: &Path,
     store: &NodeState,
     folder: &dyn Folder,
     hand: Hand,
+    free: &dyn Fn() -> Option<u64>,
     done: &mut Done,
 ) -> Result<(), Why> {
+    if free().is_some_and(|free| !room_for(hand_len(dir, hand), free)) {
+        return Err(Why::NoRoom);
+    }
     let written = store.write(Durability::Full, |w| {
         let mut found = Found::default();
         if hand.run {
@@ -797,7 +828,7 @@ fn prepare_dir_again(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::state::service::{Record, MAX_LIMIT};
+    use crate::daemon::state::service::{Record, StateService, MAX_LIMIT};
     use mesh111::keys::ModeS;
     use std::ffi::OsString;
     use std::os::unix::fs::{symlink, MetadataExt};
@@ -1572,25 +1603,71 @@ mod tests {
     }
 
     #[test]
-    fn a_full_heal_class_writes_nothing_and_the_files_stay() {
+    fn a_round_the_disk_has_no_room_for_is_not_begun() {
         let (t, d) = root();
+        let line = b"v1 boot=- result=exit code=1 signal=-\n";
+        seed(&d, J2File::Inbox, line);
+        seed(&d, J2File::Undo, &[b'u'; 8192]);
+        let st = store(t.path());
+        let fake = Fake::new(&d, Settled::ALL);
+        // three times the two files, and 4 MiB
+        let needs = 3 * (line.len() as u64 + 8192) + (4 << 20);
+        let r = fold_within(&d, &st, Some(&fake), &|| Some(needs - 1));
+        assert!(matches!(r, Outcome::Kept(Why::NoRoom)), "{r:?}");
+        assert_eq!(fake.calls.load(SeqCst), 0);
+        assert_eq!(names(&d), ["inbox", "undo"], "nothing set aside");
+        assert!(!st.is_open(), "the store not opened");
+        // a batch that fits before a newer inbox that does not: the inbox waits
+        fs::rename(d.join("undo"), d.join(BATCH)).unwrap();
+        seed(&d, J2File::Inbox, &[b'i'; 16384]);
+        let r = fold_within(&d, &st, Some(&fake), &|| Some(3 * 8192 + (4 << 20)));
+        let Outcome::Folded { rounds, later, .. } = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(rounds, 1);
+        assert!(matches!(later, Some(Why::NoRoom)), "{later:?}");
+        assert_eq!(names(&d), ["inbox"]);
+        // with the disk's own figure it goes
+        assert!(matches!(fold(&d, &st, Some(&fake)), Outcome::Folded { .. }));
+        assert!(names(&d).is_empty());
+    }
+
+    /// The start's floor: with nothing to fold the disk is not asked, else once per round.
+    #[test]
+    fn the_free_space_is_asked_only_as_a_round_begins() {
+        let (t, d) = root();
+        let st = store(t.path());
+        let asked = AtomicUsize::new(0);
+        let free = || {
+            asked.fetch_add(1, SeqCst);
+            None
+        };
+        let fake = Fake::new(&d, Settled::ALL);
+        let nothing = fold_within(&d, &st, Some(&fake), &free);
+        assert!(matches!(nothing, Outcome::Nothing), "{nothing:?}");
+        seed(&d, J2File::Run, b"v1\n");
+        let r = fold_within(&d, &st, None, &free);
+        assert!(matches!(r, Outcome::NoFolder), "{r:?}");
+        let mut declines = Fake::new(&d, Settled::ALL);
+        declines.takes = Some(Settled::NONE);
+        let r = fold_within(&d, &st, Some(&declines), &free);
+        assert!(matches!(r, Outcome::Declined), "{r:?}");
+        assert_eq!(asked.load(SeqCst), 0);
+        // a batch and a newer inbox: two rounds
         seed(
             &d,
             J2File::Inbox,
             b"v1 boot=- result=exit code=1 signal=-\n",
         );
-        let st = store(t.path());
-        let svc = StateService::of(Arc::clone(&st));
-        assert!(!svc.set_full(Class::Heal, true));
-        let fake = Fake::new(&d, Settled::ALL);
-        assert!(matches!(
-            fold(&d, &st, Some(&fake)),
-            Outcome::Kept(Why::Full)
-        ));
-        assert_eq!(fake.calls.load(SeqCst), 0);
-        assert_eq!(names(&d), ["inbox"], "nothing set aside");
-        assert!(svc.set_full(Class::Heal, false));
-        assert!(matches!(fold(&d, &st, Some(&fake)), Outcome::Folded { .. }));
+        fs::rename(d.join("inbox"), d.join(BATCH)).unwrap();
+        seed(
+            &d,
+            J2File::Inbox,
+            b"v1 boot=- result=exit code=2 signal=-\n",
+        );
+        let r = fold_within(&d, &st, Some(&fake), &free);
+        assert!(matches!(r, Outcome::Folded { rounds: 2, .. }), "{r:?}");
+        assert_eq!(asked.load(SeqCst), 2);
     }
 
     #[test]

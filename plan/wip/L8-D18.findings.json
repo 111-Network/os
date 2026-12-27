@@ -1,0 +1,42 @@
+[
+ {
+  "severity": "low",
+  "verdict": "CONFIRMED",
+  "where": "1-bootstrap/crates/node111/src/daemon/mod.rs:1057-1070; fabric/mod.rs:1080-1082 (check_store); storage/integrity.rs:59-73,194 (publish); storage/mod.rs:250,265-277",
+  "defect": "The fabric store's `checking` change publishes no `storage` frame in the real daemon. `fabric::start` starts the check thread, whose first act is `publish(Checking)`; `storage::CURRENT` is still None because `storage::start` runs afterwards (mod.rs:1070), so `publish_now` only sets INTEGRITY. `storage::start` then seeds `sent` with that state, so nothing is sent later either. The same holds for a node-state check started inside `state::start` (for example by `heal::fold_at_start`). The process test at integrity.rs:1405 sees `checking` for the fabric only because the node-state store's later frame carries the fabric's value.",
+  "scenario": "Power cut, then the daemon starts with a dashboard tab that only follows SSE. The tab never gets a frame with `integrity.fabric: checking`; the first frame it gets says `ok` or `failed`. `GET /api/v1/storage` does read `checking`, so only the row's \"each change publishing a storage frame\" clause is unmet.",
+  "fix": "After `storage::start` sets CURRENT, publish once if INTEGRITY holds any `checking` (or seed `sent` without the integrity field). Add a test with the daemon's real start order that asserts a fabric `checking` frame without a node-state use."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/fabric/mod.rs:845-848 (open_store `held && unclean`); 5-messaging/crates/mesh111/src/store/mod.rs:345 (`unclean: !clean || epoch.is_none()`), :409-416 (close writes no clean record unless the epoch is Ready)",
+  "defect": "\"Never on a clean boot\" does not hold for a fabric store that can never write its clean record. `MintReasons.unclean` is true at every open of a store whose run never reached `EpochState::Ready` (restore-pending), or whose fabric failed after the open (`fabric start:` or `tcp-lan link:` errors drop the store without `close`). Each such start reads the whole store twice over (HMAC pass, then quick_check), also after clean stops. Not declared in the report.",
+  "scenario": "A node restored from backup with a 1.5 GiB fabric store imported, waiting for its restore floor. Every daemon start, including after `systemctl stop`, runs a full check on the SD card; a Sound verdict removes the mark but the next start is \"unclean\" again.",
+  "fix": "Tell \"no clean record because the last run crashed\" from \"no clean record because none could be written\": for example skip the check when the previous run's check ended Sound and the store was closed by a clean stop (a small `checked-clean` note beside the store, or the WAL being absent at open as a second condition). Otherwise have the lead accept it as a lock-amendment note."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/storage/integrity.rs:388-394 (judge: `(Err(e), None) => Found::Damaged`), reached from state/mod.rs:993-999 and fabric/mod.rs:849 (is_broken stores are checked)",
+  "defect": "A `quick_check` that fails as a statement with SQLITE_CORRUPT and names no row counts as damage. SQLite also returns SQLITE_CORRUPT (\"malformed database schema\") when it cannot parse the schema text, with every page HMAC valid. That is a verdict of `failed` with no page damaged, and it repeats identically on the second read, so the double read does not protect against it.",
+  "scenario": "A release whose bundled SQLite accepts newer schema syntax writes the store; the update is reverted without a copy (\u00a713.6 (5)) and the node loses power. The older build's open fails in `SELECT \u2026 FROM sqlite_master` with SQLITE_CORRUPT, which maps to `Reason::Refused` (is_broken), not `NewerSchema`. The check then runs, the HMACs pass, quick_check errors with code 11, and the intact store is set aside as `.damaged-1`. No such schema exists today, so this needs a future SQLite bump to occur.",
+  "fix": "Treat a quick_check error at prepare (schema not readable) as `Unknown`, or read `PRAGMA user_version` on the pinned connection first and give no verdict for a version above this build's. Count as damage only rows quick_check itself names, or a SQLITE_CORRUPT raised while stepping."
+ },
+ {
+  "severity": "low",
+  "verdict": "CONFIRMED",
+  "where": "1-bootstrap/crates/node111/src/daemon/storage/integrity.rs:240-245 (pin: fold_wal SQLITE_CORRUPT => `Found::Damaged(\"its WAL: \u2026\")`), :186 (`pin().map_or_else(|found| found, \u2026)`)",
+  "defect": "One path to `failed` skips both safeguards the report claims (\"damage is read twice before it counts\"; a stop gives no verdict). A SQLITE_CORRUPT from the fold checkpoint in `pin` is returned as `Damaged` straight to `end`, with no second read and no look at `Run.stop`. The cause the comment names (file far shorter than the header's page count) is deterministic, but any other SQLITE_CORRUPT from `sqlite3_wal_checkpoint_v2` (wal-index or -shm inconsistencies) gets the same verdict.",
+  "scenario": "After a power cut, the checkpoint in `pin` returns SQLITE_CORRUPT once (for example from a torn `-shm`/wal-index state met while the main connection is open). The store is closed and renamed to `.damaged-<n>` on that single answer, even while the daemon is stopping.",
+  "fix": "Return `Unknown` from the fold on SQLITE_CORRUPT and let `judge` find the short file (quick_check reports it), or retry the fold on a fresh connection and require the same answer, and honour `stop` before a `Damaged` from `pin` is acted on."
+ },
+ {
+  "severity": "low",
+  "verdict": "PLAUSIBLE",
+  "where": "1-bootstrap/crates/node111/src/daemon/storage/integrity.rs:523-527 (Watch `read` fails every read after stop), :341-355 (judge runs the whole pragma); sqlcipher sqlite3.c:111389-111411",
+  "defect": "`Checker::stop` does not end the HMAC pass \"at once\". SQLCipher's `cipher_integrity_check` does all its reads while the statement is prepared, and for every remaining page whose read fails it zeroes a 4 KiB buffer and adds an \"error reading\u2026\" row (two VDBE ops and a heap string) to the program. After a stop, or on a disk that answers EIO to everything, that is one row per remaining page, all held until finalize. Not measured here.",
+  "scenario": "A 1.49 GiB fabric store is about 390,000 pages. `systemctl stop` early in the check makes the thread memset about 1.5 GiB and hold roughly 50 MB of rows and ops before `shutdown()` can join it; a larger store scales linearly. On a 512 MB Pi that is seconds of stop time and a memory spike at shutdown; an OOM kill there is another unclean stop.",
+  "fix": "Check a store in bounded slices rather than one pragma over the whole file (for example read and HMAC pages from Rust, or run the pragma on a file view capped per slice), or at least measure the stop latency and RSS on the largest default store in P1/V12 and record it in TASKS.md."
+ }
+]

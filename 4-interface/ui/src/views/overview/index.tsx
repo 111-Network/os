@@ -13,7 +13,7 @@ import { SpecTable, type SpecRow } from "../../components/spec-table";
 import { StatusDot } from "../../components/status-dot";
 import { useActivity, useAttention, useConnection, useDevices, useProposals, useServices, useStatus } from "../../lib/api/hooks";
 import { apiStore } from "../../lib/api/store";
-import type { RelayStatus, ServiceRecord } from "../../lib/api/types";
+import type { Incident, RelayStatus, RepairsStatus, ServiceRecord } from "../../lib/api/types";
 import { cx, FOCUS_RING } from "../../lib/cx";
 import { Adv } from "../../lib/mode";
 import { deviceDot } from "../../lib/devices";
@@ -36,7 +36,11 @@ const TEXT = "font-mono text-xs leading-relaxed text-muted-foreground";
 const relaySlice = (): RelayStatus | null => apiStore.getState().relay;
 const useRelaySlice = (): RelayStatus | null => useSyncExternalStore(apiStore.subscribe, relaySlice, relaySlice);
 
-const KIND_LABEL: Record<NeedItem["kind"], string> = { proposal: "proposal", service: "service", device: "device", request: "messages" };
+/** The Layer 9 slices, as the relay one above: Overview asks for them itself, because a cold load has had no `incident` frame. */
+const repairsSlice = (): RepairsStatus | null => apiStore.getState().repairs;
+const incidentsSlice = (): readonly Incident[] | null => apiStore.getState().incidents;
+
+const KIND_LABEL: Record<NeedItem["kind"], string> = { proposal: "proposal", service: "service", device: "device", request: "messages", repair: "repairs" };
 
 function ChecklistList({ rows }: { rows: ChecklistRow[] }) {
   return (
@@ -72,7 +76,23 @@ function NeedsYouPanel() {
   const devices = useDevices();
   const proposals = useProposals();
   const { openRequests } = useAttention();
-  const need = useMemo(() => needsYou(status, services, devices, proposals, openRequests), [status, services, devices, proposals, openRequests]);
+  const repairs = useSyncExternalStore(apiStore.subscribe, repairsSlice, repairsSlice);
+  const incidents = useSyncExternalStore(apiStore.subscribe, incidentsSlice, incidentsSlice);
+  const need = useMemo(
+    () => needsYou(status, services, devices, proposals, openRequests, repairs, incidents),
+    [status, services, devices, proposals, openRequests, repairs, incidents],
+  );
+  // No poll: the verdict once the node answers and after a proposal changes (a decision sends no `incident` frame), and the incidents only
+  // while one is open and none are loaded. A failed read is tried again when the verdict, the proposals or the link change. Loaded, they follow the frames.
+  const { state: link } = useConnection();
+  const ready = status !== null;
+  useEffect(() => {
+    if (ready) void apiStore.refreshRepairs();
+  }, [ready, proposals]);
+  const unread = (repairs?.open ?? 0) > 0 && incidents === null;
+  useEffect(() => {
+    if (unread) void apiStore.refreshIncidents();
+  }, [unread, repairs, proposals, link]);
   const done = need.checklist.filter((r) => r.done).length;
   const unknown = need.checklist.filter((r) => r.state === "unknown").length;
   // Until the derivable steps are done the checklist is the point; afterwards it folds away.
@@ -111,7 +131,7 @@ function NeedsYouPanel() {
         <ul className="divide-y divide-border border border-border">
           {need.items.map((item) => (
             <li key={item.key} className="flex items-start gap-3 px-3 py-2.5 font-mono text-xs leading-relaxed">
-              {item.kind === "proposal" || item.kind === "request" ? (
+              {item.kind === "proposal" || item.kind === "request" || item.kind === "repair" ? (
                 <span aria-hidden="true" className="mt-1 inline-block h-2 w-2 shrink-0 border border-foreground" />
               ) : (
                 <StatusDot state="error" label={false} name={item.label} className="mt-1" />

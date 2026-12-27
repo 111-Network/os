@@ -7,6 +7,16 @@ import {
   CHAT_EVENT_NAMES,
   COMPONENT_STARTS,
   CONSENT_ACTIONS,
+  FIXES_RECEIVE,
+  FIXES_SEND,
+  FIX_DIRECTIONS,
+  DRAFT_CLASSES,
+  DRAFT_STATES,
+  FIX_SHOWN,
+  FIX_SHOWN_AS,
+  FIX_STATES,
+  REPAIRS_AUTONOMY,
+  REPAIRS_NOTIFY,
   DATASET_KINDS,
   DATASET_LOCATIONS,
   DATASET_STATES,
@@ -34,6 +44,7 @@ import {
   PAIR_TLS,
   PAIR_VIAS,
   PROBLEM_CODES,
+  CHANGE_UNDO_REASONS,
   PROPOSAL_KINDS,
   REGISTRY_ANSWERS,
   RELAY_GATEWAY_STATES,
@@ -57,7 +68,7 @@ describe("generated types are fresh", () => {
 
   it("types.gen.ts matches a fresh openapi-typescript run", () => {
     const bin = join(root, "node_modules/.bin/openapi-typescript");
-    if (!existsSync(bin)) return;
+    expect(existsSync(bin), "openapi-typescript is not installed (pnpm install)").toBe(true);
     const dir = mkdtempSync(join(tmpdir(), "oas-"));
     try {
       const out = join(dir, "types.gen.ts");
@@ -156,13 +167,31 @@ describe("runtime tuples mirror the contract", () => {
     expect([...AUDIT_KINDS]).toEqual(schemas.AuditKind!.enum);
   });
 
+  it("Layer 9 enums, part 4: the settings' and the fixes' tuples, and the three consents appended after `heal_remove`", () => {
+    expect([...REPAIRS_AUTONOMY]).toEqual(["observe", "diagnose", "propose"]);
+    expect([...FIXES_RECEIVE]).toEqual(["off", "home_hub", "paired_hubs", "named_contacts"]);
+    expect([...FIXES_SEND]).toEqual(["off", "home_hub", "contacts"]);
+    expect([...REPAIRS_NOTIFY]).toEqual(["transitions", "off"]);
+    expect([...FIX_DIRECTIONS]).toEqual(["received", "sent"]);
+    expect([...FIX_STATES]).toEqual(["undecided", "parked", "refused", "decided", "sent"]);
+    expect([...FIX_SHOWN]).toEqual(["proposal", "does_not_apply_yet", "does_not_apply", "needs_later_release", "sent"]);
+    expect([...FIX_SHOWN_AS]).toEqual(["action", "their_words"]);
+    expect([...CONSENT_ACTIONS].slice(15)).toEqual(["heal_remove", "fix_send", "heal_delegate", "heal_serve"]);
+  });
+
+  it("Layer 9 enums, part 5: the draft's classes and states", () => {
+    expect([...DRAFT_CLASSES]).toEqual(["code", "kb"]);
+    expect([...DRAFT_STATES]).toEqual(["open", "exported"]);
+  });
+
   it("the Layer 9 `incident` event is in the map and the tuple", () => {
     expect(sse.events.incident).toBe("SseIncident");
     expect([...EVENTS_EVENT_NAMES]).toContain("incident");
   });
 
-  it("Layer 9 part 0: `busy` is the last Problem code, and the posture and decision routes list it", () => {
-    expect(PROBLEM_CODES[PROBLEM_CODES.length - 1]).toBe("busy");
+  it("Layer 9 parts 0 and 2: `busy`, then `heal_full`, are appended to the Problem codes, and the posture and decision routes list it", () => {
+    // by position: later rows append behind them
+    expect(PROBLEM_CODES.slice(32, 34)).toEqual(["busy", "heal_full"]);
     const yaml = readFileSync(resolve(root, "../api/openapi.yaml"), "utf8");
     for (const path of ["/api/v1/transport/posture:", "/api/v1/proposals/{id}/decision:"]) {
       const at = yaml.indexOf(`\n  ${path}`);
@@ -177,5 +206,12 @@ describe("runtime tuples mirror the contract", () => {
     for (const id of ["patchTransportPosture", "decideProposal"] as const) {
       expect(operations[id]!.errors).toContain(409);
     }
+  });
+
+  it("Layer 9 part 3: the codes, `heal_remove` and the four kinds, each by position", () => {
+    expect(PROBLEM_CODES.slice(34, 38)).toEqual(["nothing_to_undo", "changed_since", "confirm_window_closed", "refused"]);
+    expect(CONSENT_ACTIONS[15]).toBe("heal_remove");
+    expect(PROPOSAL_KINDS.slice(10, 14)).toEqual(["repair", "fix", "human_step", "kb_draft"]);
+    expect([...CHANGE_UNDO_REASONS]).toEqual(["changed_since", "not_kept", "one_shot"]);
   });
 });

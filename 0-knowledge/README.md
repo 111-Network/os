@@ -4,6 +4,8 @@ The curated, AI-readable knowledge base every other layer of the OS reads from. 
 
 Status: **spec v2 — LOCKED 2026-10-12** after a 4-judge adversarial panel (triage: `os/plan/layers/0-knowledge/review/triage.md`) and user sign-off. Process: `os/plan/INDEX.md`; decisions: `os/plan/DECISIONS.md` D6-D7.
 
+Amendment note: amended by Layer 9 (DECISIONS D35, D39): the additive `playbook` category, folder `playbooks/` (`os/9-evolution/README.md` §6.1, §23 L0); its rules, including a 2,000-token body budget, are in `_meta/schema.md`. No other line of this spec changes; the lock above is unchanged.
+
 All paths in this document are relative to the `os/` git repository root.
 
 ## Layout
@@ -20,7 +22,7 @@ All paths in this document are relative to the `os/` git repository root.
     index-header.md    # static header text for the root index
     planned.md         # registry of intentional placeholder wikilinks
     build.py           # validator + index generator
-  projects/  devices/  recipes/  protocols/  models/  concepts/
+  projects/  devices/  recipes/  protocols/  models/  concepts/  playbooks/
                        # each with a generated llms.txt
 ```
 
@@ -42,7 +44,7 @@ All paths in this document are relative to the `os/` git repository root.
 ```yaml
 ---
 title: Meshtastic                  # human name; no '|' or newline
-category: project                  # project|device|recipe|protocol|model|concept — folder must match (error)
+category: project                  # project|device|recipe|protocol|model|concept|playbook — folder must match (error)
 status: candidate                  # candidate|testing|proven|hold — forbidden for concept
 summary: LoRa mesh firmware, huge community, Android app.  # ≤12 words, single line, no '|'; feeds llms.txt; descriptive only
 tags: [mesh, lora]                 # filtering only — NEVER relations; lowercase, no '#', no commas
@@ -88,7 +90,7 @@ External signals can at most justify `testing`. **`proven` requires first-party 
 - **proven** — default choice; recipes may hard-depend on it: testing gates + ≥2 independent external production adopters and ≥1 internal deployment + **we ran it ≥3 continuous months on ≥2 device profiles** incl. zero-WAN clean install and power-loss recovery + maintainers ≥2 orgs (or permissive license + succession note) + Scorecard ≥7 or OpenSSF badge + **third-party security audit mandatory for anything touching identity/keys/crypto** + one in-place upgrade without data loss + offline-readable docs + packaged in nixpkgs/Debian/Alpine (near-gate, written exception allowed) + **`### Field log` present** + promotion countersigned by the maintainer or reproduced by a second named party (recorded in the log).
 - **hold** — demotion state: no commit 12mo, unpatched critical CVE >90d, license flip to non-OSI, telemetry introduced, or failed field report. Hold = forbidden for new nodes (new `relations:` edges to it = lint error) + replacement plan for existing ones; excluded from the root index, listed in its category index marked `| hold`.
 
-Per-category gate adaptations: **protocol** = spec stability + ≥2 independent implementations replace repo-activity gates; **device** = availability + our install test replace repo gates; **model** = project gates + mandatory license; **concept** = exempt from lifecycle (no `status`).
+Per-category gate adaptations: **protocol** = spec stability + ≥2 independent implementations replace repo-activity gates; **device** = availability + our install test replace repo gates; **model** = project gates + mandatory license; **concept** = exempt from lifecycle (no `status`); **playbook** = `candidate` lint-clean with `### Alternatives considered`; `testing` a `### Smoke test` on a real node; `proven` a `### Field log`.
 
 **Desk-research cap:** entries authored from research alone enter as `candidate`. `testing` needs our smoke-test log; `proven` needs the field program. At skeleton birth the proven sections are therefore empty — that is the rubric working, not a bug.
 

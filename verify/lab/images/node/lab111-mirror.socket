@@ -1,0 +1,10 @@
+# The installer takes http:// from a loopback address only (util/http.rs check_url), and the lab cannot have a webpki
+# certificate. So the channel is reached as an operator would reach one through a local forward.
+[Unit]
+Description=lab: a loopback forward to the site's channel
+
+[Socket]
+ListenStream=127.0.0.1:8111
+
+[Install]
+WantedBy=sockets.target

@@ -185,6 +185,12 @@ returns frames is the first step of a flush, so a netlink change costs one reque
 or route change, (b) every carrier attempt (a flush, a held stream's reconnect), (c) a user's "Check now". It never contacts `install.111.network`. The
 installer's one-time probe (`NI/install/preflight.rs:14-15`) is unchanged.
 
+*As built (2026-12-26, `plan/cross-layer/security.md` S5):* anybody on the LAN can make this node see (a), as often as they like, and each check is a TLS
+request over the owner's uplink. So the first change is checked at once and the next ones wait: 5 s, twice as long after each check that cost traffic for
+nothing, at most 15 min, half as long after one that moved a frame, 5 s again after an hour without one. A check that sent nothing (no route yet) does not
+make the change that brings the route back wait. A change that waited is still checked, by a one-shot timer that exists only while one waits. (b) and (c) and
+a frame to forward never wait, and the metered cap applies to a held stream at the change itself.
+
 ### 3.3 Netlink address and route groups (normative)
 
 - Today the spine subscribes to `RTMGRP_LINK` only (`N/transport/netlink.rs:18`, bound at `:42-49`) and debounces 2 s into the rnsd re-render
@@ -523,6 +529,9 @@ never redeliver (L5 §4). (d) Retransmits reuse the stored sealed bytes (`M/fabr
   row protected until it answers; the per-origin share bounds what a dead pair can pin per origin (across origins, up to the Transit quota). The member
   keeps `relayed` (§5.6). The count is this session's (`Counters`, `M/fabric.rs:645`): it restarts at zero with the daemon, and a refused row is thereafter
   an ordinary committed row.
+- **As built (V10): a mark the store failed to write is owed.** A commit or refused mark that fails (a full disk) is kept in memory, bounded, and written at
+  the next forwarder run or put; the row is not offered again meanwhile, and `forward_refused` counts it once written. A restart before that finds the row
+  protected and offers it again (`DUPLICATE`, §5.7 (a)).
 - **The high watermark (C1 (c)).** Protected Transit rows count toward the store's high watermark (`live_bytes` in `admit_inner`, `M/store/prune.rs:818-833`).
   At the 512 MiB default up to 128 MiB of it may be other people's items, so member custody is refused once the store is full even when no member quota is
   reached; the owner's `quota.transit` bounds that exposure.
@@ -537,6 +546,11 @@ never redeliver (L5 §4). (d) Retransmits reuse the stored sealed bytes (`M/fabr
   §5.8); `REJECT_FULL` keeps the row for that pair and is retried on the pair's next attribution and on every forwarder run for that pair (a row insert, a
   `CUSTODY_ACK` from it), never on a timer, since a held `tcp-lan` connection may never cycle (C16); `REJECT_UNENROLLED` marks the pair broken ("the other
   hub no longer lists this hub") and returns the row to the other targets.
+- **As built (V10): a put over `tcp-lan` always leaves the window**, a full disk on either side included, since no timer would free its place. A pair's put
+  the store cannot write is answered `REJECT_FULL`. A `CUSTODY_ACK` the counter store cannot judge commits nothing (it may be a replay) and the row waits like
+  a `REJECT_FULL` one (C16). A hub whose counter store takes no write can neither judge nor seal an answer: it ends the pair's connection, the rows return
+  with the disconnect, and the redial's attribution is the next trigger. The redial back-off starts over only after a connection that outlived it (10 s at
+  most), so a hub that stays full is asked at most once a minute, not twice a second.
 - **Through a carrier** the same frames go through the hand-off API, in-process in v1 (the JSON-lines pipe for an external program is v1.1; §19 D12).
 
 ```rust
@@ -576,6 +590,33 @@ pub trait Carrier: Send + Sync {
   miss re-posts it sooner.
 - `Retry` = transient (no route, HTTP 429 or 5xx): the row stays for the next flush. `Rejected` = permanent (413, 401, 403): the row returns to the other
   targets; with none left it is refused and counted (§5.8, C1). Never silently dropped.
+- **As built (lab S3): a refused token keeps the row.** 401 and 403 refuse the token, not the message, and so does an unexpected status (a redirect, a 404):
+  on a post each is `Retry`, and only 413 is `Rejected`. After a 401 or a 403 on a post, "The carrier refused the token." is the `gateway` row's error and
+  no post follows (nothing is taken either) until a settings write, "Check now" or "Flush now", so a wrong token never hammers the server; an address change
+  still drains. In 5A the flush's first drain meets the 401 first: nothing is taken or posted, one request per event.
+- **As built (lab S3; additive): what is owed is tried again.** "Never on a timer" is the rule of a re-post. A row never posted or answered `Retry` is owed,
+  and waited for an unrelated event before: now it goes when the server accepts the 5B stream again, and after a back-off, on one single-shot wake armed only
+  while frames are owed to a pair whose last flush was answered `Retry` (the drain that found no server, or a sign-in page in its place, included): 5 s
+  doubling to 60 s for the held pair, 60 s doubling to 15 min in 5A and there never on a metered link, neither past the metered cap. A 429's `Retry-After`
+  (seconds, at most 15 min) is waited out, also by the messages that come meanwhile, each of which still gets its first try when the wait is over (one, on a
+  metered link in 5A); an address change, a settings write and a person's press are not held back. While the held pair's wake is armed, a delivery on the
+  stream buys no post: what is owed goes with the wake, so a server that refuses posts cannot make this hub post by writing on the stream. A carrier
+  switched off and on while a post is in flight takes over what that post leaves owed. The wake is dropped as soon as nothing is owed: an idle hub, and a hub whose rows are all posted, has no timer (§16). A backlog longer than one
+  `forward_take` (256 frames) goes in as many rounds.
+- **As built (lab S3; additive): an answer that is not the server's.** An unexpected status (a sign-in page's redirect, a 404) may pass or may never, so it
+  is retried, but ever less often: the held pair's wake then grows to 15 min too, and the 5B stream is a dropped stream, which reconnects after 0.5 s
+  doubling to 15 min (60 s for a server that is away); only a 401 or a 403 ends the stream. An address change, a settings write and a person's press make a
+  waiting stream try once at once, and the back-off goes on from where it was: address changes are paced (`daemon/pace.rs`, `plan/cross-layer/security.md`
+  S5), so a neighbour who makes many buys one connection. The `gateway` row says "The answer was not an ntfy server's: a wrong address, or a sign-in page."
+  The Termux poll that cannot see whether the network changed (§3.4) is a timer, so a `Retry-After` holds it back; one that saw a change is an address
+  change, paced as one.
+- **As built (lab S3; additive): an ack that was not posted is owed.** C7 is about an ack the server took: it is never posted twice. One whose batch was
+  answered `Retry` goes back to the fabric (`forward_unposted`, §19 "Code seams" 5), which counts it in `forward_owed`, and goes with the next flush or on the
+  wake. Lost only with the process, or when the pairing ends; the far hub's re-post then heals it as before.
+- **As built (lab S3; additive): a corrected setting posts at once.** (5) A changed server or topic secret posts the posted rows once more: they went where
+  the far hub does not read. That stays owed until a round reached the pair, whatever refused or replaced the rounds before it. A carrier rebuilt from other settings (a token, the mode too) runs one round for each pair without waiting for an event, and so
+  does the settings write after a refusal (the metered cap raised, the consent accepted, the token accepted again, in 5A too, where the drain met the refusal). A first build and a carrier switched off
+  and on ask the server nothing before an event (§3.1).
 - `carrier_inbound` processes a frame with no connection, the way a mailbox item is (INTRO allowed, `M/fabric.rs:2552-2558`); a `carrier` pair's put meets
   the `fwd = 3` branch of §5.2.
 
@@ -659,7 +700,9 @@ synchronous, and `Fetcher`'s one capped `get` and global timeout (`NI/util/http.
   Already-processed frames are dropped as stale by the L2 window (`L5:375-377`) before any `pkt_ref` check; nothing unprocessed is lost, because the id is
   saved only after the fabric took the batch (C13). A `since` miss is also re-post trigger (3) of §5.9.
 - Held (5B): the same `GET` without `poll=1`, kept open; the server streams new messages and its own keepalive events (interval set by the server, measured
-  at build); a drop reconnects with back-off.
+  at build); a drop reconnects with back-off. *As built (security.md S6):* 0.5 s to 60 s, counted from start to start, and over again only after a
+  connection of ten minutes: what a server sends before it hangs up earns it nothing. A 5A connection ends with the request's time (30 s), whatever the
+  server does below HTTP.
 
 **Retention and limits.** Default cache 12 h, in memory, lost on a restart; durability needs `cache-file` and `cache-duration` (R07g1 §3 item 3). Defaults:
 a burst of 60 requests, then one per 5 s, 30 open connections per visitor (§3 item 4); ntfy.sh's anonymous limit of 250 messages a day and its retention are
@@ -713,6 +756,12 @@ component.
 
 `state/relay.json` also keeps state that is not a setting: the drain's last id per topic (§6.2), the consent hashes and the metered window (§12). With
 `carrier.kind = "none"` or `gateway.enabled = false` nothing is constructed: no socket, task, thread, file write or netlink subscription.
+
+*As built (V10, carrier 15; additive):* a `state/relay.json` that cannot be read **now**, for a reason that may pass, is not invalid yet: a node with no file
+descriptor left, or an I/O error in its first minute. It reads as all off, stays in place, and every write is refused (500, nothing changed), so the next
+read finds every setting; an admission into `state/origin/` (§9.1) is refused meanwhile, since the default `origin.targets` would drop the other targets'
+payloads. A file this node may not read (its owner or mode), or whose I/O error lasts longer, is invalid as above: moved aside, and the switches can be set
+again.
 
 ### 6.4 The KB entry and the smoke log
 
@@ -812,6 +861,13 @@ matches `k`; the new address is kept only after a handshake names the hub's Node
 hub's QR. **No `/24` sweep** (D30 Q10). **Termux:** no MulticastLock, so no mDNS browse or answer (R01 §3 finding 8): a phone finds its hub by address or
 QR and is found through its hub; held sockets die in Doze, so a phone hub is 5A.
 
+**As built (V10): the handshake is not the proof.** It carries only the hub's announce, which any host can replay, so the new address is kept only once that
+connection is also attributed to the hub: a `pair_mac`-verified packet from it the L2 window judged fresh, normally its answer to the link-up
+`MAILBOX_FETCH`. Until then nothing is persisted and the old address stays dialled. **The limit:** the packet is tied to neither the connection nor the
+trial. A host on the LAN that relays live to the running hub passes, and so does one that replays a packet the hub sealed to this member and the member
+never received. It learns what an on-path observer does (§14) and can withhold the member's traffic until the hub is found again; it opens nothing.
+Closing it takes a challenge in the fetch or a channel binding, a wire decision this version does not make.
+
 ## 8. The mesh epoch (D30 F8)
 
 **8.1 The beacon (normative bytes; built with its first consumer).**
@@ -891,7 +947,10 @@ The root helper stays the only flip actor (`1-bootstrap/README.md:155-156`). No 
 
 **9.3 Origin order and when it is checked.** The visible order is `[home hub, install.111.network, GitHub Releases]` (the bases,
 `N/updater/fetch.rs:18-20`); the home hub counts only while its announce carries `ROLE_ORIGIN`, so a node whose hub serves nothing makes no new request.
-The home hub's origin (`origin_base`, §9.1) is checked once when the fabric link to it attributes, and on `--from`: no gossip, no timer (M1). The internet
+The home hub's origin (`origin_base`, §9.1) is checked once when the fabric link to it attributes, and on `--from`: no gossip, no timer (M1). *As built
+(2026-12-26, `plan/cross-layer/security.md` S8):* the first attribution is checked at once and the next ones wait, 2 min after the first check and twice as long after each,
+at most an hour, and 2 min again after four hours without one; an attribution that came too soon is checked when its time has come, by a one-shot timer that exists only while one
+waits. A payload that is not the pinned one is on the origin's record with the reason. The internet
 bases keep the hourly loop (`N/updater/mod.rs:22-23`), started unconditionally today (`N/mod.rs:933-952`), which gains `updates.check_internet` (default
 `true`, today's behaviour; user-off, D30 Q2). `GET /api/v1/update/origins` lists the order and each origin's last answer.
 
@@ -1004,7 +1063,9 @@ the verifier's use, the label's rendering and a Nostr readable-text Adapter are 
   `warning_text` and `metered` in `addons`.
 - **Metered links (a user setting in v1).** `metered = [{match: {iface | ssid}, daily_cap_bytes}]`, default `[]`. Carrier bytes (bodies and headers, both
   ways) count in a rolling 24 h window on `CLOCK_BOOTTIME`, persisted, never the wall clock. Past the cap no flush runs and the badge says "metered cap
-  reached". The SSID is a hint the user marks: Termux cannot read Android's metered flag (R05 §3.5 item 4).
+  reached". *As built (security.md S6):* the bytes are counted where they pass the carrier's sockets, the TLS handshake included, not the IP and TCP headers
+  or name lookups; a connection stops in the middle when the cap is reached, what a held stream moved is saved when it ends, and
+  when the route moves to another link the bytes until then are charged to the one they passed. The SSID is a hint the user marks: Termux cannot read Android's metered flag (R05 §3.5 item 4).
 - **Licensed boards: a hard block.** Every Layer 7 path (a flush, a forward, a heartbeat, a broadcast) refuses a link onto a board marked licensed (Layer 6
   reads `is_licensed` live, `6-transport/README.md` §5, §15 item 5), with no override in v1 (D30 Q8, until the regional legal read). v1 has no sealed LoRa
   path, so the block is structural today and stays a rule for v1.1.
@@ -1021,12 +1082,16 @@ the verifier's use, the label's rendering and a Nostr readable-text Adapter are 
 | `/api/v1/relay/settings` | PATCH | a partial `RelaySettings`; a consent gate answers 409 `consent_required` with `consent` (`ConsentRequired`, §12) until the repeat carries `accept_warning`; a heartbeat write answers 409 `no_such_transport` or, for `rns`, 409 `settings_locked` (§2.4) | a human; bearer 401 |
 | `/api/v1/relay/pair/offer` | POST | `{role, via}` (the role this hub proposes for the other, §4.6 step 1) → `{bundle, code, link_spki}`; dismissed with the L5 offer route | loopback only |
 | `/api/v1/relay/pair` | POST | `{bundle, role, via, accept_warning?}` → 202 `PairedHub`; 409 `consent_required` (`pair_plain`), 409 `pair_role_mismatch` (§4.6), 409 `needs_hub` | loopback only, like its Layer 5 siblings (I15); the CLI `111 fabric pair` covers the phone case |
-| `/api/v1/relay/paired/{node_id}` | DELETE | unpair; forward rows return to the other targets | loopback only (I15) |
+| `/api/v1/relay/paired/{node_id}` | DELETE | unpair; forward rows return to the other targets. As built (V10): 204 only once the removal is on disk; 500 `internal` when it could not be written, and the same request writes again | loopback only (I15) |
 | `/api/v1/relay/carrier/check` · `/flush` | POST | 202; 409 `consent_required`, `metered_cap`, `licensed_board` | a human |
 | `/api/v1/registry` · `/registry/browse` | GET · POST | `{schema, rows: [RegistryRow]}` · 202, ≤ 5 s; 409 `lan_off` | session · a human |
 | `/api/v1/nearby/hops` | POST | 202; the hop counts arrive on the `nearby` frame (§10.1 rule 1); 409 `component_unavailable` while the Reticulum component is off; 429 `rate_limited` within 30 s of the last run | a human; bearer 401 (I6) |
 | `/api/v1/update/origins` | GET | `{schema, origins: [{kind, url, last_answer, newest_seen}]}` | session |
 | `/origin/v1/{file}` | GET | the §9.1 files; 404 when not serving; outside `openapi.yaml` (§9.1) | none (the `/health` posture) |
+
+**As built (V10):** Layer 5's `DELETE /contacts/{id}` ends a pairing, or the membership at the home hub, with the contact, so it answers the same way: 204 once
+that is on disk, 500 `internal` when it could not be written, and the same request writes again. For a paired hub (or one being paired) it follows I15 too: 403
+`loopback_only` from a LAN session, and nothing changes; leaving the home hub stays open to a session, like `POST /fabric/hub/enroll`.
 
 New SSE events: `relay` (a full `RelayStatus` on change) and `registry` (the rows); after `reset` the Layer 7 views refetch `/relay` and `/registry`.
 **Problem codes (I3):** "needs hub" is the existing `409 needs_hub` (conventions "Errors", `4-interface/api/README.md:16`); five codes are appended to the
@@ -1049,6 +1114,10 @@ consent (`pair_plain`), never a code of its own.
 `PATCH /relay/settings` takes the same keys (`{"carrier": {"kind": "ntfy", "server": "https://ntfy.example.org", "mode": "5A"}}`); secrets
 (`carrier.ntfy.token`, `topic_secret`) are write-only, answered as `"set": true`, never echoed, logged or sent on SSE. `paired_hubs[].reposts` counts the
 carrier re-posts of §5.9 (C6); `forward` mirrors the fabric's `forward_refused` and `forward_too_large` counters (§5.8, §5.2).
+
+*As built (lab S3; additive):* `paired_hubs[].topics` = `{"out", "in"}`, a `carrier` pair's two topic names for the server's access list (§6.2), only in
+the `GET` a person's session makes while the carrier is on; null for the agent's bearer and in the `relay` frame. `gateway.pending` is the sum of the
+`carrier` pairs' own `pending`, so the badge reads `carrier_pending` while a row waits, a refused round or a restart included.
 
 ### 13.2 Additions to existing shapes
 
@@ -1114,6 +1183,8 @@ carrier re-posts of §5.9 (C6); `forward` mirrors the fabric's `forward_refused`
 2. **Never forward anything unsealed**, except public signed frames from publishers the user follows (§11, v1.1) and a bridge the user turned on (Layer 6).
 3. **Never into a licensed or amateur link** (§12), and never a sealed frame into one.
 4. **Never on a metered link past its cap**, and never on a metered link at all unless the user set a cap.
+   [As built (integrated review, row V10): the cap is counted and enforced on carrier traffic only (§6.1 rule 6, §12). A paired hub's direct `tcp` link is neither counted nor
+   stopped by it: it is dialled, kept alive and forwards on a metered link whatever the rules say. Whether it should stop there is the owner's call.]
 5. **No contact with 111's servers for liveness**: the only recurring contact is the updater's check, visible and user-off.
 6. **Topic secrecy:** a topic derives from the pair's X25519 secret or the user's secret, never from a NodeId; tokens and secrets never reach any API, log,
    SSE frame or agent output.
@@ -1197,6 +1268,10 @@ real ntfy release, `REQUIRE_NTFY=1` for the lock run). Asserts, after R07g2 §2 
    post per row per far-hub round), and `reposts` counts it. **Acks (C7):** a taken ack is never posted twice; a dropped ack heals by G′'s re-post and a
    `DUPLICATE`.
 4. A 4,097 B body is never posted; a 413 is `Rejected`; a 429 is `Retry` with back-off; an item over 2,937 B is refused at the gate.
+   *As built (lab S3; additive):* no retry before the back-off, one after it, and no request once nothing is owed (§5.9). A token revoked while the 5B
+   stream is held: the 401 on the post keeps the row, is the `gateway` row's error, and is the only post until "Check now" (§5.9). A row
+   posted at the wrong server is posted again when the server is changed, and a row the metered cap held back when the cap is raised (item 6), with no
+   event.
 5. A third client polling the topic reads sealed bytes only; a frame it posts is dropped and counted; the wrong topic yields nothing.
 6. The metered cap stops flushes; with the Layer 6 bridge stub reporting a licensed board, no Layer 7 path sends to it (I12); with the switch off there is no
    `connect()` at all.
@@ -1244,6 +1319,9 @@ recorded, never counted as tree faults (D29), and CI and the owner's machine run
 | memory | binary delta only | 0 | TLS session + share of the ≤ 16 KB cache | transient per flush | one stream | 0 | measured at build |
 | disk | 0 | 0 | +32 B per forward row (`fwd_from`, V4) | `state/relay.json` | as 5A | 0 | design |
 | netlink sockets | 0 | 0 | 0 | +1 while configured | +1 | +1 while mdns-sd runs | design |
+
+*As built (lab S3; additive):* while a carrier `Retry` is owed, the carrier's task sleeps on one single-shot timer (§5.9); with nothing owed the timers
+stay 0 in both modes.
 
 The origin adds no resident cost and stores the payload per served target (measured at build). **Rule:** the build records each figure, measured on the
 release binaries, in `7-relay/TASKS.md` beside Layer 6's (`111` 19.4 MB, idle RSS 19.7 MB, D29 post-lock), and any change to a non-hub column fails the gate
@@ -1378,6 +1456,9 @@ the `forwarding` reason; members enrolled earlier and every contact learn nothin
    transport unknown (`evidence[].transport = "111"`), and no accessor.
 3. The `PairedHub {node_id, role, via}` record shape (panel C9): inside amendment 10, the one record the fabric's gate reads; byte-identical with no pairing.
 4. The role-bit names (I9): bits 3–5 and their name map in node111 (`N/fabric/sealer.rs`, `roles(s)` at `N/fabric/mod.rs:334-343`); no mesh111 change.
+5. *As built (lab S3; additive; no wire byte):* two calls beside amendment 11's hand-off API (§5.9). `Fabric::forward_owed(target) -> u32`: how many frames
+   `forward_take` would return now; read-only. `Fabric::forward_unposted(target, acks)`: acks of a take that the carrier did not post are owed again, at most
+   `CARRIER_ACK_QUEUE`. In node111 both are methods of `HandOff` with defaults (0; dropped), so a carrier or a fake without them behaves as amendment 11 says.
 
 **Owner forks (D31 (1)–(6), each applied as the lead recommends; a different answer lands as v0.3).** Q1 the stream seam as a code seam (§4.4, D1) · Q2
 code seams beside the twelve, with `attributed_on` (§2.1, above) · Q3 a hub's own messages cross islands only through its home hub in v1 (§5.1, §17; panel

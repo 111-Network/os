@@ -17,6 +17,7 @@ binaries.
 | `meshtastic_presence.py` | the program (single file, Python 3.9+, standard library plus `meshtastic`) |
 | `requirements.in` | the one top-level pin: `meshtastic==2.7.11` |
 | `meshtastic-presence-lock.txt` | the hash-locked closure (16 packages, 335 hashes); `pip install --require-hashes -r` |
+| `presence.schema.json` | the one shape of `presence.json` and of `--identify`'s answer; the reader's tests, the daemon's and every stand-in are held to it |
 | `gen_lock.py` | produces / verifies the lock (needs network to produce) |
 | `run-tests.sh`, `tests/` | tests; no network, no hardware |
 | `LICENSE` | GPL-3.0 text, unmodified |

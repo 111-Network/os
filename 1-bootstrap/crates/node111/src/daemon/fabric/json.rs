@@ -54,12 +54,13 @@ use mesh111::fabric::{
 };
 use mesh111::link::{CostClass, Framing, LinkState};
 use mesh111::store::{
-    Class, Dir, EdgeRow, ForeignConversationRow, ForeignDir, ForeignMessageRow, ForeignState,
-    MsgState, SendGroupRow, Trust,
+    is_chat_row, Class, Dir, EdgeRow, ForeignConversationRow, ForeignDir, ForeignMessageRow,
+    ForeignState, MsgState, SendGroupRow, Trust,
 };
 use serde_json::{json, Map, Value};
 
 use super::times::rfc3339;
+use super::OfferAddr;
 
 /// `msg-<id>` (contract `MessageId`).
 pub fn msg_id(id: i64) -> String {
@@ -152,9 +153,10 @@ fn trust(t: Trust) -> &'static str {
     }
 }
 
-/// Messages that belong in a thread (`dir` own|in; transit copies never do).
+/// Messages that belong in a thread: what people wrote, never an own op
+/// (Layer 9 §23 L5 item 13) or a transit copy.
 pub fn shown(v: &MessageView) -> bool {
-    matches!(v.dir, Dir::Own | Dir::In)
+    is_chat_row(v.dir, v.kind)
 }
 
 /// `Message` with its display time `at` (Unix seconds).
@@ -428,6 +430,15 @@ pub fn status_down(s: &FabricSettings) -> Value {
         },
         "settings": settings(s, &[]),
     })
+}
+
+/// `HubOffer.addresses` (additive): every address a member can use, the
+/// bundle's first.
+pub fn offer_addresses(addrs: &[OfferAddr]) -> Value {
+    addrs
+        .iter()
+        .map(|a| json!({ "address": a.address.to_string(), "interface": a.interface }))
+        .collect()
 }
 
 /// `HubOffer`. Without a LAN address the bundle still carries card and code
@@ -800,6 +811,23 @@ mod tests {
         let ne = message(&view(Dir::Own, Some(Reason::NotEnrolled)), 0);
         assert_eq!(ne["reason_code"], "not_enrolled");
         assert!(ne["reason"].as_str().is_some());
+    }
+
+    /// Layer 9 §23 L5 item 13: an own op is no message of a chat, in a page,
+    /// as a thread's newest message or in a `message` event.
+    #[test]
+    fn an_own_op_is_not_shown() {
+        for (dir, kind, want) in [
+            (Dir::Own, 0x01, true),
+            (Dir::In, 0x01, true),
+            (Dir::Own, 0x10, false),
+            (Dir::Own, 0x13, false),
+            (Dir::Transit, 0x01, false),
+        ] {
+            let mut v = view(dir, None);
+            v.kind = kind;
+            assert_eq!(shown(&v), want, "{dir:?} {kind:#x}");
+        }
     }
 
     #[test]

@@ -1,12 +1,13 @@
 // Layer 6 views (os/6-transport/README.md section 10), rendered to static markup from the mock's `bridge` scenario through the real store:
 // the Messages rail, the foreign thread (name as text, evidence matrix, parts), the foreign compose gate, the fan-out preview and its
 // refusals, the consent panel and its round-trip, edges, Settings -> Transport, Nearby's DM action, and proposal bodies.
-import { createElement as h, type ReactElement } from "react";
+import { createElement as h, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROUTES } from "../src/app/routes";
 import { consentOf } from "../src/lib/api/bridge";
 import { createMockAdapter, type MockAdapter, type ScenarioName } from "../src/lib/api/mock";
+import { ApiError } from "../src/lib/api/problem";
 import { apiStore } from "../src/lib/api/store";
 import type { ConsentRequired, ForeignMessage, TransportStatus } from "../src/lib/api/types";
 import { goalSentence, buildPrompt } from "../src/lib/prompts";
@@ -34,11 +35,54 @@ import {
 } from "../src/views/messages/net/model";
 import NearbyView from "../src/views/nearby";
 import { TransportSettings } from "../src/views/settings/l6";
-import { PostureRows } from "../src/views/settings/l6/radio";
+import { PostureRows, RegionRows } from "../src/views/settings/l6/radio";
 import { moveItem, orderWithAll, listId } from "../src/views/settings/l6/model";
 import SettingsView from "../src/views/settings";
 import { FakeClock, flush } from "./helpers/fakes";
 import { routed } from "./helpers/routed";
+
+// A static render keeps no state. While `seam.slots` is set the state hooks live in it, so a test can call a row component, press its
+// control and call it again; `seam.adapter` is the adapter the row's action then reaches.
+const seam = vi.hoisted(() => ({ slots: null as unknown[] | null, i: 0, adapter: null as object | null }));
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const base = ((actual as { default?: object }).default ?? actual) as typeof import("react");
+  const useState = (initial: unknown) => {
+    const slots = seam.slots;
+    if (!slots) return base.useState(initial);
+    const i = seam.i++;
+    if (!(i in slots)) slots[i] = initial;
+    return [slots[i], (v: unknown) => void (slots[i] = v)];
+  };
+  return {
+    ...base,
+    default: base,
+    useState,
+    useRef: (v: unknown) => (seam.slots ? { current: v } : base.useRef(v)),
+    useEffect: (fn: () => void, deps?: unknown[]) => (seam.slots ? undefined : base.useEffect(fn, deps)),
+    useCallback: <T extends () => unknown>(fn: T, deps: unknown[]) => (seam.slots ? fn : base.useCallback(fn, deps)),
+  };
+});
+vi.mock("../src/lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/lib/api")>();
+  return { ...actual, getAdapter: () => (seam.adapter ? Promise.resolve(seam.adapter) : actual.getAdapter()) };
+});
+
+type Props = { id?: string; "data-testid"?: string; children?: ReactNode; onChange?: (next: boolean) => void; onClick?: () => void };
+const drive = <T,>(slots: unknown[], call: () => T): T => {
+  seam.slots = slots;
+  seam.i = 0;
+  try {
+    return call();
+  } finally {
+    seam.slots = null;
+  }
+};
+const find = (node: ReactNode, match: (p: Props) => boolean): Props | undefined => {
+  if (Array.isArray(node)) return node.map((n) => find(n, match)).find(Boolean);
+  if (!isValidElement<Props>(node)) return undefined;
+  return match(node.props) ? node.props : find(node.props.children, match);
+};
 
 const NOW = Date.parse("2026-10-19T09:00:00Z");
 
@@ -49,6 +93,7 @@ beforeEach(() => {
 
 const made: MockAdapter[] = [];
 afterEach(() => {
+  seam.adapter = null;
   vi.useRealTimers();
   apiStore.detach();
   apiStore.reset();
@@ -691,6 +736,38 @@ describe("Settings, Transport", () => {
     const set = await settings("bridge");
     expect(set.slice(set.indexOf('data-testid="region-value"')).slice(0, 80)).toContain("EU_868");
     expect(set).toContain("Callsign");
+  });
+
+  it("a 409 busy renders busy with the attempt id and the way to Repairs, and nothing reads as applied", async () => {
+    const { a } = await load();
+    seam.adapter = a;
+    const t = await a.transport.status();
+    const refuse = (code: "busy" | "bad_request") => new ApiError({ type: "about:blank", title: code, status: 409, code, detail: "att-0123456789ab" });
+    const patch = vi.spyOn(a.transport, "patchPosture");
+    const adopt = vi.spyOn(apiStore, "adoptTransport");
+    const press = async (rows: typeof PostureRows, match: (p: Props) => boolean, act: (p: Props) => void) => {
+      const slots: unknown[] = [];
+      const render = () => drive(slots, () => rows({ t }));
+      act(find(render(), match)!);
+      await flush(30);
+      return html(render());
+    };
+    const toggle = () => press(PostureRows, (p) => p.id === "transport" && !!p.onChange, (p) => p.onChange!(true));
+    const region = () => press(RegionRows, (p) => p["data-testid"] === "region-set", (p) => p.onClick!());
+    for (const apply of [toggle, region]) {
+      patch.mockRejectedValueOnce(refuse("busy"));
+      const out = await apply();
+      expect(out).toContain('data-testid="posture-busy"');
+      expect(out).toContain("another change (att-0123456789ab) held this node, so nothing was applied");
+      expect(out).toContain('href="#/settings/l9"');
+      expect(out).not.toContain("Applied");
+      patch.mockRejectedValueOnce(refuse("bad_request")); // any other 409 is a plain problem
+      const other = await apply();
+      expect(other).toContain("Problem:");
+      expect(other).not.toContain('data-testid="posture-busy"');
+    }
+    expect(adopt).not.toHaveBeenCalled();
+    adopt.mockRestore();
   });
 
   it("the posture shows its switches; the routing warning appears exactly when transport is on, the LAN listener is open and IFAC is off", () => {

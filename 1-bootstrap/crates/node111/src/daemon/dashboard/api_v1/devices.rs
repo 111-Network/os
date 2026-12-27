@@ -12,6 +12,9 @@
 //!
 //! `{id}` must match `^[A-Za-z0-9_-]{4,64}$` (else `400`); an unknown or hidden
 //! id is `404 not_found`. Both mutations publish a `devices` frame at once.
+//! `500 internal` when the change could not be written: nothing changed, but a
+//! companion's browser stays signed out in this run, and forgetting hardware
+//! may have withdrawn its identify consent (`detail` says so).
 //!
 //! Layer 5 §14 adds `POST /devices/{id}/identify` — the consented Meshtastic
 //! step (`daemon::meshtastic::identify`). The body must be exactly
@@ -35,7 +38,8 @@
 //! accepting it **is** the consent and the device core's applier runs the
 //! same sequence.
 
-use super::{ApiRouter, ApiState, Problem};
+use super::{auth, ApiRouter, ApiState, Problem};
+use crate::daemon::devices::registry::ChangeError;
 use crate::daemon::devices::{self, DeviceRegistry, MAX_ALIAS};
 use crate::daemon::meshtastic::identify::IdentifyError;
 use crate::daemon::meshtastic::Meshtastic;
@@ -59,6 +63,21 @@ fn registry(api: &ApiState) -> Result<Arc<DeviceRegistry>, Problem> {
 
 fn not_found() -> Problem {
     Problem::new(StatusCode::NOT_FOUND, "not_found", "no such device")
+}
+
+/// A mutation that failed: `404`, or `500 internal` when it was not saved.
+fn change_problem(title: &str, e: ChangeError) -> Problem {
+    let (what, e) = match e {
+        ChangeError::NotFound => return not_found(),
+        ChangeError::SignOut(e) => return auth::revocation_problem(&e),
+        ChangeError::NotSaved(e) => ("Nothing changed.", e),
+        ChangeError::ConsentGone(e) => (
+            "The device stays as it was, but identifying it asks for your consent again.",
+            e,
+        ),
+    };
+    Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", title)
+        .detail(format!("{what} Free disk space, then try again. ({e})"))
 }
 
 fn bad_request(title: &str) -> Problem {
@@ -129,7 +148,9 @@ async fn patch(
         let reg = registry(&api)?;
         let rec = match alias {
             None => reg.get(&id).ok_or_else(not_found)?,
-            Some(a) => reg.set_alias(&api, &id, a).map_err(|_| not_found())?,
+            Some(a) => reg
+                .set_alias(&api, &id, a)
+                .map_err(|e| change_problem("The name could not be saved.", e))?,
         };
         Ok(Json(rec).into_response())
     };
@@ -139,7 +160,9 @@ async fn patch(
 async fn forget(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Response {
     let run = || -> Result<Response, Problem> {
         check_id(&id)?;
-        registry(&api)?.forget(&api, &id).map_err(|_| not_found())?;
+        registry(&api)?
+            .forget(&api, &id)
+            .map_err(|e| change_problem("The device could not be forgotten.", e))?;
         Ok(StatusCode::NO_CONTENT.into_response())
     };
     run().unwrap_or_else(IntoResponse::into_response)

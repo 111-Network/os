@@ -1,0 +1,1862 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/beat.rs b/1-bootstrap/crates/node111/src/daemon/beat.rs
+new file mode 100644
+index 0000000..ab353c9
+--- /dev/null
++++ b/1-bootstrap/crates/node111/src/daemon/beat.rs
+@@ -0,0 +1,274 @@
++//! The daemon's one beat: what `111d` does again and again about its own node hangs on it (the
++//! intelligence and transport mirrors, the bridge's pass, the services registry's probes, the
++//! `status` frame), so that it costs one timer, not one each (AGENTS.md: the Raspberry Pi is the
++//! floor; Layer 7 §3.7 counts the idle wakeups).
++//!
++//! **Pace.** A tick every [`TICK`] (Layer 4 §7) while somebody may be looking or something moves;
++//! once neither was so for [`SETTLED`], every [`REST`]. At rest a [`Beat::stir`] brings the next
++//! tick at once, but never sooner than [`TICK`] after the last: two ticks stay as far apart as the
++//! registry's two-tick rule counts on.
++//!
++//! **What keeps it at [`TICK`].** Held for as long as it lasts: an open dashboard stream
++//! (`GET /api/v1/events`) and an update on probation. Stirred, for a minute each time: a read of
++//! the services or the status, a supervised child that exits or changes state (the observer sees
++//! every one), a row of the registry that changes, waits for its second tick or is `starting`, and
++//! each pass of a bridge with an adapter.
++//!
++//! **Phase.** The ticks at rest and the 5 s intervals ([`Beat::interval`]: housekeeping, the device
++//! registry) fall on whole multiples of their period since one instant, so they share a wake.
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::Arc;
++use std::time::Duration;
++use tokio::sync::watch;
++use tokio::time::{sleep_until, Instant, Interval, MissedTickBehavior};
++
++/// The daemon tick (Layer 4 §7: the services registry is recomputed every 2 s).
++pub const TICK: Duration = Duration::from_secs(2);
++/// The daemon tick while nobody looks and nothing moves.
++pub const REST: Duration = Duration::from_secs(10);
++/// How long nobody has looked and nothing has moved before the beat rests.
++pub const SETTLED: Duration = Duration::from_secs(60);
++
++/// The three periods (tests shorten them).
++#[derive(Debug, Clone, Copy)]
++struct Periods {
++    tick: Duration,
++    rest: Duration,
++    settled: Duration,
++}
++
++/// One tick, as its followers see it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Tick {
++    /// Ticks so far, this one included.
++    pub n: u64,
++    /// The next one comes no later than this.
++    pub next: Duration,
++}
++
++/// See the module doc. One per [`ApiState`](super::dashboard::ApiState), driven by one [`Driver`].
++pub struct Beat {
++    periods: Periods,
++    epoch: Instant,
++    ticks: watch::Sender<Tick>,
++    /// When somebody last looked or something last moved.
++    stirred: watch::Sender<Instant>,
++    holds: AtomicUsize,
++}
++
++impl Default for Beat {
++    fn default() -> Self {
++        Self::with(Periods {
++            tick: TICK,
++            rest: REST,
++            settled: SETTLED,
++        })
++    }
++}
++
++impl Beat {
++    fn with(periods: Periods) -> Self {
++        let epoch = Instant::now();
++        Beat {
++            periods,
++            epoch,
++            ticks: watch::Sender::new(Tick {
++                n: 0,
++                next: periods.tick,
++            }),
++            stirred: watch::Sender::new(epoch),
++            holds: AtomicUsize::new(0),
++        }
++    }
++
++    /// Ticks so far: a monotonic counter, never a clock.
++    pub fn count(&self) -> u64 {
++        self.ticks.borrow().n
++    }
++
++    /// The ticks from now on: `changed()` resolves at the next; a follower that was busy gets the
++    /// newest alone.
++    pub fn follow(&self) -> watch::Receiver<Tick> {
++        self.ticks.subscribe()
++    }
++
++    /// Somebody looks or something moved (module doc).
++    pub fn stir(&self) {
++        self.stirred.send_replace(Instant::now());
++    }
++
++    /// No rest while the returned value lives, nor for [`SETTLED`] after.
++    pub fn hold(self: &Arc<Self>) -> Hold {
++        self.holds.fetch_add(1, Ordering::SeqCst);
++        self.stir();
++        Hold(Arc::clone(self))
++    }
++
++    /// An interval in the beat's phase: its first tick at once, every later one on a multiple of
++    /// `period` (module doc). A tick that comes late moves none of the next.
++    pub fn interval(&self, period: Duration) -> Interval {
++        let mut i = tokio::time::interval_at(self.epoch, period);
++        i.set_missed_tick_behavior(MissedTickBehavior::Skip);
++        i
++    }
++
++    /// The first instant in the beat's phase, a multiple of `period`, that is not before `at`.
++    pub fn on(&self, at: Instant, period: Duration) -> Instant {
++        let since = at.saturating_duration_since(self.epoch).as_nanos();
++        let over = since % period.as_nanos().max(1);
++        if over == 0 {
++            return at;
++        }
++        // `over` < `period`, and no period here is near 584 years
++        at + (period - Duration::from_nanos(u64::try_from(over).unwrap_or(0)))
++    }
++
++    /// The tick after the one at `now`, when nothing stirs before it.
++    fn after(&self, now: Instant, stirred: Instant, held: bool) -> Instant {
++        let p = &self.periods;
++        if held || now.saturating_duration_since(stirred) < p.settled {
++            now + p.tick
++        } else {
++            self.on(now + p.tick, p.rest)
++        }
++    }
++}
++
++/// [`Beat::hold`].
++pub struct Hold(Arc<Beat>);
++
++impl Drop for Hold {
++    fn drop(&mut self) {
++        self.0.stir(); // first: at no moment is there neither a hold nor a recent stir
++        self.0.holds.fetch_sub(1, Ordering::SeqCst);
++    }
++}
++
++/// The task's side of the one timer.
++pub struct Driver {
++    beat: Arc<Beat>,
++    stirred: watch::Receiver<Instant>,
++    /// The last tick, and the next one at rest.
++    last: Option<(Instant, Instant)>,
++}
++
++impl Driver {
++    pub fn new(beat: &Arc<Beat>) -> Self {
++        Driver {
++            beat: Arc::clone(beat),
++            stirred: beat.stirred.subscribe(),
++            last: None,
++        }
++    }
++
++    /// Wait for the next tick (the first comes at once). Its followers hear of it with
++    /// [`Driver::send`], after what they read is refreshed.
++    pub async fn next(&mut self) -> Tick {
++        if let Some((last, due)) = self.last {
++            let soonest = last + self.beat.periods.tick;
++            tokio::select! {
++                () = sleep_until(due) => {}
++                _ = self.stirred.changed(), if due > soonest => sleep_until(soonest).await,
++            }
++        }
++        let now = Instant::now();
++        // the stir is marked seen before the holds are read: a hold taken in between stirs again
++        let stirred = *self.stirred.borrow_and_update();
++        let held = self.beat.holds.load(Ordering::SeqCst) > 0;
++        let due = self.beat.after(now, stirred, held);
++        self.last = Some((now, due));
++        Tick {
++            n: self.beat.count() + 1,
++            next: due - now,
++        }
++    }
++
++    pub fn send(&self, tick: Tick) {
++        self.beat.ticks.send_replace(tick);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ms(ms: u64) -> Duration {
++        Duration::from_millis(ms)
++    }
++
++    /// The count at the first tick that is `f`.
++    async fn until(ticks: &mut watch::Receiver<Tick>, f: impl FnMut(&Tick) -> bool) -> u64 {
++        let tick = tokio::time::timeout(Duration::from_secs(20), ticks.wait_for(f)).await;
++        tick.expect("no such tick").unwrap().n
++    }
++
++    fn rests(t: &Tick) -> bool {
++        t.next > Duration::from_secs(60)
++    }
++
++    #[test]
++    fn it_rests_a_minute_after_the_last_stir_and_only_unheld() {
++        let b = Beat::default();
++        let at = |s: u64| b.epoch + Duration::from_secs(s);
++        // within the minute, and for as long as a stream is open
++        assert_eq!(b.after(at(59), at(0), false), at(61));
++        assert_eq!(b.after(at(600), at(0), true), at(602));
++        assert_eq!(b.after(at(600), at(545), false), at(602));
++        // at rest: whole tens of seconds, never sooner than a tick after this one
++        assert_eq!(b.after(at(60), at(0), false), at(70));
++        assert_eq!(b.after(at(68), at(0), false), at(70));
++        assert_eq!(b.after(at(69), at(0), false), at(80));
++        assert_eq!(b.after(at(70) + ms(3), at(0), false), at(80));
++    }
++
++    #[tokio::test]
++    async fn an_interval_starts_at_once_and_keeps_the_phase() {
++        let b = Beat::default();
++        tokio::time::sleep(ms(30)).await;
++        let mut i = b.interval(ms(200));
++        let before = Instant::now();
++        i.tick().await;
++        assert!(before.elapsed() < ms(100), "the first is at once");
++        // however late it is asked for, a tick is on the phase
++        for late in [0, 250] {
++            tokio::time::sleep(ms(late)).await;
++            i.tick().await;
++            let due = i.tick().await;
++            assert_eq!((due - b.epoch).as_nanos() % ms(200).as_nanos(), 0);
++        }
++    }
++
++    /// Real time (no tokio `test-util` in this crate): the bounds are far from what load moves.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_look_ends_the_rest_at_once_and_a_held_beat_never_rests() {
++        let b = Arc::new(Beat::with(Periods {
++            tick: ms(20),
++            rest: Duration::from_secs(3600),
++            settled: ms(100),
++        }));
++        let mut ticks = b.follow();
++        let mut driver = Driver::new(&b);
++        let task = tokio::spawn(async move {
++            loop {
++                let t = driver.next().await;
++                driver.send(t);
++            }
++        });
++        let n = until(&mut ticks, rests).await;
++        tokio::time::sleep(ms(300)).await;
++        assert_eq!(b.count(), n, "no tick at rest");
++        // a look: ticks again, at the full pace, until it settles again
++        b.stir();
++        until(&mut ticks, |t| t.n > n + 1).await;
++        let n = until(&mut ticks, rests).await;
++        // held: it does not rest, however long nothing stirs
++        let hold = b.hold();
++        until(&mut ticks, |t| t.n > n).await;
++        tokio::time::sleep(ms(400)).await;
++        assert_eq!(b.ticks.borrow().next, ms(20));
++        drop(hold);
++        until(&mut ticks, rests).await;
++        task.abort();
++    }
++}
+diff --git a/1-bootstrap/crates/node111/src/daemon/components/consent.rs b/1-bootstrap/crates/node111/src/daemon/components/consent.rs
+index 54ab83e..b402b37 100644
+--- a/1-bootstrap/crates/node111/src/daemon/components/consent.rs
++++ b/1-bootstrap/crates/node111/src/daemon/components/consent.rs
+@@ -414,15 +414,14 @@ pub fn switch_off(root: &Path, id: &str) -> anyhow::Result<()> {
+ }
+ 
+ /// Write the switches owed ([`switch_off`]), if any. Its failure was logged
+-/// when the switch was turned off; the next call tries again.
+-pub fn write_owed(root: &Path) {
++/// when the switch was turned off; the next call tries again. Returns whether
++/// one is still owed.
++pub fn write_owed(root: &Path) -> bool {
+     let owes = {
+         let owed = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+         owed.iter().any(|(r, _)| r == root)
+     };
+-    if owes {
+-        let _ = write(root, |_| Ok(()));
+-    }
++    owes && write(root, |_| Ok(())).is_err()
+ }
+ 
+ /// The consent round-trip body (contract `ConsentRequired`, the Problem's
+diff --git a/1-bootstrap/crates/node111/src/daemon/components/mod.rs b/1-bootstrap/crates/node111/src/daemon/components/mod.rs
+index 749f830..1b9747f 100644
+--- a/1-bootstrap/crates/node111/src/daemon/components/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/components/mod.rs
+@@ -993,9 +993,9 @@ impl Components {
+ 
+     /// Write the switches a disable could not (`consent::write_owed`): from
+     /// the daemon's existing tick, nothing is read or written when none is
+-    /// owed.
+-    pub fn write_owed(&self) {
+-        consent::write_owed(self.root());
++    /// owed. Returns whether one still is.
++    pub fn write_owed(&self) -> bool {
++        consent::write_owed(self.root())
+     }
+ 
+     /// Delete the installed tree and the adapter's state (never the cache).
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/events.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/events.rs
+index df42d5e..aa7a998 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/events.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/events.rs
+@@ -225,7 +225,10 @@ async fn events(
+     } else {
+         api.auth.session_in(&headers).map(|(token, _)| token)
+     };
++    // somebody looks for as long as the stream lives (`daemon/beat.rs`)
++    let watched = api.beat.hold();
+     let stream = stream_for(sub).take_while(move |_| {
++        let _ = &watched;
+         let ok = token
+             .as_deref()
+             .is_none_or(|t| api.auth.session_for(t).is_some());
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/mod.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/mod.rs
+index 6cb9cab..33e495c 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/mod.rs
+@@ -79,6 +79,7 @@ pub mod transport;
+ 
+ use super::bind::BindInfo;
+ use super::SharedState;
++use crate::daemon::beat::Beat;
+ use crate::daemon::DaemonLayout;
+ use axum::http::{header, StatusCode};
+ use axum::middleware;
+@@ -147,6 +148,8 @@ pub struct ApiState {
+     pub keepalive: Duration,
+     /// Wakes the updater loop (`POST /api/v1/update/check`, R2 wires the loop).
+     pub update_check: Arc<tokio::sync::Notify>,
++    /// The daemon's one beat: its pace knows who looks (`daemon/beat.rs`).
++    pub beat: Arc<Beat>,
+     /// Typed extension slots for submodule state (see module docs).
+     ext: RwLock<axum::http::Extensions>,
+ }
+@@ -172,6 +175,7 @@ impl ApiState {
+             ui_dir: cfg.ui_dir,
+             keepalive: cfg.keepalive,
+             update_check: Arc::new(tokio::sync::Notify::new()),
++            beat: Arc::default(),
+             ext: RwLock::new(axum::http::Extensions::new()),
+             layout: cfg.layout,
+         })
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs
+index 4793c88..e471477 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs
+@@ -156,7 +156,8 @@ pub struct RelayConfig {
+     pub backoff_max: Duration,
+     /// Events connection silent this long is redialed.
+     pub events_idle: Duration,
+-    /// Poll interval while the agent child is not running.
++    /// While the agent child is not running it is looked for on every tick of
++    /// the daemon's beat, and after this long at the latest.
+     pub absent_poll: Duration,
+ }
+ 
+@@ -170,7 +171,7 @@ impl Default for RelayConfig {
+             backoff_min: Duration::from_secs(1),
+             backoff_max: Duration::from_secs(30),
+             events_idle: Duration::from_secs(45),
+-            absent_poll: Duration::from_secs(2),
++            absent_poll: Duration::from_secs(30),
+         }
+     }
+ }
+@@ -1653,9 +1654,10 @@ async fn events_loop(weak: Weak<ApiState>) {
+         let target = match upstream(&api, &cfg) {
+             Ok(t) => t,
+             Err(_) => {
++                let mut ticks = api.beat.follow();
+                 drop(api);
+                 backoff = None;
+-                tokio::time::sleep(cfg.absent_poll).await;
++                let _ = tokio::time::timeout(cfg.absent_poll, ticks.changed()).await;
+                 continue;
+             }
+         };
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/services.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/services.rs
+index 0c45dcc..4aef241 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/services.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/services.rs
+@@ -4,7 +4,8 @@
+ //!
+ //! - The registry is started by the daemon hook (`services::probe::spawn`) and
+ //!   read from `ApiState` ext; without it (compat `serve()`, tools) the list
+-//!   routes answer `503`.
++//!   routes answer `503`. A read stirs the daemon's beat (`daemon/beat.rs`):
++//!   somebody looks.
+ //! - Unknown ids are `404 not_found` (problem+json); the detail lists every
+ //!   id of [`ServiceId::ALL`] (nine since Layer 5: + `fabric`, `meshtastic`).
+ //! - Log tails: `n` clamps to 1..=500 (default 100; a non-integer is `400`).
+@@ -148,6 +149,7 @@ fn unknown(id: &str) -> Response {
+ }
+ 
+ async fn list(State(api): State<Arc<ApiState>>) -> Response {
++    api.beat.stir();
+     match api.ext::<Arc<Registry>>() {
+         Some(r) => Json(serde_json::json!({"schema": 1, "services": r.snapshot()})).into_response(),
+         None => registry_down(),
+@@ -161,6 +163,7 @@ async fn one(State(api): State<Arc<ApiState>>, Path(id): Path<String>) -> Respon
+     let Some(r) = api.ext::<Arc<Registry>>() else {
+         return registry_down();
+     };
++    api.beat.stir();
+     match r.get(sid) {
+         Some(rec) => Json(rec).into_response(),
+         None => Problem::new(
+diff --git a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/status.rs b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/status.rs
+index 3e9f202..4a6bd1f 100644
+--- a/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/status.rs
++++ b/1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/status.rs
+@@ -33,10 +33,12 @@
+ //!   identity holder reports a restore floor nothing is sealed and no link
+ //!   runs, `os/5-messaging/README.md` §4, §15).
+ //!
+-//! **Heartbeat** ([`spawn_heartbeat`]): every 2 s the snapshot is rebuilt and a
++//! **Heartbeat** ([`spawn_heartbeat`]): on every daemon tick (`daemon/beat.rs`:
++//! 2 s, 10 s while nobody looks and nothing moves) the snapshot is rebuilt and a
+ //! `status` frame is published on the events bus when it changed (diffed as
+ //! serialized JSON without the ever-ticking `node.uptime_sec`) and never more
+-//! than 30 s after the previous frame (the heartbeat fires one tick early). Event frames are broadcast to every subscriber, so their `auth`
++//! than 30 s after the previous frame (it goes out on the last tick that comes
++//! sooner). Event frames are broadcast to every subscriber, so their `auth`
+ //! block cannot describe one client: it is always `{loopback:false,
+ //! paired:false}` — clients keep `auth` from their own `GET /status`.
+ 
+@@ -58,8 +60,7 @@ use std::path::Path;
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+-/// Heartbeat rebuild cadence and the maximum gap between `status` frames.
+-pub const STATUS_TICK: Duration = Duration::from_secs(2);
++/// The maximum gap between `status` frames.
+ pub const HEARTBEAT: Duration = Duration::from_secs(30);
+ 
+ pub fn router() -> ApiRouter {
+@@ -368,6 +369,7 @@ async fn get_status(
+         loopback: auth::peer_is_loopback(&ext),
+         paired: api.auth.session_in(&headers).is_some(),
+     };
++    api.beat.stir(); // somebody looks
+     Json(build(&api, view))
+ }
+ 
+@@ -375,19 +377,9 @@ async fn get_status(
+ 
+ /// Last published `status` frame (diff key + time), shared by the heartbeat
+ /// and on-demand publishes (settings changes).
++#[derive(Default)]
+ pub struct StatusPublisher {
+     last: Mutex<Option<(String, Instant)>>,
+-    /// The heartbeat's rebuild tick (the 30 s bound is kept within one tick).
+-    tick: Duration,
+-}
+-
+-impl Default for StatusPublisher {
+-    fn default() -> Self {
+-        StatusPublisher {
+-            last: Mutex::new(None),
+-            tick: STATUS_TICK,
+-        }
+-    }
+ }
+ 
+ /// `auth` of broadcast `status` frames: a placeholder; clients keep the `auth`
+@@ -397,18 +389,18 @@ pub const FRAME_AUTH: AuthView = AuthView {
+     paired: false,
+ };
+ 
+-/// Is a heartbeat frame due? Fires one tick early so that, with a tick of
+-/// `tick`, consecutive `status` frames are never more than [`HEARTBEAT`]
+-/// apart (the UI marks the stream stale after 45 s of silence).
+-pub fn heartbeat_due(since_last: Duration, tick: Duration) -> bool {
+-    since_last + tick >= HEARTBEAT
++/// Is a heartbeat frame due? Fires one tick early so that, with the next tick
++/// `next` from now, consecutive `status` frames are never more than
++/// [`HEARTBEAT`] apart (the UI marks the stream stale after 45 s of silence).
++pub fn heartbeat_due(since_last: Duration, next: Duration) -> bool {
++    since_last + next >= HEARTBEAT
+ }
+ 
+ impl StatusPublisher {
+-    /// Publish a `status` frame when the snapshot changed, when `force`, or
+-    /// when the heartbeat is due ([`heartbeat_due`]). Returns whether it
+-    /// published.
+-    pub fn publish(&self, api: &ApiState, force: bool) -> bool {
++    /// Publish a `status` frame when the snapshot changed or the heartbeat is
++    /// due with the next rebuild `next` from now ([`heartbeat_due`]); with no
++    /// `next`, in any case. Returns whether it published.
++    pub fn publish(&self, api: &ApiState, next: Option<Duration>) -> bool {
+         let snapshot = serde_json::to_value(build(api, FRAME_AUTH)).unwrap_or(Value::Null);
+         let mut key = snapshot.clone();
+         if let Some(node) = key.get_mut("node").and_then(Value::as_object_mut) {
+@@ -418,7 +410,7 @@ impl StatusPublisher {
+         let mut last = self.last.lock().unwrap();
+         let due = match last.as_ref() {
+             None => true,
+-            Some((k, at)) => force || *k != key || heartbeat_due(at.elapsed(), self.tick),
++            Some((k, at)) => *k != key || next.is_none_or(|next| heartbeat_due(at.elapsed(), next)),
+         };
+         if due {
+             api.events.publish("status", &snapshot);
+@@ -432,7 +424,7 @@ impl StatusPublisher {
+ pub fn publish_now(api: &ApiState) {
+     match api.ext::<Arc<StatusPublisher>>() {
+         Some(p) => {
+-            p.publish(api, true);
++            p.publish(api, None);
+         }
+         None => {
+             let snapshot = serde_json::to_value(build(api, FRAME_AUTH)).unwrap_or(Value::Null);
+@@ -441,28 +433,24 @@ pub fn publish_now(api: &ApiState) {
+     }
+ }
+ 
+-/// Start the status heartbeat (daemon start hook; tests may call it).
++/// Start the status heartbeat (daemon start hook; tests may call it): a rebuild
++/// at once and one on every tick of the daemon's beat.
+ pub fn spawn_heartbeat(api: Arc<ApiState>) -> Arc<StatusPublisher> {
+-    spawn_heartbeat_every(api, STATUS_TICK)
+-}
+-
+-/// [`spawn_heartbeat`] with a custom rebuild tick (tests).
+-pub fn spawn_heartbeat_every(api: Arc<ApiState>, tick: Duration) -> Arc<StatusPublisher> {
+-    let publisher = Arc::new(StatusPublisher {
+-        last: Mutex::new(None),
+-        tick,
+-    });
++    let publisher = Arc::new(StatusPublisher::default());
+     api.insert_ext(Arc::clone(&publisher));
+     let p = Arc::clone(&publisher);
++    let mut ticks = api.beat.follow();
+     let weak = Arc::downgrade(&api);
+     drop(api);
+     tokio::spawn(async move {
+-        let mut t = tokio::time::interval(tick);
+-        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+         loop {
+-            t.tick().await;
++            let next = ticks.borrow_and_update().next;
+             let Some(api) = weak.upgrade() else { break };
+-            p.publish(&api, false);
++            p.publish(&api, Some(next));
++            drop(api);
++            if ticks.changed().await.is_err() {
++                break;
++            }
+         }
+     });
+     publisher
+@@ -471,14 +459,17 @@ pub fn spawn_heartbeat_every(api: Arc<ApiState>, tick: Duration) -> Arc<StatusPu
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::daemon::beat;
+ 
+     #[test]
+     fn heartbeat_never_exceeds_30s() {
+         // with a 2 s tick the frame goes out at 28 s, so the next tick (≤ 30 s
+-        // after the last frame) is never needed
+-        assert!(!heartbeat_due(Duration::from_secs(27), STATUS_TICK));
+-        assert!(heartbeat_due(Duration::from_secs(28), STATUS_TICK));
+-        assert!(heartbeat_due(Duration::from_secs(31), STATUS_TICK));
++        // after the last frame) is never needed; with the beat at rest, at 20 s
++        assert!(!heartbeat_due(Duration::from_secs(27), beat::TICK));
++        assert!(heartbeat_due(Duration::from_secs(28), beat::TICK));
++        assert!(heartbeat_due(Duration::from_secs(31), beat::TICK));
++        assert!(!heartbeat_due(Duration::from_secs(19), beat::REST));
++        assert!(heartbeat_due(Duration::from_secs(20), beat::REST));
+         assert!(!heartbeat_due(
+             Duration::from_millis(29_900),
+             Duration::ZERO
+diff --git a/1-bootstrap/crates/node111/src/daemon/devices/mod.rs b/1-bootstrap/crates/node111/src/daemon/devices/mod.rs
+index 8cbe42e..a38c57c 100644
+--- a/1-bootstrap/crates/node111/src/daemon/devices/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/devices/mod.rs
+@@ -398,7 +398,7 @@ const MAX_SETTLE_ROUNDS: u32 = 20;
+ 
+ /// The registry's tick loop: every `t.every`, and at once (after `t.settle`)
+ /// when `kick` fires; a kicked tick that left a changed snapshot pending is
+-/// confirmed `t.confirm` later, and the poll restarts from there. Runs
++/// confirmed `t.confirm` later, and the poll goes on in its phase. Runs
+ /// forever (the daemon's lifetime); tests drive it with
+ /// [`hotplug::FixtureSource`] and a long `every`.
+ pub async fn run_ticks(
+@@ -407,8 +407,8 @@ pub async fn run_ticks(
+     kick: std::sync::Arc<tokio::sync::Notify>,
+     t: TickTiming,
+ ) {
+-    let mut tick = tokio::time::interval(t.every);
+-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++    // in the phase of the daemon's beat (`daemon/beat.rs`), which a kicked tick keeps
++    let mut tick = api.beat.interval(t.every);
+     loop {
+         let kicked = tokio::select! {
+             _ = tick.tick() => false,
+@@ -430,7 +430,8 @@ pub async fn run_ticks(
+                 tokio::time::sleep(t.confirm).await;
+                 reg.tick(&api).await;
+             }
+-            tick.reset();
++            let next = api.beat.on(tokio::time::Instant::now(), t.every);
++            tick.reset_at(next);
+         }
+     }
+ }
+diff --git a/1-bootstrap/crates/node111/src/daemon/devices/store.rs b/1-bootstrap/crates/node111/src/daemon/devices/store.rs
+index d09f715..22a523f 100644
+--- a/1-bootstrap/crates/node111/src/daemon/devices/store.rs
++++ b/1-bootstrap/crates/node111/src/daemon/devices/store.rs
+@@ -19,7 +19,8 @@
+ //! Written atomically (`util::fs::atomic_write`, 0600: it carries device
+ //! serials and companion IPs). Structural changes (new device, alias, forget,
+ //! summary change) persist at once; `last_seen` alone persists at most every
+-//! [`LAST_SEEN_PERSIST`] (SD-card wear on Pi nodes). The file is re-validated
++//! [`LAST_SEEN_PERSIST`] (SD-card wear on Pi nodes), and a file that would come
++//! out as it is on disk is not written at all. The file is re-validated
+ //! on load (ids, alias caps) and a corrupt file is replaced, never trusted.
+ 
+ use super::{
+@@ -172,10 +173,30 @@ pub struct Store {
+     path: PathBuf,
+     pub devices: BTreeMap<String, Entry>,
+     dirty: bool,
++    /// When the throttle last let a [`Store::flush`] through.
+     last_persist: Option<Instant>,
++    /// [`digest`] of the file as it was read or last written.
++    on_disk: u64,
+     warned: bool,
+ }
+ 
++/// The file's bytes for `devices`.
++fn render(devices: &BTreeMap<String, Entry>) -> Result<Vec<u8>, String> {
++    let file = StoreFile {
++        schema: 1,
++        devices: devices.clone(),
++    };
++    serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())
++}
++
++/// What stands for the file's bytes in memory (never on disk, never trusted).
++fn digest(bytes: &[u8]) -> u64 {
++    use std::hash::Hasher;
++    let mut h = std::hash::DefaultHasher::new();
++    h.write(bytes);
++    h.finish()
++}
++
+ fn sanitize(mut f: StoreFile) -> BTreeMap<String, Entry> {
+     f.devices.retain(|id, _| valid_id(id));
+     let mut bound = false;
+@@ -220,27 +241,35 @@ fn sanitize(mut f: StoreFile) -> BTreeMap<String, Entry> {
+ }
+ 
+ impl Store {
+-    /// Load `path` (missing → empty; corrupt → empty + logged, rewritten on the
+-    /// next change).
++    /// Load `path` (missing → empty, and no file until there is a device;
++    /// corrupt → empty + logged, replaced by the next flush).
+     pub fn load(path: &Path) -> Self {
+-        let devices = match std::fs::read(path) {
+-            Ok(bytes) => match serde_json::from_slice::<StoreFile>(&bytes) {
+-                Ok(f) => sanitize(f),
+-                Err(e) => {
+-                    eprintln!(
+-                        "111 daemon: devices: {} is corrupt ({e}); starting empty",
+-                        path.display()
+-                    );
+-                    BTreeMap::new()
+-                }
+-            },
+-            Err(_) => BTreeMap::new(),
++        let (devices, on_disk) = match std::fs::read(path) {
++            Ok(bytes) => {
++                let devices = match serde_json::from_slice::<StoreFile>(&bytes) {
++                    Ok(f) => sanitize(f),
++                    Err(e) => {
++                        eprintln!(
++                            "111 daemon: devices: {} is corrupt ({e}); starting empty",
++                            path.display()
++                        );
++                        BTreeMap::new()
++                    }
++                };
++                (devices, digest(&bytes))
++            }
++            Err(_) => {
++                let none = BTreeMap::new();
++                let as_empty = render(&none).map_or(0, |b| digest(&b));
++                (none, as_empty)
++            }
+         };
+         Store {
+             path: path.to_path_buf(),
+             devices,
+             dirty: false,
+             last_persist: None,
++            on_disk,
+             warned: false,
+         }
+     }
+@@ -349,7 +378,8 @@ impl Store {
+     }
+ 
+     /// Persist when dirty, or when only `last_seen` moved and the throttle
+-    /// elapsed. `force` writes now (user mutations). A failure is logged once
++    /// elapsed (nothing moved: nothing is written, and the throttle starts
++    /// again). `force` writes now (user mutations). A failure is logged once
+     /// and returned for a caller that answers a route on it; the store stays
+     /// dirty, so a later flush writes it.
+     pub fn flush(&mut self, force: bool) -> Result<(), String> {
+@@ -359,17 +389,16 @@ impl Store {
+         if !(force || self.dirty || due) {
+             return Ok(());
+         }
+-        let file = StoreFile {
+-            schema: 1,
+-            devices: self.devices.clone(),
+-        };
+-        let body = match serde_json::to_vec_pretty(&file) {
+-            Ok(b) => b,
+-            Err(e) => return Err(e.to_string()),
+-        };
++        let body = render(&self.devices)?;
++        let new = digest(&body);
++        if !(force || self.dirty) && new == self.on_disk {
++            self.last_persist = Some(Instant::now());
++            return Ok(());
++        }
+         match atomic_write(&self.path, &body, 0o600) {
+             Ok(()) => {
+                 self.dirty = false;
++                self.on_disk = new;
+                 self.last_persist = Some(Instant::now());
+                 Ok(())
+             }
+@@ -462,6 +491,60 @@ mod tests {
+         assert!(s.devices.contains_key("id00000"));
+     }
+ 
++    /// SD-card wear (AGENTS.md: the Raspberry Pi is the floor): a node nothing
++    /// happens on writes no `devices.json`, neither at its start nor ten
++    /// minutes later; a `last_seen` that moved is one write.
++    #[test]
++    fn an_unchanged_store_is_not_written_again() {
++        use std::os::unix::fs::MetadataExt;
++        let dir = tempfile::tempdir().unwrap();
++        let p = dir.path().join(FILE);
++        let ten_minutes_on = |s: &mut Store| {
++            s.last_persist = Instant::now().checked_sub(LAST_SEEN_PERSIST);
++            assert!(s.last_persist.is_some());
++        };
++        // no device and no file yet: none is made
++        let mut s = Store::load(&p);
++        s.flush(false).unwrap();
++        ten_minutes_on(&mut s);
++        s.flush(false).unwrap();
++        assert!(!p.exists(), "written with nothing to remember");
++
++        s.devices
++            .insert("abcd1234abcd1234".into(), entry("2026-10-01T00:00:01Z"));
++        s.mark_dirty();
++        s.flush(false).unwrap();
++        // a new file is a new inode (`atomic_write` renames one in)
++        let written = || std::fs::metadata(&p).unwrap().ino();
++        let first = written();
++        // the next start, and ten minutes of it
++        let mut s = Store::load(&p);
++        s.flush(false).unwrap();
++        assert_eq!(written(), first, "written again at the start");
++        ten_minutes_on(&mut s);
++        s.flush(false).unwrap();
++        assert_eq!(written(), first, "written again after ten minutes");
++
++        // a device seen since: one write, when the throttle lets it
++        s.devices.get_mut("abcd1234abcd1234").unwrap().last_seen = "2026-10-01T00:20:00Z".into();
++        s.flush(false).unwrap();
++        assert_eq!(written(), first, "inside the ten minutes");
++        ten_minutes_on(&mut s);
++        s.flush(false).unwrap();
++        let second = written();
++        assert_ne!(second, first, "a moved last_seen is kept");
++        assert_eq!(Store::load(&p).devices, s.devices);
++        ten_minutes_on(&mut s);
++        s.flush(false).unwrap();
++        assert_eq!(written(), second);
++
++        // a corrupt file is still replaced
++        std::fs::write(&p, b"{not json").unwrap();
++        Store::load(&p).flush(false).unwrap();
++        assert!(Store::load(&p).devices.is_empty());
++        assert!(std::fs::read(&p).unwrap().starts_with(b"{\n"));
++    }
++
+     fn meshtastic_fw() -> DeviceFirmware {
+         DeviceFirmware {
+             family: FirmwareFamily::Meshtastic,
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/observer.rs b/1-bootstrap/crates/node111/src/daemon/heal/observer.rs
+index d9adb07..31431ee 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/observer.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/observer.rs
+@@ -197,6 +197,7 @@ async fn run(
+     let mut row_change = registry.as_deref().map(next_change);
+     let (mut first, mut rows_stale) = (true, true);
+     loop {
++        let mut child_moved = false;
+         tokio::select! {
+             // the stop signal before every source, so an exit seen with it is never read
+             biased;
+@@ -204,7 +205,7 @@ async fn run(
+             // the first read, at once: what happened before the task started
+             () = ready(()), if first => first = false,
+             () = lists.changed() => {}
+-            () = any_woken(&mut watch.children) => {}
++            () = any_woken(&mut watch.children) => child_moved = true,
+             () = fired(row_change.as_mut()) => {
+                 // waited for again before the rows are read, so a change in between wakes it
+                 row_change = registry.as_deref().map(next_change);
+@@ -222,6 +223,9 @@ async fn run(
+             }
+         }
+         let Some(api) = api.upgrade() else { return };
++        if child_moved {
++            api.beat.stir(); // the registry and the mirrors read it now, not at the end of a rest
++        }
+         if lists.take_change() {
+             watch.relist(controls(&api));
+         }
+diff --git a/1-bootstrap/crates/node111/src/daemon/housekeeping.rs b/1-bootstrap/crates/node111/src/daemon/housekeeping.rs
+index 58c95e3..f8b8273 100644
+--- a/1-bootstrap/crates/node111/src/daemon/housekeeping.rs
++++ b/1-bootstrap/crates/node111/src/daemon/housekeeping.rs
+@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Weak};
+ use std::time::Duration;
+ use tokio::task::JoinHandle;
+-use tokio::time::MissedTickBehavior;
++use tokio::time::Interval;
+ 
+ /// Housekeeping ticks between capacity passes (≈ 1 min at 5 s; §4.3: `PRUNE_EVERY` = 12, the
+ /// first pass on the first tick).
+@@ -164,15 +164,14 @@ pub fn spawn(api: &Arc<ApiState>, fabric: &Arc<FabricHandle>) -> Housekeeping {
+         Arc::downgrade(api),
+         Arc::downgrade(fabric),
+         root,
+-        every,
++        api.beat.interval(every),
+     ));
+     Housekeeping { task }
+ }
+ 
+-/// The interval: one `tokio::time::interval`, whose first tick completes at once (`n = 0`).
+-async fn run(api: Weak<ApiState>, fabric: Weak<FabricHandle>, root: PathBuf, every: Duration) {
+-    let mut tick = tokio::time::interval(every);
+-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
++/// The interval: one `tokio::time::interval`, whose first tick completes at once (`n = 0`), in the
++/// phase of the daemon's beat (`daemon/beat.rs`), so that the ticks that fall together share a wake.
++async fn run(api: Weak<ApiState>, fabric: Weak<FabricHandle>, root: PathBuf, mut tick: Interval) {
+     let mut n: u64 = 0;
+     loop {
+         tick.tick().await;
+diff --git a/1-bootstrap/crates/node111/src/daemon/mod.rs b/1-bootstrap/crates/node111/src/daemon/mod.rs
+index 332b289..1ace2c5 100644
+--- a/1-bootstrap/crates/node111/src/daemon/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/mod.rs
+@@ -8,7 +8,7 @@
+ //! service `meshtastic` is LIVE — B3's rule), the optional components and
+ //! their runner, the transport spine's routes, all in `ApiState` ext. Nothing
+ //! of it spawns a task, timer or listener: the bridge has no recv task until
+-//! an adapter is enabled, and the daemon's existing 2 s tick drives
++//! an adapter is enabled, and the daemon's tick (`beat.rs`) drives
+ //! [`Layer6::tick_once`] (`Bridge::tick_once` returns at once with nothing
+ //! enabled; AGENTS.md: the Raspberry Pi is the floor).
+ //!
+@@ -29,6 +29,7 @@
+ //! `Components::resume_enabled_with`'s one dependency-ordered loop. Nothing of
+ //! either component exists while both are off.
+ 
++pub mod beat;
+ pub mod bridge;
+ pub mod carrier;
+ pub mod components;
+@@ -57,10 +58,11 @@ pub mod watchdog;
+ 
+ use crate::install::categorize::{categorize, Classification, Refusal};
+ use crate::install::probe::{self, Env, Facts};
++use beat::Beat;
+ use dashboard::{ApiState, DashboardState, ErrorState, OfferState, SharedState};
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+-use std::sync::{Arc, OnceLock, RwLock};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, RwLock};
+ use std::time::Duration;
+ 
+ /// Runtime layout resolved once at daemon start.
+@@ -153,22 +155,32 @@ fn read_offer(layout: &DaemonLayout) -> Option<OfferState> {
+ /// Probation monitor (daemon side, spec §Updates): while a journal is pending,
+ /// sustained-green (60s) ⇒ drop `health-confirmed.json`; sustained-red ⇒
+ /// drop `revert-request.json` (READY-but-503). The root helper acts on both.
+-async fn probation_monitor(layout: DaemonLayout, state: SharedState) {
++///
++/// It ends when no journal is pending: only the root helper opens one, right
++/// before it flips `current` and restarts the daemon, so the release on
++/// probation finds it at its start, and the one that is left never confirms it.
++/// A journal that cannot be read may be a pending one. Until the end the
++/// daemon's beat does not rest (`daemon/beat.rs`): the health this reads is the
++/// beat's.
++async fn probation_monitor(layout: DaemonLayout, state: SharedState, beat: Arc<Beat>) {
++    let _watched = beat.hold();
+     let mut green_since: Option<std::time::Instant> = None;
+     let mut red_since: Option<std::time::Instant> = None;
+     let mut tick = tokio::time::interval(Duration::from_secs(5));
+     loop {
+         tick.tick().await;
+-        let journal = match crate::probation::Journal::read(&layout.state_dir().join("update.json"))
++        let pending = match crate::probation::Journal::read(&layout.state_dir().join("update.json"))
+         {
+-            Ok(Some(j)) if j.pending => j,
+-            _ => {
++            Ok(journal) => journal.is_some_and(|j| j.pending),
++            Err(_) => {
+                 green_since = None;
+                 red_since = None;
+                 continue;
+             }
+         };
+-        let _ = journal;
++        if !pending {
++            return;
++        }
+         let green = health::evaluate(&state.read().unwrap().components) == health::HealthStatus::Ok;
+         if green {
+             red_since = None;
+@@ -345,19 +357,23 @@ impl Layer6 {
+     /// `Bridge::tick_once`, which returns at once while nothing is enabled. A component's
+     /// switch that a full disk kept from being cleared is written here. Once
+     /// [`Layer6::shutdown`] has begun it does nothing (F2).
+-    pub async fn tick_once(&self) {
++    ///
++    /// Returns whether the next pass has work (an adapter wanted or attached, a switch still
++    /// owed), so that the daemon's beat does not rest (`beat.rs`).
++    pub async fn tick_once(&self) -> bool {
+         if self.stopping() {
+-            return;
++            return false;
+         }
+         let _pass = self.pass.lock().await;
+         if self.stopping() {
+-            return;
++            return false;
+         }
+-        self.components.write_owed();
++        let mut busy = self.components.write_owed();
+         if let Some(c) = &self.mesh_client {
+             let net = bridge::NETWORK_MESHTASTIC;
+             let want = c.running() && self.bridge.adapter_switch(net) != Some(false);
+             let have = self.bridge.adapter(net).is_some();
++            busy |= want;
+             if want && !have {
+                 let adapter: Arc<dyn bridge::Adapter> = Arc::clone(c) as Arc<dyn bridge::Adapter>;
+                 if let Err(e) = self.bridge.enable(adapter).await {
+@@ -368,6 +384,7 @@ impl Layer6 {
+             }
+         }
+         self.bridge.tick_once().await;
++        busy || !self.bridge.enabled().is_empty()
+     }
+ 
+     /// Daemon start, after the supervised children exist: resume the components whose
+@@ -897,20 +914,6 @@ async fn daemon_main() -> anyhow::Result<()> {
+     .await;
+ 
+     let transport = Arc::new(transport);
+-    // mirror transport → dashboard components/display state
+-    {
+-        let state = Arc::clone(&state);
+-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+-        let transport = Arc::clone(&transport);
+-        tokio::spawn(async move {
+-            loop {
+-                tick.tick().await;
+-                let mut s = state.write().unwrap();
+-                s.components.transport = transport.health();
+-                s.transport_state = transport.display_state();
+-            }
+-        });
+-    }
+ 
+     // Layer 3 children (llama-server + 111-agent; each `absent` unless installed)
+     let intelligence = {
+@@ -924,34 +927,19 @@ async fn daemon_main() -> anyhow::Result<()> {
+             node_id.as_deref(),
+         ))
+     };
+-    // the daemon tick (2 s): the intelligence mirror, and — once Layer 6 is wired
+-    // below — the bridge core's pass (no timer of its own, §4)
+-    let daemon_tick = Arc::new(AtomicU64::new(0));
+-    let layer6_slot: Arc<OnceLock<Arc<Layer6>>> = Arc::new(OnceLock::new());
+-    {
++    // the children → dashboard components/display state
++    let mirror = {
+         let state = Arc::clone(&state);
+         let intelligence = Arc::clone(&intelligence);
+-        let daemon_tick = Arc::clone(&daemon_tick);
+-        let layer6_slot = Arc::clone(&layer6_slot);
+-        let mut tick = tokio::time::interval(Duration::from_secs(2));
+-        tokio::spawn(async move {
+-            loop {
+-                tick.tick().await;
+-                daemon_tick.fetch_add(1, Ordering::SeqCst);
+-                state.write().unwrap().intelligence = intelligence.state();
+-                if let Some(l6) = layer6_slot.get() {
+-                    l6.tick_once().await;
+-                }
+-            }
+-        });
+-    }
+-    let tick_fn: Arc<dyn Fn() -> u64 + Send + Sync> = {
+-        let t = Arc::clone(&daemon_tick);
+-        Arc::new(move || t.load(Ordering::SeqCst))
++        let transport = Arc::clone(&transport);
++        move || {
++            let mut s = state.write().unwrap();
++            s.intelligence = intelligence.state();
++            s.components.transport = transport.health();
++            s.transport_state = transport.display_state();
++        }
+     };
+-
+-    // probation monitor (health-confirmed / revert-request signals)
+-    tokio::spawn(probation_monitor(layout.clone(), Arc::clone(&state)));
++    mirror(); // before anybody can ask
+ 
+     // dashboard (Layer 4, D15): loopback unless LAN sharing is on (settings.json
+     // lan_enabled, unless DASHBOARD_LAN in the env file overrides it —
+@@ -959,6 +947,30 @@ async fn daemon_main() -> anyhow::Result<()> {
+     // best-effort; pairing auth for non-loopback peers; mDNS when LAN.
+     let lan = dashboard::bind::lan_configured(&env_pairs, &layout.state_dir());
+     let dashboard = dashboard::start(Arc::clone(&state), layout.clone(), lan).await;
++    // the daemon tick (`beat.rs`: 2 s, 10 s at rest): the mirror, then everything that follows it —
++    // the services registry, the `status` frame and the bridge core's pass (no timer of its own,
++    // Layer 6 §4)
++    let beat = Arc::clone(&dashboard.api.beat);
++    {
++        let mut driver = beat::Driver::new(&beat);
++        tokio::spawn(async move {
++            loop {
++                let tick = driver.next().await;
++                mirror();
++                driver.send(tick);
++            }
++        });
++    }
++    let tick_fn: Arc<dyn Fn() -> u64 + Send + Sync> = {
++        let beat = Arc::clone(&beat);
++        Arc::new(move || beat.count())
++    };
++    // probation monitor (health-confirmed / revert-request signals)
++    tokio::spawn(probation_monitor(
++        layout.clone(),
++        Arc::clone(&state),
++        Arc::clone(&beat),
++    ));
+     // Layer 9 (§3.3 rule 5): the start facts' incidents, closed below once this run has served
+     let unclean = start_facts.marker.as_ref().map(|m| !m.clean);
+     dashboard.api.insert_ext(heal::facts::LastRun(unclean));
+@@ -1169,7 +1181,17 @@ async fn daemon_main() -> anyhow::Result<()> {
+     // declares; returns at once when the variable is unset (bridge::stub::scenario)
+     #[cfg(debug_assertions)]
+     bridge::stub::scenario::start(Arc::clone(&layer6.bridge));
+-    let _ = layer6_slot.set(Arc::clone(&layer6));
++    {
++        let layer6 = Arc::clone(&layer6);
++        let mut ticks = beat.follow();
++        tokio::spawn(async move {
++            while ticks.changed().await.is_ok() {
++                if layer6.tick_once().await {
++                    beat.stir();
++                }
++            }
++        });
++    }
+     // agent activity (Layer 4 R3): 111-agent /v1/agent/events → `agent` + `proposal` frames
+     let _agent_events = dashboard::api_v1::relay::start_events(&dashboard.api);
+ 
+@@ -1289,6 +1311,41 @@ pub fn run() -> anyhow::Result<()> {
+ mod tests {
+     use super::*;
+ 
++    /// Only the root helper opens a journal, and it restarts the daemon: without a pending one at
++    /// the start the monitor is gone at once, with one it stays and the beat does not rest.
++    #[tokio::test]
++    async fn the_probation_monitor_ends_when_no_journal_is_pending() {
++        let dir = tempfile::tempdir().unwrap();
++        let layout = DaemonLayout {
++            root: dir.path().to_path_buf(),
++            etc: dir.path().join("etc"),
++        };
++        std::fs::create_dir_all(layout.state_dir()).unwrap();
++        let journal = layout.state_dir().join("update.json");
++        let monitor = || {
++            let state: SharedState = Arc::new(RwLock::new(DashboardState::new("t")));
++            probation_monitor(layout.clone(), state, Arc::default())
++        };
++        let soon = Duration::from_secs(1);
++        let ends = |within| tokio::time::timeout(within, monitor());
++        assert!(ends(soon).await.is_ok(), "no journal");
++        let mut j = crate::probation::Journal {
++            schema: 1,
++            pending: true,
++            version: "2026.10.21".into(),
++            previous: "2026.10.20".into(),
++            deadline_epoch: u64::MAX,
++            health_confirmed: false,
++        };
++        j.write(&journal).unwrap();
++        assert!(ends(soon).await.is_err(), "a pending one is watched");
++        std::fs::write(&journal, b"{").unwrap();
++        assert!(ends(soon).await.is_err(), "it may be a pending one");
++        j.pending = false;
++        j.write(&journal).unwrap();
++        assert!(ends(soon).await.is_ok(), "a tombstone");
++    }
++
+     #[test]
+     fn the_bridge_conv_key_is_keyed_by_the_x25519_half_and_its_own_tag() {
+         let mut ks = [0u8; 64];
+diff --git a/1-bootstrap/crates/node111/src/daemon/services/mod.rs b/1-bootstrap/crates/node111/src/daemon/services/mod.rs
+index 74fbef8..46fe721 100644
+--- a/1-bootstrap/crates/node111/src/daemon/services/mod.rs
++++ b/1-bootstrap/crates/node111/src/daemon/services/mod.rs
+@@ -15,7 +15,7 @@
+ //!   when the published state last changed. The first tick publishes as-is.
+ //!   Every published change also wakes the waiters of
+ //!   [`Registry::state_changed`] (Layer 7 §3.6: the panel ticks park on it).
+-//! - [`probe::spawn`] — the daemon task: a 2 s tick and the agent status probe
++//! - [`probe::spawn`] — the daemon task: the daemon's beat and the agent status probe
+ //!   every 10 s; publishes `services` on the events bus on every published
+ //!   change. There is no WAN probe (Layer 7 §3.5, D30 Q14).
+ //!
+@@ -1545,6 +1545,16 @@ impl Registry {
+         changed
+     }
+ 
++    /// Nothing here is about to change by itself: no row waits for its second
++    /// tick and none is `starting` (`daemon/beat.rs`: the beat may rest).
++    pub fn settled(&self) -> bool {
++        self.slots.read().unwrap().as_ref().is_some_and(|slots| {
++            slots
++                .iter()
++                .all(|s| s.pending.is_none() && s.published.state != ServiceState::Starting)
++        })
++    }
++
+     /// The state-change signal (Layer 7 §3.6): resolves at the next published
+     /// change. A waiter that must not miss a change between reading
+     /// [`Registry::snapshot`] and waiting enables the future first
+diff --git a/1-bootstrap/crates/node111/src/daemon/services/probe.rs b/1-bootstrap/crates/node111/src/daemon/services/probe.rs
+index d59e0bc..9f59f0b 100644
+--- a/1-bootstrap/crates/node111/src/daemon/services/probe.rs
++++ b/1-bootstrap/crates/node111/src/daemon/services/probe.rs
+@@ -1,10 +1,11 @@
+ //! Production probes + the registry task (spec §7). Everything here only
+ //! gathers [`Facts`]; the rules live in [`super::compute`].
+ //!
+-//! Cadence: one 2 s tick (child states, `GET :11182/health` and
++//! Cadence: the daemon's beat (`daemon/beat.rs`: 2 s, 10 s while nobody looks
++//! and nothing moves; child states, `GET :11182/health` and
+ //! `GET :11181/health` with a 2 s timeout, and whether anything LISTENs on
+-//! local port 4403 — all concurrent); every 5th tick (10 s) the agent's own
+-//! status (`GET :11182/v1/agent/status`, for `/status.intelligence`), PATH
++//! local port 4403 — all concurrent); every 10 s the agent's own status
++//! (`GET :11182/v1/agent/status`, for `/status.intelligence`), PATH
+ //! lookups (`opencode`, `python3`) and one board-detection pass (R4's
+ //! `devices::detect::scan` + `devices::rns::bindings`, matched against the
+ //! LoRa table here). There is no WAN probe (Layer 7 §3.5, D30 Q14): the
+@@ -29,6 +30,7 @@ use super::{
+     rfc3339_now, AgentStatusProbe, ChildFacts, FabricFacts, Facts, MeshmudFacts, PanelInfo, Probe,
+     Radio, RadioFacts, Registry, RnodeBound, MESHTASTIC_PORT,
+ };
++use crate::daemon::beat;
+ use crate::daemon::dashboard::ApiState;
+ use crate::daemon::devices::detect::{self, Roots, Scan, UsbInfo};
+ use crate::daemon::devices::rns::{self, RnodeBinding};
+@@ -42,11 +44,10 @@ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+-pub const TICK: Duration = Duration::from_secs(2);
+ pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+ pub const PORT_TIMEOUT: Duration = Duration::from_secs(1);
+-/// Ticks between the slower probes (agent status, PATH, sysfs): 10 s.
+-const SLOW_EVERY: u64 = 5;
++/// Between the slower probes (agent status, PATH, sysfs).
++const SLOW_EVERY: Duration = Duration::from_secs(10);
+ 
+ /// A fact provider (Layer 5): a cheap, non-blocking snapshot read called
+ /// once per tick; `None` = nothing known this tick.
+@@ -372,7 +373,7 @@ pub fn bound_rnodes(bindings: &[RnodeBinding], scan: &Scan) -> Vec<RnodeBound> {
+         .collect()
+ }
+ 
+-/// Facts refreshed every [`SLOW_EVERY`] ticks.
++/// Facts refreshed every [`SLOW_EVERY`].
+ #[derive(Debug, Clone, Default)]
+ struct SlowFacts {
+     python3: bool,
+@@ -502,8 +503,10 @@ impl SpawnTracker {
+ 
+ // ---------------------------------------------------------------- the task
+ 
+-/// Start the registry: inserts `Arc<Registry>` into `api` ext, spawns the 2 s
+-/// tick, publishes `services` frames on change. No WAN probe (Layer 7 §3.5).
++/// Start the registry: inserts `Arc<Registry>` into `api` ext, spawns the task
++/// that recomputes it at once and then on every tick of the daemon's beat (which
++/// it stirs while a row moves), publishes `services` frames on change. No WAN
++/// probe (Layer 7 §3.5).
+ pub fn spawn(api: Arc<ApiState>, src: Sources) -> Arc<Registry> {
+     let registry = Arc::new(Registry::new());
+     api.insert_ext(Arc::clone(&registry));
+@@ -516,20 +519,25 @@ pub fn spawn(api: Arc<ApiState>, src: Sources) -> Arc<Registry> {
+             let mut model_spawn = SpawnTracker::default();
+             let mut stack = StackWatch::default();
+             let mut slow = SlowFacts::default();
+-            let mut n: u64 = 0;
+-            let mut tick = tokio::time::interval(TICK);
+-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++            let mut slow_at: Option<Instant> = None;
++            let mut ticks = api.beat.follow();
+             loop {
+-                tick.tick().await;
++                let began = Instant::now();
++                // half a tick early rather than a whole one late
++                let slow_due = slow_at.is_none_or(|t| t.elapsed() + beat::TICK / 2 >= SLOW_EVERY);
++                if slow_due {
++                    slow_at = Some(began);
++                }
+                 let layout = api.layout.clone();
+-                let files = tokio::task::spawn_blocking(move || file_facts(&layout))
+-                    .await
+-                    .unwrap_or_default();
+-                if n.is_multiple_of(SLOW_EVERY) {
+-                    let layout = api.layout.clone();
+-                    slow = tokio::task::spawn_blocking(move || slow_facts(&layout))
+-                        .await
+-                        .unwrap_or_default();
++                // one trip to the blocking pool for both
++                let (files, fresh) = tokio::task::spawn_blocking(move || {
++                    let slow = slow_due.then(|| slow_facts(&layout));
++                    (file_facts(&layout), slow)
++                })
++                .await
++                .unwrap_or_default();
++                if let Some(fresh) = fresh {
++                    slow = fresh;
+                 }
+                 let intel = src.intelligence.state();
+                 let agent_up = intel.agent == ChildDisplay::Running;
+@@ -553,7 +561,7 @@ pub fn spawn(api: Arc<ApiState>, src: Sources) -> Arc<Registry> {
+                 );
+                 if !agent_up {
+                     registry.set_agent_status(None);
+-                } else if n.is_multiple_of(SLOW_EVERY) {
++                } else if slow_due {
+                     registry.set_agent_status(agent_status().await);
+                 }
+                 let now = Instant::now();
+@@ -629,8 +637,19 @@ pub fn spawn(api: Arc<ApiState>, src: Sources) -> Arc<Registry> {
+                         panels,
+                     }
+                 };
+-                super::tick_and_publish(&api, &registry, &facts, &rfc3339_now());
+-                n = n.wrapping_add(1);
++                let changed = super::tick_and_publish(&api, &registry, &facts, &rfc3339_now());
++                if changed || !registry.settled() {
++                    api.beat.stir();
++                }
++                // a tick close behind a late start is passed over: the two a change takes stay apart
++                loop {
++                    if ticks.changed().await.is_err() {
++                        return;
++                    }
++                    if began.elapsed() >= beat::TICK / 2 {
++                        break;
++                    }
++                }
+             }
+         });
+     }
+diff --git a/1-bootstrap/crates/node111/tests/api_v1_status_services.rs b/1-bootstrap/crates/node111/tests/api_v1_status_services.rs
+index e5ea3fe..feab884 100644
+--- a/1-bootstrap/crates/node111/tests/api_v1_status_services.rs
++++ b/1-bootstrap/crates/node111/tests/api_v1_status_services.rs
+@@ -13,6 +13,7 @@
+ //! `dashboard_auth.rs`).
+ 
+ use axum::extract::connect_info::MockConnectInfo;
++use node111::daemon::beat;
+ use node111::daemon::dashboard::api_v1::{actions, auth, status};
+ use node111::daemon::dashboard::{
+     routes, serve_listener, ApiConfig, ApiState, DashboardState, OfferState, SharedState,
+@@ -1038,6 +1039,7 @@ fn registry_debounce_two_ticks_and_since() {
+     assert_eq!(a.state, L);
+     assert_eq!(a.reason_code, "healthy");
+     assert_eq!(a.detail["health"], json!({"status": 503}));
++    assert!(!reg.settled(), "it waits for its second tick, and soon");
+     // ... and flipping back cancels it
+     f.agent.health = Probe::Status(200);
+     assert!(!reg.tick(compute(&f), "2026-10-13T10:00:04Z"));
+@@ -1051,6 +1053,7 @@ fn registry_debounce_two_ticks_and_since() {
+     assert_eq!(a.since, "2026-10-13T10:00:08Z");
+     // steady state: no change, since stays
+     assert!(!reg.tick(compute(&f), "2026-10-13T10:00:10Z"));
++    assert!(reg.settled());
+     assert_eq!(
+         reg.get(ServiceId::Agent).unwrap().since,
+         "2026-10-13T10:00:08Z"
+@@ -1082,6 +1085,7 @@ fn registry_starting_grace_through_debounce() {
+         f.agent.since_spawn = Some(Duration::from_secs(s));
+         reg.tick(compute(&f), "t");
+         assert_eq!(reg.get(ServiceId::Agent).unwrap().state, S, "at {s}s");
++        assert!(!reg.settled(), "time alone ends it");
+     }
+     f.agent.since_spawn = Some(Duration::from_secs(92));
+     reg.tick(compute(&f), "t92");
+@@ -1863,7 +1867,15 @@ async fn update_check_notifies_and_reports_checking() {
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ async fn status_heartbeat_publishes_on_change_only() {
+     let n = node();
+-    let _p = status::spawn_heartbeat_every(Arc::clone(&n.api), Duration::from_millis(40));
++    let _p = status::spawn_heartbeat(Arc::clone(&n.api));
++    let ticks = beat::Driver::new(&n.api.beat);
++    tokio::spawn(async move {
++        let next = Duration::from_millis(40);
++        for n in 1..=u64::MAX {
++            ticks.send(beat::Tick { n, next });
++            tokio::time::sleep(next).await;
++        }
++    });
+     assert!(
+         wait_until(Duration::from_secs(3), || !frames(&n.api, "status")
+             .is_empty())
+diff --git a/3-intelligence/crates/agent111/src/events.rs b/3-intelligence/crates/agent111/src/events.rs
+index 4c7cda8..700dcc1 100644
+--- a/3-intelligence/crates/agent111/src/events.rs
++++ b/3-intelligence/crates/agent111/src/events.rs
+@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
+ use serde::{Deserialize, Serialize};
+ use tokio::sync::broadcast;
+ 
++use crate::store::LastWrite;
++
+ const RECENT_CAP: usize = 1000;
+ /// Trim when the file grows past this.
+ const MAX_BYTES: u64 = 1024 * 1024;
+@@ -37,6 +39,7 @@ pub struct Journal {
+ struct Inner {
+     tx: broadcast::Sender<Event>,
+     path: PathBuf,
++    last_write: LastWrite,
+     state: Mutex<State>,
+ }
+ 
+@@ -52,12 +55,19 @@ struct State {
+ impl Journal {
+     /// Open the journal at `path`, replaying whatever valid history is there.
+     pub fn new(path: PathBuf) -> Self {
++        Self::recording(path, LastWrite::default())
++    }
++
++    /// [`Journal::new`], every append's outcome recorded in `last_write` (the
++    /// store's, which `/health` reads).
++    pub fn recording(path: PathBuf, last_write: LastWrite) -> Self {
+         let (tx, _) = broadcast::channel(256);
+         let state = replay(&path);
+         Self {
+             inner: Arc::new(Inner {
+                 tx,
+                 path,
++                last_write,
+                 state: Mutex::new(state),
+             }),
+         }
+@@ -74,7 +84,9 @@ impl Journal {
+             detail,
+         };
+         if let Ok(line) = serde_json::to_string(&ev) {
+-            if append_line(&self.inner.path, &line) {
++            let written = append_line(&self.inner.path, &line);
++            self.inner.last_write.record(written);
++            if written {
+                 st.bytes += line.len() as u64 + 1;
+                 if st.bytes > MAX_BYTES {
+                     // On failure assume we are at the trim target, so the
+diff --git a/3-intelligence/crates/agent111/src/http.rs b/3-intelligence/crates/agent111/src/http.rs
+index d285929..c3cfd5a 100644
+--- a/3-intelligence/crates/agent111/src/http.rs
++++ b/3-intelligence/crates/agent111/src/http.rs
+@@ -87,25 +87,19 @@ fn host_name(host_header: &str) -> String {
+ 
+ async fn health_handler(State(s): State<Arc<AppState>>) -> Response {
+     let model = s.model.clone();
+-    let reachable = tokio::task::spawn_blocking(move || model.reachable())
+-        .await
+-        .unwrap_or(false);
++    let reachable = !model.absent_lately()
++        && tokio::task::spawn_blocking(move || model.reachable())
++            .await
++            .unwrap_or(false);
+     let components = health::Components {
+         model: reachable,
+         kb: s.kb.is_present(),
+-        state_dir: state_dir_writable(&s),
++        state_dir: s.store.takes_writes(std::time::Instant::now()),
+     };
+     let (code, body) = health::evaluate(&components);
+     (code, Json(body)).into_response()
+ }
+ 
+-fn state_dir_writable(s: &AppState) -> bool {
+-    let probe = s.store.dir().join(".health-probe");
+-    std::fs::write(&probe, b"ok")
+-        .and_then(|_| std::fs::remove_file(&probe))
+-        .is_ok()
+-}
+-
+ async fn status_handler(State(s): State<Arc<AppState>>) -> Response {
+     let model = s.model.clone();
+     let reachable = tokio::task::spawn_blocking(move || model.reachable())
+diff --git a/3-intelligence/crates/agent111/src/lib.rs b/3-intelligence/crates/agent111/src/lib.rs
+index 8a573b8..6025fa5 100644
+--- a/3-intelligence/crates/agent111/src/lib.rs
++++ b/3-intelligence/crates/agent111/src/lib.rs
+@@ -43,7 +43,7 @@ pub async fn run() -> anyhow::Result<()> {
+     let store = Arc::new(store::Store::init(&cfg.state_dir)?);
+     let kb = Arc::new(kb::Kb::open(&cfg.kb_dir));
+     let model = Arc::new(model::Client::new(&cfg.model_base, &cfg.model_id));
+-    let journal = events::Journal::new(store.events_path());
++    let journal = events::Journal::recording(store.events_path(), store.last_write());
+     let tasks = Arc::new(tasks::TaskEngine::new(
+         cfg.clone(),
+         store.clone(),
+diff --git a/3-intelligence/crates/agent111/src/model.rs b/3-intelligence/crates/agent111/src/model.rs
+index a4e7e80..9822c07 100644
+--- a/3-intelligence/crates/agent111/src/model.rs
++++ b/3-intelligence/crates/agent111/src/model.rs
+@@ -15,7 +15,8 @@
+ 
+ use std::collections::BTreeMap;
+ use std::io::{BufRead, BufReader};
+-use std::time::Duration;
++use std::sync::{Arc, Mutex, PoisonError};
++use std::time::{Duration, Instant};
+ 
+ use serde::{Deserialize, Serialize};
+ 
+@@ -119,6 +120,10 @@ pub struct Reply {
+ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+ /// Health probes stay snappy even when the main timeout is large.
+ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
++/// How long `/health` goes by a probe that found no server
++/// ([`Client::absent_lately`]). `111d` asks for `/health` as often as every
++/// 2 s, and every 10 s for `/v1/agent/status`, which always probes.
++const ABSENT_FOR: Duration = Duration::from_secs(12);
+ 
+ /// Hard caps on what a model stream may make us buffer. Exceeding any of
+ /// these is a (malformed-class) error, never a panic.
+@@ -178,6 +183,8 @@ pub struct Client {
+     model_id: String,
+     agent: ureq::Agent,
+     probe_agent: ureq::Agent,
++    /// When a probe last found no server; `None` once one answered.
++    absent_at: Arc<Mutex<Option<Instant>>>,
+ }
+ 
+ /// One agent config, shared by chat calls and health probes; only the
+@@ -206,6 +213,7 @@ impl Client {
+             model_id: model_id.into(),
+             agent: agent_with_timeout(timeout),
+             probe_agent: agent_with_timeout(timeout.min(PROBE_TIMEOUT)),
++            absent_at: Arc::default(),
+         }
+     }
+ 
+@@ -222,10 +230,24 @@ impl Client {
+     /// The probe uses its own short (≤2s) timeout, never the chat timeout.
+     pub fn reachable(&self) -> bool {
+         let url = format!("{}/health", self.base.trim_end_matches('/'));
+-        match self.probe_agent.get(&url).call() {
++        let up = match self.probe_agent.get(&url).call() {
+             Ok(resp) => resp.status().is_success(),
+             Err(_) => false,
+-        }
++        };
++        *self.absent() = (!up).then(Instant::now);
++        up
++    }
++
++    /// The last probe found no server, less than [`ABSENT_FOR`] ago: an idle
++    /// node without a model does not look for one again on every `/health`.
++    pub fn absent_lately(&self) -> bool {
++        self.absent().is_some_and(|at| at.elapsed() < ABSENT_FOR)
++    }
++
++    fn absent(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
++        self.absent_at
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
+     }
+ 
+     /// Streaming chat completion with the OpenAI tool-calling protocol.
+diff --git a/3-intelligence/crates/agent111/src/store.rs b/3-intelligence/crates/agent111/src/store.rs
+index 7769a24..6be24bf 100644
+--- a/3-intelligence/crates/agent111/src/store.rs
++++ b/3-intelligence/crates/agent111/src/store.rs
+@@ -15,11 +15,20 @@
+ //! which sends them in the chat body's `history`; nothing is written under
+ //! `conversations/` for such a turn. Only a chat body without `history` (an
+ //! older `111d`) still appends to `conversations/<id>.jsonl`.
++//!
++//! **`/health` (`state_dir`).** `111d` asks every few seconds, all day, and an
++//! idle node writes nothing (AGENTS.md: the Raspberry Pi is the floor, its disk
++//! an SD card). So [`Store::takes_writes`] goes by how the agent's last write
++//! came out ([`LastWrite`]) and by whether the probe file, written once at the
++//! agent's start, still opens for writing. Only when either says no does it
++//! write, and while that fails at most once in [`PROBE_RETRY`].
+ 
+ use std::ffi::OsStr;
+ use std::io::Write;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard};
++use std::time::{Duration, Instant};
+ 
+ use serde::{Deserialize, Serialize};
+ 
+@@ -61,9 +70,38 @@ pub struct Task {
+     pub finished_at: Option<String>,
+ }
+ 
++/// How the last write under the state dir came out: every writer of it records
++/// here ([`Store`], [`crate::events::Journal`]).
++#[derive(Debug, Clone, Default)]
++pub struct LastWrite {
++    /// When it failed; `None` when it did not.
++    failed: Arc<Mutex<Option<Instant>>>,
++}
++
++impl LastWrite {
++    pub fn record(&self, ok: bool) {
++        *self.lock() = (!ok).then(Instant::now);
++    }
++
++    fn lock(&self) -> MutexGuard<'_, Option<Instant>> {
++        self.failed.lock().unwrap_or_else(|e| e.into_inner())
++    }
++}
++
++/// While the state dir takes no write, how long `/health` waits before it
++/// tries one again (module doc).
++pub const PROBE_RETRY: Duration = Duration::from_secs(60);
++
++/// The file `/health` probes with; it stays, two bytes long.
++const PROBE_FILE: &str = ".health-probe";
++/// A probe writes this one and renames it over [`PROBE_FILE`]: a full disk
++/// cannot pass by giving the old one's block back.
++const PROBE_NEW: &str = ".health-probe.new";
++
+ #[derive(Debug, Clone)]
+ pub struct Store {
+     dir: PathBuf,
++    last_write: LastWrite,
+ }
+ 
+ impl Store {
+@@ -94,15 +132,71 @@ impl Store {
+                 "removed {removed} unfinished spool file(s) a stop mid-write left"
+             ));
+         }
+-        Ok(Self {
++        let store = Self {
+             dir: dir.to_path_buf(),
+-        })
++            last_write: LastWrite::default(),
++        };
++        store.last_write.record(store.probe());
++        Ok(store)
+     }
+ 
+     pub fn dir(&self) -> &Path {
+         &self.dir
+     }
+ 
++    /// Where the journal records its appends too.
++    pub fn last_write(&self) -> LastWrite {
++        self.last_write.clone()
++    }
++
++    /// Does the state dir take the agent's writes (module doc)? `now` is the
++    /// caller's clock.
++    pub fn takes_writes(&self, now: Instant) -> bool {
++        {
++            let mut failed = self.last_write.lock();
++            match *failed {
++                Some(at) if now.saturating_duration_since(at) < PROBE_RETRY => return false,
++                None if self.probe_file_opens() => return true,
++                // this caller makes the minute's one try; no writer waits
++                // for it on the lock
++                _ => *failed = Some(now),
++            }
++        }
++        let ok = self.probe();
++        if ok {
++            self.last_write.record(true);
++        }
++        ok
++    }
++
++    /// A look, not a write: a directory that is gone, read-only or forbidden
++    /// shows.
++    fn probe_file_opens(&self) -> bool {
++        std::fs::OpenOptions::new()
++            .write(true)
++            .open(self.dir.join(PROBE_FILE))
++            .is_ok()
++    }
++
++    /// One real write, on disk before it counts.
++    fn probe(&self) -> bool {
++        let new = self.dir.join(PROBE_NEW);
++        let written = off_the_workers(|| {
++            std::fs::File::create(&new)
++                .and_then(|f| fill(f, b"ok"))
++                .and_then(|()| std::fs::rename(&new, self.dir.join(PROBE_FILE)))
++        });
++        if written.is_err() {
++            let _ = std::fs::remove_file(&new);
++        }
++        written.is_ok()
++    }
++
++    fn recorded<T, E>(&self, written: Result<T, E>) -> Result<T, E> {
++        self.last_write.record(written.is_ok());
++        written
++    }
++
+     pub fn events_path(&self) -> PathBuf {
+         self.dir.join("events.jsonl")
+     }
+@@ -126,11 +220,13 @@ impl Store {
+     /// Append one message (OpenAI shape) to a conversation JSONL. Only a chat
+     /// body without `history` (an older `111d`) writes here (§2.3 rule 2).
+     pub fn append_conversation(&self, id: &str, message: &serde_json::Value) -> anyhow::Result<()> {
+-        let mut f = std::fs::OpenOptions::new()
++        let line = format!("{}\n", serde_json::to_string(message)?);
++        let written = std::fs::OpenOptions::new()
+             .create(true)
+             .append(true)
+-            .open(self.conversation_path(id))?;
+-        writeln!(f, "{}", serde_json::to_string(message)?)?;
++            .open(self.conversation_path(id))
++            .and_then(|mut f| f.write_all(line.as_bytes()));
++        self.recorded(written)?;
+         Ok(())
+     }
+ 
+@@ -165,22 +261,22 @@ impl Store {
+             body: body.to_string(),
+             created_at: now_rfc3339(),
+         };
+-        write_atomic(
++        self.recorded(write_atomic(
+             &self.dir.join("proposals"),
+             &format!("{}.json", p.id),
+             serde_json::to_string_pretty(&p)?.as_bytes(),
+-        )?;
++        ))?;
+         Ok(p)
+     }
+ 
+     /// Write `tasks/<id>.json` atomically (§2.4 rule 1): a rewrite replaces
+     /// the file whole, so `111d` never ingests half a task.
+     pub fn save_task(&self, task: &Task) -> anyhow::Result<()> {
+-        write_atomic(
++        self.recorded(write_atomic(
+             &self.dir.join("tasks"),
+             &format!("{}.json", task.id),
+             serde_json::to_string_pretty(&task)?.as_bytes(),
+-        )?;
++        ))?;
+         Ok(())
+     }
+ 
+@@ -316,7 +412,55 @@ fn sanitize(id: &str) -> String {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use std::time::Duration;
++
++    /// A write that fails makes `/health`'s `state_dir` false; while it is, one
++    /// real write a minute, and the first that succeeds makes it true again.
++    #[test]
++    fn a_failed_write_shows_and_a_good_probe_ends_it() {
++        let tmp = tempfile::tempdir().unwrap();
++        let dir = tmp.path().join("agent");
++        let store = Store::init(&dir).unwrap();
++        let probe = dir.join(PROBE_FILE);
++        let in_secs = |s: u64| Instant::now() + Duration::from_secs(s);
++        assert!(store.takes_writes(Instant::now()));
++
++        // the spool cannot take a file (the root these tests may run as is
++        // refused by nothing less)
++        let spool = dir.join("proposals");
++        std::fs::remove_dir(&spool).unwrap();
++        std::fs::write(&spool, b"").unwrap();
++        let save = || store.save_proposal(None, None, "fix", "t", "b");
++        assert!(save().is_err());
++        std::fs::write(&probe, b"seen").unwrap();
++        assert!(!store.takes_writes(in_secs(0)));
++        assert!(!store.takes_writes(in_secs(50)));
++        assert_eq!(std::fs::read(&probe).unwrap(), b"seen", "no write yet");
++        // a minute on the one write goes through
++        assert!(store.takes_writes(in_secs(61)));
++        assert_eq!(std::fs::read(&probe).unwrap(), b"ok");
++
++        // so does a write of the agent's own, at once
++        assert!(save().is_err());
++        assert!(!store.takes_writes(Instant::now()));
++        std::fs::remove_file(&spool).unwrap();
++        std::fs::create_dir(&spool).unwrap();
++        save().unwrap();
++        assert!(store.takes_writes(Instant::now()));
++
++        // the journal's appends count: its file is on a full disk
++        let journal = crate::events::Journal::recording(store.events_path(), store.last_write());
++        std::os::unix::fs::symlink("/dev/full", store.events_path()).unwrap();
++        journal.append("chat.done", serde_json::json!({}));
++        assert!(!store.takes_writes(Instant::now()));
++
++        // the directory is gone, then back
++        store.last_write.record(true);
++        std::fs::remove_dir_all(&dir).unwrap();
++        assert!(!store.takes_writes(in_secs(0)));
++        std::fs::create_dir(&dir).unwrap();
++        assert!(!store.takes_writes(in_secs(50)), "once a minute");
++        assert!(store.takes_writes(in_secs(61)));
++    }
+ 
+     /// With one worker, a task waiting inside [`off_the_workers`] for another
+     /// task of the same runtime still gets its answer: the worker went on
+diff --git a/3-intelligence/crates/agent111/tests/events_status.rs b/3-intelligence/crates/agent111/tests/events_status.rs
+index 830590f..3b68f47 100644
+--- a/3-intelligence/crates/agent111/tests/events_status.rs
++++ b/3-intelligence/crates/agent111/tests/events_status.rs
+@@ -9,6 +9,7 @@ mod common;
+ use std::io::{ErrorKind, Read, Write};
+ use std::net::{SocketAddr, TcpListener, TcpStream};
+ use std::path::Path;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use std::sync::Arc;
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant};
+@@ -415,6 +416,75 @@ fn health_is_503_error_when_state_dir_unusable() {
+     assert_eq!(r.json()["components"]["state_dir"], false);
+ }
+ 
++/// `111d` asks every few seconds, all day, and an idle node writes nothing
++/// (AGENTS.md: the Raspberry Pi is the floor, its disk an SD card).
++#[test]
++fn a_healthy_idle_health_writes_nothing() {
++    use std::os::unix::fs::MetadataExt;
++    let tmp = tempfile::tempdir().unwrap();
++    let state = tmp.path().join("state");
++    let srv = TestServer::start(&state, &dead_base());
++    // what a write leaves: a directory's times when a file comes or goes, a
++    // file's own
++    let stamps = || {
++        let stamp = |p: &Path| {
++            let m = std::fs::metadata(p).unwrap();
++            let times = (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
++            (p.to_path_buf(), m.ino(), times)
++        };
++        let mut all = vec![stamp(&state)];
++        for e in std::fs::read_dir(&state).unwrap() {
++            all.push(stamp(&e.unwrap().path()));
++        }
++        all.sort();
++        all
++    };
++    let before = stamps();
++    thread::sleep(Duration::from_millis(50)); // past the clock those times use
++    for _ in 0..30 {
++        let r = get(&srv, "/health");
++        assert_eq!(r.json()["components"]["state_dir"], true);
++    }
++    assert_eq!(stamps(), before);
++}
++
++/// The idle node without a model: `/health` does not look for its server every
++/// time it is asked. `/v1/agent/status` does, so one that came up shows there
++/// at the next read, and from then on in `/health`.
++#[test]
++fn health_does_not_probe_an_absent_model_server_every_time() {
++    let tmp = tempfile::tempdir().unwrap();
++    let probes = Arc::new(AtomicUsize::new(0));
++    let up = Arc::new(AtomicBool::new(false));
++    let model = {
++        let (probes, up) = (Arc::clone(&probes), Arc::clone(&up));
++        MockServer::start(move |_req, stream| {
++            probes.fetch_add(1, Ordering::SeqCst);
++            if up.load(Ordering::SeqCst) {
++                respond(stream, 200, "OK", "application/json", "{}");
++            } else {
++                respond(stream, 503, "Loading", "application/json", "{}");
++            }
++        })
++    };
++    let srv = TestServer::start(&tmp.path().join("state"), &model.url());
++    let health = || get(&srv, "/health").json()["components"]["model"].clone();
++    let status = || get(&srv, "/v1/agent/status").json()["model"]["reachable"].clone();
++    for _ in 0..5 {
++        assert_eq!(health(), false);
++    }
++    assert_eq!(probes.load(Ordering::SeqCst), 1);
++    assert_eq!(status(), false);
++    assert_eq!(probes.load(Ordering::SeqCst), 2);
++
++    up.store(true, Ordering::SeqCst);
++    assert_eq!(status(), true);
++    assert_eq!(health(), true);
++    // a server that is up is asked each time: one that goes shows at once
++    up.store(false, Ordering::SeqCst);
++    assert_eq!(health(), false);
++}
++
+ // -------------------------------------------------------- /v1/agent/status
+ 
+ #[test]

@@ -569,8 +569,6 @@ async fn ticket_flow_spent_ticket_and_remint() {
     let t1 = ticket_path(&j["url"], &fx.ph());
     let r = fx.mint_on(fx.dash, &format!("[::1]:{}", fx.dash), &[]);
     ticket_path(&r.json()["url"], &format!("[::1]:{}", fx.port));
-    let r = fx.mint_on(fx.dash, &format!("111.localhost:{}", fx.dash), &[]);
-    ticket_path(&r.json()["url"], &format!("111.localhost:{}", fx.port));
 
     // swap → host-only session cookie + redirect to entry.path
     let c1 = fx.swap(&t1);
@@ -764,22 +762,20 @@ async fn host_and_origin_matrix() {
     let c = cookie_header(&fx.open());
     let p = fx.port;
 
-    // Host: the dashboard's accepted list minus localhost, the panel's own port
-    for h in [
-        format!("127.0.0.1:{p}"),
-        format!("[::1]:{p}"),
-        format!("111.localhost:{p}"),
-        format!("111.local:{p}"),
-        format!("111-2.local:{p}"),
-    ] {
+    // Host: the dashboard's accepted list minus the names it sends on, the panel's own port
+    for h in [format!("127.0.0.1:{p}"), format!("[::1]:{p}")] {
         let r = send(p, "GET", "/", &h, &[("Cookie", &c)], None);
         assert_eq!(r.status, 200, "{h}: {}", r.body);
     }
     for h in [
         format!("localhost:{p}"),
         format!("LOCALHOST:{p}"),
+        // even with a session this name opened before: the network may answer for it
+        format!("111.localhost:{p}"),
         format!("evil.com:{p}"),
         format!("192.168.1.5:{p}"),
+        format!("111.local:{p}"),
+        format!("111-2.local:{p}"),
         "127.0.0.1:11180".to_string(),
         "127.0.0.1".to_string(),
         format!("::1:{p}"),
@@ -886,12 +882,15 @@ async fn main_listener_redirects_localhost() {
         r.header("location"),
         Some(format!("http://127.0.0.1:{d}/api/v1/panels/meshtastic/session").as_str())
     );
+    // 111.localhost is sent on the same way (Layer 4 §11 as built)
+    let r = send(d, "GET", "/", &format!("111.localhost:{d}"), &[], None);
+    assert_eq!(r.status, 308);
+    assert_eq!(
+        r.header("location"),
+        Some(format!("http://127.0.0.1:{d}/").as_str())
+    );
     // [::1] is matched bracketed and served; other hosts are untouched
-    for h in [
-        format!("[::1]:{d}"),
-        format!("127.0.0.1:{d}"),
-        "111.localhost".into(),
-    ] {
+    for h in [format!("[::1]:{d}"), format!("127.0.0.1:{d}")] {
         let r = send(d, "GET", "/api/v1/panels", &h, &[], None);
         assert_eq!(r.status, 200, "{h}");
     }
@@ -937,14 +936,10 @@ async fn response_policy_rewrites_headers() {
     check(&fx.panel("GET", &t, &[("Cookie", &c)]), "127.0.0.1");
     check(&fx.panel("GET", "/", &[]), "127.0.0.1");
     // frame-ancestors follows the request's accepted host
-    for (h, u) in [
-        (format!("[::1]:{}", fx.port), "[::1]"),
-        (format!("111.localhost:{}", fx.port), "111.localhost"),
-    ] {
-        let r = send(fx.port, "GET", "/", &h, &[("Cookie", &c)], None);
-        assert_eq!(r.status, 200);
-        check(&r, u);
-    }
+    let h = format!("[::1]:{}", fx.port);
+    let r = send(fx.port, "GET", "/", &h, &[("Cookie", &c)], None);
+    assert_eq!(r.status, 200);
+    check(&r, "[::1]");
     // the dashboard keeps its own policy (frame-ancestors 'none')
     let r = send(
         fx.dash,
@@ -1096,18 +1091,16 @@ async fn dashboard_csp_is_per_host() {
     .await;
     let d = fx.dash;
     let p = fx.port;
+    // under a LAN name this browser is a LAN visitor (`auth::on_node`): paired
+    let s111 = format!("s111={}", pair(d, &fx.api));
     let csp = |host: &str| {
-        let r = send(d, "GET", "/api/v1/panels", host, &[], None);
+        let r = send(d, "GET", "/api/v1/panels", host, &[("Cookie", &s111)], None);
         assert_eq!(r.status, 200, "{host}");
         r.header("content-security-policy").unwrap().to_string()
     };
     for (h, origin) in [
         (format!("127.0.0.1:{d}"), format!("http://127.0.0.1:{p}")),
         (format!("[::1]:{d}"), format!("http://[::1]:{p}")),
-        (
-            "111.localhost".to_string(),
-            format!("http://111.localhost:{p}"),
-        ),
         ("111.local".to_string(), format!("http://111.local:{p}")),
         (
             format!("192.168.1.5:{d}"),
@@ -1193,7 +1186,11 @@ async fn loopback_only_panels_bind_loopback() {
         send(p, "GET", "/", &h, &[("Cookie", &c)], None).problem(400, "bad_request");
     }
     // minting from a LAN dashboard host is refused (the URL could not work)
-    fx.mint_on(fx.dash, &format!("192.168.1.5:{}", fx.dash), &[])
+    let lan_host = format!("192.168.1.5:{}", fx.dash);
+    fx.mint_on(fx.dash, &lan_host, &[])
+        .problem(401, "unauthenticated");
+    let s111 = format!("s111={}", pair(fx.dash, &fx.api));
+    fx.mint_on(fx.dash, &lan_host, &[("Cookie", &s111)])
         .problem(403, "loopback_only");
     // and the panel list says where it is
     let r = send(

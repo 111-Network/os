@@ -1245,7 +1245,7 @@ fn fabric(f: &Facts) -> Computed {
             id,
             ServiceState::Error,
             "restore_pending",
-            "Identity restore floor missing: nothing is sent or received until it is set. Put this node's identity/counters file back, or restart the node and run `111 identity restore` when it asks.",
+            "Identity restore floor missing: nothing is sent or received until it is set. Put this node's own identity/counters file back if it was only moved (never an older copy), or restart the node and run `111 identity restore` when it asks.",
         )
     } else if x.store_full {
         Computed::new(

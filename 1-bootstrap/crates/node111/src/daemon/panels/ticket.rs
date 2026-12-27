@@ -21,8 +21,7 @@
 //!   generation is unchanged — bound to the generation's random nonce
 //!   ([`AuthStore::pair_generation`]), never to anything derived from the
 //!   ~39-bit code, so a leaked record reveals nothing about the live code.
-//!   The peer is matched by class: any loopback address is one class
-//!   (`111.localhost` may resolve to either `127.0.0.1` or `::1`), any other
+//!   The peer is matched by class: any loopback address is one class, any other
 //!   peer by exact address.
 //! - **Revocation:** binding loss (rotate), panel disable, LAN-off (sessions
 //!   minted while LAN sharing was on, or from a non-loopback peer, are dropped
@@ -250,7 +249,7 @@ pub fn mint_binding(
     if !auth::bearer_tokens(headers).is_empty() {
         return Err(NoBinding::Bearer);
     }
-    if auth::trusted_loopback(api, ext) {
+    if auth::trusted_loopback(api, headers, ext) {
         return Ok(Binding::Loopback {
             epoch: api.auth.pair_generation(),
         });

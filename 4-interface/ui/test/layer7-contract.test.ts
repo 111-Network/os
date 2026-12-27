@@ -82,6 +82,11 @@ describe("Layer 7 enums (the pins an enum bump touches)", () => {
     expect([...PAIR_TLS]).toEqual(["rpk", "plain", "none"]);
     expect([...REGISTRY_ANSWERS]).toEqual(["hint", "signed"]);
   });
+  it("plain `relayed` also covers a forward row with no known hub hinted, and a pair's refusal is not reported (section 5.6)", () => {
+    const text = String(schemas.MessageState!.description);
+    expect(text).toContain("Plain `relayed` (no `reason_code`) also covers");
+    expect(text).toContain("the sender is not told");
+  });
   it("MessageState stays at four (`relayed` is widened in its meaning, not its set)", () => {
     expect([...MESSAGE_STATES]).toEqual(["queued", "sent", "relayed", "delivered"]);
     expect(String(schemas.MessageState!.description)).toContain("forwarding");
@@ -333,7 +338,10 @@ describe("the Layer 7 mock answers the contract", () => {
     const patch = { carrier: { kind: "ntfy" as const, server: "https://ntfy.example.org" }, gateway: { enabled: true } };
     await r.patchSettings(patch, relayConsentOf(await fail(r.patchSettings(patch)))!.hash);
     ctl.setMeteredCapReached(true);
-    expect(await fail(r.flushCarrier())).toMatchObject({ status: 409, code: "metered_cap" });
+    const atCap = await fail(r.flushCarrier());
+    expect(atCap).toMatchObject({ status: 409, code: "metered_cap" });
+    expect(JSON.stringify(atCap)).toContain("no carrier request is made until");
+    expect(JSON.stringify(atCap)).not.toContain("nothing is sent");
     ctl.setMeteredCapReached(false);
     expect(await r.checkCarrier()).toEqual({ schema: 1, started: true });
     await clock.advanceAsync(1000, 100);
@@ -425,6 +433,29 @@ describe("the store handles `relay` and `registry`", () => {
     expect(store.getState().registry).toEqual([ROW]); // a malformed frame changes nothing
     store.applyFrame(frame("relay", { gateway: null }));
     expect(store.getState().relay).toBe(first);
+    store.detach();
+  });
+
+  it("a `relay` frame names no topic: each pair keeps the names a person's GET gave it, and nothing is asked again", async () => {
+    const { store, adapter, load, relayCalls, setStatus } = storeWith();
+    const pair = (id: string, topics: { out: string; in: string } | null, pending = 0) =>
+      ({ node_id: id.repeat(32), label: id, role: "peer", via: "carrier", tls: "none", lan: false, reachable: true, pending, reposts: 0, topics }) as const;
+    const names = { out: "111aaa", in: "111bbb" };
+    const paired = (...paired_hubs: ReturnType<typeof pair>[]) => ({ ...STATUS, paired_hubs }) as RelayStatus;
+    await store.attach(adapter);
+    store.attachRelay(load);
+    setStatus(paired(pair("ab", names)));
+    await store.refreshRelay();
+    const first = store.getState().relay;
+    store.applyFrame(frame("relay", paired(pair("ab", null))));
+    expect(store.getState().relay).toBe(first); // nothing moved: no render
+    store.applyFrame(frame("relay", paired(pair("ab", null, 2), pair("cd", null))));
+    expect(store.getState().relay?.paired_hubs).toEqual([pair("ab", names, 2), pair("cd", null)]);
+    expect(relayCalls.status).toBe(1);
+    // the GET after a changed topic secret is the one that is right
+    setStatus(paired(pair("ab", { out: "111ccc", in: "111ddd" })));
+    await store.refreshRelay();
+    expect(store.getState().relay?.paired_hubs[0]?.topics?.out).toBe("111ccc");
     store.detach();
   });
 

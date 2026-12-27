@@ -1,0 +1,2203 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs b/1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs
+index 0dc138a..129861e 100644
+--- a/1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs
++++ b/1-bootstrap/crates/node111/src/daemon/datasets/firstcopy.rs
+@@ -1,10 +1,2190 @@
+-//! Layer 8 (§7.5 (1); §7.3 (1); §7.11): T0 stub; filled by row D33.
++//! Layer 8 row D33 (`os/8-storage/README.md` §7.5 (1), §7.3 (1), §7.11; §5.1 (3)): the first copy of a
++//! dataset from the upstream a person typed, one job's work on its caller's thread (row D32's
++//! `111d-dataset`).
+ //!
+-//! The first copy from upstream, a job kind on the `111d-dataset` thread: the upstream file in
+-//! consecutive 16 MiB windows, one `get_to_file` call each sending `If-Range`; then the supplied
+-//! sha256 checked, and BLAKE3 and the sidecar computed in the same pass; both placed in the tree
+-//! (never replacing) and a draft written. Only then may the owner publish.
+-#![allow(dead_code)]
++//! **The order.** The file in consecutive windows of [`WINDOW`], one request each, into `incoming/`;
++//! one pass over it for its sha256, its BLAKE3 root and its sidecar, taken as the windows arrive when
++//! the first of them came in this run, else as one sequential read once the last one is here; the
++//! sha256 the person gave, if any, compared; then the sidecar and the file renamed into `blob/`, and
++//! the draft written.
++//!
++//! **One version of the file.** Nothing proves an upstream's bytes before the last one, so its own
++//! validator holds the windows together: every request but the first sends it as `If-Range`, and an
++//! answer of another version, or of another size, is never joined to what is held. The copy then starts
++//! over at the first byte and says so ([`Step::Over`]), once in a run: an upstream that changes again is
++//! one that cannot resume, and so is one that names no version while nobody gave a sha256, also where an
++//! earlier run was given one and ended before it was compared.
++//!
++//! **One mirror.** An `https://` upstream may redirect every request to another mirror, and each mirror
++//! names the same version its own way. So the copy first asks where the URL leads and has every window
++//! from there, in a later run too, until that mirror says it no longer has the file, or fails the first
++//! request of a later run other than by asking for time: then the URL is asked again, and what it leads
++//! to now has to be the same version, as ever. An `http://` upstream's redirect is not followed (§7.3 (2)).
++//!
++//! **A stop or a kill between any two steps** costs at most the window being fetched. `.blocks` says how
++//! many bytes of the `.part` are held, of which version, and how many of them the disk has taken for good:
++//! under the same boot, with the disk attached throughout ([`era`]), the first figure counts, else the
++//! second (§7.3 (5): the page cache may have lost the rest). It also has the file's name before the file gets it, so a run killed after the
++//! rename and before the draft asks for nothing again.
++//!
++//! **The files in `incoming/`** are named by the sha256 of the URL: the file's own is not known before
++//! the end, and a pull of the same file ([`super::pull`]) keeps its own `.part`.
++//!
++//! **Never adds** (§1 rule 2): a whole-file buffer, a hash pass over a copy that ran front to back, a
++//! thread, a timer. A window costs one write of its bytes and one of its record.
++
++use crate::daemon::datasets::pull::{self, Entry, PullError, INCOMING_DIR};
++use crate::daemon::datasets::sidecar::{
++    default_ob_log, hash_pass, Blocks, Hashes, Sidecar, SidecarError,
++};
++use crate::daemon::origin::{is_sha256_hex, BLOB_DIR};
++use crate::daemon::relay::metered::{read_boot_id, BOOT_ID_PATH};
++use crate::util::fs::read_regular;
++use crate::util::hash::sha256_bytes;
++use crate::util::http::{check_url, ByteRange, Fetcher, HttpException, RangeError, Ranged, Scheme};
++use std::ffi::CString;
++use std::fs::{self, DirBuilder, File, OpenOptions};
++use std::io::{self, ErrorKind, Read};
++use std::ops::Range;
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++use ureq::{http::Uri, ResponseExt};
++
++/// What one request asks of an upstream (§7.3 (1); default, measured at build).
++pub const WINDOW: u64 = 16 * 1024 * 1024;
++/// The disk is made to take what arrived every so many bytes, and at the end: the most a power cut
++/// costs. A smaller file has the one `fsync` of §7.11.
++const SYNC: u64 = 16 * WINDOW;
++/// How long the upstream has to take a connection and to begin an answer (default, measured at build).
++const ANSWER_TIME: Duration = Duration::from_secs(20);
++/// How often one window is asked for before the copy ends.
++const TRIES: usize = 2;
++/// The bytes, their record and the sidecar: the suffixes of [`pull::discard`].
++const PART: &str = ".part";
++const RECORD: &str = ".blocks";
++const OUTBOARD: &str = ".outboard";
++/// One link per block device, `<major>:<minor>`, to its directory.
++const BLOCK_DEVICES: &str = "/sys/dev/block";
++/// Never through a link, never waiting on a pipe, never inherited.
++const FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
++
++/// What the job hears as its copy goes on. Its answer `false` ends the copy there, with
++/// [`PullError::Stopped`] and everything held kept.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Step {
++    /// The file's size, as the upstream states it: after the first window, again after
++    /// [`Step::Over`], and first in a resume. What the free space is compared with (§4.6): the copy
++    /// never writes more.
++    Size { total: u64 },
++    /// Before every request: `bytes` will be asked for (the metered gate's question, §7.8).
++    Ask { bytes: u64 },
++    /// They came. An `Ask` with none after it failed, some of its bytes moved or none.
++    Came { bytes: u64 },
++    /// So many bytes of the file are held: at the start of a resume, then after every window.
++    Held { done: u64 },
++    /// The upstream has another version of the file by now: what was held of the old one is deleted
++    /// and the copy starts over.
++    Over,
++    /// Before each stretch of reading back what the disk holds: at most 1 MiB, no request.
++    Reading,
++}
++
++/// One first copy (§7.5 (1)).
++#[derive(Debug, Clone, Copy)]
++pub struct FirstCopy<'a> {
++    /// `state/origin/`.
++    pub origin: &'a Path,
++    /// As the person typed it: `https://`, or `http://` to a host of their choice (§7.3 (2)). Never
++    /// logged, nor part of an error's text.
++    pub url: &'a str,
++    /// The file's sha256, 64 lowercase hex digits, when the person or the mirror gave one.
++    pub sha256: Option<&'a str>,
++}
++
++impl FirstCopy<'_> {
++    /// Fetch the file, or go on where an earlier run of the same URL ended, and place it and its
++    /// sidecar in the tree. `on` hears every [`Step`]. `draft` writes the draft (§6.4) and the
++    /// holdings index from the figures the pass gave, with both files in the tree for good; a run
++    /// killed right after it calls it again. One copy of a URL at a time: the job queue's to keep.
++    ///
++    /// A file the tree already holds under the name the person gave is asked of nobody: it is read
++    /// once, for its figures.
++    ///
++    /// The errors are a pull's, with one source: [`PullError::NameMismatch`] for a file that is not
++    /// the sha256 given, [`PullError::Entry`] for one no node takes (nothing is kept of either),
++    /// [`PullError::CannotResume`] as the module says, [`PullError::Index`] for `draft`'s own.
++    pub fn run(
++        &self,
++        on: impl FnMut(Step) -> bool,
++        draft: impl FnOnce(&Entry) -> io::Result<()>,
++    ) -> Result<(), PullError> {
++        let rig = Rig {
++            window: WINDOW,
++            sync: SYNC,
++            https_only: true,
++            fault: &|_| Ok(()),
++        };
++        self.run_with(on, draft, rig)
++    }
++
++    fn run_with(
++        &self,
++        mut on: impl FnMut(Step) -> bool,
++        draft: impl FnOnce(&Entry) -> io::Result<()>,
++        rig: Rig<'_>,
++    ) -> Result<(), PullError> {
++        if self.sha256.is_some_and(|name| !is_sha256_hex(name)) {
++            return Err(PullError::NameMismatch); // no file has it
++        }
++        let (incoming, blob) = (self.origin.join(INCOMING_DIR), self.origin.join(BLOB_DIR));
++        for dir in [&incoming, &blob] {
++            DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
++        }
++        let dev = fs::metadata(&incoming)?.dev();
++        if dev != fs::metadata(&blob)?.dev() {
++            return Err(PullError::OtherFilesystem);
++        }
++        let mut run = Run {
++            copy: *self,
++            own: incoming.join(key(self.url)),
++            blob,
++            fetcher: fetcher(rig.window)?,
++            rig,
++            era: era(dev, Path::new(BLOCK_DEVICES)),
++            on: &mut on,
++            from: None,
++            heard: false,
++        };
++        let entry = run.all();
++        if matches!(entry, Err(PullError::NameMismatch | PullError::Entry(_))) {
++            let _ = discard(self.origin, self.url); // left over, it fails the same way again
++        }
++        draft(&entry?).map_err(PullError::Index)?;
++        let _ = discard(self.origin, self.url);
++        Ok(())
++    }
++}
++
++/// Delete what a first copy of `url` left in `state/origin/incoming/` (Cancel, §7.4).
++pub fn discard(origin: &Path, url: &str) -> io::Result<()> {
++    pull::discard(origin, &key(url))
++}
++
++/// The name of a copy's files in `incoming/`, before their suffix.
++fn key(url: &str) -> String {
++    sha256_bytes(format!("111/first-copy/v1\0{url}").as_bytes())
++}
++
++/// What the bytes held but not yet synced are trusted under: this boot, and this attachment of the disk
++/// that filesystem `dev` is on. A disk that left its bus and came back has lost them as a reboot loses
++/// them, maybe under the same number, but never under the same `diskseq`: the kernel numbers each disk it
++/// is given (since 5.15; 0 where `devices` has none). `None`, which no run trusts, without a boot id.
++fn era(dev: u64, devices: &Path) -> Option<String> {
++    let boot = read_boot_id(Path::new(BOOT_ID_PATH))?;
++    let device = devices.join(format!("{}:{}", libc::major(dev), libc::minor(dev)));
++    // a partition's is its disk's, one directory up
++    let seq = ["diskseq", "../diskseq"].iter().find_map(|at| {
++        let text = fs::read_to_string(device.join(at)).ok()?;
++        text.trim().parse::<u64>().ok()
++    });
++    Some(format!("{boot} {dev:x} {:x}", seq.unwrap_or(0)))
++}
++
++fn fetcher(window: u64) -> Result<Fetcher, PullError> {
++    let new = Fetcher::new(ANSWER_TIME, window);
++    let new = new.map_err(|e| PullError::NoSource(format!("{e:#}")))?;
++    Ok(new.allowing_http(HttpException::UserTypedDataset))
++}
++
++/// What a test of the copy moves and [`FirstCopy::run`] does not.
++struct Rig<'a> {
++    window: u64,
++    sync: u64,
++    /// Only an `https://` upstream is asked where it leads.
++    https_only: bool,
++    /// Called at each [`Point`], and fails there.
++    fault: &'a dyn Fn(Point) -> io::Result<()>,
++}
++
++/// What the disk is about to be asked.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Point {
++    /// To keep the `.part`, the sidecar, the names in `blob/`.
++    SyncPart,
++    SyncSidecar,
++    SyncNames,
++    /// To give one of the two its final name.
++    Rename,
++}
++
++struct Run<'a> {
++    copy: FirstCopy<'a>,
++    /// `incoming/<key>`, to be given a suffix.
++    own: PathBuf,
++    blob: PathBuf,
++    fetcher: Fetcher,
++    rig: Rig<'a>,
++    /// [`era`], now.
++    era: Option<String>,
++    on: &'a mut dyn FnMut(Step) -> bool,
++    /// Where the windows come from; `None` until the upstream was asked where it leads.
++    from: Option<String>,
++    /// Whether a window came from there in this run.
++    heard: bool,
++}
++
++/// A file being read, and still arriving while less than all of it is held.
++struct Held {
++    file: File,
++    record: Record,
++    /// Every byte came in this run: hashed as it arrives.
++    fresh: bool,
++}
++
++/// Why a copy of one version of the file ended early.
++enum Cut {
++    /// The upstream has another version.
++    Over,
++    Failed(PullError),
++}
++
++impl From<PullError> for Cut {
++    fn from(e: PullError) -> Cut {
++        Cut::Failed(e)
++    }
++}
++
++impl From<io::Error> for Cut {
++    fn from(e: io::Error) -> Cut {
++        Cut::Failed(e.into())
++    }
++}
++
++impl From<Cut> for PullError {
++    fn from(cut: Cut) -> PullError {
++        match cut {
++            Cut::Over => PullError::CannotResume,
++            Cut::Failed(e) => e,
++        }
++    }
++}
++
++/// Why no window came.
++enum Miss {
++    /// The source answers for the file, not with that part of that version:
++    /// [`RangeError::CannotResume`], or a 416 past the file's start.
++    Other(RangeError),
++    /// It does not have the file, or not for us, and says so.
++    Gone(PullError),
++    /// It asks for time (429, 503).
++    Wait,
++    Failed(PullError),
++}
++
++impl From<PullError> for Miss {
++    fn from(e: PullError) -> Miss {
++        Miss::Failed(e)
++    }
++}
++
++impl Run<'_> {
++    /// Both files in the tree for good, and their figures.
++    fn all(&mut self) -> Result<Entry, PullError> {
++        let left = self.left();
++        let named = left.as_ref().and_then(|r| r.name.clone());
++        let held = match self.copy.sha256.map(str::to_owned).or(named) {
++            Some(name) => self.tree(&name)?,
++            None => None,
++        };
++        let (entry, ours) = match held {
++            Some(entry) => (entry, false),
++            None => {
++                let entry = self.fetched(left)?;
++                match self.tree(&entry.sha256)? {
++                    Some(held) => (held, false),
++                    None => (entry, true),
++                }
++            }
++        };
++        // The sidecar first: a file in `blob/` always has its own beside it.
++        self.place_sidecar(&entry)?;
++        if ours {
++            self.place(PART, &entry.sha256)?;
++        }
++        (self.rig.fault)(Point::SyncNames)?;
++        File::open(&self.blob)?.sync_all()?;
++        Ok(entry)
++    }
++
++    fn own(&self, suffix: &str) -> PathBuf {
++        let mut own = self.own.clone().into_os_string();
++        own.push(suffix);
++        own.into()
++    }
++
++    fn step(&mut self, step: Step) -> Result<(), PullError> {
++        match (self.on)(step) {
++            true => Ok(()),
++            false => Err(PullError::Stopped),
++        }
++    }
++
++    /// The file the tree holds under `name`, read once for its figures and to see that it still has that
++    /// name; a held file is never replaced.
++    fn tree(&mut self, name: &str) -> Result<Option<Entry>, PullError> {
++        let Some(file) = open(&self.blob.join(name), false)? else {
++            return Ok(None);
++        };
++        let total = file.metadata()?.len();
++        let record = Record {
++            total,
++            held: total,
++            synced: total,
++            name: None,
++            version: None,
++            mirror: None,
++        };
++        let mut held = Held {
++            file,
++            record,
++            fresh: false,
++        };
++        self.step(Step::Size { total })?;
++        self.step(Step::Held { done: total })?;
++        let entry = self.pass(&mut held)?;
++        match entry.sha256 == name {
++            true => Ok(Some(entry)),
++            false => Err(PullError::HeldDamaged),
++        }
++    }
++
++    /// The upstream's file whole and synced in the `.part`, its sidecar beside it.
++    fn fetched(&mut self, left: Option<Record>) -> Result<Entry, PullError> {
++        let mut held = match left.map(|r| self.resume(r)).transpose()?.flatten() {
++            Some(held) => held,
++            None => self.begin()?,
++        };
++        match self.whole(&mut held) {
++            Err(Cut::Over) => {}
++            done => return Ok(done?),
++        }
++        discard(self.copy.origin, self.copy.url)?;
++        self.step(Step::Over)?;
++        let mut held = self.begin()?;
++        Ok(self.whole(&mut held)?)
++    }
++
++    /// What an earlier run left: the record alone, whatever became of the bytes.
++    fn left(&self) -> Option<Record> {
++        let (bytes, _) = read_regular(&self.own(RECORD), RECORD_LEN as u64).ok()?;
++        Record::read(&bytes, self.era.as_deref())
++    }
++
++    fn resume(&mut self, record: Record) -> Result<Option<Held>, PullError> {
++        let Some(file) = open(&self.own(PART), true)? else {
++            return Ok(None);
++        };
++        if file.metadata()?.len() < record.held {
++            return Ok(None); // not the bytes the record speaks for
++        }
++        self.from = record.mirror.clone();
++        let (total, done) = (record.total, record.held);
++        self.step(Step::Size { total })?;
++        self.step(Step::Held { done })?;
++        Ok(Some(Held {
++            file,
++            record,
++            fresh: false,
++        }))
++    }
++
++    /// The first window of whatever version the upstream has. Nothing of an earlier one stays.
++    fn begin(&mut self) -> Result<Held, PullError> {
++        let (origin, url) = (self.copy.origin, self.copy.url);
++        discard(origin, url)?;
++        let file = create(&self.own(PART))?;
++        let first = self.fetch(0, None, self.rig.window, &file);
++        let first = first.and_then(|r| r.map_err(|_| PullError::CannotResume));
++        let blocks = |r: &Ranged| Blocks::new(r.total, default_ob_log(r.total));
++        let first = first.and_then(|r| match blocks(&r) {
++            Ok(_) => Ok(r),
++            Err(e) => Err(PullError::Entry(e)),
++        });
++        if first.is_err() {
++            let _ = discard(origin, url); // bytes with no record are nobody's
++        }
++        let first = first?;
++        let (total, done) = (first.total, first.len);
++        let record = Record {
++            total,
++            held: done,
++            synced: 0,
++            name: None,
++            version: first.validator,
++            mirror: self.mirror(),
++        };
++        self.put(&record)?;
++        self.step(Step::Size { total })?;
++        self.step(Step::Held { done })?;
++        Ok(Held {
++            file,
++            record,
++            fresh: true,
++        })
++    }
++
++    /// The rest of the file, its figures, and the disk's word for both.
++    fn whole(&mut self, held: &mut Held) -> Result<Entry, Cut> {
++        let Held { record, .. } = &*held;
++        // an earlier run's name was compared with the sha256 that run was given
++        let name = self.copy.sha256.map(str::to_owned);
++        let name = name.or_else(|| record.name.clone());
++        let joined = record.total > self.rig.window.min(record.held);
++        if joined && record.version.is_none() && name.is_none() {
++            return Err(PullError::CannotResume.into()); // nothing could tell two versions apart
++        }
++        while !held.fresh && held.record.held < held.record.total {
++            self.more(held)?;
++        }
++        let entry = self.pass(held)?;
++        if name.is_some_and(|name| name != entry.sha256) {
++            return Err(PullError::NameMismatch.into());
++        }
++        held.file.set_len(entry.size)?; // another version's window may have gone past it
++        held.record.name = Some(entry.sha256.clone());
++        self.keep(held)?;
++        Ok(entry)
++    }
++
++    /// The one pass (§5.6), its sidecar written to a new `.outboard` and synced.
++    fn pass(&mut self, held: &mut Held) -> Result<Entry, Cut> {
++        let size = held.record.total;
++        let ob_log = default_ob_log(size);
++        let blocks = Blocks::new(size, ob_log).map_err(PullError::Entry)?;
++        let path = self.own(OUTBOARD);
++        remove(&path)?;
++        let sidecar = create(&path)?;
++        let mut data = Arriving {
++            run: self,
++            held,
++            at: 0,
++            end: None,
++        };
++        let done = hash_pass(&mut data, blocks, &sidecar, |_| true);
++        let Hashes {
++            sha256,
++            blake3,
++            outboard_sha256,
++        } = match (data.end, done) {
++            (Some(cut), _) => return Err(cut),
++            (None, Ok(hashes)) => hashes,
++            (None, Err(SidecarError::Read(e) | SidecarError::Write(e))) => return Err(e.into()),
++            (None, Err(e)) => return Err(PullError::Entry(e).into()),
++        };
++        (self.rig.fault)(Point::SyncSidecar)?;
++        sidecar.sync_all()?;
++        Ok(Entry {
++            size,
++            sha256,
++            blake3,
++            ob_log,
++            outboard_sha256,
++        })
++    }
++
++    /// The next window, joined only to bytes of its own version.
++    fn more(&mut self, held: &mut Held) -> Result<(), Cut> {
++        let (first, total) = (held.record.held, held.record.total);
++        let version = held.record.version.clone();
++        let bytes = self.rig.window.min(total - first);
++        let came = match self.fetch(first, version.as_deref(), bytes, &held.file)? {
++            Ok(came) if came.total == total => came,
++            Ok(_) => return Err(Cut::Over),
++            // Another version, a shorter one's end, or a source with no ranges to give: its answer to the
++            // bare question tells. What it writes is past the bytes held.
++            Err(_) => match self.fetch(first, None, bytes, &held.file)? {
++                Ok(came) if (came.total, &came.validator) == (total, &version) => came,
++                Err(RangeError::CannotResume) => return Err(PullError::CannotResume.into()),
++                _ => return Err(Cut::Over),
++            },
++        };
++        held.record.held += came.len;
++        held.record.mirror = self.mirror();
++        match held.record.held - held.record.synced >= self.rig.sync {
++            true => self.keep(held)?,
++            false => drop(self.put(&held.record)?),
++        }
++        let done = held.record.held;
++        Ok(self.step(Step::Held { done })?)
++    }
++
++    /// One window from `first` into the same place of `file`, `bytes` of it still the file's, from the
++    /// mirror in use. The inner error is [`Miss::Other`]'s. A mirror that says the file is gone, or that
++    /// fails a later run's first request, is left for wherever the upstream leads now.
++    fn fetch(
++        &mut self,
++        first: u64,
++        version: Option<&str>,
++        bytes: u64,
++        file: &File,
++    ) -> Result<Result<Ranged, RangeError>, PullError> {
++        let mut led = false;
++        loop {
++            let from = match self.from.clone() {
++                Some(from) => from,
++                None => {
++                    led = true;
++                    self.lead()?
++                }
++            };
++            let stay = led || from == self.copy.url;
++            match self.window(&from, first, version, bytes, file) {
++                Ok(came) => return Ok(Ok(came)),
++                Err(Miss::Other(e)) => return Ok(Err(e)),
++                Err(Miss::Gone(_)) if !stay => {}
++                Err(Miss::Wait) => return Err(PullError::Busy { source: 0 }),
++                Err(Miss::Failed(
++                    PullError::Offline | PullError::NoSource(_) | PullError::Busy { .. },
++                )) if !stay && !self.heard => {}
++                Err(Miss::Gone(e) | Miss::Failed(e)) => return Err(e),
++            }
++            self.from = None;
++        }
++    }
++
++    /// Ask the upstream where it leads, and have the windows from there.
++    fn lead(&mut self) -> Result<String, PullError> {
++        let https = check_url(self.copy.url, None) == Ok(Scheme::Https);
++        let mut found = (!https && self.rig.https_only).then(|| self.copy.url.to_owned());
++        for _ in 0..TRIES {
++            if found.is_some() {
++                break;
++            }
++            self.step(Step::Ask { bytes: 1 })?;
++            match landing(self.copy.url, self.rig.https_only) {
++                Ok(from) => {
++                    self.step(Step::Came { bytes: 1 })?;
++                    found = Some(from);
++                }
++                Err(e) => {
++                    if let Some(why) = never(&e) {
++                        return Err(PullError::NoSource(why.into()));
++                    }
++                }
++            }
++        }
++        self.from = found.clone();
++        found.ok_or(PullError::Offline)
++    }
++
++    /// The mirror in use, for a later run to go back to. Not one whose URL may carry a secret: such a URL
++    /// is also signed for a while only, and the upstream gives another.
++    fn mirror(&self) -> Option<String> {
++        let other = self.from.as_ref().filter(|from| *from != self.copy.url);
++        let plain = |url: &&String| url.len() <= MIRROR.len() && !url.contains(['?', '@']);
++        other.filter(plain).cloned()
++    }
++
++    fn window(
++        &mut self,
++        from: &str,
++        first: u64,
++        version: Option<&str>,
++        bytes: u64,
++        file: &File,
++    ) -> Result<Ranged, Miss> {
++        let range = ByteRange {
++            first,
++            len: self.rig.window,
++            if_range: version,
++        };
++        let no = |why: &str| PullError::NoSource(why.into());
++        let mut failed = PullError::Offline;
++        for _ in 0..TRIES {
++            self.step(Step::Ask { bytes })?;
++            failed = match self.fetcher.get_to_file(from, range, file, first) {
++                Ok(came) => {
++                    self.heard = true;
++                    self.step(Step::Came { bytes: came.len })?;
++                    return Ok(came);
++                }
++                Err(e @ RangeError::CannotResume) => return Err(Miss::Other(e)),
++                Err(e @ RangeError::Status(416)) if first > 0 => return Err(Miss::Other(e)),
++                Err(e @ RangeError::Status(403 | 404 | 410)) => {
++                    return Err(Miss::Gone(no(&e.to_string())))
++                }
++                Err(RangeError::File(e)) => return Err(PullError::Disk(e).into()),
++                Err(RangeError::Status(429 | 503)) => return Err(Miss::Wait),
++                // its own trouble or its gateway's: a pause, not the end of a copy of days
++                Err(RangeError::Status(408 | 500..=599)) => PullError::Busy { source: 0 },
++                Err(RangeError::Status(300..=399)) => {
++                    return Err(no("it redirects, which only an https URL may").into())
++                }
++                Err(RangeError::Refused(_)) => {
++                    return Err(no("its URL is neither https nor http").into())
++                }
++                Err(RangeError::Transport(e)) => match never(&e) {
++                    Some(why) => return Err(no(why).into()),
++                    None => PullError::Offline,
++                },
++                Err(RangeError::Stalled) => PullError::Offline,
++                Err(e) => no(&e.to_string()),
++            };
++        }
++        Err(failed.into())
++    }
++
++    /// The disk takes every byte held, then the record that says so. After an `fsync` that failed the
++    /// kernel may hold as clean what the disk never took, and says so once: what no earlier one covered
++    /// is asked for again.
++    fn keep(&mut self, held: &mut Held) -> Result<(), PullError> {
++        let synced = (self.rig.fault)(Point::SyncPart).and_then(|()| held.file.sync_all());
++        if let Err(e) = synced {
++            let record = &mut held.record;
++            (record.held, record.name) = (record.synced, None);
++            if self.put(record).is_err() {
++                let _ = remove(&self.own(RECORD));
++            }
++            return Err(PullError::Disk(e));
++        }
++        held.record.synced = held.record.held;
++        Ok(self.put(&held.record)?.sync_all()?)
++    }
++
++    /// The record written whole, in one write. For the node's own eyes: a mirror's URL may be a secret one.
++    fn put(&self, record: &Record) -> io::Result<File> {
++        let mut how = OpenOptions::new();
++        how.write(true).create(true).truncate(false).mode(0o600);
++        let file = how.custom_flags(FLAGS).open(self.own(RECORD))?;
++        file.write_all_at(&record.bytes(self.era.as_deref()), 0)?;
++        Ok(file)
++    }
++
++    /// The sidecar into the tree, unless the tree holds it: then the held one has to be it.
++    fn place_sidecar(&self, e: &Entry) -> Result<(), PullError> {
++        let blocks = Blocks::new(e.size, e.ob_log).map_err(PullError::Entry)?;
++        match Sidecar::open(&self.blob, &e.outboard_sha256, e.blake3, blocks) {
++            Ok(_) => Ok(()),
++            Err(SidecarError::Read(none)) if none.kind() == ErrorKind::NotFound => {
++                Ok(self.place(OUTBOARD, &e.outboard_sha256)?)
++            }
++            Err(SidecarError::Read(e)) => Err(PullError::Disk(e)),
++            Err(_) => Err(PullError::HeldDamaged),
++        }
++    }
++
++    /// Give a synced file its final name, unless the tree holds that name (§5.1 (3)): as
++    /// [`super::pull`] does, the rename itself decides, and only a filesystem that has no such rename is
++    /// looked at first.
++    fn place(&self, suffix: &str, name: &str) -> io::Result<()> {
++        let (from, to) = (self.own(suffix), self.blob.join(name));
++        let placed = (self.rig.fault)(Point::Rename).and_then(|()| rename_new(&from, &to));
++        match placed.map_err(|e| (e.raw_os_error(), e)) {
++            Ok(()) | Err((Some(libc::EEXIST), _)) => Ok(()),
++            Err((Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP), _)) => {
++                match fs::symlink_metadata(&to) {
++                    Ok(_) => Ok(()),
++                    Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(&from, &to),
++                    Err(e) => Err(e),
++                }
++            }
++            Err((_, e)) => Err(e),
++        }
++    }
++}
++
++/// Where `url` leads: the URL that answers for it, itself unless it redirects. One byte is asked for and
++/// not read. With `https_only` no step of the way is another scheme's (§7.3 (2)), as in the fetcher.
++fn landing(url: &str, https_only: bool) -> Result<String, ureq::Error> {
++    let tls = ureq::tls::TlsConfig::builder()
++        .root_certs(ureq::tls::RootCerts::WebPki)
++        .build();
++    let config = ureq::Agent::config_builder()
++        .tls_config(tls)
++        .https_only(https_only)
++        .http_status_as_error(false)
++        .timeout_global(Some(ANSWER_TIME))
++        .build();
++    let ask = ureq::Agent::new_with_config(config).get(url);
++    let answer = ask.header("Range", "bytes=0-0").call()?;
++    let from = answer.get_uri().to_string();
++    // the client writes a URL its own way (the scheme's case, no fragment)
++    let itself = url.parse::<Uri>().is_ok_and(|url| url.to_string() == from);
++    Ok(match answer.status().is_success() && !itself {
++        true => from,
++        false => url.to_owned(), // an error the first window hears again
++    })
++}
++
++/// Why an upstream will not answer later either, where the failure is not the network's. The URL is not
++/// in the text.
++fn never(e: &ureq::Error) -> Option<&'static str> {
++    match e {
++        ureq::Error::RequireHttpsOnly(_) => Some("it redirects to a URL that is not https"),
++        ureq::Error::TooManyRedirects => Some("it redirects too often"),
++        ureq::Error::BadUri(_) | ureq::Error::Http(_) => Some("its URL is not one"),
++        ureq::Error::Rustls(e) => untrusted(e),
++        // how the handshake's own errors arrive
++        ureq::Error::Io(e) => untrusted(e.get_ref()?.downcast_ref()?),
++        _ => None,
++    }
++}
++
++/// [`never`], of what TLS found. A certificate that is valid only from later on is most often this node's
++/// clock, not set yet after a power cut.
++fn untrusted(e: &rustls::Error) -> Option<&'static str> {
++    use rustls::{AlertDescription::*, CertificateError::*, Error::*};
++    match e {
++        InvalidCertificate(NotValidYet | NotValidYetContext { .. }) => None,
++        InvalidCertificate(_) => Some("its certificate is not one this node trusts"),
++        PeerIncompatible(_) | AlertReceived(HandshakeFailure | ProtocolVersion) => {
++            Some("it speaks no TLS that this node does")
++        }
++        _ => None,
++    }
++}
++
++/// The bytes of a file front to back for [`hash_pass`]: read from the disk, the next window asked for
++/// when the pass has come to its first byte.
++struct Arriving<'r, 'a> {
++    run: &'r mut Run<'a>,
++    held: &'r mut Held,
++    at: u64,
++    /// Why no more bytes came.
++    end: Option<Cut>,
++}
++
++impl Arriving<'_, '_> {
++    fn next(&mut self, buf: &mut [u8]) -> Result<usize, Cut> {
++        if self.at == self.held.record.total {
++            return Ok(0);
++        }
++        if self.at == self.held.record.held {
++            self.run.more(self.held)?;
++        }
++        if !self.held.fresh {
++            self.run.step(Step::Reading)?;
++        }
++        let there = self.held.record.held - self.at;
++        let n = usize::try_from(there).map_or(buf.len(), |there| there.min(buf.len()));
++        self.held.file.read_exact_at(&mut buf[..n], self.at)?;
++        self.at += n as u64;
++        Ok(n)
++    }
++}
++
++impl Read for Arriving<'_, '_> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        self.next(buf).map_err(|cut| {
++            self.end = Some(cut);
++            io::Error::other("no more data")
++        })
++    }
++}
++
++/// `.blocks` of a first copy (§5.1): what of its `.part` is held, and of which version of the file.
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct Record {
++    /// The file's size, as the upstream stated it.
++    total: u64,
++    /// The bytes held, from the first one on.
++    held: u64,
++    /// Those an `fsync` covered.
++    synced: u64,
++    /// The file's sha256, once all of it is held and hashed.
++    name: Option<String>,
++    /// The upstream's validator, [`Ranged::validator`].
++    version: Option<String>,
++    /// [`Run::mirror`].
++    mirror: Option<String>,
++}
++
++const MAGIC: &[u8; 8] = b"111cpy\0\x01";
++const TOTAL: Range<usize> = 8..16;
++const HELD: Range<usize> = 16..24;
++const SYNCED: Range<usize> = 24..32;
++/// The four texts, zeros after each and for none: the [`era`] of the run that wrote it, which begins with
++/// the boot id (§7.3 (5)), the name in hex, the version ([`Ranged`] gives none longer), the mirror.
++const ERA: Range<usize> = 32..104;
++const NAME: Range<usize> = 104..168;
++const VERSION: Range<usize> = 168..424;
++const MIRROR: Range<usize> = 424..RECORD_LEN;
++/// Within one page: a kill leaves the old record or the new one.
++const RECORD_LEN: usize = 2048;
++
++impl Record {
++    fn bytes(&self, era: Option<&str>) -> [u8; RECORD_LEN] {
++        let mut out = [0; RECORD_LEN];
++        out[..MAGIC.len()].copy_from_slice(MAGIC);
++        out[TOTAL].copy_from_slice(&self.total.to_le_bytes());
++        out[HELD].copy_from_slice(&self.held.to_le_bytes());
++        out[SYNCED].copy_from_slice(&self.synced.to_le_bytes());
++        for (at, text) in [
++            (ERA, era),
++            (NAME, self.name.as_deref()),
++            (VERSION, self.version.as_deref()),
++            (MIRROR, self.mirror.as_deref()),
++        ] {
++            let text = text.unwrap_or_default().as_bytes();
++            if let Some(room) = out[at].get_mut(..text.len()) {
++                room.copy_from_slice(text);
++            }
++        }
++        out
++    }
++
++    /// What a run under `era` may trust of it, or `None` when that is nothing.
++    fn read(bytes: &[u8], era: Option<&str>) -> Option<Record> {
++        if bytes.len() != RECORD_LEN || !bytes.starts_with(MAGIC) {
++            return None;
++        }
++        let number = |at: Range<usize>| bytes[at].try_into().map(u64::from_le_bytes).ok();
++        let (total, held, synced) = (number(TOTAL)?, number(HELD)?, number(SYNCED)?);
++        if held > total || synced > held {
++            return None;
++        }
++        let text = |at: Range<usize>| {
++            let text = bytes[at].split(|b| *b == 0).next()?;
++            let text = std::str::from_utf8(text).ok()?;
++            (!text.is_empty()).then(|| text.to_owned())
++        };
++        let same = era.is_some() && text(ERA).as_deref() == era;
++        let held = if same { held } else { synced };
++        (held > 0).then(|| Record {
++            total,
++            held,
++            synced,
++            name: text(NAME).filter(|name| held == total && is_sha256_hex(name)),
++            version: text(VERSION),
++            mirror: text(MIRROR).filter(|url| check_url(url, None).is_ok()),
++        })
++    }
++}
++
++/// The regular file at `path` to read, or also to `write`; `None` when nothing is there.
++fn open(path: &Path, write: bool) -> io::Result<Option<File>> {
++    let mut how = OpenOptions::new();
++    match how.read(true).write(write).custom_flags(FLAGS).open(path) {
++        Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
++        Ok(_) => Err(io::Error::new(
++            ErrorKind::InvalidInput,
++            "not a regular file",
++        )),
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
++        Err(e) => Err(e),
++    }
++}
++
++/// A new file at `path`, where nothing may be.
++fn create(path: &Path) -> io::Result<File> {
++    let mut how = OpenOptions::new();
++    how.read(true).write(true).create_new(true).mode(0o644);
++    how.custom_flags(FLAGS).open(path)
++}
++
++fn remove(path: &Path) -> io::Result<()> {
++    match fs::remove_file(path) {
++        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
++        _ => Ok(()),
++    }
++}
++
++/// `renameat2(…, RENAME_NOREPLACE)` by number, musl's libc having no wrapper for it.
++fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
++    /// `linux/fs.h`.
++    const RENAME_NOREPLACE: libc::c_uint = 1;
++    let c = |p: &Path| CString::new(p.as_os_str().as_bytes());
++    let (from, to) = (c(from)?, c(to)?);
++    // SAFETY: two NUL-terminated paths that outlive the call; the kernel only reads them.
++    let r = unsafe {
++        libc::syscall(
++            libc::SYS_renameat2,
++            libc::AT_FDCWD,
++            from.as_ptr(),
++            libc::AT_FDCWD,
++            to.as_ptr(),
++            RENAME_NOREPLACE,
++        )
++    };
++    match r {
++        0 => Ok(()),
++        _ => Err(io::Error::last_os_error()),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    //! Against in-process upstreams on loopback sockets, which log what they are asked and answer each
++    //! request as they are told ([`Say`]). The windows are small ones, except in the first test. A run is
++    //! killed by an unwind out of one of its callbacks: like a kill it runs none of the copy's own code.
++    use super::*;
++    use std::cell::{Cell, RefCell};
++    use std::net::{TcpListener, TcpStream};
++    use std::os::unix::fs::{symlink, PermissionsExt};
++    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
++    use std::sync::{Arc, Mutex};
++
++    const W: u64 = 64 * 1024;
++    /// Six windows, the last one short.
++    const SIZE: u64 = 5 * W + 4321;
++
++    // ------------------------------------------------------------ the upstreams
++
++    /// One version of a file, and the `ETag` it goes by.
++    #[derive(Clone)]
++    struct Version(Arc<Vec<u8>>, Option<&'static str>);
++
++    fn version(size: u64, tag: &'static str) -> Version {
++        let mut data = vec![0; size as usize];
++        let noise = blake3::Hasher::new_derive_key(tag);
++        noise.finalize_xof().fill(&mut data);
++        Version(Arc::new(data), Some(tag))
++    }
++
++    impl Version {
++        fn figures(&self) -> Figures {
++            let size = self.0.len() as u64;
++            let ob_log = default_ob_log(size);
++            let blocks = Blocks::new(size, ob_log).unwrap();
++            let hashes = hash_pass(&self.0[..], blocks, io::sink(), |_| true).unwrap();
++            (
++                size,
++                hashes.sha256,
++                hashes.blake3,
++                ob_log,
++                hashes.outboard_sha256,
++            )
++        }
++
++        fn sha256(&self) -> String {
++            sha256_bytes(&self.0)
++        }
++    }
++
++    type Figures = (u64, String, blake3::Hash, u8, String);
++
++    fn figures(e: &Entry) -> Figures {
++        let (sha256, outboard) = (e.sha256.clone(), e.outboard_sha256.clone());
++        (e.size, sha256, e.blake3, e.ob_log, outboard)
++    }
++
++    #[derive(Debug, Clone, PartialEq)]
++    struct Ask {
++        first: u64,
++        len: u64,
++        if_range: Option<String>,
++    }
++
++    fn ask(first: u64, len: u64, if_range: Option<&str>) -> Ask {
++        let if_range = if_range.map(str::to_owned);
++        Ask {
++            first,
++            len,
++            if_range,
++        }
++    }
++
++    enum Say {
++        /// What an honest server says that has this version.
++        Have(Version),
++        /// The same from one that does not know `If-Range`.
++        Deaf(Version),
++        /// 200 and the whole file, whatever is asked.
++        Whole(Version),
++        /// The first window of a file said to be this long.
++        Claim(u64),
++        Status(u16),
++        To(String),
++        /// The connection closed, no answer.
++        Cut,
++    }
++    use Say::*;
++
++    struct Upstream {
++        url: String,
++        log: Arc<Mutex<Vec<Ask>>>,
++    }
++
++    impl Upstream {
++        /// `says` gets each request and how many came before it.
++        fn new(says: impl Fn(&Ask, usize) -> Say + Send + Sync + 'static) -> Upstream {
++            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++            let url = format!("http://{}/f.zim", listener.local_addr().unwrap());
++            let log = Arc::new(Mutex::new(Vec::new()));
++            let served = (Arc::new(says), log.clone());
++            std::thread::spawn(move || {
++                for conn in listener.incoming() {
++                    let (says, log) = served.clone();
++                    std::thread::spawn(move || serve(conn.unwrap(), &*says, &log));
++                }
++            });
++            Upstream { url, log }
++        }
++
++        fn of(version: &Version) -> Upstream {
++            let version = version.clone();
++            Upstream::new(move |_, _| Have(version.clone()))
++        }
++
++        /// What it was asked since the last look.
++        fn asked(&self) -> Vec<Ask> {
++            std::mem::take(&mut *self.log.lock().unwrap())
++        }
++
++        /// The windows asked for since the last look, by their number, each request a whole one.
++        fn windows(&self) -> Vec<u64> {
++            let asked = self.asked();
++            let whole = |a: &&Ask| a.len == W && a.first % W == 0;
++            assert_eq!(asked.iter().filter(whole).count(), asked.len(), "{asked:?}");
++            asked.iter().map(|a| a.first / W).collect()
++        }
++    }
++
++    fn serve(mut conn: TcpStream, says: &dyn Fn(&Ask, usize) -> Say, log: &Mutex<Vec<Ask>>) {
++        use std::io::Write;
++        loop {
++            let (mut head, mut byte) = (Vec::new(), [0u8]);
++            while !head.ends_with(b"\r\n\r\n") {
++                if conn.read(&mut byte).unwrap_or(0) == 0 {
++                    return;
++                }
++                head.push(byte[0]);
++            }
++            let head = String::from_utf8(head).unwrap();
++            let said = |name: &str| {
++                let mut lines = head.lines().filter_map(|l| l.split_once(": "));
++                let found = lines.find(|(n, _)| n.eq_ignore_ascii_case(name));
++                found.map(|(_, v)| v.to_owned())
++            };
++            let range = said("range").unwrap();
++            let (first, last) = range["bytes=".len()..].split_once('-').unwrap();
++            let first: u64 = first.parse().unwrap();
++            let len = last.parse::<u64>().unwrap() + 1 - first;
++            let asked = ask(first, len, said("if-range").as_deref());
++            let before = {
++                let mut log = log.lock().unwrap();
++                log.push(asked.clone());
++                log.len() - 1
++            };
++            let say = says(&asked, before);
++            let deaf = matches!(say, Deaf(_));
++            let (code, more, body) = match say {
++                Cut => return,
++                Status(code) => (code, String::new(), Vec::new()),
++                To(url) => (302, format!("Location: {url}\r\n"), Vec::new()),
++                Claim(total) => {
++                    let range = format!("Content-Range: bytes 0-{}/{total}\r\n", len - 1);
++                    (206, range, vec![0; len as usize])
++                }
++                Whole(v) => (200, etag(&v), v.0.to_vec()),
++                Have(v) | Deaf(v) => {
++                    let total = v.0.len() as u64;
++                    let other = asked.if_range.is_some() && asked.if_range.as_deref() != v.1;
++                    match (first + len).min(total) {
++                        _ if other && !deaf => (200, etag(&v), v.0.to_vec()),
++                        _ if first >= total => (416, String::new(), Vec::new()),
++                        end => {
++                            let range = format!("Content-Range: bytes {first}-{}/{total}", end - 1);
++                            let body = v.0[first as usize..end as usize].to_vec();
++                            (206, format!("{range}\r\n{}", etag(&v)), body)
++                        }
++                    }
++                }
++            };
++            let length = body.len();
++            let head = format!("HTTP/1.1 {code} So\r\nContent-Length: {length}\r\n{more}\r\n");
++            let sent = conn.write_all(head.as_bytes());
++            if sent.and_then(|()| conn.write_all(&body)).is_err() {
++                return;
++            }
++        }
++    }
++
++    fn etag(v: &Version) -> String {
++        v.1.map_or(String::new(), |tag| format!("ETag: {tag}\r\n"))
++    }
++
++    // ------------------------------------------------------------ the node
++
++    /// `state/origin/` of the hub that copies.
++    struct Node(tempfile::TempDir);
++
++    /// What one run did.
++    #[derive(Debug)]
++    struct Ran {
++        end: Result<(), PullError>,
++        steps: Vec<Step>,
++        points: Vec<Point>,
++        drafts: Vec<Figures>,
++    }
++
++    impl Ran {
++        fn readings(&self) -> usize {
++            self.steps.iter().filter(|s| **s == Step::Reading).count()
++        }
++
++        fn overs(&self) -> usize {
++            self.steps.iter().filter(|s| **s == Step::Over).count()
++        }
++    }
++
++    /// How a run is made to go wrong; the default lets it be.
++    struct Plan<'a> {
++        sha256: Option<&'a str>,
++        /// `false` stops the copy at that step.
++        on: &'a dyn Fn(Step) -> bool,
++        fault: &'a dyn Fn(Point) -> io::Result<()>,
++        /// How many steps and points it lives through.
++        kill: usize,
++        https_only: bool,
++    }
++
++    impl Default for Plan<'_> {
++        fn default() -> Self {
++            Plan {
++                sha256: None,
++                on: &|_| true,
++                fault: &|_| Ok(()),
++                kill: usize::MAX,
++                https_only: true,
++            }
++        }
++    }
++
++    impl Node {
++        fn new() -> Node {
++            Node(tempfile::tempdir().unwrap())
++        }
++
++        /// `None` when it was killed.
++        fn lives(&self, url: &str, plan: Plan) -> Option<Ran> {
++            let (steps, points) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
++            let (drafts, left) = (RefCell::new(Vec::new()), Cell::new(plan.kill));
++            let tick = || match left.get() {
++                0 => resume_unwind(Box::new(())),
++                n => left.set(n - 1),
++            };
++            let on = |step| {
++                steps.borrow_mut().push(step);
++                tick();
++                (plan.on)(step)
++            };
++            let fault = |point| {
++                points.borrow_mut().push(point);
++                tick();
++                (plan.fault)(point)
++            };
++            let draft = |e: &Entry| {
++                self.holds(e); // both, before the draft says so
++                drafts.borrow_mut().push(figures(e));
++                Ok(())
++            };
++            let copy = FirstCopy {
++                origin: self.0.path(),
++                url,
++                sha256: plan.sha256,
++            };
++            let rig = Rig {
++                window: W,
++                sync: 2 * W,
++                https_only: plan.https_only,
++                fault: &fault,
++            };
++            let end = catch_unwind(AssertUnwindSafe(|| copy.run_with(on, draft, rig))).ok()?;
++            Some(Ran {
++                end,
++                steps: steps.take(),
++                points: points.take(),
++                drafts: drafts.take(),
++            })
++        }
++
++        fn run(&self, url: &str, plan: Plan) -> Ran {
++            self.lives(url, plan).unwrap()
++        }
++
++        /// A node whose first run was stopped with so many windows of `from`'s file held.
++        fn left(from: &Upstream, windows: u64) -> Node {
++            let node = Node::new();
++            let at = Step::Held { done: windows * W };
++            let stop = Plan {
++                on: &|s| s != at,
++                ..Plan::default()
++            };
++            let ran = node.run(&from.url, stop);
++            assert!(matches!(ran.end, Err(PullError::Stopped)), "{ran:?}");
++            from.asked();
++            node
++        }
++
++        /// The whole file and its sidecar are in the tree, under names that are theirs.
++        fn holds(&self, e: &Entry) {
++            let blob = self.0.path().join(BLOB_DIR);
++            let file = File::open(blob.join(&e.sha256)).unwrap();
++            assert_eq!(file.metadata().unwrap().len(), e.size);
++            let blocks = Blocks::new(e.size, e.ob_log).unwrap();
++            let sidecar = Sidecar::open(&blob, &e.outboard_sha256, e.blake3, blocks).unwrap();
++            assert!((0..blocks.count()).all(|n| sidecar.check_block(&file, n).unwrap()));
++            assert_eq!(
++                sha256_bytes(&fs::read(blob.join(&e.sha256)).unwrap()),
++                e.sha256
++            );
++        }
++
++        fn own(&self, url: &str, suffix: &str) -> PathBuf {
++            let name = format!("{}{suffix}", key(url));
++            self.0.path().join(INCOMING_DIR).join(name)
++        }
++
++        fn names(&self, dir: &str) -> Vec<String> {
++            let all = fs::read_dir(self.0.path().join(dir)).unwrap();
++            let name = |e: io::Result<fs::DirEntry>| e.unwrap().file_name().into_string().unwrap();
++            all.map(name).collect()
++        }
++
++        /// The run ended well: one draft with `v`'s figures, nothing left in `incoming/`.
++        fn has(&self, v: &Version, ran: &Ran) {
++            assert!(ran.end.is_ok(), "{ran:?}");
++            assert_eq!(ran.drafts, [v.figures()]);
++            assert_eq!(self.names(INCOMING_DIR), [""; 0]);
++        }
++
++        /// It did not: no draft, and nothing in the tree.
++        fn has_none(&self, ran: &Ran) {
++            assert_eq!(ran.drafts, []);
++            assert_eq!(self.names(BLOB_DIR), [""; 0]);
++        }
++    }
++
++    const V1: &str = "\"v1\"";
++    const V2: &str = "\"v2\"";
++
++    // ------------------------------------------------------------ the tests
++
++    /// §18.2 G15 (12), as production runs it: every request one 16 MiB window, each but the first under the
++    /// first one's validator, and no byte read back when they came front to back.
++    #[test]
++    fn every_request_is_one_window_and_nothing_is_read_twice() {
++        const { assert!(WINDOW == 16 * 1024 * 1024) };
++        let v = version(WINDOW + 4321, V1);
++        let (node, up) = (Node::new(), Upstream::of(&v));
++        let copy = FirstCopy {
++            origin: node.0.path(),
++            url: &up.url,
++            sha256: Some(&v.sha256()),
++        };
++        let (mut steps, mut drafts) = (Vec::new(), Vec::new());
++        let on = |step| {
++            steps.push(step);
++            true
++        };
++        copy.run(on, |e| {
++            node.holds(e);
++            drafts.push(figures(e));
++            Ok(())
++        })
++        .unwrap();
++        let asked = [ask(0, WINDOW, None), ask(WINDOW, WINDOW, Some(V1))];
++        assert_eq!(up.asked(), asked);
++        let total = WINDOW + 4321;
++        let expected = [
++            Step::Ask { bytes: WINDOW },
++            Step::Came { bytes: WINDOW },
++            Step::Size { total },
++            Step::Held { done: WINDOW },
++            Step::Ask { bytes: 4321 },
++            Step::Came { bytes: 4321 },
++            Step::Held { done: total },
++        ];
++        assert_eq!(steps, expected);
++        assert_eq!(drafts, [v.figures()]);
++        assert_eq!(node.names(INCOMING_DIR), [""; 0]);
++        let sidecar = node.0.path().join(BLOB_DIR).join(&drafts[0].4);
++        assert_eq!(sidecar.metadata().unwrap().len(), 4 * 64);
++    }
++
++    /// A restart costs no window that was held, and one sequential read of the file.
++    #[test]
++    fn a_resume_asks_for_the_rest_and_reads_the_file_once() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        for held in 1..=5 {
++            let node = Node::left(&up, held);
++            let ran = node.run(&up.url, Plan::default());
++            node.has(&v, &ran);
++            let (total, done) = (SIZE, held * W);
++            let start = [Step::Size { total }, Step::Held { done }];
++            assert_eq!(ran.steps[..2], start);
++            assert_eq!(ran.readings(), 1, "a file of less than 1 MiB, one read");
++            let rest = up.asked();
++            assert!(rest.iter().all(|a| a.if_range.as_deref() == Some(V1)));
++            let rest: Vec<u64> = rest.iter().map(|a| a.first / W).collect();
++            assert_eq!(rest, (held..6).collect::<Vec<_>>());
++        }
++    }
++
++    /// Killed at any step or before any `fsync` and rename, or stopped at any step: nothing in the tree is
++    /// wrong or alone, and the next run ends well with at most one window asked for twice.
++    #[test]
++    fn a_kill_or_a_stop_anywhere_costs_one_window_at_most() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        let sha256 = v.sha256();
++        for sha256 in [None, Some(sha256.as_str())] {
++            for kill in 0.. {
++                let node = Node::new();
++                let killed = Plan {
++                    sha256,
++                    kill,
++                    ..Plan::default()
++                };
++                let first = node.lives(&up.url, killed);
++                let asked = up.windows();
++                if let Some(ran) = first {
++                    node.has(&v, &ran);
++                    assert!(kill > 20, "not killed at {kill}");
++                    break;
++                }
++                let tree = node.names(BLOB_DIR);
++                let whole = tree.contains(&v.sha256());
++                assert!(!whole || tree.contains(&v.figures().4), "{kill}: {tree:?}");
++                let again = Plan {
++                    sha256,
++                    ..Plan::default()
++                };
++                let ran = node.run(&up.url, again);
++                node.has(&v, &ran);
++                let more = up.windows();
++                assert!(
++                    asked.len() + more.len() <= 6 + 1,
++                    "{kill}: {asked:?} {more:?}"
++                );
++                assert!(!whole || more.is_empty(), "{kill}: all held, {more:?}");
++            }
++        }
++        for stop in 0.. {
++            let (node, n) = (Node::new(), Cell::new(0));
++            let on = |_| n.replace(n.get() + 1) != stop;
++            let stopped = Plan {
++                on: &on,
++                ..Plan::default()
++            };
++            let ran = node.run(&up.url, stopped);
++            let asked = up.windows();
++            if ran.end.is_ok() {
++                assert!(stop > 15, "not stopped at {stop}");
++                break;
++            }
++            assert!(matches!(ran.end, Err(PullError::Stopped)), "{ran:?}");
++            node.has_none(&ran);
++            node.has(&v, &node.run(&up.url, Plan::default()));
++            let more = up.windows();
++            assert!(
++                asked.len() + more.len() <= 6 + 1,
++                "{stop}: {asked:?} {more:?}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_file_that_is_not_the_sha256_given_leaves_nothing() {
++        let (v, other) = (version(SIZE, V1), version(SIZE, V2).sha256());
++        let up = Upstream::of(&v);
++        for held in [0, 3] {
++            let node = match held {
++                0 => Node::new(),
++                n => Node::left(&up, n),
++            };
++            let wrong = Plan {
++                sha256: Some(&other),
++                ..Plan::default()
++            };
++            let ran = node.run(&up.url, wrong);
++            assert!(matches!(ran.end, Err(PullError::NameMismatch)), "{ran:?}");
++            node.has_none(&ran);
++            assert_eq!(node.names(INCOMING_DIR), [""; 0]);
++        }
++        let node = Node::new();
++        up.asked();
++        for no_name in ["", "../../x", &other.to_uppercase()] {
++            let plan = Plan {
++                sha256: Some(no_name),
++                ..Plan::default()
++            };
++            let ran = node.run(&up.url, plan);
++            assert!(matches!(ran.end, Err(PullError::NameMismatch)), "{ran:?}");
++        }
++        assert_eq!(up.asked(), []);
++    }
++
++    /// The upstream's file replaced by another one after three windows, in the run and between two, by an
++    /// honest server and by one that ignores `If-Range`: the copy starts over once, says so, and is the
++    /// new file's alone. A shorter one's 416 is not the end of the old one.
++    #[test]
++    fn another_version_is_never_joined_to_what_is_held() {
++        let old = version(SIZE, V1);
++        for new in [SIZE, SIZE + W, SIZE - 1, 2 * W + 5, 9].map(|size| version(size, V2)) {
++            for deaf in [false, true] {
++                let serve = |changed: usize| {
++                    let (old, new) = (old.clone(), new.clone());
++                    Upstream::new(move |_, before| match before >= changed {
++                        true if deaf => Deaf(new.clone()),
++                        true => Have(new.clone()),
++                        false => Have(old.clone()),
++                    })
++                };
++                let in_one = serve(3);
++                let node = Node::new();
++                let ran = node.run(&in_one.url, Plan::default());
++                node.has(&new, &ran);
++                assert_eq!(ran.overs(), 1);
++                assert_eq!(ran.readings(), 0);
++
++                let between = serve(3);
++                let node = Node::left(&between, 3);
++                between.log.lock().unwrap().extend(vec![ask(0, W, None); 3]);
++                let ran = node.run(&between.url, Plan::default());
++                node.has(&new, &ran);
++                assert_eq!(ran.overs(), 1);
++            }
++        }
++    }
++
++    /// Without a validator the sizes and the sha256 given are all there is: a file of another size is
++    /// another version, one that names nothing while nobody gave a sha256 is not joined at all.
++    #[test]
++    fn a_source_that_names_no_version_needs_the_sha256() {
++        let nameless = |size, seed| Version(version(size, seed).0, None);
++        let (old, new) = (nameless(SIZE, V1), nameless(SIZE + 9, V2));
++        let up = Upstream::of(&old);
++        let node = Node::new();
++        let ran = node.run(&up.url, Plan::default());
++        assert!(matches!(ran.end, Err(PullError::CannotResume)), "{ran:?}");
++        node.has_none(&ran);
++        assert_eq!(up.windows(), [0]);
++        let one = nameless(W, V1);
++        let small = Node::new();
++        small.has(&one, &small.run(&Upstream::of(&one).url, Plan::default()));
++
++        let sha256 = old.sha256();
++        let given = || Plan {
++            sha256: Some(&sha256),
++            ..Plan::default()
++        };
++        node.has(&old, &node.run(&up.url, given()));
++
++        let after = new.clone();
++        let up = Upstream::new(move |_, before| {
++            let now = if before < 2 { &old } else { &after };
++            Have(now.clone())
++        });
++        let sha256 = new.sha256();
++        let plan = Plan {
++            sha256: Some(&sha256),
++            ..Plan::default()
++        };
++        let ran = Node::new().run(&up.url, plan);
++        assert!(ran.end.is_ok() && ran.overs() == 1, "{ran:?}");
++        assert_eq!(ran.drafts, [new.figures()]);
++    }
++
++    /// So it stays when the run that was given one ended before it was compared: whole or not, what was joined
++    /// on sizes alone is nobody's file until somebody names it.
++    #[test]
++    fn what_was_joined_under_a_sha256_is_not_taken_without_one() {
++        let nameless = |seed| Version(version(SIZE, seed).0, None);
++        let (old, new) = (nameless(V1), nameless(V2));
++        let (sha256, first) = (old.sha256(), old.clone());
++        let mixed = Upstream::new(move |_, before| match before < 3 {
++            true => Have(first.clone()),
++            false => Have(new.clone()),
++        });
++        let given = |on, fault| Plan {
++            sha256: Some(&sha256),
++            on,
++            fault,
++            ..Plan::default()
++        };
++        let well: &dyn Fn(Point) -> io::Result<()> = &|_| Ok(());
++        let ends: &dyn Fn(Step) -> bool = &|s| s != Step::Held { done: SIZE };
++        let one = Upstream::of(&old);
++        for up in [&mixed, &one] {
++            let node = Node::new();
++            let ran = node.run(&up.url, given(ends, well));
++            assert!(matches!(ran.end, Err(PullError::Stopped)), "{ran:?}");
++            assert_eq!(up.windows(), [0, 1, 2, 3, 4, 5]);
++            let ran = node.run(&up.url, Plan::default());
++            assert!(matches!(ran.end, Err(PullError::CannotResume)), "{ran:?}");
++            node.has_none(&ran);
++            // nothing is lost by it
++            let ran = node.run(&up.url, given(&|_| true, well));
++            match up.url == one.url {
++                true => node.has(&old, &ran),
++                false => assert!(matches!(ran.end, Err(PullError::NameMismatch)), "{ran:?}"),
++            }
++            assert_eq!(up.asked(), []);
++        }
++
++        // compared once, it has its name, and only as long as it is that file
++        let full = |point| match point {
++            Point::Rename => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
++            _ => Ok(()),
++        };
++        for damaged in [false, true] {
++            let node = Node::new();
++            let ran = node.run(&one.url, given(&|_| true, &full));
++            assert!(matches!(ran.end, Err(PullError::Disk(_))), "{ran:?}");
++            if damaged {
++                let part = OpenOptions::new()
++                    .write(true)
++                    .open(node.own(&one.url, PART));
++                part.unwrap().write_all_at(&[!old.0[7]], 7).unwrap();
++            }
++            let ran = node.run(&one.url, Plan::default());
++            match damaged {
++                false => node.has(&old, &ran),
++                true => {
++                    assert!(matches!(ran.end, Err(PullError::NameMismatch)), "{ran:?}");
++                    node.has_none(&ran);
++                }
++            }
++        }
++
++        // one answer was never joined to anything
++        let small = Version(version(W, V1).0, None);
++        let up = Upstream::of(&small);
++        let node = Node::left(&up, 1);
++        node.has(&small, &node.run(&up.url, Plan::default()));
++        assert_eq!(up.asked(), []);
++    }
++
++    /// A run killed with the end of a longer version already in the `.part`, and the version held back at the
++    /// next one: the file has its own bytes and no more.
++    #[test]
++    fn nothing_of_a_longer_version_stays_at_the_end() {
++        let nameless = |size| Version(version(size, V1).0, None);
++        let (v, longer) = (nameless(SIZE), nameless(SIZE + 9000));
++        let has = v.clone();
++        let up = Upstream::new(move |_, before| match before {
++            5 => Have(longer.clone()),
++            _ => Have(has.clone()),
++        });
++        let (node, sha256) = (Node::new(), v.sha256());
++        let plan = |on| Plan {
++            sha256: Some(&sha256),
++            on,
++            ..Plan::default()
++        };
++        let ran = node.run(&up.url, plan(&|s| s != Step::Came { bytes: 4321 + 9000 }));
++        assert!(matches!(ran.end, Err(PullError::Stopped)), "{ran:?}");
++        let part = node.own(&up.url, PART).metadata().unwrap();
++        assert_eq!(part.len(), SIZE + 9000);
++        let ran = node.run(&up.url, plan(&|_| true));
++        node.has(&v, &ran);
++        assert_eq!((ran.overs(), up.windows()), (0, vec![0, 1, 2, 3, 4, 5, 5]));
++    }
++
++    /// §7.3 (1): 200 to a range past the start. Nothing of it is written, and nothing joined. So ends an
++    /// upstream that changes at every request.
++    #[test]
++    fn a_source_that_cannot_resume_ends_the_copy() {
++        let v = version(SIZE, V1);
++        let whole = v.clone();
++        let up = Upstream::new(move |_, _| Whole(whole.clone()));
++        let node = Node::new();
++        let ran = node.run(&up.url, Plan::default());
++        assert!(matches!(ran.end, Err(PullError::CannotResume)), "{ran:?}");
++        assert_eq!(ran.overs(), 0);
++        assert_eq!(ran.steps.last(), Some(&Step::Ask { bytes: W }));
++        let part = fs::read(node.own(&up.url, PART)).unwrap();
++        assert!(part == v.0[..W as usize]);
++        assert_eq!(node.names(BLOB_DIR), [""; 0]);
++        let one = version(W, V1);
++        let whole = one.clone();
++        let up = Upstream::new(move |_, _| Whole(whole.clone()));
++        let node = Node::new();
++        node.has(&one, &node.run(&up.url, Plan::default()));
++
++        let turns = [version(SIZE, V1), version(SIZE, V2)];
++        let up = Upstream::new(move |_, before| Deaf(turns[before / 2 % 2].clone()));
++        let node = Node::new();
++        let ran = node.run(&up.url, Plan::default());
++        assert!(matches!(ran.end, Err(PullError::CannotResume)), "{ran:?}");
++        assert_eq!(ran.overs(), 1);
++        node.has_none(&ran);
++    }
++
++    /// §7.3 (5): what no `fsync` covered is not trusted after the machine restarted, nor after the disk was
++    /// attached again, nor after an `fsync` that failed.
++    #[test]
++    fn only_what_the_disk_took_outlives_the_boot() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        for other in 0..3 {
++            let node = Node::left(&up, 3);
++            let (part, record) = (node.own(&up.url, PART), node.own(&up.url, RECORD));
++            let lost = OpenOptions::new().write(true).open(&part).unwrap();
++            lost.write_all_at(&vec![0; W as usize], 2 * W).unwrap();
++            let mut bytes = fs::read(&record).unwrap();
++            let era = std::str::from_utf8(&bytes[ERA]).unwrap();
++            let mut era: Vec<_> = era.trim_end_matches('\0').split(' ').collect();
++            assert_eq!(era[0], read_boot_id(Path::new(BOOT_ID_PATH)).unwrap());
++            let dev = format!("{:x}", fs::metadata(&part).unwrap().dev());
++            assert_eq!(era[1], dev);
++            era[other] = ["11111111-2222-3333-4444-555555555555", "0", "fff"][other];
++            let era = era.join(" ");
++            bytes[ERA].fill(0);
++            bytes[ERA][..era.len()].copy_from_slice(era.as_bytes());
++            fs::write(&record, bytes).unwrap();
++            node.has(&v, &node.run(&up.url, Plan::default()));
++            assert_eq!(up.windows(), [2, 3, 4, 5]);
++        }
++
++        for (syncs, again) in [(0, 0), (1, 2), (2, 4)] {
++            let (node, n) = (Node::new(), Cell::new(0));
++            let fault = |point| match point == Point::SyncPart && n.replace(n.get() + 1) == syncs {
++                true => Err(io::Error::from_raw_os_error(libc::EIO)),
++                false => Ok(()),
++            };
++            let fails = Plan {
++                fault: &fault,
++                ..Plan::default()
++            };
++            let ran = node.run(&up.url, fails);
++            assert!(matches!(ran.end, Err(PullError::Disk(_))), "{ran:?}");
++            node.has_none(&ran);
++            up.asked();
++            node.has(&v, &node.run(&up.url, Plan::default()));
++            assert_eq!(up.windows(), (again..6).collect::<Vec<_>>());
++        }
++    }
++
++    /// A disk attached again is another one to the kernel, whatever its number: a whole one, a partition of
++    /// it, and one the kernel has no count for.
++    #[test]
++    fn the_era_names_the_attachment_of_the_disk() {
++        let sys = tempfile::tempdir().unwrap();
++        let (disk, devices) = (sys.path().join("sda"), sys.path().join("block"));
++        fs::create_dir_all(disk.join("sda1")).unwrap();
++        fs::create_dir(&devices).unwrap();
++        symlink("../sda", devices.join("8:0")).unwrap();
++        symlink("../sda/sda1", devices.join("8:1")).unwrap();
++        let of = |minor| {
++            let era = era(libc::makedev(8, minor), &devices).unwrap();
++            let (boot, rest) = era.split_once(' ').unwrap();
++            assert_eq!(Some(boot), read_boot_id(Path::new(BOOT_ID_PATH)).as_deref());
++            assert!(era.len() <= ERA.len());
++            rest.to_owned()
++        };
++        assert_eq!(of(1), "801 0");
++        for (seq, whole, part) in [("9\n", "800 9", "801 9"), ("10\n", "800 a", "801 a")] {
++            fs::write(disk.join("diskseq"), seq).unwrap();
++            assert_eq!((of(0), of(1)), (whole.into(), part.into()));
++        }
++        assert_eq!(of(2), "802 0");
++        let most = format!("{} {:x} {:x}", "b".repeat(36), u64::MAX, u64::MAX);
++        assert!(most.len() <= ERA.len());
++    }
++
++    /// Any other failure of the disk ends the copy with nothing in the tree that is wrong or alone, and the
++    /// next run asks for nothing again.
++    #[test]
++    fn a_disk_that_fails_at_the_end_costs_no_window() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        for at in [Point::SyncSidecar, Point::Rename, Point::SyncNames] {
++            let node = Node::new();
++            let fault = |point| match point == at {
++                true => Err(io::Error::from_raw_os_error(libc::EIO)),
++                false => Ok(()),
++            };
++            let fails = Plan {
++                fault: &fault,
++                ..Plan::default()
++            };
++            let ran = node.run(&up.url, fails);
++            assert!(matches!(ran.end, Err(PullError::Disk(_))), "{ran:?}");
++            assert_eq!(ran.drafts, []);
++            assert_eq!(up.windows(), [0, 1, 2, 3, 4, 5]);
++            let ran = node.run(&up.url, Plan::default());
++            node.has(&v, &ran);
++            assert_eq!(up.asked(), []);
++            let order = [Point::Rename, Point::Rename, Point::SyncNames];
++            let order = &order[if at == Point::SyncNames { 2 } else { 0 }..];
++            assert_eq!(ran.points[ran.points.len() - order.len()..], *order);
++        }
++    }
++
++    /// A draft that cannot be written is said; the files are in the tree and the next run only writes it.
++    #[test]
++    fn a_draft_that_fails_is_the_next_runs() {
++        let v = version(SIZE, V1);
++        let (node, up) = (Node::new(), Upstream::of(&v));
++        let copy = FirstCopy {
++            origin: node.0.path(),
++            url: &up.url,
++            sha256: None,
++        };
++        let full = || io::Error::from_raw_os_error(libc::ENOSPC);
++        let end = copy.run(|_| true, |_| Err(full()));
++        assert!(matches!(end, Err(PullError::Index(_))), "{end:?}");
++        assert_eq!(up.asked().len(), 1);
++        node.has(&v, &node.run(&up.url, Plan::default()));
++        assert_eq!(up.asked(), []);
++    }
++
++    /// §5.1 (3): a name the tree holds is never written. With the sha256 given it is not even asked for.
++    #[test]
++    fn a_held_name_is_kept() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        let sha256 = v.sha256();
++        let hold = |bytes: &[u8]| {
++            let node = Node::new();
++            let path = node.0.path().join(BLOB_DIR).join(&sha256);
++            fs::create_dir(path.parent().unwrap()).unwrap();
++            fs::write(&path, bytes).unwrap();
++            let inode = fs::metadata(&path).unwrap().ino();
++            (node, path, inode)
++        };
++        for given in [None, Some(sha256.as_str())] {
++            let plan = || Plan {
++                sha256: given,
++                ..Plan::default()
++            };
++            let (node, path, inode) = hold(&v.0);
++            let ran = node.run(&up.url, plan());
++            node.has(&v, &ran);
++            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
++            assert_eq!(ran.readings(), 1);
++            assert_eq!(up.asked().is_empty(), given.is_some());
++
++            let (node, path, inode) = hold(b"no longer what it was");
++            let ran = node.run(&up.url, plan());
++            assert!(matches!(ran.end, Err(PullError::HeldDamaged)), "{ran:?}");
++            assert_eq!(ran.drafts, []);
++            assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
++            assert_eq!(up.asked().is_empty(), given.is_some());
++        }
++        let v = version(9 * 1024 * 1024, V1);
++        let node = Node::new();
++        let outboard = node.0.path().join(BLOB_DIR).join(v.figures().4);
++        fs::create_dir(outboard.parent().unwrap()).unwrap();
++        fs::write(&outboard, b"another's").unwrap();
++        let ran = node.run(&Upstream::of(&v).url, Plan::default());
++        assert!(matches!(ran.end, Err(PullError::HeldDamaged)), "{ran:?}");
++        assert_eq!(fs::read(outboard).unwrap(), b"another's");
++        assert_eq!(node.names(BLOB_DIR).len(), 1, "no file without its sidecar");
++    }
++
++    /// Nor is one that appears at the very moment of the rename; a filesystem without the exclusive rename
++    /// places by a look and a plain one.
++    #[test]
++    fn a_name_taken_at_the_rename_is_kept() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        let without = |point| match point {
++            Point::Rename => Err(io::Error::from_raw_os_error(libc::EINVAL)),
++            _ => Ok(()),
++        };
++        for (exclusive, taken) in [(true, true), (false, true), (false, false)] {
++            let node = Node::new();
++            let path = node.0.path().join(BLOB_DIR).join(v.sha256());
++            let fault = |point| {
++                if taken && point == Point::Rename {
++                    fs::write(&path, &*v.0)?;
++                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
++                }
++                match exclusive {
++                    true => Ok(()),
++                    false => without(point),
++                }
++            };
++            let plan = Plan {
++                fault: &fault,
++                ..Plan::default()
++            };
++            node.has(&v, &node.run(&up.url, plan));
++            let mode = fs::metadata(&path).unwrap().mode() & 0o777;
++            assert_eq!(mode == 0o600, taken, "theirs kept: {mode:o}");
++        }
++    }
++
++    /// The upstream sends every request to another mirror. The copy asks it once and stays, over a restart
++    /// too, and leaves the mirror only when that one says the file is gone or a new run finds it silent.
++    #[test]
++    fn every_window_comes_from_the_first_mirror() {
++        let (one, two) = (version(SIZE, V1), Version(version(SIZE, V1).0, Some(V2)));
++        let follow = || Plan {
++            https_only: false,
++            ..Plan::default()
++        };
++        // `fails` of the first mirror's requests on, and which version the second one has
++        let mirrors = |fails: usize, how: fn() -> Say, second: &Version| {
++            let one = one.clone();
++            let first = Upstream::new(move |_, before| match before >= fails {
++                true => how(),
++                false => Have(one.clone()),
++            });
++            let second = Upstream::of(second);
++            let to = [first.url.clone(), second.url.clone()];
++            let lead = Upstream::new(move |_, before| To(to[before.min(1)].clone()));
++            (lead, first, second)
++        };
++        let probe = ask(0, 1, None);
++
++        let (lead, first, second) = mirrors(99, || Cut, &two);
++        let node = Node::new();
++        let ran = node.run(&lead.url, follow());
++        node.has(&one, &ran);
++        assert_eq!(
++            ran.steps[..2],
++            [Step::Ask { bytes: 1 }, Step::Came { bytes: 1 }]
++        );
++        assert_eq!(lead.asked(), [probe.clone()]);
++        assert_eq!(first.asked().len(), 1 + 6);
++        assert_eq!(second.asked(), []);
++
++        // a restart, with three windows held
++        let stopped = |lead: &Upstream| {
++            let node = Node::new();
++            let stop = Plan {
++                on: &|s| s != Step::Held { done: 3 * W },
++                ..follow()
++            };
++            node.run(&lead.url, stop);
++            assert_eq!(lead.asked(), [probe.clone()]);
++            node
++        };
++        let (lead, first, second) = mirrors(99, || Cut, &two);
++        let node = stopped(&lead);
++        first.asked();
++        node.has(&one, &node.run(&lead.url, follow()));
++        assert_eq!(first.windows(), [3, 4, 5]);
++        assert_eq!((lead.asked(), second.asked()), (vec![], vec![]));
++
++        // gone: the same version elsewhere goes on, another starts over
++        for (elsewhere, overs) in [(&one, 0), (&two, 1)] {
++            let (lead, _, second) = mirrors(4, || Status(404), elsewhere);
++            let node = Node::new();
++            let ran = node.run(&lead.url, follow());
++            node.has(&one, &ran);
++            assert_eq!(ran.overs(), overs);
++            assert_eq!(lead.asked().len(), 2);
++            let all = second.asked();
++            assert_eq!(all[0], probe);
++            assert_eq!(all[1], ask(3 * W, W, Some(V1)));
++        }
++
++        // silent or in trouble: a pause with everything held, then left; one that asks for time is not
++        let offline: fn(&PullError) -> bool = |e| matches!(e, PullError::Offline);
++        let busy: fn(&PullError) -> bool = |e| matches!(e, PullError::Busy { source: 0 });
++        let hows: [(fn() -> Say, _, _); 3] = [
++            (|| Cut, offline, true),
++            (|| Status(502), busy, true),
++            (|| Status(503), busy, false),
++        ];
++        for (how, pause, left) in hows {
++            let (lead, first, _) = mirrors(4, how, &one);
++            let node = Node::new();
++            let ran = node.run(&lead.url, follow());
++            assert!(pause(ran.end.as_ref().unwrap_err()), "{ran:?}");
++            assert_eq!(lead.log.lock().unwrap().len(), 1);
++            let asked = first.asked().len();
++            first.log.lock().unwrap().extend(vec![probe.clone(); asked]);
++            let ran = node.run(&lead.url, follow());
++            match left {
++                true => node.has(&one, &ran),
++                false => assert!(pause(ran.end.as_ref().unwrap_err()), "{ran:?}"),
++            }
++            assert_eq!(
++                (lead.asked().len(), ran.overs()),
++                (1 + usize::from(left), 0)
++            );
++        }
++    }
++
++    /// A mirror's URL that may carry a secret is not written down: the next run asks the upstream again.
++    #[test]
++    fn a_signed_mirror_url_is_not_kept() {
++        let v = version(SIZE, V1);
++        let mirror = Upstream::of(&v);
++        let to = format!("{}?signature=11aa", mirror.url);
++        let lead = Upstream::new(move |_, _| To(to.clone()));
++        let node = Node::new();
++        let plan = |on| Plan {
++            on,
++            https_only: false,
++            ..Plan::default()
++        };
++        node.run(&lead.url, plan(&|s| s != Step::Held { done: 3 * W }));
++        let record = fs::read(node.own(&lead.url, RECORD)).unwrap();
++        assert_eq!(record.len(), RECORD_LEN);
++        assert!(record[MIRROR].iter().all(|b| *b == 0));
++        node.has(&v, &node.run(&lead.url, plan(&|_| true)));
++        assert_eq!(lead.asked().len(), 2);
++    }
++
++    /// Nor is the URL the person typed, which leads to itself however it is written, and what is written of a
++    /// mirror's is for the node alone.
++    #[test]
++    fn a_url_that_leads_to_itself_is_no_mirror() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        let url = format!("{}#page", up.url.replace("http", "HTTP"));
++        let lead = {
++            let to = up.url.clone();
++            Upstream::new(move |_, _| To(to.clone()))
++        };
++        for (url, kept) in [(&url, None), (&lead.url, Some(up.url.as_str()))] {
++            let node = Node::new();
++            let stop = Plan {
++                on: &|s| s != Step::Held { done: 3 * W },
++                https_only: false,
++                ..Plan::default()
++            };
++            node.run(url, stop);
++            let path = node.own(url, RECORD);
++            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
++            let bytes = fs::read(&path).unwrap();
++            let mirror = std::str::from_utf8(&bytes[MIRROR]).unwrap();
++            assert_eq!(mirror.trim_end_matches('\0'), kept.unwrap_or_default());
++            assert_eq!(up.asked().len(), 1 + 3);
++            node.has(&v, &node.run(url, Plan::default()));
++            assert_eq!(up.windows(), [3, 4, 5]);
++        }
++    }
++
++    /// §7.3 (2): only the URL a person typed may be `http://`. It leads nowhere else, and no other scheme
++    /// passes. No URL is in the reason.
++    #[test]
++    fn the_scheme_rule_holds() {
++        assert_eq!(
++            fetcher(W).unwrap().http_exception(),
++            Some(HttpException::UserTypedDataset)
++        );
++        let elsewhere = Upstream::of(&version(SIZE, V1));
++        let to = elsewhere.url.clone();
++        let up = Upstream::new(move |_, _| To(to.clone()));
++        let (node, secret) = (Node::new(), "s3cret");
++        let typed = format!("{}?{secret}", up.url);
++        for url in [
++            &typed,
++            "ftp://127.0.0.1/s3cret",
++            "file:///s3cret",
++            "/s3cret",
++            "https://",
++            "",
++        ] {
++            let ran = node.run(url, Plan::default());
++            let Err(PullError::NoSource(why)) = &ran.end else {
++                panic!("{url}: {ran:?}");
++            };
++            assert!(!why.contains(secret) && !why.contains("127.0.0.1"), "{why}");
++            node.has_none(&ran);
++            assert_eq!(node.names(INCOMING_DIR), [""; 0]);
++        }
++        assert_eq!((up.asked().len(), elsewhere.asked()), (1, vec![]));
++        // an https upstream is followed to https alone: refused before anything is sent
++        let refused = landing(&up.url, true).unwrap_err();
++        assert!(never(&refused).is_some(), "{refused}");
++        assert_eq!(up.asked(), []);
++    }
++
++    /// An upstream whose certificate no root of ours signed never gets better by waiting: the copy ends with
++    /// the reason. Over a real handshake, whose errors reach the copy inside an I/O error.
++    #[test]
++    fn an_upstream_no_root_vouches_for_ends_the_copy() {
++        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
++        use rustls::sign::{CertifiedKey, SingleCertAndKey};
++        let fixture = |name: &str| {
++            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/l7-D5");
++            fs::read(dir.join(name)).unwrap()
++        };
++        let ring = Arc::new(rustls::crypto::ring::default_provider());
++        let key = PrivateKeyDer::Pkcs8(fixture("ecdsa-p256.pk8.der").into());
++        let key = rustls::crypto::ring::sign::any_ecdsa_type(&key).unwrap();
++        let certificate = CertificateDer::from(fixture("x509-ed25519.der"));
++        let its = SingleCertAndKey::from(CertifiedKey::new(vec![certificate], key));
++        let config = rustls::ServerConfig::builder_with_provider(ring)
++            .with_safe_default_protocol_versions()
++            .unwrap()
++            .with_no_client_auth()
++            .with_cert_resolver(Arc::new(its));
++        let config = Arc::new(config);
++        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++        let url = format!("https://{}/s3cret", listener.local_addr().unwrap());
++        std::thread::spawn(move || {
++            for conn in listener.incoming() {
++                let mut tls = rustls::ServerConnection::new(config.clone()).unwrap();
++                let _ = tls.complete_io(&mut conn.unwrap());
++            }
++        });
++        let node = Node::new();
++        let ran = node.run(&url, Plan::default());
++        let Err(PullError::NoSource(why)) = &ran.end else {
++            panic!("{ran:?}");
++        };
++        assert_eq!(why, "its certificate is not one this node trusts");
++        assert_eq!(ran.steps, [Step::Ask { bytes: 1 }]);
++        assert_eq!(node.names(INCOMING_DIR), [""; 0]);
++    }
++
++    /// What of TLS is for good and what may pass: a clock not set yet, a record damaged on its way.
++    #[test]
++    fn what_tls_says_is_for_good_or_not() {
++        use rustls::{AlertDescription, CertificateError, Error, PeerIncompatible};
++        let good = [
++            Error::InvalidCertificate(CertificateError::Expired),
++            Error::InvalidCertificate(CertificateError::UnknownIssuer),
++            Error::PeerIncompatible(PeerIncompatible::ServerDoesNotSupportTls12Or13),
++            Error::AlertReceived(AlertDescription::HandshakeFailure),
++            Error::AlertReceived(AlertDescription::ProtocolVersion),
++        ];
++        let passes = [
++            Error::InvalidCertificate(CertificateError::NotValidYet),
++            Error::AlertReceived(AlertDescription::InternalError),
++            Error::DecryptError,
++        ];
++        let (good, passes) = (good.map(|e| (e, true)), passes.map(|e| (e, false)));
++        for (e, ends) in good.into_iter().chain(passes) {
++            let wrapped = io::Error::new(ErrorKind::InvalidData, e.clone());
++            let shown = e.to_string();
++            for e in [ureq::Error::Rustls(e), ureq::Error::Io(wrapped)] {
++                assert_eq!(never(&e).is_some(), ends, "{shown}");
++            }
++        }
++        for kind in [ErrorKind::ConnectionReset, ErrorKind::InvalidData] {
++            assert_eq!(never(&ureq::Error::Io(kind.into())), None);
++        }
++    }
++
++    /// What a source says of a file no node takes, and what it answers when it has none.
++    #[test]
++    fn a_source_with_no_such_file_leaves_nothing_behind() {
++        type Is = fn(&PullError) -> bool;
++        let entry: Is = |e| matches!(e, PullError::Entry(_));
++        let none: Is = |e| matches!(e, PullError::NoSource(_));
++        let busy: Is = |e| matches!(e, PullError::Busy { source: 0 });
++        let cases: [(fn() -> Say, Is, usize); 11] = [
++            (|| Claim(u64::MAX), entry, 1),
++            (|| Claim(1 << 45), entry, 1),
++            (|| Whole(version(0, V1)), none, 2),
++            (|| Status(404), none, 1),
++            (|| Status(416), none, 2),
++            (|| Status(401), none, 2),
++            (|| Status(500), busy, 2),
++            (|| Status(408), busy, 2),
++            (|| Status(429), busy, 1),
++            (|| Status(503), busy, 1),
++            (|| Cut, |e| matches!(e, PullError::Offline), 2),
++        ];
++        for (n, (say, is, asked)) in cases.into_iter().enumerate() {
++            let (node, up) = (Node::new(), Upstream::new(move |_, _| say()));
++            let ran = node.run(&up.url, Plan::default());
++            assert!(is(ran.end.as_ref().unwrap_err()), "{n}: {ran:?}");
++            assert_eq!(up.asked().len(), asked, "{n}");
++            node.has_none(&ran);
++            assert_eq!(node.names(INCOMING_DIR), [""; 0], "{n}");
++        }
++        // in the middle of a file it costs nothing, a gateway's trouble no more than a busy source
++        let v = version(SIZE, V1);
++        for (code, times) in [(503, 1), (502, 2), (504, 2)] {
++            let has = v.clone();
++            let up = Upstream::new(move |_, before| match before {
++                n if (3..3 + times).contains(&n) => Status(code),
++                _ => Have(has.clone()),
++            });
++            let node = Node::new();
++            let ran = node.run(&up.url, Plan::default());
++            let busy = matches!(ran.end, Err(PullError::Busy { source: 0 }));
++            assert!(busy, "{code}: {ran:?}");
++            assert_eq!(up.log.lock().unwrap().len(), 3 + times);
++            node.has(&v, &node.run(&up.url, Plan::default()));
++            assert_eq!(up.windows()[3 + times..], [3, 4, 5]);
++        }
++        let has = v.clone();
++        let up = Upstream::new(move |_, before| match before {
++            3 => Status(502),
++            _ => Have(has.clone()),
++        });
++        let node = Node::new();
++        node.has(&v, &node.run(&up.url, Plan::default()));
++    }
++
++    /// Links where the copy's own files go are never written through.
++    #[test]
++    fn no_link_is_followed() {
++        let v = version(SIZE, V1);
++        let up = Upstream::of(&v);
++        for suffix in [PART, RECORD, OUTBOARD] {
++            let node = Node::left(&up, 3);
++            let theirs = node.0.path().join("theirs");
++            fs::write(&theirs, vec![7; SIZE as usize]).unwrap();
++            let own = node.own(&up.url, suffix);
++            remove(&own).unwrap();
++            symlink(&theirs, &own).unwrap();
++            let ran = node.run(&up.url, Plan::default());
++            match suffix {
++                PART => assert!(matches!(ran.end, Err(PullError::Disk(_))), "{ran:?}"),
++                _ => node.has(&v, &ran),
++            }
++            assert!(fs::read(&theirs).unwrap() == vec![7; SIZE as usize]);
++        }
++    }
++
++    #[test]
++    fn two_filesystems_are_refused_before_any_request() {
++        let node = Node::new();
++        let here = fs::metadata(node.0.path()).unwrap().dev();
++        let mut others = ["/dev/shm", "/run", env!("CARGO_MANIFEST_DIR")].into_iter();
++        let other = others.find(|d| fs::metadata(d).is_ok_and(|m| m.dev() != here));
++        symlink(other.unwrap(), node.0.path().join(BLOB_DIR)).unwrap();
++        let up = Upstream::of(&version(SIZE, V1));
++        let ran = node.run(&up.url, Plan::default());
++        assert!(matches!(ran.end, Err(PullError::OtherFilesystem)));
++        assert_eq!((ran.steps, up.asked()), (vec![], vec![]));
++    }
+ 
+-/// One first copy from an upstream URL (§7.5). T0: the name only.
+-pub struct FirstCopy;
++    /// `.blocks` is read as foreign bytes: only a whole and consistent one speaks for a `.part`.
++    #[test]
++    fn a_record_that_is_not_one_says_nothing() {
++        const ID: &str = "11111111-2222-3333-4444-555555555555";
++        let whole = Record {
++            total: 9,
++            held: 9,
++            synced: 4,
++            name: Some("ab".repeat(32)),
++            version: Some("v".repeat(VERSION.len())),
++            mirror: Some(format!("https://m.example/{}", "x".repeat(1000))),
++        };
++        let bytes = whole.bytes(Some(ID));
++        assert_eq!(Record::read(&bytes, Some(ID)), Some(whole.clone()));
++        let after = Record {
++            held: 4,
++            name: None,
++            ..whole.clone()
++        };
++        for other in [None, Some("11111111-2222-3333-4444-555555555556")] {
++            assert_eq!(Record::read(&bytes, other), Some(after.clone()));
++        }
++        for cut in 0..bytes.len() {
++            assert_eq!(Record::read(&bytes[..cut], Some(ID)), None);
++        }
++        let with = |at: usize, new: &[u8]| {
++            let mut bytes = bytes;
++            bytes[at..at + new.len()].copy_from_slice(new);
++            Record::read(&bytes, Some(ID))
++        };
++        assert_eq!(with(0, b"x"), None);
++        assert_eq!(with(HELD.start, &10u64.to_le_bytes()), None);
++        assert_eq!(with(SYNCED.start, &10u64.to_le_bytes()), None);
++        assert_eq!(with(NAME.start, b"../").unwrap().name, None);
++        assert_eq!(with(VERSION.start, b"\xff").unwrap().version, None);
++        for mirror in [&b"http://192.0.2.1/\0"[..], b"file:///etc/passwd\0", b"\0"] {
++            assert_eq!(with(MIRROR.start, mirror).unwrap().mirror, None);
++        }
++    }
++}

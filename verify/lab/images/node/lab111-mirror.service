@@ -1,0 +1,7 @@
+[Unit]
+Description=lab: a loopback forward to the site's channel
+Requires=lab111-mirror.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=5s install.111.network:80
+DynamicUser=yes

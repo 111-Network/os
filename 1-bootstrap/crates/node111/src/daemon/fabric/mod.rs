@@ -105,9 +105,11 @@
 //!   one `Fabric` event, which means "re-read everything" (D11: re-take
 //!   every carrier pair's owed frames; D2/D3: re-read the status).
 //! - **Lost hub** (§7.7, for D8): [`FabricHandle::replace_home_hub_address`]
-//!   keeps a new home-hub address only after a handshake there named the
-//!   hub (the dial's expected NodeId; refused where a connection is up
-//!   already). The override is voided by any sign the membership ended
+//!   keeps a new home-hub address only after the hub itself answered there:
+//!   the handshake named it (the dial's expected NodeId) and a fresh
+//!   `pair_mac`-verified packet from it arrived on that connection, since an
+//!   announce can be replayed (§14); refused where a connection is up
+//!   already. The override is voided by any sign the membership ended
 //!   (the hub forgotten or enrolled at again; `Rehomed`). A pump lag alone
 //!   never voids it: the current settings and the hub's contact row are
 //!   re-read, and only a changed membership ends it (M5c). No void path
@@ -158,7 +160,9 @@ use crate::daemon::relay::settings::{
 };
 use crate::daemon::services::probe::Provider;
 use crate::daemon::services::FabricFacts;
-use crate::daemon::DaemonLayout;
+use crate::daemon::storage::migrate;
+use crate::daemon::storage::settings::StorageStore;
+use crate::daemon::{watchdog, DaemonLayout};
 use crate::identity::Identity;
 use axum::http::StatusCode;
 use id111::keyset::NodeId;
@@ -376,6 +380,16 @@ impl std::fmt::Debug for FabricHandle {
     }
 }
 
+/// `503` while the daemon has not started the fabric yet: the dashboard
+/// answers first (`daemon::run`), and nothing has failed.
+pub fn starting() -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "internal",
+        "Messaging is starting; try again in a moment.",
+    )
+}
+
 /// `503` while the fabric is not running.
 pub fn not_running() -> Problem {
     Problem::new(
@@ -528,6 +542,14 @@ pub struct RelayRoles {
     pub carrier: Option<GatewayOffer>,
 }
 
+/// One address a member reaches this hub at ([`FabricHandle::offer_addresses`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferAddr {
+    pub address: SocketAddr,
+    /// The interface it is on; `None` when the listener or the config names the address.
+    pub interface: Option<String>,
+}
+
 /// The hub offer's `gateway {carrier, mode}` (§7.5; contract `GatewayOffer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatewayOffer {
@@ -574,6 +596,35 @@ impl std::fmt::Display for ReannounceError {
 }
 
 impl std::error::Error for ReannounceError {}
+
+/// Why [`FabricHandle::sync_settings`], [`FabricHandle::patch_settings`] or
+/// [`FabricHandle::set_pair_link`] could not say its change is on disk.
+#[derive(Debug)]
+pub enum SyncError {
+    /// The fabric did not answer: nothing was applied or written.
+    Fabric(FabricError),
+    /// `fabric/settings` was not written (a full disk): it holds the previous
+    /// settings, which a restart reads. What `sync_settings` was to write is
+    /// applied in this run; a patch or a pair's half is not.
+    NotSaved(String),
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncError::Fabric(e) => write!(f, "{e}"),
+            SyncError::NotSaved(e) => write!(f, "settings not saved: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<FabricError> for SyncError {
+    fn from(e: FabricError) -> Self {
+        SyncError::Fabric(e)
+    }
+}
 
 impl RelayRoles {
     /// The switches as `r` holds them (`termux`: this node runs on Termux,
@@ -772,10 +823,14 @@ async fn boot_with(
         restore_floor_set: false,
     };
     let dir = cfg.fabric_dir.clone();
+    // Layer 8 §13.6 (1): the copy and the migration run in here, inside the daemon's start.
+    let root = cfg.state_dir.parent().unwrap_or(&cfg.state_dir).to_owned();
     let want_hubs = recover.is_some() && persisted.fabric.home_hub.is_none();
     let (store, decision, enrolled) = tokio::task::spawn_blocking(move || {
+        let _window = watchdog::start_window();
         let _one = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (store, decision) = Store::open_with(&dir, &provider, &params)?;
+        let copy = migrate::copy_for(&root, StorageStore::Fabric);
+        let (store, decision) = Store::open_with_copy(&dir, &provider, &params, copy)?;
         let enrolled = if want_hubs {
             enrolled_contacts(&store)
         } else {
@@ -1113,20 +1168,34 @@ impl FabricHandle {
         }
     }
 
-    /// The `tcp-lan` address a hub offer advertises: the bound listener,
-    /// with an unspecified bind address replaced by the configured or first
-    /// LAN IPv4 (D16 e); `None` while nothing listens on the LAN.
+    /// The `tcp-lan` address a hub offer advertises: the first of
+    /// [`FabricHandle::offer_addresses`].
     pub async fn offer_address(&self) -> Option<SocketAddr> {
-        let a = self.listen_addr().await?;
-        if !a.ip().is_unspecified() {
-            return Some(a);
+        self.offer_addresses().await.first().map(|o| o.address)
+    }
+
+    /// Every `tcp-lan` address a member can use: the bound listener, with an
+    /// unspecified bind address replaced by the configured address or the
+    /// LAN IPv4s (D16 e, [`offer_addrs`](crate::daemon::dashboard::bind::offer_addrs));
+    /// empty while nothing listens on the LAN.
+    pub async fn offer_addresses(&self) -> Vec<OfferAddr> {
+        let Some(a) = self.listen_addr().await else {
+            return Vec::new();
+        };
+        let fixed = Some(a.ip()).filter(|ip| !ip.is_unspecified());
+        if let Some(ip) = fixed.or(self.cfg.offer_host) {
+            return vec![OfferAddr {
+                address: SocketAddr::new(ip, a.port()),
+                interface: None,
+            }];
         }
-        let ip = self.cfg.offer_host.or_else(|| {
-            crate::daemon::dashboard::bind::lan_ipv4s()
-                .first()
-                .map(|v4| IpAddr::V4(*v4))
-        })?;
-        Some(SocketAddr::new(ip, a.port()))
+        crate::daemon::dashboard::bind::offer_addrs()
+            .into_iter()
+            .map(|i| OfferAddr {
+                address: SocketAddr::new(i.ip, a.port()),
+                interface: Some(i.name),
+            })
+            .collect()
     }
 
     /// The display time of message `id` (recorded now when unseen).
@@ -1301,7 +1370,7 @@ impl FabricHandle {
 
     /// Keep `views` as the latest read (Layer 7 §3.2, row D3b): the time is
     /// always taken, the generation bumped only when they changed.
-    fn store_pair_views(&self, views: &[PairView]) {
+    pub(crate) fn store_pair_views(&self, views: &[PairView]) {
         let mut v = self.pair_views.lock().unwrap_or_else(|p| p.into_inner());
         v.at = Some(Instant::now());
         if v.views != views {
@@ -1351,27 +1420,27 @@ impl FabricHandle {
     /// Persist a settings change (the peers list and the daemon's pairing
     /// halves kept), apply it to the listener, re-mint the own announce when
     /// its `appdata` changed, and reconcile the pair dials (Layer 7 §4.6
-    /// step 5). Returns the settings as persisted (a replaced home-hub
-    /// address over the fabric's copy, §7.7).
+    /// step 5). Returns the settings as applied (a replaced home-hub
+    /// address over the fabric's copy, §7.7), and whether they are on disk.
     ///
     /// `s` may be older than what this handle last applied (a route's
-    /// `sync_settings` and the pump race; M5b F2). So when `s` lacks a pair
-    /// record this handle holds, the fabric's **current** settings are
-    /// re-read (one actor call, only then) and applied instead: a record,
+    /// `sync_settings` and the pump race; M5b F2). So when `s` is not what
+    /// this handle holds, the fabric's **current** settings are re-read (one
+    /// actor call, only then) and applied instead: the far side's half of a
+    /// pair (`theirs`), a switch or the home hub never goes back to an older
+    /// value, in memory or in the file a restart reads. A record,
     /// and the daemon's half beside it, is dropped only when the fabric no
     /// longer holds it (an unpairing); a half whose record has not arrived
-    /// yet stays (module doc, "Layer 7 seams"). The same re-read runs when
-    /// `s` holds a record this handle lacks (M5c S2: a view older than an
-    /// unpairing [`FabricHandle::set_pair_link`] already folded in must not
-    /// bring the record back, or the unpairing's own event would then drop
-    /// the fresh half); a new pairing's `ENROLL_OK` costs that one call.
-    /// When that re-read fails
-    /// (the fabric stopped) nothing is persisted. The pairing table and the
+    /// yet stays (module doc, "Layer 7 seams"); nor does a view older than an
+    /// unpairing [`FabricHandle::set_pair_link`] already folded in bring the
+    /// record back (M5c S2: the unpairing's own event would then drop the
+    /// fresh half). When that re-read fails (the fabric stopped) and the
+    /// records differ nothing is persisted. The pairing table and the
     /// file bytes are produced under the `persisted` lock and the file is
     /// written under `persist`, so both follow the changes in one order.
     /// A home-hub address the §7.7 override leaves is released under
     /// `persist`, and only when [`FabricHandle::releasable`].
-    async fn on_settings(&self, s: FabricSettings) -> FabricSettings {
+    async fn on_settings(&self, s: FabricSettings) -> (FabricSettings, Result<(), SyncError>) {
         let one = self.persist.lock().await;
         let mut s = s;
         let records_differ = self.persisted.lock().is_ok_and(|p| {
@@ -1385,14 +1454,20 @@ impl FabricHandle {
                     .iter()
                     .any(|h| !has(&p.fabric.paired_hubs, &h.node_id))
         });
-        if records_differ {
-            let Some(f) = self.fabric() else { return s };
-            match f.settings().await {
+        let differ = self.persisted.lock().is_ok_and(|p| p.fabric != s);
+        if differ {
+            let current = match self.fabric() {
+                Some(f) => f.settings().await,
+                None => Err(FabricError::Stopped),
+            };
+            match current {
                 Ok(current) => s = current,
-                Err(e) => {
+                Err(e) if records_differ => {
                     eprintln!("111 fabric: settings not re-read ({e}); nothing persisted");
-                    return s;
+                    return (s, Err(SyncError::Fabric(e)));
                 }
+                // the fabric stopped: `s` is the last the pump or a route has of it
+                Err(_) => {}
             }
         }
         let stale = self.apply_rehome(&mut s);
@@ -1414,9 +1489,9 @@ impl FabricHandle {
                 self.bump_pair_generation();
                 (p.clone(), settings::encoded(&p))
             }
-            Err(_) => return s,
+            Err(_) => return (s, Err(SyncError::Fabric(FabricError::Stopped))),
         };
-        self.write_settings(&bytes);
+        let saved = self.write_settings(&bytes);
         if let (Some(a), Some(tcp)) = (stale, self.tcp()) {
             if self.releasable(&snapshot, a) {
                 Dialer::release(tcp, a);
@@ -1427,15 +1502,18 @@ impl FabricHandle {
         // a failed re-mint is logged inside; the next settings change tries again
         let _ = self.refresh_announce().await;
         self.reconcile_pair_dials().await;
-        s
+        (s, saved)
     }
 
     /// Write `fabric/settings` from bytes built under the `persisted` lock;
-    /// the caller holds `persist` (the write order is the change order).
-    fn write_settings(&self, text: &str) {
-        if let Err(e) = settings::save_encoded(&self.cfg.fabric_dir, text) {
+    /// the caller holds `persist` (the write order is the change order). A
+    /// failure is logged here, and returned for a caller that answers a
+    /// route on it; the next successful write heals the file.
+    fn write_settings(&self, text: &str) -> Result<(), SyncError> {
+        settings::save_encoded(&self.cfg.fabric_dir, text).map_err(|e| {
             eprintln!("111 fabric: settings not saved: {e:#}");
-        }
+            SyncError::NotSaved(format!("{e:#}"))
+        })
     }
 
     /// `s` with this run's replaced home-hub address put over the fabric's
@@ -1466,6 +1544,31 @@ impl FabricHandle {
                 Some(x.to)
             }
         }
+    }
+
+    /// The enrolled home hub as the fabric holds it now, with this run's
+    /// replaced address (Layer 7 §7.7) over it. A consumer of the fabric's
+    /// own events reads it here: [`Self::persisted`] follows only once the
+    /// event pump has applied the same batch, so an event can reach the
+    /// consumer first. One actor call; the persisted copy when the fabric
+    /// does not answer.
+    pub async fn home_hub_now(&self) -> Option<mesh111::fabric::HomeHub> {
+        let now = match self.fabric() {
+            Some(f) => f.settings().await.ok(),
+            None => None,
+        };
+        let Some(s) = now else {
+            return self.persisted().fabric.home_hub;
+        };
+        let mut hub = s.home_hub?;
+        if let Ok(r) = self.rehomed.lock() {
+            if let Some(x) = r.filter(|x| !x.void) {
+                if hub.node_id == x.hub && hub.address == x.from {
+                    hub.address = Some(x.to);
+                }
+            }
+        }
+        Some(hub)
     }
 
     /// Void this run's §7.7 override when `batch` may show the end of the
@@ -1634,13 +1737,14 @@ impl FabricHandle {
     /// event the pump has not applied yet is applied here, so a fresh half
     /// for a re-pairing counts as not yet recorded (kept in memory, written
     /// with its record later) and the unpairing's late event drops nothing
-    /// (M5c S2).
-    pub async fn set_pair_link(&self, link: settings::PairLink) -> Result<(), FabricError> {
+    /// (M5c S2). A half that goes to the file takes effect only once it is
+    /// there ([`SyncError::NotSaved`]: nothing changed).
+    pub async fn set_pair_link(&self, link: settings::PairLink) -> Result<(), SyncError> {
         let l = self.live.as_ref().ok_or(FabricError::Stopped)?;
         if let Some(why) =
             settings::pair_link_refusal(&link, &l.sealer.node_id(), self.cfg.tcp.refuse_loopback)
         {
-            return Err(FabricError::Invalid(why));
+            return Err(FabricError::Invalid(why).into());
         }
         let one = self.persist.lock().await;
         let held = self
@@ -1655,34 +1759,39 @@ impl FabricHandle {
             true => Some(l.fabric.settings().await?.paired_hubs),
             false => None,
         };
-        let bytes = {
-            let mut p = self.persisted.lock().map_err(|_| FabricError::Stopped)?;
-            if !p.fabric.hub_role {
-                return Err(FabricError::Invalid("pairing needs the hub role"));
+        let mut p = self
+            .persisted
+            .lock()
+            .map_err(|_| FabricError::Stopped)?
+            .clone();
+        if !p.fabric.hub_role {
+            return Err(FabricError::Invalid("pairing needs the hub role").into());
+        }
+        let folded = current
+            .as_deref()
+            .is_some_and(|c| settings::fold_dropped_records(&mut p, c));
+        if let Some(why) = settings::pair_address_refusal(&p, &link) {
+            return Err(FabricError::Invalid(why).into());
+        }
+        match p.pairs.iter().position(|x| x.node_id == link.node_id) {
+            Some(i) => p.pairs[i] = link.clone(),
+            None if p.pairs.len() >= MAX_PAIRED_HUBS => {
+                return Err(FabricError::Invalid("too many paired hubs").into())
             }
-            let folded = current
-                .as_deref()
-                .is_some_and(|c| settings::fold_dropped_records(&mut p, c));
-            if let Some(why) = settings::pair_address_refusal(&p, &link) {
-                return Err(FabricError::Invalid(why));
-            }
-            match p.pairs.iter().position(|x| x.node_id == link.node_id) {
-                Some(i) => p.pairs[i] = link.clone(),
-                None if p.pairs.len() >= MAX_PAIRED_HUBS => {
-                    return Err(FabricError::Invalid("too many paired hubs"))
-                }
-                None => p.pairs.push(link.clone()),
-            }
-            self.publish_pairs(&p.pairs);
-            let recorded = p
-                .fabric
-                .paired_hubs
-                .iter()
-                .any(|h| h.node_id == link.node_id);
-            (recorded || folded).then(|| settings::encoded(&p))
-        };
-        if let Some(b) = bytes {
-            self.write_settings(&b);
+            None => p.pairs.push(link.clone()),
+        }
+        let recorded = p
+            .fabric
+            .paired_hubs
+            .iter()
+            .any(|h| h.node_id == link.node_id);
+        if recorded || folded {
+            self.write_settings(&settings::encoded(&p))?;
+        }
+        {
+            let mut held = self.persisted.lock().map_err(|_| FabricError::Stopped)?;
+            *held = p;
+            self.publish_pairs(&held.pairs);
         }
         drop(one);
         self.reconcile_pair_dials().await;
@@ -1708,7 +1817,7 @@ impl FabricHandle {
             Err(_) => return false,
         };
         if let Some(b) = bytes {
-            self.write_settings(&b);
+            let _ = self.write_settings(&b); // logged
         }
         drop(one);
         self.reconcile_pair_dials().await;
@@ -1716,15 +1825,26 @@ impl FabricHandle {
     }
 
     /// Layer 7 §7.7 lost-hub recovery (for D8): make `address` the home
-    /// hub's once a handshake there names the hub. A trial dial expects the
+    /// hub's once the hub itself answers there. A trial dial expects the
     /// home hub's NodeId, so the adapter drops a connection whose first
-    /// announce names another node (`tcp_lan.rs` module doc, "Reconnect");
-    /// when a connection at `address` passes that handshake within `wait`
-    /// (monotonic), the address is kept: dialled through `Fabric::dial_peer`,
-    /// written to `fabric/settings`, shown by `GET /fabric`, and the previous
-    /// address released (unless a peer or a pair uses it). `Ok(false)`: no
-    /// handshake named the hub in time; the trial dial is released and
-    /// nothing changed. Refused (`Invalid`) without a home hub, for an
+    /// announce names another node (`tcp_lan.rs` module doc, "Reconnect").
+    /// That announce is static and any host can replay it (§14), so the
+    /// proof is the next step: the connection at `address` is attributed to
+    /// the hub within the same `wait` (monotonic), by a `pair_mac`-verified
+    /// packet the L2 window judged fresh, which the hub sends as its answer
+    /// to the link-up `MAILBOX_FETCH` ([`hub_answered_at`]). **The limit:**
+    /// nothing ties that packet to this connection or this trial, so a host
+    /// that relays live to the running hub passes, and so does one that
+    /// replays a packet the hub sealed to this node and this node never
+    /// received (the window has not seen it). What the member then sends
+    /// there stays sealed to the hub; the address is wrong until the hub is
+    /// found again. Closing it takes a challenge or a channel binding in the
+    /// wire, a spec decision. Only once the hub answered the
+    /// address is kept: dialled through `Fabric::dial_peer`, written to
+    /// `fabric/settings`, shown by `GET /fabric`, and the previous address
+    /// released (unless a peer or a pair uses it). `Ok(false)`: the hub did
+    /// not answer there in time; the trial dial is released and nothing
+    /// changed. Refused (`Invalid`) without a home hub, for an
     /// address that is no dial target or that a configured peer or a pair
     /// uses, and for an address a connection is already up at (M5b F4: the
     /// trial dial would be a no-op there and that connection's handshake
@@ -1788,7 +1908,16 @@ impl FabricHandle {
         }
         let mut events = l.fabric.subscribe();
         Dialer::maintain(tcp, address, Some(fabric_hub.node_id));
-        if !connected_at(tcp, &mut events, address, wait).await {
+        if !hub_answered_at(
+            &l.fabric,
+            tcp,
+            &mut events,
+            fabric_hub.node_id,
+            address,
+            wait,
+        )
+        .await
+        {
             self.release_trial(address, fabric_hub.address).await;
             return Ok(false);
         }
@@ -1848,7 +1977,7 @@ impl FabricHandle {
             }
             Err(_) => return Ok(true),
         };
-        self.write_settings(&bytes);
+        let _ = self.write_settings(&bytes); // logged
         if let Some(old) = shown.address {
             if self.releasable(&snapshot, old) {
                 Dialer::release(tcp, old);
@@ -2039,25 +2168,124 @@ impl FabricHandle {
         self.relay_roles().gateway(&self.persisted().fabric)
     }
 
+    /// Forget a contact (§7). The home hub's, or a paired hub's, leaves the
+    /// settings with it, and that is off the disk before `Ok`: a restart
+    /// would bring the hub back (Layer 7 §13.1). After a write that failed
+    /// ([`SyncError::NotSaved`]) the contact is gone, and the same call
+    /// writes again.
+    pub async fn forget_contact(&self, id: NodeId) -> Result<(), SyncError> {
+        let f = self
+            .fabric()
+            .ok_or(SyncError::Fabric(FabricError::Stopped))?;
+        self.forgotten(&id, f.forget_contact(id).await).await
+    }
+
+    /// [`FabricHandle::forget_contact`] for a request not made on the node
+    /// (Layer 7 I15): `Ok(false)`, and nothing changed, for a hub paired with
+    /// this one or being paired. The half is looked for under `persist`, held
+    /// by [`FabricHandle::set_pair_link`] while it records one, and the record
+    /// where the contact goes (`Fabric::forget_unpaired`), so a pairing that
+    /// starts meanwhile never loses the contact it works with.
+    pub async fn forget_unpaired(&self, id: NodeId) -> Result<bool, SyncError> {
+        let f = self
+            .fabric()
+            .ok_or(SyncError::Fabric(FabricError::Stopped))?;
+        let one = self.persist.lock().await;
+        let half = {
+            let pairs = self.pairs.read().unwrap_or_else(|p| p.into_inner());
+            pairs.iter().any(|l| l.node_id == id)
+        };
+        if half {
+            return Ok(false);
+        }
+        let gone = match f.forget_unpaired(id).await {
+            Ok(false) => return Ok(false),
+            gone => gone.map(|_| ()),
+        };
+        drop(one);
+        self.forgotten(&id, gone).await.map(|()| true)
+    }
+
+    /// The settings' part of a forgetting that ended as `gone`.
+    async fn forgotten(&self, id: &NodeId, gone: Result<(), FabricError>) -> Result<(), SyncError> {
+        match (gone, settings::saved_names(&self.cfg.fabric_dir, id)) {
+            (Ok(()), Some(false)) => Ok(()),
+            // `NotFound`: this run forgot it before, and only the file is left
+            (Ok(()), _) | (Err(FabricError::NotFound), Some(true)) => {
+                self.sync_settings().await.map(|_| ())
+            }
+            (Err(e), _) => Err(SyncError::Fabric(e)),
+        }
+    }
+
     /// Persist and apply the fabric's current settings now — the enroll
     /// route calls it before answering, so `home_hub` is on disk when the
-    /// member reports itself enrolled (the `Settings` event writes the same
-    /// values again).
-    pub async fn sync_settings(&self) -> Result<FabricSettings, FabricError> {
-        let f = self.fabric().ok_or(FabricError::Stopped)?;
-        let s = f.settings().await?;
-        Ok(self.on_settings(s).await)
+    /// member reports itself enrolled, and an unpairing, so its record is
+    /// off the disk (the `Settings` event writes the same values again).
+    /// `Ok` only when they are written.
+    pub async fn sync_settings(&self) -> Result<FabricSettings, SyncError> {
+        let f = self
+            .fabric()
+            .ok_or(SyncError::Fabric(FabricError::Stopped))?;
+        let s = f.settings().await.map_err(SyncError::Fabric)?;
+        let (s, saved) = self.on_settings(s).await;
+        saved.map(|()| s)
     }
 
     /// Apply a settings patch now (the route answers after the listener
     /// reflects it; the `Settings` event persists the same values again).
+    /// What can fail goes first: the quotas, into the store, then the
+    /// switches, into `fabric/settings`, so a switch the caller is told is
+    /// off stays off after a restart, and one the store's refusal kept off
+    /// is not in the file. When the file cannot be written
+    /// ([`SyncError::NotSaved`]) the quotas are set and no switch changed.
     pub async fn patch_settings(
         &self,
-        patch: mesh111::fabric::SettingsPatch,
-    ) -> Result<FabricSettings, FabricError> {
+        mut patch: mesh111::fabric::SettingsPatch,
+    ) -> Result<FabricSettings, SyncError> {
         let f = self.fabric().ok_or(FabricError::Stopped)?;
-        let s = f.patch_settings(patch).await?;
-        Ok(self.on_settings(s).await)
+        let one = self.persist.lock().await;
+        let (quotas, requests) = (
+            std::mem::take(&mut patch.quotas),
+            patch.request_quota.take(),
+        );
+        if !quotas.is_empty() || requests.is_some() {
+            f.with_store(move |s| {
+                for (class, q) in quotas {
+                    s.set_quota(class, q)?;
+                }
+                requests.map_or(Ok(()), |q| s.set_request_quota(q))
+            })
+            .await?
+            .map_err(FabricError::from)?;
+        }
+        let before = self
+            .persisted
+            .lock()
+            .map_err(|_| FabricError::Stopped)?
+            .clone();
+        let mut next = before.clone();
+        let to = &mut next.fabric;
+        to.hub_role = patch.hub_role.unwrap_or(to.hub_role);
+        to.listen_lan = patch.listen_lan.unwrap_or(to.listen_lan);
+        to.custody_opt_in = patch.custody_opt_in.unwrap_or(to.custody_opt_in);
+        if patch != Default::default() {
+            self.write_settings(&settings::encoded(&next))?;
+        }
+        let s = match f.patch_settings(patch).await {
+            Ok(s) => s,
+            Err(e) => {
+                // only a fabric that stopped meanwhile refuses the switches
+                let _ = self.write_settings(&settings::encoded(&before)); // logged
+                return Err(e.into());
+            }
+        };
+        drop(one);
+        match self.on_settings(s).await {
+            // the switches are in the file since the first write
+            (s, Ok(()) | Err(SyncError::NotSaved(_))) => Ok(s),
+            (_, Err(e)) => Err(e),
+        }
     }
 
     async fn contact_frame(&self, id: NodeId, change: ContactChange) -> Option<Value> {
@@ -2094,12 +2322,18 @@ impl FabricHandle {
     }
 
     async fn message_frame(&self, id: i64, change: MessageChange) -> Option<Value> {
+        let now = times::now();
+        let v = self.fabric()?.message(id).await;
+        // an own op is no message: no frame, and none of the bounded times
+        if v.as_ref().is_ok_and(|v| !json::shown(v)) {
+            return None;
+        }
         if matches!(change, MessageChange::New | MessageChange::Request) {
             if let Ok(mut t) = self.times.lock() {
-                t.record(id, times::now());
+                t.record(id, now);
             }
         }
-        let v = match self.fabric()?.message(id).await {
+        let v = match v {
             Ok(v) => v,
             Err(FabricError::NotFound) => return None,
             Err(e) => {
@@ -2107,9 +2341,6 @@ impl FabricHandle {
                 return None;
             }
         };
-        if !json::shown(&v) {
-            return None;
-        }
         let c = match change {
             MessageChange::New => "new",
             MessageChange::State => "state",
@@ -2192,7 +2423,7 @@ impl FabricHandle {
             self.recheck_rehome_after_lag().await;
             batch.retain(|e| !matches!(e, FabricEvent::Settings(_)));
             if let Err(e) = self.sync_settings().await {
-                eprintln!("111 fabric: settings not re-read after the lag: {e}");
+                eprintln!("111 fabric: settings not synced after the lag: {e}");
             }
             batch.push(FabricEvent::Fabric);
         }
@@ -2224,7 +2455,7 @@ impl FabricHandle {
             }
         }
         if let Some(s) = new_settings {
-            self.on_settings(s).await;
+            let _ = self.on_settings(s).await; // a failed write is logged
             fabric = true;
         }
         for ev in batch {
@@ -2392,25 +2623,36 @@ impl ForeignBatch {
     }
 }
 
-/// Wait at most `wait` (monotonic) for a `tcp-lan` connection at `address`
-/// to pass the adapter's handshake (Layer 7 §7.7), looking again on every
-/// fabric event: a connection that comes up is a `Fabric` event. No poll.
-async fn connected_at(
+/// Wait at most `wait` (monotonic) for `hub` to answer on a `tcp-lan`
+/// connection at `address` (Layer 7 §7.7): the connection passed the
+/// adapter's handshake and is attributed to the hub
+/// (`Fabric::attributed_at`; a replayed announce passes the first and never
+/// the second; the limit is in [`FabricHandle::replace_home_hub_address`]).
+/// Looks again on every fabric event: a connection that comes
+/// up and an attribution are both `Fabric` events. No poll.
+async fn hub_answered_at(
+    fabric: &Fabric,
     tcp: &TcpLan,
     events: &mut broadcast::Receiver<FabricEvent>,
+    hub: NodeId,
     address: SocketAddr,
     wait: Duration,
 ) -> bool {
     use mesh111::link::Link;
-    let up = || Link::peers(tcp).contains(&PeerAddr::Tcp(address));
     let deadline = tokio::time::Instant::now() + wait;
+    let mut last = false;
     loop {
-        if up() {
+        if Link::peers(tcp).contains(&PeerAddr::Tcp(address))
+            && matches!(fabric.attributed_at(hub, address).await, Ok(true))
+        {
             return true;
+        }
+        if last {
+            return false;
         }
         match tokio::time::timeout_at(deadline, events.recv()).await {
             Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
-            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return up(),
+            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => last = true,
         }
     }
 }
@@ -2654,6 +2896,86 @@ mod tests {
         }
     }
 
+    /// The store of the last release (schema v4) under `dir`, as its clean end left it.
+    async fn a_v4_store(dir: &Path, api: &Arc<ApiState>) {
+        let identity = crate::identity::generate(&dir.join("identity")).unwrap();
+        let secret = sealer::store_secret_from(&identity.keyset().to_bytes()).unwrap();
+        let keys = ModeS::new(secret, identity.node_id.to_bytes());
+        let h = start(test_cfg(dir), Some(identity), api).await;
+        assert!(h.running(), "{:?}", h.down_reason());
+        h.shutdown().await;
+        drop(h);
+        let key = mesh111::keys::KeyProvider::store_key(&keys).unwrap();
+        let db = dir.join(FABRIC_DIR).join(mesh111::store::DB_FILE);
+        let conn = mesh111::store::open_encrypted(&db, &key).unwrap();
+        conn.execute_batch(
+            "DROP TABLE custody_totals;
+             DROP TRIGGER custody_totals_insert;
+             DROP TRIGGER custody_totals_delete;
+             DROP TRIGGER custody_totals_update;
+             DROP INDEX custody_open_by_dest;
+             DROP INDEX custody_forward_open;
+             DROP INDEX custody_committed;
+             DROP INDEX custody_forward_open_by_dest;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        conn.close().map_err(|(_, e)| e).unwrap();
+    }
+
+    /// Layer 8 §13.6 (1), (5) (row D17): the boot copies the last release's store before it migrates
+    /// it, but under an accepted `update_without_copy` for this release and store, and all of it
+    /// runs while the unit's start timeout is extended.
+    #[test]
+    fn the_boot_migrates_the_store_in_the_starts_window_and_copies_it_first() {
+        use crate::daemon::storage::settings as storage;
+        let name = "the_boot_migrates_the_store_in_the_starts_window_and_copies_it_first";
+        if let Some(sent) = watchdog::testing::notified(module_path!(), name) {
+            // two boots after the first STATUS, each extending as it begins and as it ends
+            let from = sent.iter().position(|m| m == "STATUS=boots").unwrap();
+            let extends = |m: &&String| m.starts_with("EXTEND_TIMEOUT_USEC=");
+            assert_eq!(sent[from..].iter().filter(extends).count(), 4, "{sent:?}");
+            return;
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut roots = Vec::new();
+            for skip in [false, true] {
+                let t = tempfile::tempdir().unwrap();
+                let dir = t.path();
+                let api = test_api(dir);
+                a_v4_store(dir, &api).await;
+                std::os::unix::fs::symlink("releases/2026.12.1", dir.join("current")).unwrap();
+                if skip {
+                    let consent = storage::UpdateWithoutCopy {
+                        release: "2026.12.1".into(),
+                        store: StorageStore::Fabric,
+                        hash: "a".repeat(64),
+                    };
+                    storage::update(&dir.join("state"), |s| {
+                        s.record_update_without_copy(&consent)
+                    })
+                    .unwrap();
+                }
+                migrate::at_start(&DaemonLayout {
+                    root: dir.to_path_buf(),
+                    etc: dir.join("etc"),
+                });
+                roots.push((t, api, skip));
+            }
+            let _ = sd_notify::notify(false, &[sd_notify::NotifyState::Status("boots")]);
+            for (t, api, skip) in roots {
+                let identity = crate::identity::load(&t.path().join("identity")).unwrap();
+                let h = start(test_cfg(t.path()), Some(identity), &api).await;
+                assert!(h.running(), "{:?}", h.down_reason());
+                let copy = t.path().join("fabric/store.db.pre-v5");
+                assert_eq!(copy.exists(), !skip);
+                h.shutdown().await;
+            }
+            watchdog::ready();
+        });
+    }
+
     fn inbound(conv: i64, i: u32) -> ForeignInsert {
         ForeignInsert {
             conv,
@@ -2850,7 +3172,9 @@ mod tests {
         let far = settings::PairLink::new(NodeId::from([9; 32]));
         assert!(matches!(
             h.set_pair_link(far).await,
-            Err(FabricError::Invalid("pairing needs the hub role"))
+            Err(SyncError::Fabric(FabricError::Invalid(
+                "pairing needs the hub role"
+            )))
         ));
         h.shutdown().await;
     }
@@ -3269,8 +3593,43 @@ mod tests {
         }
     }
 
-    /// Layer 7 §7.7: a new home-hub address is kept only after a handshake
-    /// there named the hub; it survives the fabric's own settings events.
+    /// Layer 7 §9.3 (V9, G12): the update watch takes the fabric's events
+    /// from its own subscription, so it may look before the event pump has
+    /// applied an enrolment's settings. It names the new home hub then too:
+    /// no later event would make it look again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_update_watch_names_the_hub_before_its_settings_are_saved() {
+        use crate::daemon::updater::hub::HubReads;
+        let (hd, md) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ha, ma) = (test_api(hd.path()), test_api(md.path()));
+        let hid = crate::identity::generate(&hd.path().join("identity")).unwrap();
+        let hub = start(lo_cfg(hd.path(), true), Some(hid), &ha).await;
+        let mid = crate::identity::generate(&md.path().join("identity")).unwrap();
+        let m = start(lo_cfg(md.path(), false), Some(mid), &ma).await;
+        assert!(hub.running() && m.running());
+        let at = hub.listen_addr().await.unwrap();
+        let offer = hub.fabric().unwrap().offer(Some(at)).await.unwrap();
+        // the pump cannot persist anything until this is released
+        let held = m.persist.lock().await;
+        m.fabric()
+            .unwrap()
+            .enroll(at, &offer.code, Some(&offer.card))
+            .await
+            .unwrap();
+        assert_eq!(m.persisted().fabric.home_hub, None, "not applied yet");
+        let seen = HubReads::home_hub(&*m).await;
+        assert_eq!(
+            seen.map(|h| (h.node_id, h.address)),
+            Some((hub.sealer().unwrap().node_id(), Some(at)))
+        );
+        drop(held);
+        for h in [hub, m] {
+            h.shutdown().await;
+        }
+    }
+
+    /// Layer 7 §7.7: a new home-hub address is kept only after the hub
+    /// answered there; it survives the fabric's own settings events.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_home_hub_address_is_replaced_only_after_a_handshake_names_it() {
         let (hd, md, od) = (
@@ -3325,7 +3684,7 @@ mod tests {
             .await;
         assert!(matches!(r, Ok(false)), "{r:?}");
         assert_eq!(m.persisted().fabric.home_hub.unwrap().address, Some(at));
-        // the hub's own new address is kept once its handshake named it
+        // the hub's own new address is kept once it answered there
         let r = m
             .replace_home_hub_address(moved, Duration::from_secs(5))
             .await;
@@ -3449,18 +3808,35 @@ mod tests {
         let third = NodeId::from([0xd0; 32]);
         assert!(matches!(
             h.set_pair_link(at(third, "127.0.0.1:10")).await,
-            Err(FabricError::Invalid(_))
+            Err(SyncError::Fabric(FabricError::Invalid(_)))
         ));
         h.set_pair_link(at(far, "127.0.0.1:9")).await.unwrap();
         assert!(matches!(
             h.set_pair_link(at(third, "127.0.0.1:9")).await,
-            Err(FabricError::Invalid(_))
+            Err(SyncError::Fabric(FabricError::Invalid(_)))
         ));
         let on_disk = || -> Value {
             serde_json::from_str(&std::fs::read_to_string(settings::path(&fabric_dir)).unwrap())
                 .unwrap()
         };
         assert_eq!(on_disk()["paired_hubs"][0]["address"], "127.0.0.1:9");
+        // a recorded pair's half that cannot be written (a directory in the
+        // file's place, also for root) changes nothing
+        let (file, aside) = (settings::path(&fabric_dir), fabric_dir.join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(
+            h.set_pair_link(at(far, "127.0.0.1:11")).await,
+            Err(SyncError::NotSaved(_))
+        ));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        assert_eq!(h.persisted().pairs, [at(far, "127.0.0.1:9")]);
+        assert_eq!(
+            h.pair_table().read().unwrap()[0],
+            at(far, "127.0.0.1:9"),
+            "what the stream wrap and the dials read"
+        );
         // an older settings view without the record keeps the record and
         // the half (the current settings are re-read)
         let current = h.fabric().unwrap().settings().await.unwrap();
@@ -3468,11 +3844,21 @@ mod tests {
             paired_hubs: Vec::new(),
             ..current.clone()
         };
-        let applied = h.on_settings(older.clone()).await;
+        let (applied, _) = h.on_settings(older.clone()).await;
         assert_eq!(applied.paired_hubs, current.paired_hubs);
         assert_eq!(h.persisted().fabric.paired_hubs, current.paired_hubs);
         assert_eq!(h.pair_table().read().unwrap().len(), 1);
         assert_eq!(on_disk()["paired_hubs"][0]["address"], "127.0.0.1:9");
+        // the same record in an older state (the far half not there yet), an
+        // older switch: neither goes back, in memory or on disk
+        let mut older_half = current.clone();
+        let now = older_half.paired_hubs[0].theirs;
+        older_half.paired_hubs[0].theirs = !now;
+        older_half.listen_lan = !current.listen_lan;
+        let (applied, _) = h.on_settings(older_half).await;
+        assert_eq!(applied, current);
+        assert_eq!(h.persisted().fabric, current);
+        assert_eq!(on_disk()["paired_hubs"][0]["theirs"], now);
         // concurrent half changes and stale settings: one order for all
         let h2 = Arc::clone(&h);
         let mut jobs = Vec::new();
@@ -3485,7 +3871,7 @@ mod tests {
             }));
             let h = Arc::clone(&h2);
             jobs.push(tokio::spawn(async move {
-                h.on_settings(older).await;
+                h.on_settings(older).await.1.unwrap();
             }));
         }
         for j in jobs {
@@ -3507,6 +3893,267 @@ mod tests {
             .then_some(())
         })
         .await;
+        h.shutdown().await;
+    }
+
+    /// Layer 7 §7.7, §14 (review V10): the announce a hub sends to every
+    /// client is static, so a listener that replays it names the hub in the
+    /// handshake and proves nothing. The trial address is kept only after
+    /// the hub itself answers there; until then nothing is written and the
+    /// old address keeps its dial and its connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replayed_announce_never_moves_the_home_hub_address() {
+        use mesh111::link::tcp_lan::{encode_frame, read_frame, read_hello, HELLO};
+        use mesh111::link::Link;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (hd, md) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ha, ma) = (test_api(hd.path()), test_api(md.path()));
+        let hid = crate::identity::generate(&hd.path().join("identity")).unwrap();
+        let hub = start(lo_cfg(hd.path(), true), Some(hid), &ha).await;
+        let mid = crate::identity::generate(&md.path().join("identity")).unwrap();
+        let m = start(lo_cfg(md.path(), false), Some(mid), &ma).await;
+        assert!(hub.running() && m.running());
+        let at = hub.listen_addr().await.unwrap();
+        let offer = hub.fabric().unwrap().offer(Some(at)).await.unwrap();
+        m.fabric()
+            .unwrap()
+            .enroll(at, &offer.code, Some(&offer.card))
+            .await
+            .unwrap();
+        m.sync_settings().await.unwrap();
+        // what the hub answers to any client's hello
+        let mut c = tokio::net::TcpStream::connect(at).await.unwrap();
+        c.write_all(&HELLO).await.unwrap();
+        read_hello(&mut c).await.unwrap();
+        let (ty, announce) = read_frame(&mut c).await.unwrap();
+        let mut opening = HELLO.to_vec();
+        opening.extend(encode_frame(ty, &announce).unwrap());
+        drop(c);
+        // the replayer: that opening, then silence on an open connection
+        let replayer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let forged = replayer.local_addr().unwrap();
+        let (named_tx, mut named_rx) = tokio::sync::mpsc::unbounded_channel();
+        let forge = tokio::spawn(async move {
+            while let Ok((mut s, _)) = replayer.accept().await {
+                let (opening, named) = (opening.clone(), named_tx.clone());
+                tokio::spawn(async move {
+                    let _ = s.write_all(&opening).await;
+                    // the member's own opening and its sealed traffic
+                    let mut buf = [0u8; 1024];
+                    let mut got = 0;
+                    while let Ok(n @ 1..) = s.read(&mut buf).await {
+                        got += n;
+                        let _ = named.send(got);
+                    }
+                });
+            }
+        });
+        let r = m
+            .replace_home_hub_address(forged, Duration::from_millis(1_500))
+            .await;
+        assert!(matches!(r, Ok(false)), "{r:?}");
+        assert!(
+            named_rx.try_recv().is_ok(),
+            "the replayer was dialled and its opening read"
+        );
+        assert_eq!(m.persisted().fabric.home_hub.unwrap().address, Some(at));
+        assert!(m.rehomed.lock().unwrap().is_none());
+        let file = std::fs::read_to_string(settings::path(&m.cfg.fabric_dir)).unwrap();
+        assert!(!file.contains(&forged.to_string()), "{file}");
+        until("the trial's dial released", || {
+            (!Link::peers(m.tcp().unwrap()).contains(&PeerAddr::Tcp(forged))).then_some(())
+        })
+        .await;
+        assert!(
+            Link::peers(m.tcp().unwrap()).contains(&PeerAddr::Tcp(at)),
+            "the old address keeps its connection"
+        );
+        forge.abort();
+        for h in [m, hub] {
+            h.shutdown().await;
+        }
+    }
+
+    /// Layer 7 §13.1 (review V10): an unpairing is answered only once its
+    /// record is off the disk, whatever the event pump does (it is stopped
+    /// here: a kill between the answer and its write), and a write that
+    /// failed is told to the caller, whose retry writes again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unpairing_is_answered_only_once_its_record_is_off_the_disk() {
+        use crate::daemon::relay::pair::{unpair, PairAttempts};
+        use mesh111::fabric::{PairRole, PairVia, PairedHub};
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path());
+        let identity = crate::identity::generate(&dir.path().join("identity")).unwrap();
+        let (one, two) = (NodeId::from([0xb1; 32]), NodeId::from([0xb2; 32]));
+        let fabric_dir = dir.path().join(FABRIC_DIR);
+        std::fs::create_dir_all(&fabric_dir).unwrap();
+        let record = |node_id| PairedHub {
+            node_id,
+            role: PairRole::Peer,
+            via: PairVia::Carrier,
+            ours: true,
+            theirs: true,
+        };
+        let seeded = settings::Persisted {
+            fabric: FabricSettings {
+                hub_role: true,
+                paired_hubs: vec![record(one), record(two)],
+                ..FabricSettings::default()
+            },
+            ..settings::Persisted::default()
+        };
+        settings::save(&fabric_dir, &seeded).unwrap();
+        let h = start(lo_cfg(dir.path(), true), Some(identity), &api).await;
+        assert!(h.running(), "{:?}", h.down_reason());
+        let gone = Arc::downgrade(&api);
+        drop(api);
+        assert!(
+            gone.upgrade().is_none(),
+            "the pump writes nothing from here"
+        );
+        let recorded = || {
+            let now = settings::load(&fabric_dir, true, true).persisted.fabric;
+            now.paired_hubs
+                .iter()
+                .map(|h| h.node_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(recorded(), vec![one, two]);
+        let attempts = Arc::new(PairAttempts::default());
+        unpair(&h, &attempts, one).await.unwrap();
+        assert_eq!(recorded(), vec![two], "off the disk at the answer");
+        // the write fails (a full disk; this box runs as root, so a
+        // directory in the file's place stands for it)
+        let (file, aside) = (settings::path(&fabric_dir), dir.path().join("aside"));
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let p = unpair(&h, &attempts, two).await.unwrap_err();
+        assert_eq!((p.status, p.code), (500, "internal"));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        assert_eq!(recorded(), vec![two], "what a restart would bring back");
+        unpair(&h, &attempts, two).await.unwrap();
+        assert!(recorded().is_empty(), "the same request again wrote it");
+        h.shutdown().await;
+    }
+
+    /// Layer 7 §13.1 (review V10): forgetting the home hub, or a paired hub,
+    /// is answered only once it is off the disk too, whatever the event pump
+    /// does (stopped here). The pair has no contact row: what a stop between
+    /// the store's write and the settings' leaves behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hub_is_forgotten_only_once_it_is_off_the_disk() {
+        use mesh111::fabric::{PairRole, PairVia, PairedHub};
+        let (hd, md) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ha, ma) = (test_api(hd.path()), test_api(md.path()));
+        let far = NodeId::from([0xb3; 32]);
+        let hub_dir = hd.path().join(FABRIC_DIR);
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let mut seeded = settings::Persisted::default();
+        seeded.fabric.hub_role = true;
+        seeded.fabric.paired_hubs = vec![PairedHub {
+            node_id: far,
+            role: PairRole::Peer,
+            via: PairVia::Carrier,
+            ours: true,
+            theirs: true,
+        }];
+        settings::save(&hub_dir, &seeded).unwrap();
+        let hid = crate::identity::generate(&hd.path().join("identity")).unwrap();
+        let hub = start(lo_cfg(hd.path(), true), Some(hid), &ha).await;
+        let mid = crate::identity::generate(&md.path().join("identity")).unwrap();
+        let m = start(lo_cfg(md.path(), false), Some(mid), &ma).await;
+        assert!(hub.running() && m.running());
+        let gone = [Arc::downgrade(&ha), Arc::downgrade(&ma)];
+        drop((ha, ma));
+        assert!(
+            gone.iter().all(|a| a.upgrade().is_none()),
+            "the pumps write nothing from here"
+        );
+        let at = hub.listen_addr().await.unwrap();
+        let offer = hub.fabric().unwrap().offer(Some(at)).await.unwrap();
+        let member = m.fabric().unwrap();
+        member
+            .enroll(at, &offer.code, Some(&offer.card))
+            .await
+            .unwrap();
+        m.sync_settings().await.unwrap();
+        let hub_id = hub.sealer().unwrap().node_id();
+        for (h, id) in [(&hub, far), (&m, hub_id)] {
+            let dir = &h.cfg.fabric_dir;
+            assert_eq!(settings::saved_names(dir, &id), Some(true));
+            h.forget_contact(id).await.unwrap();
+            assert_eq!(settings::saved_names(dir, &id), Some(false));
+            let again = h.forget_contact(id).await;
+            assert!(matches!(
+                again,
+                Err(SyncError::Fabric(FabricError::NotFound))
+            ));
+        }
+        for h in [m, hub] {
+            h.shutdown().await;
+        }
+    }
+
+    /// Layer 7 I15: a LAN session forgets a contact while the owner starts
+    /// pairing with that hub. The pairing's half is first in line, so the
+    /// request finds it and the contact the attempt needs stays.
+    #[tokio::test]
+    async fn a_pairing_that_starts_first_keeps_its_contact() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api_lan(dir.path(), true);
+        let identity = crate::identity::generate(&dir.path().join("identity")).unwrap();
+        let h = start(lo_cfg(dir.path(), true), Some(identity), &api).await;
+        assert!(h.running(), "{:?}", h.down_reason());
+        api.insert_ext(Arc::clone(&h));
+        let far = NodeId::from([0xb6; 32]);
+        let hex = id111::encoding::hex_encode(far.as_bytes());
+        let f = h.fabric().unwrap();
+        f.add_contact_node_id(&hex).await.unwrap();
+        let peer: SocketAddr = "192.168.1.20:5000".parse().unwrap();
+        let session = api.auth.pair(peer.ip(), &api.auth.pair_code()).unwrap();
+        let app = crate::daemon::dashboard::routes::app(Arc::clone(&api))
+            .layer(axum::extract::connect_info::MockConnectInfo(peer));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let ask = format!(
+            "DELETE /api/v1/contacts/{hex} HTTP/1.1\r\nHost: {at}\r\nCookie: s111={}\r\n\
+             Content-Type: application/json\r\nConnection: close\r\n\r\n",
+            session.token
+        );
+
+        let line = h.persist.lock().await;
+        let pairing = tokio::spawn({
+            let h = Arc::clone(&h);
+            async move { h.set_pair_link(settings::PairLink::new(far)).await }
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await; // one thread: it waits for `persist` now
+        }
+        let mut forget = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+            s.write_all(ask.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut forget).await;
+        drop(line);
+        let answer = match early {
+            Ok(a) => a.unwrap(),
+            Err(_) => forget.await.unwrap(),
+        };
+        pairing.await.unwrap().unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        assert!(answer.contains("loopback_only"), "{answer}");
+        f.contact(far).await.expect("the contact stays");
+        assert_eq!(h.pair_table().read().unwrap().len(), 1);
+        server.abort();
         h.shutdown().await;
     }
 
@@ -3724,8 +4371,8 @@ mod tests {
         assert!(!on_disk().contains("paired_hubs"), "{}", on_disk());
         let late = h.fabric().unwrap().settings().await.unwrap();
         assert!(late.paired_hubs.is_empty());
-        h.on_settings(older).await;
-        h.on_settings(late).await;
+        h.on_settings(older).await.1.unwrap();
+        h.on_settings(late).await.1.unwrap();
         let table = h.pair_table().read().unwrap().clone();
         assert_eq!(table, vec![at("127.0.0.1:30")], "the fresh half survives");
         assert_eq!(h.persisted().pairs, table);

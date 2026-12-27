@@ -5,9 +5,24 @@
 //! binary are dead code there; the allow keeps `-D warnings` honest.
 #![allow(dead_code)]
 
+use node111::daemon::state::{service::StateService, NodeState};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The node-state store of the node at `root` (Layer 8 §2.2), its key a fixed one in place of the
+/// identity's: a second call on the same root reopens what the first wrote.
+pub fn state_service(root: &Path) -> StateService {
+    let key = mesh111::keys::ModeS::new(zeroize::Zeroizing::new([7; 32]), [9; 32]);
+    StateService::of(Arc::new(NodeState::new(root, &key)))
+}
+
+/// Proposal `id`'s decision record as the store holds it (`agent/decisions`, Layer 8 §2.4 rule 5).
+pub fn decision(svc: &StateService, id: &str) -> Option<serde_json::Value> {
+    let held = svc.get("agent/decisions", id).unwrap()?;
+    Some(serde_json::from_slice(&held.body).unwrap())
+}
 
 /// Serve `dir` over HTTP on 127.0.0.1 (ephemeral port). Returns the port; the
 /// server runs on a daemon thread until the process exits. `date_header` is
@@ -189,4 +204,39 @@ pub fn build_payload_listing(
         builder.finish().unwrap();
     }
     gz.finish().unwrap()
+}
+
+/// The holders (not the waiters) of a `flock` on `lock`, from `/proc/locks`;
+/// `None` when it cannot be read.
+pub fn flock_holders(lock: &Path) -> Option<usize> {
+    use std::os::unix::fs::MetadataExt;
+    let ino = std::fs::metadata(lock).ok()?.ino();
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    Some(
+        locks
+            .lines()
+            .filter(|l| !l.contains("->") && l.contains("FLOCK"))
+            .filter(|l| {
+                l.split_whitespace()
+                    .any(|w| w.rsplit(':').next() == Some(&ino.to_string()) && w.contains(':'))
+            })
+            .count(),
+    )
+}
+
+/// Wait, at most 5 s, until nothing holds `lock`, reading `/proc/locks` only (a
+/// probe that opened the file could itself be the next straggler). A run's
+/// `O_CLOEXEC` descriptor can outlive the run by a moment: a parallel test's
+/// fork copies it, and the copy holds the lock until that child execs.
+pub fn wait_lock_free(lock: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match flock_holders(lock) {
+            Some(0) | None => return,
+            Some(n) if std::time::Instant::now() >= deadline => {
+                panic!("{n} holder(s) still on the lock after 5 s")
+            }
+            Some(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
 }

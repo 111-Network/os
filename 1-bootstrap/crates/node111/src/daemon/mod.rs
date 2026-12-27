@@ -43,6 +43,7 @@ pub mod intelligence;
 pub mod kb;
 pub mod meshtastic;
 pub mod origin;
+mod pace;
 pub mod panels;
 pub mod ports;
 pub mod registry;
@@ -57,6 +58,7 @@ pub mod watchdog;
 
 use crate::install::categorize::{categorize, Classification, Refusal};
 use crate::install::probe::{self, Env, Facts};
+use crate::probation::{Journal, Watch};
 use dashboard::{ApiState, DashboardState, ErrorState, OfferState, SharedState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -150,50 +152,30 @@ fn read_offer(layout: &DaemonLayout) -> Option<OfferState> {
     })
 }
 
-/// Probation monitor (daemon side, spec §Updates): while a journal is pending,
-/// sustained-green (60s) ⇒ drop `health-confirmed.json`; sustained-red ⇒
-/// drop `revert-request.json` (READY-but-503). The root helper acts on both.
-async fn probation_monitor(layout: DaemonLayout, state: SharedState) {
-    let mut green_since: Option<std::time::Instant> = None;
-    let mut red_since: Option<std::time::Instant> = None;
+/// Probation monitor (daemon side, spec §Updates): while a journal of `release`, the one that runs, is
+/// pending, sustained-green (60s) ⇒ drop `health-confirmed.json`; sustained-red ⇒
+/// drop `revert-request.json` (READY-but-503). The root helper acts on both. Only once the daemon is
+/// READY: its components are green long before its stores are open, and a release that hangs or dies in
+/// between would call itself healthy.
+async fn probation_monitor(
+    _ready: watchdog::Ready,
+    layout: DaemonLayout,
+    state: SharedState,
+    release: String,
+) {
+    let path = layout.state_dir().join("update.json");
+    let mut watch = Watch::default();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     loop {
         tick.tick().await;
-        let journal = match crate::probation::Journal::read(&layout.state_dir().join("update.json"))
-        {
-            Ok(Some(j)) if j.pending => j,
-            _ => {
-                green_since = None;
-                red_since = None;
-                continue;
-            }
-        };
-        let _ = journal;
+        let journal = Journal::read(&path).ok().flatten();
         let green = health::evaluate(&state.read().unwrap().components) == health::HealthStatus::Ok;
-        if green {
-            red_since = None;
-            let since = green_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= Duration::from_secs(60) {
-                let body = serde_json::json!({"schema": 1, "at": rfc3339_now()});
-                let _ = crate::util::fs::atomic_write(
-                    &layout.state_dir().join("health-confirmed.json"),
-                    body.to_string().as_bytes(),
-                    0o644,
-                );
-                green_since = None;
-            }
-        } else {
-            green_since = None;
-            let since = red_since.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= Duration::from_secs(60) {
-                let body = serde_json::json!({"schema": 1, "reason": "ready-but-unhealthy", "at": rfc3339_now()});
-                let _ = crate::util::fs::atomic_write(
-                    &layout.state_dir().join("revert-request.json"),
-                    body.to_string().as_bytes(),
-                    0o644,
-                );
-                red_since = None;
-            }
+        let now = std::time::Instant::now();
+        let Some(signal) = watch.look(journal.as_ref(), &release, green, now) else {
+            continue;
+        };
+        if let Err(e) = signal.send(&layout.state_dir(), &release, &rfc3339_now()) {
+            eprintln!("111 daemon: {}: {e:#}", signal.file());
         }
     }
 }
@@ -342,7 +324,8 @@ impl Layer6 {
     /// One pass, from the daemon's existing tick (no timer of its own): the Meshtastic
     /// adapter is enabled in the bridge core while its client runs (service `meshtastic`
     /// LIVE) and the user has not switched it off, disabled otherwise; then
-    /// `Bridge::tick_once`, which returns at once while nothing is enabled. Once
+    /// `Bridge::tick_once`, which returns at once while nothing is enabled. A component's
+    /// switch that a full disk kept from being cleared is written here. Once
     /// [`Layer6::shutdown`] has begun it does nothing (F2).
     pub async fn tick_once(&self) {
         if self.stopping() {
@@ -352,6 +335,7 @@ impl Layer6 {
         if self.stopping() {
             return;
         }
+        self.components.write_owed();
         if let Some(c) = &self.mesh_client {
             let net = bridge::NETWORK_MESHTASTIC;
             let want = c.running() && self.bridge.adapter_switch(net) != Some(false);
@@ -817,7 +801,7 @@ async fn daemon_main() -> anyhow::Result<()> {
     }
     // Layer 8 (`os/8-storage/README.md` §13.2): `node/lock`, held for the daemon's lifetime and
     // taken before any store opens; a store verb holding it ⇒ exit 75, and the unit starts the
-    // daemon again after `RestartSec=5` (T0: `acquire` returns at once and opens nothing)
+    // daemon again after `RestartSec=5`; a second `111d` on this root ⇒ exit 1
     let _node_lock = match storage::lock::acquire(&layout.root) {
         Ok(lock) => lock,
         Err(storage::lock::LockError::Held) => {
@@ -826,6 +810,11 @@ async fn daemon_main() -> anyhow::Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
+    // Layer 9 (`os/9-evolution/README.md` §3.3 rule 5, row D12): how the last run ended, read
+    // before this run's marker replaces its own; the closure is the place of the undo record's
+    // reconciliation (§7.5, row D21), between the two
+    let (run, start_facts) =
+        heal::witness::start(&heal::witness::Places::production(&layout), |_| {});
 
     let version = current_version(&layout);
     let state: SharedState = Arc::new(RwLock::new(DashboardState::new(&version)));
@@ -943,15 +932,16 @@ async fn daemon_main() -> anyhow::Result<()> {
         Arc::new(move || t.load(Ordering::SeqCst))
     };
 
-    // probation monitor (health-confirmed / revert-request signals)
-    tokio::spawn(probation_monitor(layout.clone(), Arc::clone(&state)));
-
     // dashboard (Layer 4, D15): loopback unless LAN sharing is on (settings.json
     // lan_enabled, unless DASHBOARD_LAN in the env file overrides it —
     // bind::lan_config); :11180 + :80
     // best-effort; pairing auth for non-loopback peers; mDNS when LAN.
     let lan = dashboard::bind::lan_configured(&env_pairs, &layout.state_dir());
     let dashboard = dashboard::start(Arc::clone(&state), layout.clone(), lan).await;
+    // Layer 9 (§3.3 rule 5): the start facts' incidents, closed below once this run has served
+    let unclean = start_facts.marker.as_ref().map(|m| !m.clean);
+    dashboard.api.insert_ext(heal::facts::LastRun(unclean));
+    let start_facts = start_facts.record(&dashboard.api, &tick_fn);
     // Layer 5 §17: the agent's per-spawn bearer token, checked by require_session
     if let Some(token) = intelligence.daemon_token() {
         dashboard.api.insert_ext(token);
@@ -1035,9 +1025,10 @@ async fn daemon_main() -> anyhow::Result<()> {
     dashboard.api.insert_ext(Arc::clone(&panel_host));
     // Layer 8 (`os/8-storage/README.md` §2.2, row D2): the node-state store, keyed through the
     // identity handle here, outside the fabric's boot, so it derives with the fabric down (no
-    // identity, no key); then the J2 fold, the legacy import and the spool sweep. Nothing is
-    // opened until a use; held to the end, where its drop closes the store cleanly
-    let _node_state = state::start(&layout, identity.as_ref());
+    // identity, no key); an older file is copied and migrated here and at no later use (§13.6);
+    // then the J2 fold, the legacy import and the spool sweep. Otherwise nothing is opened until a
+    // use; held to the end, where its drop closes the store cleanly
+    let node_state = state::start(&layout, identity.as_ref());
     // Layer 5 F2: the messaging fabric (store, identity handle, tcp-lan,
     // routes' state, SSE `message`/`contact`/`fabric`, `fabric` service facts).
     let fabric = {
@@ -1050,6 +1041,19 @@ async fn daemon_main() -> anyhow::Result<()> {
         .await
     };
     dashboard.api.insert_ext(Arc::clone(&fabric));
+    // Layer 8 (`os/8-storage/README.md` §4.2, row D10): the node's one budget, which the pass
+    // below runs; the node's first start with it writes `keep_default`
+    let category = state.read().unwrap().category.clone();
+    let budget = storage::budget::start(&layout, node_state.store(), category.as_deref(), &fabric);
+    // §16 (row D14): the storage state behind `GET /api/v1/storage` and the pass's last step
+    storage::start(
+        &dashboard.api,
+        &layout.root,
+        budget,
+        node_state.store(),
+        &fabric,
+    )
+    .await;
     // Layer 8 (`os/8-storage/README.md` §4.3, row D1): the one housekeeping interval (5 s; a
     // capacity pass every 12th tick, the first at once), the daemon's with or without a live
     // fabric; the fabric spawns none
@@ -1128,9 +1132,9 @@ async fn daemon_main() -> anyhow::Result<()> {
     // Layer 7 (`os/7-relay/README.md` §6.3): relay & presence; returns at once while every
     // switch is off (nothing read, spawned, bound or scheduled)
     relay::start(&dashboard.api, &fabric);
-    // Layer 7 §9.3 (row L4): the home hub's origin, checked once per attribution of the link
-    // to it while its announce carries `ROLE_ORIGIN` (one task on the fabric's event channel;
-    // no timer)
+    // Layer 7 §9.3 (row L4): the home hub's origin, checked when the link to it attributes, no
+    // oftener than `WAITS` allow, while its announce carries `ROLE_ORIGIN` (one task on the fabric's
+    // event channel; a timer only while an attribution that came too soon waits)
     let _hub_origin = updater::hub::spawn(
         &fabric,
         updater::hub_check(
@@ -1139,6 +1143,7 @@ async fn daemon_main() -> anyhow::Result<()> {
             Arc::clone(&state),
             Some(after_stage),
         ),
+        updater::hub::WAITS,
     );
     // G1 (Layer 6 §16): debug builds only — the StubAdapters `$NODE111_BRIDGE_STUBS`
     // declares; returns at once when the variable is unset (bridge::stub::scenario)
@@ -1149,17 +1154,32 @@ async fn daemon_main() -> anyhow::Result<()> {
     let _agent_events = dashboard::api_v1::relay::start_events(&dashboard.api);
 
     // READY once serving (components may still be warming — /health reflects)
-    watchdog::ready();
+    let ready = watchdog::ready();
+    // probation monitor (health-confirmed / revert-request signals)
+    tokio::spawn(probation_monitor(
+        ready,
+        layout.clone(),
+        Arc::clone(&state),
+        version.clone(),
+    ));
 
     // signals: SIGTERM/SIGINT → graceful; voluntary exit(0) = Layer 9 primitive
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = stop_signal()?;
+    // Layer 9 (`os/9-evolution/README.md` §3.1, row D10): the observer, now that the supervised
+    // children exist (`Supervised` and the components are in ext). It has the stop signal as its
+    // own, registered after the daemon's so none is lost: a child the same `systemctl stop`
+    // signalled opens no incident (§3.4 rule 2)
+    let observer = heal::observer::spawn(&dashboard.api, Arc::clone(&tick_fn), stop_signal()?);
+    let served = start_facts.serving(&dashboard.api, Arc::clone(&tick_fn));
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        _ = sigterm.recv() => {},
+        () = stop => {},
         _ = restart.notified() => {
             eprintln!("111 daemon: restart requested from the dashboard — exiting 0 for the supervisor");
         },
     }
+    // Layer 9 (§3.4 rule 2): before any child is stopped
+    observer.stop().await;
+    served.stop();
     dashboard.stop();
     // Layer 6: adapters off, component children joined (before rnsd stops below)
     layer6.shutdown().await;
@@ -1175,8 +1195,24 @@ async fn daemon_main() -> anyhow::Result<()> {
         intelligence.stop_and_wait(CHILD_STOP_GRACE),
         meshtastic.stop_and_wait(CHILD_STOP_GRACE),
     );
+    // Layer 9 (§3.3 rule 1): this run ended by itself
+    run.stopped();
     eprintln!("111 daemon: shutting down");
     Ok(())
+}
+
+/// Resolves at the first SIGTERM or SIGINT the daemon gets after this call, whenever it is first
+/// awaited. Each call has its own: a second waiter takes no signal from the first.
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = int.recv() => {},
+        }
+    })
 }
 
 /// Daemon start, before the Meshtastic module is built (os/5-messaging/
@@ -1186,7 +1222,9 @@ async fn daemon_main() -> anyhow::Result<()> {
 /// the lock, nothing at all when it did not, nothing when the release ships no
 /// reader (`transport::venv::presence::ensure_current`). Runs on a blocking
 /// thread and completes before the reader can start, so the reader starts on
-/// the venv this release needs. Never fatal: an unavailable venv is logged
+/// the venv this release needs. The node is not ready yet: an honest build that
+/// takes longer than the unit's start timeout extends it ([`watchdog::start_window`]),
+/// and a build lock somebody holds is waited for a few seconds only (`Mode::wait`). Never fatal: an unavailable venv is logged
 /// here and recorded in `venvs/presence.status.json`, whose reason the
 /// `meshtastic` service row shows.
 pub async fn ensure_presence_venv(
@@ -1195,6 +1233,7 @@ pub async fn ensure_presence_venv(
 ) -> transport::venv::presence::Outcome {
     use transport::venv::presence::{self, Outcome, PresenceVenvError};
     let at = layout.clone();
+    let _window = watchdog::start_window();
     let outcome = tokio::task::spawn_blocking(move || presence::ensure_current(&at, &*runner))
         .await
         .unwrap_or_else(|e| Outcome::Unavailable {
@@ -1209,8 +1248,26 @@ pub async fn ensure_presence_venv(
     outcome
 }
 
+/// Root never runs an installed node's daemon: it starts programs the node user can write (`venvs/`), and what it
+/// creates would lock that user out. A tree whose one owner is root (a container, a scratch root) is its own.
+fn refuse_root(state_dir: &std::path::Path, euid: u32) -> anyhow::Result<()> {
+    if euid != 0 {
+        return Ok(());
+    }
+    match updater::runs_as_node_user(state_dir, 0) {
+        Err(e) if e.is::<updater::NotNodeUser>() => anyhow::bail!(
+            "this node runs as its own user, never as root: systemctl start 111node.service"
+        ),
+        _ => Ok(()), // no tree yet, or root's own
+    }
+}
+
 /// `111 daemon` entry (called by systemd/runit).
 pub fn run() -> anyhow::Result<()> {
+    // SAFETY: geteuid(2) cannot fail and touches no memory.
+    refuse_root(&crate::util::paths::root().join("state"), unsafe {
+        libc::geteuid()
+    })?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("111d")
@@ -1221,6 +1278,59 @@ pub fn run() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everybody could read the build lock of the presence environment, and so hold it for good. The
+    /// daemon needs it before it is ready, and systemd ends a start that is not ready within 90 s
+    /// (security.md S7): the start goes on without the reader, long before.
+    #[test]
+    fn a_build_lock_held_for_good_does_not_hold_up_the_start() {
+        use crate::util::run::{Output, Runner};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use transport::venv::presence::{self, Outcome};
+        struct Python;
+        impl Runner for Python {
+            fn run(&self, _program: &str, _args: &[&str]) -> anyhow::Result<Output> {
+                Ok(Output {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+                self.run(program, args)
+            }
+        }
+        let name = "a_build_lock_held_for_good_does_not_hold_up_the_start";
+        let began = std::time::Instant::now();
+        let Some(sent) = watchdog::testing::notified(module_path!(), name) else {
+            let t = tempfile::tempdir().unwrap();
+            let layout = DaemonLayout {
+                root: t.path().to_path_buf(),
+                etc: t.path().join("etc"),
+            };
+            let lock = presence::lockfile(&layout.current_release());
+            std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            std::fs::write(&lock, "meshtastic==2.7.11 --hash=sha256:aaaa\n").unwrap();
+            let held = layout.root.join("venvs/.presence.lock");
+            std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+            std::fs::write(&held, "").unwrap();
+            std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let holder = std::fs::File::open(&held).unwrap();
+            // SAFETY: `holder` owns a valid open descriptor for the whole call.
+            assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let out = rt.block_on(ensure_presence_venv(&layout, Arc::new(Python)));
+            assert!(matches!(out, Outcome::Unavailable { .. }), "{out:?}");
+            let mode = holder.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "nobody else opens it from now on");
+            watchdog::ready();
+            return;
+        };
+        assert!(began.elapsed() < watchdog::START_EXTENSION / 3);
+        let extends = |m: &&String| m.starts_with("EXTEND_TIMEOUT_USEC=");
+        assert_eq!(sent.iter().filter(extends).count(), 2, "{sent:?}");
+    }
 
     #[test]
     fn the_bridge_conv_key_is_keyed_by_the_x25519_half_and_its_own_tag() {
@@ -1237,6 +1347,25 @@ mod tests {
         assert_eq!(*bridge_conv_key(&other).unwrap(), *k);
         other[40] ^= 0xff;
         assert_ne!(*bridge_conv_key(&other).unwrap(), *k);
+    }
+
+    #[test]
+    fn root_never_runs_an_installed_nodes_daemon() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        refuse_root(&state, 0).unwrap(); // nothing installed
+        std::fs::create_dir_all(state.join("staging")).unwrap();
+        if std::fs::metadata(&state).unwrap().uid() != 0 {
+            assert!(refuse_root(&state, 0).is_err(), "another user's tree");
+            return;
+        }
+        refuse_root(&state, 0).unwrap(); // root's own scratch tree
+        chown(state.join("staging"), Some(4242), Some(4242)).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o1775)).unwrap();
+        let e = refuse_root(&state, 0).unwrap_err();
+        assert!(e.to_string().contains("systemctl start"), "{e}");
+        refuse_root(&state, 4242).unwrap();
     }
 
     #[test]

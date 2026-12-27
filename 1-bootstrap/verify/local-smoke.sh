@@ -1,7 +1,8 @@
 #!/bin/sh
 # verify/local-smoke.sh — the locally-runnable verification subset (T16).
 # Every LOCALLY gate from verify/README.md, in one shot. Exits 0 on all-pass;
-# skips are printed (SKIPPED), never silently.
+# skips are printed (SKIPPED), never silently. A gate that exits 77 is SKIPPED.
+# Each gate's log is its own file under a mktemp -d, kept when a gate failed.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -12,16 +13,32 @@ done
 export PATH
 
 FAILS=0
+SKIPS=0
+N=0
 say() { printf '%s\n' "smoke: $*"; }
+LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/111-local-smoke.XXXXXX") || exit 1
+trap 'if [ "$FAILS" -eq 0 ]; then rm -rf "$LOGDIR"; fi' EXIT
 gate() { # $1 = name; shift = command
   _name=$1
   shift
-  if "$@" >/tmp/smoke-gate.log 2>&1; then
-    say "PASS  $_name"
-  else
-    say "FAIL  $_name (see /tmp/smoke-gate.log)"
-    FAILS=$((FAILS + 1))
-  fi
+  N=$((N + 1))
+  _log=$LOGDIR/gate-$N.log
+  "$@" >"$_log" 2>&1
+  case $? in
+    0) say "PASS  $_name" ;;
+    77)
+      say "SKIPPED $_name ($(tail -n 1 "$_log"))"
+      SKIPS=$((SKIPS + 1))
+      ;;
+    *)
+      say "FAIL  $_name (see $_log)"
+      FAILS=$((FAILS + 1))
+      ;;
+  esac
+}
+skip() { # a gate not run at all
+  say "SKIPPED $*"
+  SKIPS=$((SKIPS + 1))
 }
 
 say "== Layer 1 local verification =="
@@ -53,29 +70,33 @@ gate "L5 build-script gates (meshmud / meshtastic-web pins)" sh scripts/notices/
 if command -v python3 >/dev/null 2>&1; then
   gate "L5 presence sidecar (no send path, hardened output)" sh ../5-messaging/sidecars/meshtastic-presence/run-tests.sh
 else
-  say "SKIPPED L5 presence sidecar (python3 not found)"
+  skip "L5 presence sidecar (python3 not found)"
 fi
 
 # namespace e2e attempt (V8-variant) — SKIP when unshare is unavailable
 if command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
   gate "V8-variant namespace install" sh verify/linux-e2e.sh --namespace
 else
-  say "SKIPPED V8-variant namespace install (unshare unavailable) — VM runbook in verify/linux-e2e.sh"
+  skip "V8-variant namespace install (unshare unavailable) — VM runbook in verify/linux-e2e.sh"
 fi
 
 # Layer 4 end-to-end, last gate: UI build, `111 daemon` + `111-agent` + stub model
 # in a user/net/pid namespace, /api/v1 + LAN pairing + relay + events assertions.
 if ! command -v pnpm >/dev/null 2>&1; then
-  say "SKIPPED L4 interface smoke (pnpm not found — the UI cannot be built) — run ../4-interface/verify/smoke.sh where pnpm exists"
+  skip "L4 interface smoke (pnpm not found — the UI cannot be built) — run ../4-interface/verify/smoke.sh where pnpm exists"
 elif ! unshare -rn true 2>/dev/null; then
-  say "SKIPPED L4 interface smoke (unprivileged unshare unavailable) — run ../4-interface/verify/smoke.sh where it is"
+  skip "L4 interface smoke (unprivileged unshare unavailable) — run ../4-interface/verify/smoke.sh where it is"
 else
   gate "L4 interface smoke (../4-interface/verify/smoke.sh)" bash ../4-interface/verify/smoke.sh
 fi
 
 echo
 if [ "$FAILS" -eq 0 ]; then
-  say "ALL LOCAL GATES GREEN"
+  if [ "$SKIPS" -eq 0 ]; then
+    say "ALL LOCAL GATES GREEN"
+  else
+    say "LOCAL GATES GREEN ($SKIPS SKIPPED — not a full run)"
+  fi
   exit 0
 else
   say "$FAILS gate(s) failed"

@@ -1,6 +1,7 @@
 //! CLI surface: install · daemon · identity backup|restore|commission ·
 //! config · dashboard [rotate] · fabric status|offer|enroll|pair · uninstall ·
-//! update-helper · update-guard · update --from <dir|url> (Layer 7 §9.2).
+//! update-helper · update-guard · update --from <dir|url> (Layer 7 §9.2) ·
+//! store export|import (Layer 8 §13.2).
 //! Flags: --phone --serial --keep-adb --reboot-test --yes --allow-degraded --min-installer-version
 //! --version (calver). Host install and --phone are mutually exclusive.
 
@@ -84,6 +85,9 @@ enum Cmd {
     /// `111 update --from <dir|url>` (Layer 7 §9.2, T5; row L4): a oneshot as the
     /// node user that checks that one origin and stages into `state/staging/`.
     UpdateFrom(crate::daemon::updater::fetch::Origin),
+    /// `111 store export|import` (Layer 8 §13.2; row L3): as the node user, with
+    /// the daemon stopped.
+    Store(crate::store_export::StoreCmd),
     /// Hidden (not in USAGE; Layer 9 §3.3 rule 2, row L1): the unit's
     /// `ExecStopPost=` runs it after each daemon exit; exits 0 on every error,
     /// extra arguments ignored.
@@ -198,6 +202,7 @@ fn parse(args: &[String]) -> anyhow::Result<Cmd> {
             }
             _ => anyhow::bail!("usage: 111 update --from <directory|URL>"),
         },
+        "store" => Cmd::Store(crate::store_export::parse(&args[1..])?),
         "update-helper" => Cmd::UpdateHelper,
         "update-guard" => Cmd::UpdateGuard,
         "heal-witness" => Cmd::HealWitness,
@@ -228,6 +233,10 @@ USAGE:
   111 uninstall [--phone] [--serial SERIAL]
   111 update --from <directory|URL>   (run as the node user: sudo -u node111 111 update --from /media/stick;
                                     stages a release from a USB stick or a URL; the root helper installs it)
+  111 store export --out <file>    (messages and agent history as one file that only this node's words open;
+                                    run as the node user with the node stopped: sudo systemctl stop 111node,
+                                    then sudo -u node111 111 store export --out /media/stick/node.export)
+  111 store import --from <file>   (the same way: puts an export back; what it replaces is kept beside it)
   111 update-helper | 111 update-guard     (root oneshots via systemd)
   111 --version";
 
@@ -268,6 +277,7 @@ pub fn main_entry(args: Vec<String>) -> i32 {
             }
         }
         Cmd::UpdateFrom(_) => unreachable!("handled above"),
+        Cmd::Store(cmd) => crate::store_export::run(&cmd),
         Cmd::UpdateHelper => crate::update_helper::run(),
         Cmd::UpdateGuard => crate::update_guard::run(),
         Cmd::HealWitness => return crate::heal_witness::run(),
@@ -284,7 +294,7 @@ pub fn main_entry(args: Vec<String>) -> i32 {
 /// `111 update --from` (Layer 7 §9.2): 0 staged or up to date, 75 while another
 /// run holds the staging lock (nothing staged), 1 refused or unreachable (a
 /// directory that cannot be read included), 2 when run by any user but the node
-/// user, the owner of `state/` (root included; nothing read or written).
+/// user (root included; nothing read or written).
 fn update_from(origin: crate::daemon::updater::fetch::Origin) -> i32 {
     use crate::daemon::updater::{self, fetch::FetchOutcome};
     let layout = crate::daemon::DaemonLayout::production();
@@ -661,6 +671,7 @@ fn identity_restore() -> anyhow::Result<()> {
         "identity restore requires an interactive terminal (words are never read from a pipe)"
     );
     let dir = identity_dir();
+    crate::install::layout::refuse_link(&dir)?;
     if crate::identity::is_live(&dir) {
         return Err(crate::identity::IdentityError::Exists.into());
     }
@@ -685,6 +696,7 @@ fn identity_restore() -> anyhow::Result<()> {
         "restore aborted: old instance not confirmed retired (nothing written)"
     );
     let outcome = crate::identity::restore(&dir, &words, descriptor, true)?;
+    hand_identity_over(&dir)?;
     discard_link_key_after_restore(&crate::util::paths::root());
     println!("identity restored:");
     print_node_id(&outcome.display());
@@ -760,6 +772,7 @@ fn identity_commission(loopback_test: bool) -> anyhow::Result<()> {
 /// error — never a silent re-key. Prints exactly one line: the NodeId hex.
 fn identity_generate(burn: bool) -> anyhow::Result<()> {
     let dir = identity_dir();
+    crate::install::layout::refuse_link(&dir)?;
     let id = match crate::identity::load(&dir) {
         Ok(id) => id,
         Err(e) if crate::identity::is_missing(&e) => {
@@ -771,8 +784,17 @@ fn identity_generate(burn: bool) -> anyhow::Result<()> {
         }
         Err(e) => return Err(e),
     };
+    hand_identity_over(&dir)?;
     println!("{}", id.node_id_hex());
     Ok(())
+}
+
+/// Run as root, a verb that wrote `identity/` hands it to `node111`, or the daemon could not read it.
+fn hand_identity_over(dir: &std::path::Path) -> anyhow::Result<()> {
+    match crate::config::node111_ids() {
+        Some(node) => crate::install::layout::give(dir, node),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

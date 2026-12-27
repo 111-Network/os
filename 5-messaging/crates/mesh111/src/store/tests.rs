@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use super::copy::{fault, Step};
 use super::*;
 use crate::blobs::{BlobError, BlobHash, ObjectKey};
 use crate::keys::{
@@ -1912,6 +1913,97 @@ fn thread_queries_read_the_newest_page_and_counts_only() {
     );
     assert_eq!(s.thread_counts(&PEER, 0).unwrap().unread, 4);
     assert_eq!(s.thread_counts(&PEER2, 0).unwrap().queued, 1);
+}
+
+/// An own op (`kind` 0x10 or 0x13), as `Fabric::send_op` queues one.
+fn own_op(peer: [u8; 32], kind: u8) -> NewMessage<'static> {
+    NewMessage {
+        kind,
+        class: Class::from_kind(kind),
+        blob_refs: Some(&[1, 1, 1]),
+        ..own(peer, 0, b"an op")
+    }
+}
+
+/// Layer 9 §23 L5 item 13: one rule, in Rust and in SQL, and a page cut by
+/// it anywhere is the same cut of the thread without its own ops.
+#[test]
+fn a_chat_page_passes_over_own_ops() {
+    let (_t, mut s) = ready();
+    let sql = format!(
+        "SELECT {} FROM (SELECT ?1 AS dir, ?2 AS kind)",
+        rows::CHAT_ROW
+    );
+    for dir in [Dir::Own, Dir::In, Dir::Transit] {
+        for kind in 0..=u8::MAX {
+            let in_sql: bool = s
+                .conn
+                .query_row(&sql, [dir as i64, i64::from(kind)], |r| r.get(0))
+                .unwrap();
+            assert_eq!(in_sql, is_chat_row(dir, kind), "{dir:?} {kind:#x}");
+        }
+    }
+
+    for n in 1..=4u64 {
+        s.queue_own_message(&own_op(PEER, 0x10)).unwrap();
+        s.queue_own_message(&own(PEER, 0, b"out")).unwrap();
+        s.queue_own_message(&own_op(PEER, 0x13)).unwrap();
+        s.receive_message(&inbound(PEER, b"in"), Seq { epoch: 1, n })
+            .unwrap();
+    }
+    let all = s.messages_with(&PEER, 100).unwrap();
+    assert_eq!(all.len(), 16);
+    let chat: Vec<_> = all.iter().filter(|r| r.kind == 0x01).cloned().collect();
+    assert_eq!(chat.len(), 8);
+    let top = all.last().unwrap().local_seq;
+    for after in (0..=top + 1).chain([u64::MAX]) {
+        let above: Vec<_> = chat.iter().filter(|r| r.local_seq > after).collect();
+        for limit in 0..=9 {
+            let want = &above[above.len().saturating_sub(limit)..];
+            let page = s.chat_newest(&PEER, after, limit).unwrap();
+            assert_eq!(page.iter().collect::<Vec<_>>(), want, "{after} {limit}");
+        }
+    }
+}
+
+/// A thread's counts are its messages': an own op is in none of them,
+/// whatever its state (Layer 9 §23 L5 item 13).
+#[test]
+fn thread_counts_leave_own_ops_out() {
+    let (_t, mut s) = ready();
+    let mut put = |m: &NewMessage<'_>, state| {
+        let (id, _) = s.queue_own_message(m).unwrap();
+        s.set_message_state(id, state, None).unwrap();
+    };
+    for _ in 0..3 {
+        put(&own(PEER, 0, b"text"), MsgState::Delivered);
+    }
+    for state in [
+        MsgState::Queued,
+        MsgState::Sent,
+        MsgState::Relayed,
+        MsgState::Delivered,
+    ] {
+        put(&own_op(PEER, 0x10), state);
+        put(&own_op(PEER, 0x13), state);
+    }
+    s.receive_message(&inbound(PEER, b"in"), Seq { epoch: 1, n: 1 })
+        .unwrap();
+    let want = ThreadCounts {
+        delivered: 3,
+        unread: 1,
+        ..ThreadCounts::default()
+    };
+    assert_eq!(s.thread_counts(&PEER, 0).unwrap(), want);
+    // The plan it has without the rule.
+    let all = rows::thread_counts_sql().replace(&format!(" AND {}", rows::CHAT_ROW), "");
+    assert!(!all.contains("kind"), "{all}");
+    let chat = plan(&s, &rows::thread_counts_sql());
+    assert_eq!(
+        chat[0],
+        "SEARCH messages USING INDEX messages_by_peer (peer=?)"
+    );
+    assert_eq!(chat, plan(&s, &all));
 }
 
 #[test]
@@ -5331,6 +5423,269 @@ fn the_lazy_pass_equals_the_eager_pass_on_random_stores() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Layer 9 §7.1 `evicts`, §7.3 rule 3, §23 "Code seams in locked crates": the
+// evictions a quota change would cause
+// ---------------------------------------------------------------------------
+
+/// Copy the files under `from` to `to`, directories included.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dst);
+        } else {
+            fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
+/// [`Store::evictions_for_quota`] on `s`, held to the read it is: no row
+/// changed, no frame in the WAL, the same database bytes, the same capacity
+/// outcome, and no transaction left open.
+fn evictions(dir: &Path, s: &Store, class: Class, bytes: u64) -> u64 {
+    let (db, wal) = (dir.join(DB_FILE), wal_of(dir));
+    truncate_wal(s, &wal);
+    let before = (fs::read(&db).unwrap(), s.conn.total_changes());
+    let state = (prune_state(s), s.store_full, s.full_classes.clone());
+    let n = s.evictions_for_quota(class, bytes).unwrap();
+    assert!(s.conn.is_autocommit(), "the read transaction ended");
+    assert_eq!(len_of(&wal), 0, "no frame in the WAL");
+    assert!(
+        before == (fs::read(&db).unwrap(), s.conn.total_changes()),
+        "the store unchanged after the read"
+    );
+    assert_eq!(
+        state,
+        (prune_state(s), s.store_full, s.full_classes.clone())
+    );
+    n
+}
+
+/// The count equals what the same quota then evicts on a copy of the store,
+/// over random stores holding every kind of §10.4 item, random standing
+/// quotas and random new ones, and the read leaves the store as it was. On
+/// the odd seeds passes ran first, so the standing quotas have nothing left
+/// to evict and the count is every item the copy's pass removes; on the
+/// even seeds the items another class's standing quota evicts are not this
+/// quota's.
+#[test]
+fn the_evictions_counted_are_the_ones_the_quota_then_makes() {
+    let quota_classes = [
+        Class::Custody,
+        Class::Transit,
+        Class::Kb,
+        Class::Update,
+        Class::Object,
+        Class::Foreign,
+    ];
+    let (mut none, mut some, mut derived, mut copies) = (0, 0, 0, 0);
+    for seed in 0..40u64 {
+        let (t, mut s) = random_store(seed);
+        let mut r = Rng::new(seed ^ 0x5A5A);
+        for c in quota_classes {
+            if r.chance(25) {
+                let q = s.class_bytes(c).unwrap() * r.below(130) / 100;
+                s.set_quota(c, Some(q)).unwrap();
+            }
+        }
+        let settled = seed % 2 == 1;
+        if settled {
+            // More than one pass: the draw gives blobs and messages classes
+            // no writer does (Custody, Foreign), whose totals leave them out.
+            while !s.prune(DiskSpace::UNKNOWN).unwrap().pruned.is_empty() {}
+        }
+        for draw in 0..4 {
+            let class = r.pick(&quota_classes);
+            let bytes = s.class_bytes(class).unwrap() * r.below(115) / 100;
+            let n = evictions(t.path(), &s, class, bytes);
+
+            let c = tempfile::tempdir().unwrap();
+            copy_tree(t.path(), c.path());
+            let (mut copy, _) = open(c.path(), 1);
+            copy.set_quota(class, Some(bytes)).unwrap();
+            let pruned = copy.prune(DiskSpace::UNKNOWN).unwrap().pruned;
+            let with_transit = class == Class::Custody && !setting_present(&s, "quota.transit");
+            let steps = |want: Class| {
+                pruned
+                    .iter()
+                    .filter(|p| p.step == PruneStep::Quota(want))
+                    .count() as u64
+            };
+            let transit = if with_transit {
+                steps(Class::Transit)
+            } else {
+                0
+            };
+            let what = format!("seed {seed}, draw {draw}: {class:?} at {bytes}");
+            assert_eq!(n, steps(class) + transit, "{what}");
+            if settled {
+                assert_eq!(n, pruned.len() as u64, "{what}");
+            }
+            *(if n == 0 { &mut none } else { &mut some }) += 1;
+            derived += transit;
+            copies += pruned
+                .iter()
+                .filter(|p| matches!(p.item, PrunedRef::RelayCopy(_)))
+                .count();
+        }
+    }
+    // The draw covers a quota that evicts nothing and one that does, the
+    // derived Transit quota and the relay backlog.
+    assert!(
+        none > 20 && some > 60 && derived > 10 && copies > 10,
+        "{none} {some} {derived} {copies}"
+    );
+}
+
+/// What is and is not counted: protected rows never, the forward rows a
+/// custody quota reaches through the derived Transit quota (Layer 7 §5.8)
+/// only while `quota.transit` is unset, the parts of one relay copy once,
+/// and no answer for a class a quota does not apply to.
+#[test]
+fn a_custody_quota_counts_the_transit_rows_its_derived_quota_evicts() {
+    let (t, mut s) = ready();
+    for i in 0..3u8 {
+        s.custody_put(&PEER, &[i; 2000]).unwrap();
+    }
+    s.custody_commit(&PEER, 3).unwrap();
+    s.custody_put(&PEER2, &[4; 2000]).unwrap(); // uncommitted
+    for i in 0..3u8 {
+        let fwd = Fwd::FromMember(PEER);
+        let q = accepted(s.custody_put_fwd(&STRANGER, &[10 + i; 2000], fwd).unwrap());
+        if i < 2 {
+            s.forward_commit(q).unwrap();
+        }
+    }
+    let held = s.class_bytes(Class::Custody).unwrap();
+    assert_eq!(held, 4 * (2000 + prune::ROW_OVERHEAD));
+    let count = |s: &Store, class, bytes| evictions(t.path(), s, class, bytes);
+    // Custody itself fits: only the quarter it leaves Transit evicts.
+    assert_eq!(count(&s, Class::Custody, i64::MAX as u64), 0);
+    assert_eq!(count(&s, Class::Custody, held), 2);
+    assert_eq!(count(&s, Class::Custody, 4500), 2 + 2);
+    assert_eq!(count(&s, Class::Custody, 0), 3 + 2, "never an open row");
+    assert_eq!(count(&s, Class::Transit, 0), 2);
+    s.set_quota(Class::Transit, Some(1 << 20)).unwrap();
+    assert_eq!(count(&s, Class::Custody, held), 0);
+    assert_eq!(count(&s, Class::Custody, held - 1), 1);
+    assert_eq!(count(&s, Class::Custody, 4500), 2);
+
+    foreign_fixture(&mut s);
+    // Three unpinned inbound rows and the handed copy (2a), then three
+    // queued copies, one of them in two parts (2b).
+    assert_eq!(count(&s, Class::Foreign, 0), 4 + 3);
+    for class in Class::ALL.into_iter().filter(|c| !c.has_quota()) {
+        assert!(matches!(
+            s.evictions_for_quota(class, 0),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+}
+
+/// The read refuses what [`Store::set_quota`] refuses, for the same reason:
+/// a count for a quota that can never be set would call that change clean.
+#[test]
+fn the_eviction_count_refuses_the_quotas_the_store_refuses() {
+    let (_t, mut s) = ready();
+    let refusal = |r: Result<(), StoreError>| r.err().map(|e| e.to_string());
+    for class in Class::ALL {
+        for bytes in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            let asked = refusal(s.evictions_for_quota(class, bytes).map(|_| ()));
+            let set = refusal(s.set_quota(class, Some(bytes)));
+            assert_eq!(asked, set, "{class:?} at {bytes}");
+            assert_eq!(
+                asked.is_some(),
+                !class.has_quota() || bytes > i64::MAX as u64
+            );
+        }
+    }
+}
+
+/// A count holds no candidate whole (16 bytes a row; the Pi floor), whatever
+/// it counts and however far under what the class holds the quota is; the
+/// pass that then removes them ranks each one.
+#[test]
+fn a_count_ranks_no_whole_candidate() {
+    let (_t, mut s) = ready();
+    for i in 0..20u8 {
+        s.custody_put(&PEER, &[i; 500]).unwrap();
+        let fwd = Fwd::FromMember(PEER);
+        let q = accepted(s.custody_put_fwd(&STRANGER, &[100 + i; 500], fwd).unwrap());
+        s.forward_commit(q).unwrap();
+    }
+    s.custody_commit(&PEER, 20).unwrap();
+    foreign_fixture(&mut s); // one more committed custody row
+    prune::RANKED.set(0);
+    let half = s.class_bytes(Class::Custody).unwrap() / 2;
+    assert_eq!(s.evictions_for_quota(Class::Custody, 0).unwrap(), 21 + 20);
+    let some = s.evictions_for_quota(Class::Custody, half).unwrap();
+    assert!((1..41).contains(&some), "{some}: the steps are cut");
+    assert_eq!(s.evictions_for_quota(Class::Foreign, 0).unwrap(), 4 + 3);
+    assert_eq!(prune::RANKED.get(), 0);
+    s.set_quota(Class::Custody, Some(half)).unwrap();
+    let pruned = s.prune(DiskSpace::UNKNOWN).unwrap().pruned;
+    assert_eq!(pruned.len() as u64, some);
+    assert_eq!(prune::RANKED.get(), 21 + 20);
+}
+
+/// The accessor the daemon calls ([`crate::fabric::Fabric`]): the store's
+/// count through the actor, no event of a change, the refusal
+/// `patch_settings` gives, and the items gone only once the quota is set
+/// and a pass runs.
+#[tokio::test]
+async fn the_fabric_answers_the_evictions_of_a_quota_before_it_is_set() {
+    use crate::fabric::{Fabric, FabricError, FabricSettings, SettingsPatch};
+    use crate::sealer::Sealer;
+    let t = tempfile::tempdir().unwrap();
+    let sealer = std::sync::Arc::new(crate::test_double::TestSealer::from_label("evicts"));
+    let (store, decision) = open(t.path(), sealer.announce_last());
+    let f = Fabric::start(sealer, store, decision, FabricSettings::default()).unwrap();
+    f.with_store(|s| {
+        for i in 0..3u8 {
+            s.custody_put(&PEER, &[i; 2000]).unwrap();
+        }
+        s.custody_commit(&PEER, 3).unwrap();
+    })
+    .await
+    .unwrap();
+    let mut events = f.subscribe();
+    let rows = |f: &Fabric| {
+        let f = f.clone();
+        async move {
+            f.with_store(|s| s.custody_stats().unwrap().0)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        f.evictions_for_quota(Class::Custody, 2100).await.unwrap(),
+        2
+    );
+    assert_eq!(rows(&f).await, 3);
+    assert!(events.try_recv().is_err(), "a read changes nothing");
+    assert!(matches!(
+        f.evictions_for_quota(Class::Human, 0).await,
+        Err(FabricError::Store(StoreError::Invalid(_)))
+    ));
+    f.patch_settings(SettingsPatch {
+        quotas: vec![(Class::Custody, Some(2100))],
+        ..SettingsPatch::default()
+    })
+    .await
+    .unwrap();
+    let pruned = f.with_store(|s| s.prune(DiskSpace::UNKNOWN).unwrap().pruned);
+    assert_eq!(pruned.await.unwrap().len(), 2);
+    assert_eq!(rows(&f).await, 1);
+    f.shutdown().await.unwrap();
+    assert!(matches!(
+        f.evictions_for_quota(Class::Custody, 0).await,
+        Err(FabricError::Stopped)
+    ));
+}
+
 #[test]
 fn class_transit_is_pinned_quota_only_and_never_from_a_kind() {
     assert_eq!(Class::ALL.len(), 11);
@@ -6773,4 +7128,665 @@ fn a_wal_grown_past_4_mib_is_truncated_after_a_checkpoint() {
         "without the limit the WAL keeps {grown} bytes"
     );
     c.close().map_err(|(_, e)| e).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Layer 8 §13.6 (1): the migration copy
+// ---------------------------------------------------------------------------
+
+/// `<file>.pre-v5`, what this build keeps of an older fabric store.
+const PRE: &str = "store.db.pre-v5";
+const PRE_TMP: &str = "store.db.pre-v5.tmp";
+const ENOSPC: i32 = 28;
+
+const COPY_STEPS: [Step; 6] = [
+    Step::Checkpointed,
+    Step::MidCopy,
+    Step::Copied,
+    Step::CleanErased,
+    Step::Finished,
+    Step::Renamed,
+];
+
+/// The fabric store a v4 build left, closed cleanly at epoch 7 with one held
+/// item of 100 KB.
+fn a_v4_store(dir: &Path) {
+    let c = old_store(dir, 4);
+    set_u64(&c, K_EPOCH, 7).unwrap();
+    set_u64(&c, K_ANNOUNCE_LAST, 1).unwrap();
+    set_i64(&c, K_CLEAN, 1).unwrap();
+    hold_item(&c, 1);
+    c.close().map_err(|(_, e)| e).unwrap();
+}
+
+fn hold_item(c: &Connection, salt: u8) {
+    c.execute(
+        "INSERT INTO custody (dest, pkt_ref, bytes, local_seq) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![
+            &PEER[..],
+            &[salt; 16][..],
+            sample(100_000, salt),
+            i64::from(salt)
+        ],
+    )
+    .unwrap();
+}
+
+fn held_items(c: &Connection) -> Vec<Vec<u8>> {
+    let mut st = c
+        .prepare("SELECT bytes FROM custody ORDER BY custody_seq")
+        .unwrap();
+    let rows = st.query_map([], |r| r.get(0)).unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+/// What `dir` holds of copies: every `*.pre-v*` name, sorted.
+fn copies(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains(".pre-v"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `dir`'s one copy is the v4 store of [`a_v4_store`] with `items` held and
+/// no clean record, 0600.
+fn assert_kept(dir: &Path, epoch: u64, items: &[u8]) {
+    assert_eq!(copies(dir), [PRE]);
+    let pre = dir.join(PRE);
+    assert_eq!(mode_of(&pre), 0o600);
+    let c = open_encrypted(&pre, &key()).unwrap();
+    assert_eq!(pragma_int(&c, "user_version").unwrap(), 4);
+    assert_eq!(get_i64(&c, K_CLEAN).unwrap(), None, "no clean record");
+    assert_eq!(get_u64(&c, K_EPOCH).unwrap(), Some(epoch));
+    let want: Vec<Vec<u8>> = items.iter().map(|s| sample(100_000, *s)).collect();
+    assert!(held_items(&c) == want, "every held item");
+    assert!(!tables(&c).contains(&"custody_totals".into()), "before v5");
+    assert_eq!(pragma_str(&c, "integrity_check"), "ok");
+    c.close().map_err(|(_, e)| e).unwrap();
+}
+
+fn copy_failure(r: Result<(Store, EpochDecision)>) -> StoreError {
+    match r {
+        Err(StoreError::CopyFailed(e)) => *e,
+        other => panic!("not refused for its copy: {other:?}"),
+    }
+}
+
+/// §13.6 (1), G13 (8): a store one version behind is kept as
+/// `store.db.pre-v5`, 0600, at its old version and without its clean record,
+/// and then migrates; its own clean record is untouched, so it keeps its
+/// epoch. The copy put back in the store's place, as the update guard does,
+/// is the old store, and its first open mints (§13.6 (3)). A store already
+/// migrated takes no copy.
+#[test]
+fn a_store_one_version_behind_is_kept_before_it_migrates() {
+    let t = tempfile::tempdir().unwrap();
+    a_v4_store(t.path());
+    let (s, d) = open(t.path(), 1);
+    assert_eq!(d, EpochDecision::Keep { epoch: 7 });
+    assert_eq!(pragma_int(&s.conn, "user_version").unwrap(), 5);
+    assert_totals_exact(&s);
+    s.close(1).unwrap();
+    assert_kept(t.path(), 7, &[1]);
+
+    let at = stamp(&t.path().join(PRE));
+    tick();
+    let (s, d) = open(t.path(), 1);
+    assert_eq!(d, EpochDecision::Keep { epoch: 7 });
+    s.close(1).unwrap();
+    assert_eq!(copies(t.path()), [PRE]);
+    assert_eq!(stamp(&t.path().join(PRE)), at, "no second copy");
+
+    let back = tempfile::tempdir().unwrap();
+    fs::rename(t.path().join(PRE), back.path().join(DB_FILE)).unwrap();
+    let (s, d) = open(back.path(), 1);
+    assert_eq!(
+        d,
+        mint(MintReasons {
+            unclean: true,
+            ..Default::default()
+        })
+    );
+    assert!(held_items(&s.conn) == [sample(100_000, 1)]);
+}
+
+/// §13.6 (1): the commits a crash left in `store.db-wal` are in the copy.
+#[test]
+fn a_copy_holds_the_commits_a_crash_left_in_the_wal() {
+    let live = tempfile::tempdir().unwrap();
+    a_v4_store(live.path());
+    let c = open_encrypted(&live.path().join(DB_FILE), &key()).unwrap();
+    hold_item(&c, 2);
+    let t = tempfile::tempdir().unwrap();
+    for f in ["store.db", "store.db-wal"] {
+        fs::copy(live.path().join(f), t.path().join(f)).unwrap();
+    }
+    assert!(len_of(&t.path().join("store.db-wal")) > 100_000);
+    drop(c);
+    let (s, _) = open(t.path(), 1);
+    assert_eq!(held_items(&s.conn).len(), 2);
+    assert_kept(t.path(), 7, &[1, 2]);
+}
+
+/// §13.6 (1), a full disk: whichever step fails, the open is refused with the
+/// cause, `store.db` is byte for byte as it was (its clean record included),
+/// the part copy's space is given back, and only a finished copy may stay.
+/// With room again the next open copies and migrates, and keeps the epoch.
+#[test]
+fn a_copy_that_fails_leaves_the_store_as_it_was_and_refuses_the_open() {
+    for step in COPY_STEPS {
+        let t = tempfile::tempdir().unwrap();
+        a_v4_store(t.path());
+        let before = fs::read(t.path().join(DB_FILE)).unwrap();
+        fault::arm(step, fault::Cut::Errno(ENOSPC));
+        let refused = copy_failure(Store::open(t.path(), &key(), &params(1)));
+        assert!(!fault::disarm(), "{step:?} was reached");
+        assert!(
+            matches!(&refused, StoreError::Io(e) if e.raw_os_error() == Some(ENOSPC)),
+            "{step:?}: {refused}"
+        );
+        assert!(
+            fs::read(t.path().join(DB_FILE)).unwrap() == before,
+            "{step:?}: the store is as it was"
+        );
+        if step == Step::Renamed {
+            assert_kept(t.path(), 7, &[1]);
+        } else {
+            assert!(copies(t.path()).is_empty(), "{step:?}");
+        }
+        let (s, d) = open(t.path(), 1);
+        assert_eq!(d, EpochDecision::Keep { epoch: 7 }, "{step:?}");
+        assert_eq!(pragma_int(&s.conn, "user_version").unwrap(), 5);
+        drop(s);
+        assert_kept(t.path(), 7, &[1]);
+    }
+}
+
+/// Run the copy of `dir`'s store in a process of its own that ends at `step`
+/// as a kill ends it.
+fn kill_copy_at(dir: &Path, step: Step) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "store::tests::copy_kill_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MESH111_COPY_KILL_DIR", dir)
+        .env(
+            "MESH111_COPY_KILL_STEP",
+            COPY_STEPS
+                .iter()
+                .position(|s| *s == step)
+                .unwrap()
+                .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(KILLED),
+        "{step:?} was not reached: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The child's exit status at its fault point.
+const KILLED: i32 = 77;
+
+/// [`kill_copy_at`]'s process; nothing in a normal run.
+#[test]
+fn copy_kill_child() {
+    let Some(dir) = std::env::var_os("MESH111_COPY_KILL_DIR") else {
+        return;
+    };
+    let step: usize = std::env::var("MESH111_COPY_KILL_STEP")
+        .unwrap()
+        .parse()
+        .unwrap();
+    fault::arm(COPY_STEPS[step], fault::Cut::Kill(KILLED));
+    let _ = Store::open(Path::new(&dir), &key(), &params(1));
+}
+
+/// §13.6 (1), G13 (8): the process killed at each step of the copy. Until the
+/// rename only a `.tmp` is there (with SQLite's `-wal` and `-shm` for it
+/// while it is open), after it only the finished copy; the store is still v4
+/// with its clean record. The next open starts the copy again from nothing,
+/// or keeps the finished one, and migrates.
+#[test]
+fn a_copy_killed_at_any_step_leaves_only_a_tmp_and_a_whole_store() {
+    for step in COPY_STEPS {
+        let t = tempfile::tempdir().unwrap();
+        a_v4_store(t.path());
+        kill_copy_at(t.path(), step);
+        let left = copies(t.path());
+        match step {
+            Step::Checkpointed => assert!(left.is_empty(), "{left:?}"),
+            Step::MidCopy | Step::Copied | Step::Finished => {
+                assert_eq!(left, [PRE_TMP], "{step:?}");
+            }
+            Step::CleanErased => assert_eq!(
+                left,
+                [
+                    PRE_TMP.to_string(),
+                    format!("{PRE_TMP}-shm"),
+                    format!("{PRE_TMP}-wal")
+                ]
+            ),
+            Step::Renamed => assert_eq!(left, [PRE]),
+        }
+        let whole = len_of(&t.path().join(DB_FILE));
+        if step == Step::MidCopy {
+            assert_eq!(len_of(&t.path().join(PRE_TMP)), whole / 2);
+        }
+        let c = open_encrypted(&t.path().join(DB_FILE), &key()).unwrap();
+        assert_eq!(pragma_int(&c, "user_version").unwrap(), 4, "{step:?}");
+        assert_eq!(get_i64(&c, K_CLEAN).unwrap(), Some(1), "{step:?}");
+        c.close().map_err(|(_, e)| e).unwrap();
+
+        let finished = (step == Step::Renamed).then(|| fs::read(t.path().join(PRE)).unwrap());
+        if finished.is_some() {
+            // A WAL that is not the copy's (here of a store at v4 again).
+            let other = tempfile::tempdir().unwrap();
+            a_v4_store(other.path());
+            let c = open_encrypted(&other.path().join(DB_FILE), &key()).unwrap();
+            set_u64(&c, K_EPOCH, 9).unwrap();
+            fs::copy(
+                other.path().join("store.db-wal"),
+                t.path().join("store.db.pre-v5-wal"),
+            )
+            .unwrap();
+        }
+        let (s, d) = open(t.path(), 1);
+        assert_eq!(d, EpochDecision::Keep { epoch: 7 }, "{step:?}");
+        drop(s);
+        assert_kept(t.path(), 7, &[1]);
+        if let Some(bytes) = finished {
+            assert!(fs::read(t.path().join(PRE)).unwrap() == bytes, "kept");
+        }
+    }
+}
+
+/// A `-wal` a killed copy left is never replayed into the next copy: the
+/// last release ran in between and wrote the store, and the copy holds what
+/// it wrote.
+#[test]
+fn a_cut_copys_wal_never_reaches_the_next_copy() {
+    let t = tempfile::tempdir().unwrap();
+    a_v4_store(t.path());
+    kill_copy_at(t.path(), Step::CleanErased);
+    assert!(len_of(&t.path().join("store.db.pre-v5.tmp-wal")) > 0);
+    let c = open_encrypted(&t.path().join(DB_FILE), &key()).unwrap();
+    set_u64(&c, K_EPOCH, 8).unwrap();
+    hold_item(&c, 2);
+    c.close().map_err(|(_, e)| e).unwrap();
+    let (s, d) = open(t.path(), 1);
+    assert_eq!(d, EpochDecision::Keep { epoch: 8 });
+    drop(s);
+    assert_kept(t.path(), 8, &[1, 2]);
+}
+
+/// §13.6 (5): under an accepted `update_without_copy` the store migrates with
+/// no copy, and what a cut one held of the disk is given back; without the
+/// flag the same open copies.
+#[test]
+fn the_skip_flag_migrates_without_a_copy() {
+    let provider = ModeS::new(zeroize::Zeroizing::new([1; 32]), ME);
+    for (copy, kept) in [
+        (MigrationCopy::Skip, &[][..]),
+        (MigrationCopy::Take, &[PRE][..]),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        a_v4_store(t.path());
+        for f in [
+            PRE_TMP,
+            "store.db.pre-v5.tmp-wal",
+            "store.db.pre-v5.tmp-shm",
+        ] {
+            fs::write(t.path().join(f), b"cut").unwrap();
+        }
+        let (s, d) = Store::open_with_copy(t.path(), &provider, &params(1), copy).unwrap();
+        assert_eq!(d, EpochDecision::Keep { epoch: 7 });
+        assert_eq!(pragma_int(&s.conn, "user_version").unwrap(), 5);
+        assert_eq!(copies(t.path()), kept, "{copy:?}");
+    }
+}
+
+/// §13.6 (1): no copy without a migration. A new file, a store at this
+/// build's version, one newer (refused, `SchemaTooNew`), one at a negative
+/// version and one another key wrote (refused, `WrongKey`, not a byte
+/// changed) leave none.
+#[test]
+fn a_new_a_current_and_a_refused_store_take_no_copy() {
+    let (t, s) = ready();
+    assert!(copies(t.path()).is_empty(), "a new file");
+    s.close(1).unwrap();
+    let (s, _) = open(t.path(), 1);
+    assert!(copies(t.path()).is_empty(), "a store at this version");
+    for version in [schema::SCHEMA_VERSION + 1, -1] {
+        s.conn.pragma_update(None, "user_version", version).unwrap();
+        match (version, Store::open(t.path(), &key(), &params(1))) {
+            (-1, Err(StoreError::Corrupt("user_version"))) => {}
+            (6, Err(StoreError::SchemaTooNew { found: 6, .. })) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(copies(t.path()).is_empty(), "version {version}");
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    a_v4_store(t.path());
+    let before = fs::read(t.path().join(DB_FILE)).unwrap();
+    let other = derive_store_key(&[2; 32], &ME).unwrap();
+    assert!(matches!(
+        Store::open(t.path(), &other, &params(1)),
+        Err(StoreError::WrongKey)
+    ));
+    assert!(fs::read(t.path().join(DB_FILE)).unwrap() == before);
+    assert!(copies(t.path()).is_empty(), "another key's store");
+}
+
+/// §13.6 (1), one copy per version: a migration stopped after its first step
+/// left the store at v4 beside the finished copy of v3. The next start
+/// migrates on and keeps that copy: one of the store as it is now could not
+/// be read by the release a revert goes back to.
+#[test]
+fn a_migration_stopped_half_way_keeps_the_first_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join(DB_FILE);
+    old_store(t.path(), 3).close().map_err(|(_, e)| e).unwrap();
+    let c = open_encrypted(&db, &key()).unwrap();
+    let list = schema::MIGRATIONS;
+    let c = copy_before_migration(c, &db, &key(), list, MigrationCopy::Take).unwrap();
+    schema::migrate_with(&c, &list[..4]).unwrap();
+    c.close().map_err(|(_, e)| e).unwrap();
+    let first = fs::read(t.path().join(PRE)).unwrap();
+
+    let (s, _) = open(t.path(), 1);
+    assert_eq!(pragma_int(&s.conn, "user_version").unwrap(), 5);
+    assert_eq!(copies(t.path()), [PRE]);
+    assert!(
+        fs::read(t.path().join(PRE)).unwrap() == first,
+        "the v3 copy"
+    );
+}
+
+/// §17: a file under the copy's name that could not be put back (not a
+/// store, empty, another key's, cut short, at a version this store has not
+/// passed) is replaced by a real copy before the migration. One that is not
+/// a file refuses the open: the store and a link's target are as they were.
+#[test]
+fn a_copy_that_could_not_be_put_back_is_replaced_and_a_link_refused() {
+    let another = tempfile::tempdir().unwrap();
+    let c = open_encrypted(&another.path().join("k"), &node_state_key()).unwrap();
+    c.execute_batch(schema::MIGRATIONS[0]).unwrap();
+    c.pragma_update(None, "user_version", 4).unwrap();
+    c.close().map_err(|(_, e)| e).unwrap();
+    let (newer, s) = ready();
+    s.close(1).unwrap();
+    let cut = tempfile::tempdir().unwrap();
+    a_v4_store(cut.path());
+    let mut short = fs::read(cut.path().join(DB_FILE)).unwrap();
+    // The WAL of a store of ours, valid frames: SQLite would write it into
+    // whatever copy stands beside it.
+    let c = open_encrypted(&cut.path().join(DB_FILE), &key()).unwrap();
+    set_u64(&c, K_EPOCH, 9).unwrap();
+    let wal = fs::read(cut.path().join("store.db-wal")).unwrap();
+    assert!(!wal.is_empty());
+    drop(c);
+    short.truncate(5 * 4096);
+    for (what, bytes) in [
+        ("not a store", vec![7u8; 8192]),
+        ("empty", Vec::new()),
+        ("another key's", fs::read(another.path().join("k")).unwrap()),
+        ("newer", fs::read(newer.path().join(DB_FILE)).unwrap()),
+        ("cut short", short),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        a_v4_store(t.path());
+        fs::write(t.path().join(PRE), bytes).unwrap();
+        fs::write(t.path().join("store.db.pre-v5-wal"), &wal).unwrap();
+        let r = Store::open(t.path(), &key(), &params(1));
+        assert!(r.is_ok(), "{what}: {r:?}");
+        drop(r);
+        assert_kept(t.path(), 7, &[1]);
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    a_v4_store(t.path());
+    let before = fs::read(t.path().join(DB_FILE)).unwrap();
+    let target = another.path().join("target");
+    fs::write(&target, b"theirs").unwrap();
+    std::os::unix::fs::symlink(&target, t.path().join(PRE)).unwrap();
+    let refused = copy_failure(Store::open(t.path(), &key(), &params(1)));
+    assert!(matches!(refused, StoreError::Invalid(_)), "{refused}");
+    // A link at the `.tmp`'s name is removed, never written through.
+    fs::remove_file(t.path().join(PRE)).unwrap();
+    assert!(fs::read(t.path().join(DB_FILE)).unwrap() == before);
+    std::os::unix::fs::symlink(&target, t.path().join(PRE_TMP)).unwrap();
+    drop(open(t.path(), 1));
+    assert_kept(t.path(), 7, &[1]);
+    assert_eq!(fs::read(&target).unwrap(), b"theirs");
+}
+
+/// §13.6 (1) for a caller's own list (the node-state store): `state.db` at v1
+/// of a list of two is kept byte for byte as `state.db.pre-v2` (it has no
+/// clean record to erase), the connection handed back migrates it, and a new
+/// file or one at the list's version takes none.
+#[test]
+fn a_callers_own_store_is_kept_before_its_own_list_migrates_it() {
+    let t = tempfile::tempdir().unwrap();
+    let node = t.path().join("node");
+    let db = node.join("state.db");
+    let k = node_state_key();
+    let start = |list: &[&str]| {
+        let c = open_encrypted(&db, &k).unwrap();
+        let c = copy_before_migration(c, &db, &k, list, MigrationCopy::Take).unwrap();
+        schema::migrate_with(&c, list).unwrap();
+        c
+    };
+    let c = start(&OWN[..1]);
+    assert!(copies(&node).is_empty(), "a new file");
+    c.execute("INSERT INTO meta (key, value) VALUES ('kept', 7)", [])
+        .unwrap();
+    c.close().map_err(|(_, e)| e).unwrap();
+    let before = fs::read(&db).unwrap();
+
+    let c = start(OWN);
+    assert_eq!(pragma_int(&c, "user_version").unwrap(), 2);
+    assert_eq!(tables(&c), ["meta", "records"]);
+    assert_eq!(copies(&node), ["state.db.pre-v2"]);
+    let pre = node.join("state.db.pre-v2");
+    assert_eq!(mode_of(&pre), 0o600);
+    assert!(fs::read(&pre).unwrap() == before);
+    c.close().map_err(|(_, e)| e).unwrap();
+    fs::remove_file(&pre).unwrap();
+    drop(start(OWN));
+    assert!(copies(&node).is_empty(), "a store at the list's version");
+}
+
+/// §13.6 (1): a store another connection still reads cannot be folded into
+/// one file, and one another connection writes while it is copied was not
+/// copied whole: neither migrates, no copy stays and no commit is lost. Once
+/// that connection ends, the store is copied and migrates.
+#[test]
+fn a_store_another_connection_uses_is_not_copied() {
+    use std::cell::RefCell;
+    thread_local! {
+        static OTHER: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    }
+    let other = |sql: &str| OTHER.with_borrow(|c| c.as_ref().unwrap().execute_batch(sql).unwrap());
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("state.db");
+    let k = node_state_key();
+    let refusal = |c: Connection| {
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let r = copy_before_migration(c, &db, &k, OWN, MigrationCopy::Take);
+        assert!(copies(t.path()).is_empty());
+        match r {
+            Err(StoreError::CopyFailed(e)) => e.to_string(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let c = open_encrypted(&db, &k).unwrap();
+    schema::migrate_with(&c, &OWN[..1]).unwrap();
+    OTHER.set(Some(open_encrypted(&db, &k).unwrap()));
+    other("BEGIN; SELECT count(*) FROM meta;");
+    c.execute("INSERT INTO meta (key, value) VALUES ('kept', 7)", [])
+        .unwrap();
+    let e = refusal(c);
+    assert!(e.contains("holds the store"), "{e}");
+    other("COMMIT;");
+
+    let c = open_encrypted(&db, &k).unwrap();
+    fault::arm(
+        Step::MidCopy,
+        fault::Cut::Meanwhile(|| {
+            OTHER.with_borrow(|c| {
+                let sql = "INSERT INTO meta (key, value) VALUES ('meanwhile', 8)";
+                c.as_ref().unwrap().execute(sql, []).unwrap();
+            });
+        }),
+    );
+    let e = refusal(c);
+    assert!(!fault::disarm());
+    assert!(e.contains("writes the store"), "{e}");
+    let c = OTHER.take().unwrap();
+    assert_eq!(pragma_int(&c, "user_version").unwrap(), 1);
+    c.close().map_err(|(_, e)| e).unwrap();
+
+    let c = open_encrypted(&db, &k).unwrap();
+    let c = copy_before_migration(c, &db, &k, OWN, MigrationCopy::Take).unwrap();
+    let sum: i64 = c
+        .query_row("SELECT sum(value) FROM meta", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sum, 7 + 8);
+    assert_eq!(copies(t.path()), ["state.db.pre-v2"]);
+}
+
+/// §13.6 (1): a store written while it is copied and folded again leaves no
+/// `-wal` to show it (a writer that closes last removes it, a `TRUNCATE`
+/// checkpoint empties it), and its length may not move: the copy could hold
+/// pages of two states. Neither that copy nor one of a file replaced under
+/// the store's name is kept, and nothing migrates. The next start copies the
+/// store as that writer left it.
+#[test]
+fn a_store_folded_or_replaced_while_it_is_copied_is_not_copied() {
+    use std::cell::RefCell;
+    thread_local! {
+        static DB: RefCell<PathBuf> = RefCell::default();
+        static OTHER: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    }
+    fn write(db: &Path) -> Connection {
+        let c = open_encrypted(db, &node_state_key()).unwrap();
+        c.execute("UPDATE meta SET value = 8", []).unwrap();
+        c
+    }
+    let cuts: [(&str, fn()); 3] = [
+        ("closed last", || {
+            let c = write(&DB.with_borrow(PathBuf::clone));
+            c.close().map_err(|(_, e)| e).unwrap();
+        }),
+        ("folded, still open", || {
+            let c = write(&DB.with_borrow(PathBuf::clone));
+            let sql = "PRAGMA wal_checkpoint(TRUNCATE)";
+            let busy: i64 = c.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(busy, 0);
+            OTHER.set(Some(c));
+        }),
+        ("replaced", || {
+            let db = DB.with_borrow(PathBuf::clone);
+            let new = beside(&db, ".new");
+            fs::copy(&db, &new).unwrap();
+            write(&new).close().map_err(|(_, e)| e).unwrap();
+            let at = fs::metadata(&db).unwrap().modified().unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&new).unwrap();
+            f.set_modified(at).unwrap();
+            fs::rename(&new, &db).unwrap();
+        }),
+    ];
+    let k = node_state_key();
+    let value = |c: &Connection| -> i64 {
+        c.query_row("SELECT value FROM meta", [], |r| r.get(0))
+            .unwrap()
+    };
+    for (what, cut) in cuts {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("state.db");
+        DB.set(db.clone());
+        let c = open_encrypted(&db, &k).unwrap();
+        schema::migrate_with(&c, &OWN[..1]).unwrap();
+        c.execute("INSERT INTO meta (key, value) VALUES ('kept', 7)", [])
+            .unwrap();
+        c.close().map_err(|(_, e)| e).unwrap();
+        let whole = len_of(&db);
+        tick();
+
+        let c = open_encrypted(&db, &k).unwrap();
+        fault::arm(Step::MidCopy, fault::Cut::Meanwhile(cut));
+        let r = copy_before_migration(c, &db, &k, OWN, MigrationCopy::Take);
+        assert!(!fault::disarm(), "{what}");
+        assert_eq!(len_of(&beside(&db, "-wal")), 0, "{what}: no WAL shows it");
+        assert_eq!(len_of(&db), whole, "{what}: nor the length");
+        match r {
+            Err(StoreError::CopyFailed(e)) => {
+                assert!(e.to_string().contains("writes the store"), "{what}: {e}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(copies(t.path()).is_empty(), "{what}");
+        OTHER.set(None);
+
+        let c = open_encrypted(&db, &k).unwrap();
+        assert_eq!(pragma_int(&c, "user_version").unwrap(), 1, "{what}");
+        let c = copy_before_migration(c, &db, &k, OWN, MigrationCopy::Take).unwrap();
+        assert_eq!(value(&c), 8, "{what}");
+        assert_eq!(copies(t.path()), ["state.db.pre-v2"], "{what}");
+        let pre = open_encrypted(&t.path().join("state.db.pre-v2"), &k).unwrap();
+        assert_eq!(value(&pre), 8, "{what}");
+    }
+}
+
+/// §13.6 (1) "same owner": a copy root takes of the node user's store is the
+/// node user's, or the release a revert goes back to could not open it. Only
+/// root can make the case.
+#[test]
+fn a_copy_keeps_the_stores_owner() {
+    use std::os::unix::fs::{chown, MetadataExt};
+    let t = tempfile::tempdir().unwrap();
+    a_v4_store(t.path());
+    if chown(t.path().join(DB_FILE), Some(4242), Some(4243)).is_err() {
+        return;
+    }
+    drop(open(t.path(), 1));
+    let m = fs::metadata(t.path().join(PRE)).unwrap();
+    assert_eq!((m.uid(), m.gid()), (4242, 4243));
+    assert_kept(t.path(), 7, &[1]);
+}
+
+/// Which refusals may pass without a change of what was stored: a full disk,
+/// but not a quota, a bad value or a rule of the schema.
+#[test]
+fn only_a_store_that_cannot_write_may_pass() {
+    let sql = |code| {
+        let e = rusqlite::ffi::Error::new(code);
+        StoreError::Sql(rusqlite::Error::SqliteFailure(e, None))
+    };
+    let passes = [
+        rusqlite::ffi::SQLITE_FULL,
+        rusqlite::ffi::SQLITE_BUSY,
+        rusqlite::ffi::SQLITE_IOERR,
+        rusqlite::ffi::SQLITE_READONLY,
+    ];
+    assert!(passes.into_iter().all(|c| sql(c).may_pass()));
+    let stays = [
+        rusqlite::ffi::SQLITE_CONSTRAINT,
+        rusqlite::ffi::SQLITE_TOOBIG,
+        rusqlite::ffi::SQLITE_CORRUPT,
+    ];
+    assert!(!stays.into_iter().any(|c| sql(c).may_pass()));
+    let own = [StoreError::StoreFull, StoreError::Invalid("x")];
+    assert!(!own.iter().any(StoreError::may_pass));
 }

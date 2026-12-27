@@ -84,7 +84,8 @@
 //! when the body is parsed, written only into `state/relay.json`, and never echoed, logged or
 //! framed: every problem here names a key, never a value.
 
-use super::{ApiRouter, ApiState, Problem};
+use super::{auth, ApiRouter, ApiState, Problem};
+use crate::daemon::fabric::json::parse_node_id;
 use crate::daemon::fabric::settings::PairLink;
 use crate::daemon::fabric::FabricHandle;
 use crate::daemon::origin::Origin;
@@ -97,7 +98,7 @@ use crate::daemon::relay::{self, gateway, pair};
 use crate::daemon::updater::fetch::TARGET_TRIPLE;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::Json;
@@ -706,6 +707,14 @@ pub fn plan(pre: &RelaySettings, p: &RelayPatch, cx: &NodeFacts) -> Result<Relay
         )
         .into());
     }
+    // §14 rule 6: a token is typed for one server; without one the first server set would drop it
+    if matches!(p.token, Some(Some(_))) && next.ntfy_server().is_none() {
+        return Err(bad_request(
+            "carrier.token belongs to one server and none is set: write carrier.server first, or \
+             both together.",
+        )
+        .into());
+    }
     // the refusals
     if p.gateway_enabled == Some(true) && !cx.hub {
         return Err(needs_hub("Turning the gateway on").into());
@@ -1034,8 +1043,8 @@ pub fn carrier_refusal(s: &RelaySettings, hook: &dyn relay::CarrierHook) -> Opti
         return Some(ProblemWith::new(conflict(
             "metered_cap",
             "Today's metered allowance is used up.",
-            "The carrier has used the daily cap of a link you marked metered; nothing is sent \
-             until the 24 hours pass.",
+            "The carrier has used the daily cap of a link you marked metered; no carrier \
+             request is made until the 24 hours pass.",
         )));
     }
     if hook.licensed_board() {
@@ -1086,12 +1095,16 @@ async fn pairs_and_counters(h: &FabricHandle) -> (Vec<Value>, u64, u64) {
     };
     let persisted = h.persisted();
     let (records, views, refused, too_large) = match f.status().await {
-        Ok(st) => (
-            st.settings.paired_hubs,
-            st.paired,
-            st.counters.forward_refused,
-            st.counters.forward_too_large,
-        ),
+        Ok(st) => {
+            // the gateway badge of the same answer counts the same rows
+            h.store_pair_views(&st.paired);
+            (
+                st.settings.paired_hubs,
+                st.paired,
+                st.counters.forward_refused,
+                st.counters.forward_too_large,
+            )
+        }
         Err(_) => (
             persisted.fabric.paired_hubs.clone(),
             h.pair_views().views,
@@ -1205,8 +1218,28 @@ pub async fn status(api: &ApiState) -> Value {
     })
 }
 
-async fn get_relay(State(api): State<Arc<ApiState>>) -> Response {
-    Json(status(&api).await).into_response()
+async fn get_relay(State(api): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    let mut v = status(&api).await;
+    if auth::bearer_tokens(&headers).is_empty() {
+        name_topics(&api, &mut v).await;
+    }
+    Json(v).into_response()
+}
+
+/// The two topic names of each `carrier` pair, for a person writing the server's access list
+/// (§6.2): never in [`status`], which the agent's bearer and the shared `relay` frame read.
+async fn name_topics(api: &ApiState, status: &mut Value) {
+    let hook = relay::carrier_hook(api);
+    let hubs = status["paired_hubs"].as_array_mut();
+    for hub in hubs.into_iter().flatten() {
+        let peer = hub["node_id"].as_str().and_then(parse_node_id);
+        let (Some(peer), true) = (peer, hub["via"] == PairVia::Carrier.code()) else {
+            continue;
+        };
+        if let Some((out, back)) = hook.topics(peer).await {
+            hub["topics"] = json!({ "out": out, "in": back });
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the relay frame (§13.1)
@@ -2198,6 +2231,12 @@ mod tests {
         assert_eq!(c(&unconsented, &Hook(true, true)), Some("consent_required"));
         let ok = ntfy("https://n.example");
         assert_eq!(c(&ok, &Hook(true, true)), Some("metered_cap"));
+        let capped = carrier_refusal(&ok, &Hook(true, false)).unwrap().problem;
+        let detail = capped.detail.unwrap_or_default();
+        assert!(
+            detail.contains("no carrier request is made until"),
+            "{detail}"
+        );
         assert_eq!(c(&ok, &Hook(false, true)), Some("licensed_board"));
         assert_eq!(c(&ok, &Hook(false, false)), None);
         let p = carrier_refusal(&none, &Hook(false, false)).unwrap();

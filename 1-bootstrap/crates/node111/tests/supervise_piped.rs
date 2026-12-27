@@ -130,10 +130,12 @@ async fn an_overlong_or_invalid_line_is_dropped_and_counted() {
 async fn a_full_queue_drops_the_oldest_lines() {
     let extra = 76;
     let total = PIPED_QUEUE_CAP + extra;
-    // print `total` numbered lines and exit; the slow respawn keeps the run single
-    let script = format!("i=0; while [ $i -lt {total} ]; do echo $i; i=$((i+1)); done");
+    // once we are attached (a child that is gone by then is never seen): print `total` numbered
+    // lines and exit; the slow respawn keeps the run single
+    let script = format!("read -r _; i=0; while [ $i -lt {total} ]; do echo $i; i=$((i+1)); done");
     let h = piped(&script, 60_000);
     let io = attach(&h).await;
+    io.write_line("go").await.unwrap();
     assert!(
         until(LIMIT, || io.is_closed()).await,
         "the reader ends with the child"
@@ -208,8 +210,9 @@ async fn a_respawn_publishes_a_new_generation() {
 
 #[tokio::test]
 async fn the_reader_ends_when_the_child_exits() {
-    let h = piped("echo bye", 60_000);
+    let h = piped("read -r _; echo bye", 60_000);
     let io = attach(&h).await;
+    io.write_line("go").await.unwrap(); // it lives until we are attached
     assert_eq!(recv(&io).await.as_deref(), Some("bye"));
     assert_eq!(recv(&io).await, None, "closed once the child exited");
     assert!(io.is_closed());

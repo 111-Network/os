@@ -3,6 +3,7 @@
 //! (replayed old-but-valid signatures included).
 
 use crate::calver::Calver;
+use crate::manifest::ChannelManifest;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -50,12 +51,12 @@ impl Floor {
             || keychain_generation < self.highest_keychain_generation
     }
 
-    /// Missing file → `Ok(None)` (fresh install has no floor yet); corrupt → Err.
+    /// Missing file → `Ok(None)` (fresh install has no floor yet); corrupt → Err, and as root
+    /// one that is not root's own too (`install::layout::read_roots_file`): the helper then
+    /// refuses the update, and `111 install` sets the floor again.
     pub fn read(path: &std::path::Path) -> anyhow::Result<Option<Self>> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).context(format!("read floor {}", path.display())),
+        let Some(bytes) = crate::install::layout::read_roots_file(path, 4096)? else {
+            return Ok(None);
         };
         let floor: Floor = serde_json::from_slice(&bytes)
             .with_context(|| format!("corrupt floor file {}", path.display()))?;
@@ -66,6 +67,30 @@ impl Floor {
             path.display()
         );
         Ok(Some(floor))
+    }
+
+    /// Raise the floor at `path` to a verified manifest that is being installed: its release, its
+    /// date and the highest keychain generation, each on its own and none ever lowered. The helper
+    /// and `111 install` both do it, before they flip `current`.
+    pub fn raise(path: &std::path::Path, manifest: &ChannelManifest) -> anyhow::Result<()> {
+        let stored = Self::read(path)?;
+        let mut floor = stored.clone().unwrap_or_else(Self::initial);
+        let raise = |stored: &mut String, to: &Calver| {
+            // one that does not parse refuses everything, and stays
+            if stored.is_empty() || stored.parse::<Calver>().is_ok_and(|s| *to > s) {
+                *stored = to.to_string();
+            }
+        };
+        raise(&mut floor.highest_release, &manifest.release());
+        raise(&mut floor.highest_manifest_date, &manifest.date());
+        for key in manifest.keychain() {
+            floor.highest_keychain_generation =
+                floor.highest_keychain_generation.max(key.generation);
+        }
+        if stored.as_ref() != Some(&floor) {
+            floor.write(path)?;
+        }
+        Ok(())
     }
 
     /// Root-only writer; atomic (tmp + fsync + rename), mode 0644.

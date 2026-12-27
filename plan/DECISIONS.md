@@ -667,5 +667,62 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
 - **Layer 7 (Relay & Presence) building** (D30 picks, D31 amendments, lock D32 2026-11-02) — board `7-relay/TASKS.md`: Wave 0 and its fix waves (M4b, M5b, M5c, M4c) landed 2026-11-02, each Rust row with an independent read-only review; paused for the PR #2 merge (`plan/HANDOFF-2026-11-02.md`): next M4d, then Wave 1 (`wave-1.js`), Waves 2–3. **Lock-amendment candidates for D33** (recorded on the rows): `PairedHub { ours, theirs }` beyond amendment 10's shape; `state/update-origins.json` in §18; the pair link-up ping; a mesh111 `set_home_hub_address`; the ENROLL_OK pairing flag; a hint column for paged / evicted forward rows; a former member's fwd=0 rows stranded; rule 3 of the home-hub rebuild stricter; a mesh111 `Dialer::is_target` seam (D8's residual); rule (1) rounds counted per verified far frame (D11 calls `forward_take` at a drain boundary). **Wave 0 owner questions:** row M4 (the `forwarding` reason narrower than amendment 8), L2 (the updater's loopback-http allowance), P1 (`X-Firebase: no`; the since-miss 400), M4c (newest-first eviction, accepted by the lead for per-target custody order).
 - **Owner-side push of the tag `checkpoint-layer-6`** (annotated at `4689dbf`, the Layer 7 lock commit = the last tree before Layer 7 code; G9's old hub): the cloud session's git proxy refuses tag pushes, so the owner tags and pushes from their machine; G9 takes the commit hash until then.
 - **Layer 7 owner questions (D31, applied as the lead recommends until answered):** (1) the tcp-lan stream seam for TLS-RPK as a code seam, or tunnel-only pairing in v1; (2) byte-identical code seams listed beside the twelve, or no `attributed_on` accessor; (3) a hub's own messages cross islands only via its home hub in v1; (4) the sealed registry query in v1.1; (5) hubs meet once over tcp-lan to pair; (6) refused forward rows end and Transit has a per-origin share.
+- **Layer 7 owner questions from the integrated review (row V10, 2026-12-24; built as described until answered):** (1) the metered cap
+  (§14 rule 4) covers the carrier's requests only: a paired hub's direct `tcp` link is neither counted nor stopped, and the UI and the contract
+  now say so. Should it stop there too? (2) the pinned sentence "A mailbox node saved it and will hold it for them" (Layer 5 §9) also shows for an
+  item a hub only offers to its paired hubs: reword it? (3) the pinned, hashed carrier consent text says "Nothing is sent while this switch is off",
+  which is true of the carrier only: rewording it asks every user for consent again.
+  (4) `DELETE /contacts/{id}` (Layer 5) now answers `500 internal` when a forgotten hub is not off the disk, as `DELETE /relay/paired/{node_id}`
+  does: accepted? Enrolment and the fabric settings patch still only log a failed write: 500 there too (the lead recommends it)? (5) the proof that
+  a hub answers at a new address (§7.7) is not bound to the trial, so a live relay on the LAN, or a stored packet this node never saw, passes it: a
+  challenge echoed in the answer closes that and changes the wire (the lead recommends it for v1.1; nothing is readable to the relay either way).
+- **Layer 1 owner questions (2026-12-24, built as described until answered):** (1) `StateDirectory=` is gone from both units and the installer owns
+  the tree, `KillMode=mixed` with a 90 s stop: locked Layer 1 text, changed because `node111` could become root; accepted? (2) a self-update
+  replaces no systemd unit, only `111 install` does: should the update helper write a release's units (its sandbox cannot today), or does such a
+  release raise `min-upgrade-from`, which today also refuses `111 install` in place? (3) should `111 daemon` started by hand as root refuse to run
+  (it would run venvs `node111` can write)? built that way on 2026-12-24. (4) `keys/manifest-pub.key` is the development key: the first release needs
+  the owner's own, made offline; a version-stamped build refuses the present one.
+- **Layer 8 owner questions (built as described until answered):** (1) with the node-state store unavailable, `GET /api/v1/proposals` answers an
+  empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
+  `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
+  takes any value from 1 byte: a floor of 64 KiB?
+- **"On the node" is the peer and the name (2026-12-26; the lead's pick for a security finding rated high, built until the owner flips it):** three
+  locked sentences of Layer 4 §11 and Layer 1 change. `http://111.localhost` stays the address to type and answers with a 308 to `127.0.0.1` (some
+  browsers ask the network for that name, so it can carry no trust); `111.local` is accepted only while LAN sharing is on; a paired hub's contact is
+  forgotten on the node only. Rejected: trusting `111.localhost` and saying so (a narrower form of the same hole), and refusing it (the installer and the
+  documents print it). `plan/cross-layer/security.md` S2.
+- **A stranger leaves no counter record (2026-12-26; the lead's pick for a security finding rated high, built until the owner flips it):** A11 of
+  Layer 2 said that every verified packet is offered to the replay window, which gave whoever sent one a place in a table of 1,024. Now only a peer
+  the node keeps something of has a place, and a full table drops the others (`2-identity/README.md` §13.1, the note under A12). Rejected: a larger
+  table (it fills all the same), dropping the oldest record (an attacker then pushes out real peers), and judging a stranger's packet as a replay
+  (enrolment needs it to count). Two questions: (1) 1,024 known peers stay the limit of one node: enough for a hub? (2) before a restored identity
+  gets a product route, its traffic counters must start far higher than 1,024 (the lead recommends 2^32). `plan/cross-layer/security.md` S3.
+- **A gateway retries what it owes (2026-12-25; the lead's pick after lab scenario S3, built until the owner flips it):** after a 429, a 5xx or an
+  outage the hub's own link does not see, nothing was sent until somebody pressed "Flush now", and a revoked token lost messages for good. The root
+  README says that gateways flush "whenever connectivity appears" and G10 item 4 of Layer 7 says "`Retry` with back-off", while §5.9 says "no
+  timer". Picked: one wake with back-off, armed only while something is owed to a pair and gone when nothing is, so an idle node still has no
+  timer; a reopened stream asks for the post; 401 and 403 speak about the carrier, never about a message. §5.9 is amended additively.
+- **The license texts leave the lazy script budget of D21 (2026-12-25; the lead's pick, built until the owner flips it):** D21's lazy bucket counted
+  the notices page, a 127 KB JavaScript string the browser had to parse to show a text. With 252.0 of 256 KB used, the pages Layers 8 and 9 still owe
+  did not fit. Picked: the two texts ship as plain files the Licenses page fetches from its own node when it opens; `pnpm budget` prints them on a line
+  of their own with a cap (64 KB gzip together, 53.4 measured). The two 256 KB budgets and the 64 KB chunk cap stand unchanged; the lazy scripts are
+  at 202.5 KB. The allowances the Layer 8 and 9 specs name for their own chunks (12 and 5 KB) came from the old headroom: they stay as records, the 256 KB
+  gate rules (Layer 8 stands at 13.4 KB). Rejected: raising the owner's figure, and leaving pages out. To flip: import the two files with `?raw` again and raise the budget.
+- **The counter file's `clean_flag` takes a third value, 0x02 (2026-12-25; the lead's pick after lab scenario S4, built until the owner flips it):**
+  an orderly stop while a peer's floor is live. Two power cuts of a hub in a row left its members deaf, because the receive jump of A12 was
+  written to the disk and the next cut jumped from it. Now the jump is never written, and an orderly stop says which floors go on. Layout,
+  length and version stay; an older release reads 0x02 as an unclean stop and jumps from the real value, which is safe. Rejected: writing
+  every peer packet by packet until its floor ends (one silent peer kept that cost for good), and a new file version (an older release could
+  not read it after a revert). `2-identity/README.md` §13.1, A12.
+- **The numbers of the carrier's new limits (2026-12-26; security.md S5, S6; built until the owner flips them):** between two checks that only a change of
+  the network asked for, 5 s to 15 min: a hub whose uplink flaps for hours with nothing to carry can take up to 15 min to fetch what waits for it, unless
+  somebody presses "Check now"; a shorter bound costs data whenever a neighbour plays with the network. And §12's "bodies and headers" now means every
+  byte at the socket, TLS included, so a cap is reached somewhat earlier than before (about 6 KB more for each connection).
+- **The ntfy gateway tries again what it owes (2026-12-26; lab scenario S3; built until the owner flips it):** a frame the server refused for now goes again
+  after a back-off (5 s doubling to 60 s with a held stream; 60 s to 15 min without; without a held stream never on a metered link, but for one first try of a message
+  that came inside a `Retry-After`), on one timer that exists only while something is owed. The locked "never on a timer" stays the rule of a re-post. A refused
+  token keeps the rows and stops the posts until a settings write or a press. **For the owner:** in the mode "off between events" a hub with no event of its own
+  never fetches what waits on the server; that is by design (the held stream is the live mode), but the page where the mode is picked does not say so. A
+  sentence there (the lead recommends it), or a slow fetch, which would cost the idle hub a timer?
 - **Layers 8 and 9 are locked (D38, D39)**: Layer 8's board is written (T0 next); Layer 9's board comes next; no Layer 9 code before its board.
 - **The cross-layer test system (D36, D37)**: building per `plan/cross-layer/test-system/TASKS.md`.

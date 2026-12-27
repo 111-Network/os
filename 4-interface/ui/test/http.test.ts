@@ -480,11 +480,26 @@ describe("adapter <-> openapi.yaml", () => {
     getRepairIncident: (a) => a.incident("inc-0123456789ab"),
     dismissRepairIncident: (a) => a.dismissIncident("inc-0123456789ab"),
     listRepairAudit: (a) => a.audit({ after_seq: 3, limit: 10 }),
+    startRepairIncidentTask: (a) => a.incidentTask("inc-0123456789ab", "explain"),
+    listRepairPlaybooks: (a) => a.playbooks(),
+    listRepairChanges: (a) => a.changes({ after_seq: 3, limit: 10 }),
+    undoRepairChange: (a) => a.undoChange("att-0123456789ab"),
+    confirmRepairAttempt: (a) => a.confirmAttempt("att-0123456789ab"),
+    restoreRepairAttempt: (a) => a.restoreAttempt("att-0123456789ab", HASH),
+    dismissRepairAttempt: (a) => a.dismissAttempt("att-0123456789ab"),
+    getRepairsSettings: (a) => a.settings(),
+    patchRepairsSettings: (a) => a.patchSettings({ "heal.ask_hub": true, accept_warning: HASH }),
+    listRepairFixes: (a) => a.fixes({ after_seq: 3, limit: 10 }),
+    getRepairFix: (a) => a.fix("a".repeat(64)),
+    sendRepairFix: (a) => a.sendFix("att-0123456789ab", { to: PEER, accept_warning: HASH }),
+    listRepairDrafts: (a) => a.drafts({ state: "open", after_seq: 3, limit: 10 }),
+    getRepairDraftMbox: (a) => a.draftMbox("dft-0123456789ab", true),
+    getRepairDraftPr: (a) => a.draftPr("dft-0123456789ab", true),
   };
 
   const NO_CLIENT = ["adoptDatasets", "getTile"];
 
-  it("covers every operation except the event stream (the Layer 6, 7, 8 and 9 part 1 operations included), the two with no client method named", () => {
+  it("covers every operation except the event stream (the Layer 6, 7, 8 and 9 parts 1 to 5 operations included), the two with no client method named", () => {
     expect([...Object.keys(CALLS), ...Object.keys(RELAY_CALLS), ...Object.keys(STORAGE_CALLS), ...Object.keys(REPAIRS_CALLS), ...NO_CLIENT].sort()).toEqual(Object.keys(operations).filter((id) => id !== "events").sort());
   });
 
@@ -498,8 +513,10 @@ describe("adapter <-> openapi.yaml", () => {
       expect(c.method).toBe(op.method);
       expect(c.path).toMatch(toRegex(op.path));
       expect(c.init).toMatchObject({ credentials: "same-origin", cache: "no-store" });
+      for (const name of c.query.keys()) expect(op.query.map((q) => q.name)).toContain(name);
       if (c.method !== "GET") expect(c.headers["Content-Type"]).toBe("application/json");
-      expect(c.body).toBeUndefined();
+      if (op.requestSchema) expect(validate(c.body, op.requestSchema)).toEqual([]);
+      else expect(c.body).toBeUndefined();
     });
   }
 

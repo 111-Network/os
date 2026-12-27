@@ -326,7 +326,14 @@ user-added peers**; L2's 256-entry pin store is a cache of it (L2 amendment A7).
    pending, no ACK sent). Accepting a request never ACKs retroactively more than the messages shown. Pending requests
    are **capacity-bounded** (a pending-request quota, default 256, and refusal at `store_full`): a refused INTRO is
    dropped without an ACK and counted — otherwise anyone who can reach the node could mint identities until the disk
-   is full.
+   is full. *As built (security review, 2026-12-26):* the same holds for L2's table of per-peer counters (1,024 places;
+   `2-identity/README.md` §13.1, the note under A12). A sender of whom nothing is kept (no contact, no pending request)
+   leaves no record in it: its packet is judged without one, and the refusal of an `ENROLL` draws its counter from one
+   sequence all such senders share. Its record starts with the packet that files its request or enrolls it, and only then
+   is the connection its own (§8.1); what it sent before that packet is never fresh afterwards. When the table is full,
+   the records of contacts, pairs and the home hub stay, then the oldest pending requests' (contacts and requests together
+   up to 512; a request never takes a contact's place); any other is dropped. What a forgotten peer sent before is still
+   never fresh: its highest received counter is kept in `settings`.
 
 ### 7.3 Enrollment with a home hub
 
@@ -386,7 +393,7 @@ announce) · `0x03` keepalive (empty) · `0x04` card request (32 B NodeId; §7.2
 Each side sends its announce first; a peer whose announce fails signature verification or conflicts with pinned keys
 is dropped. **Hello and announce authenticate nothing**: a connection is attributed to node X only after a
 `pair_mac`-verified packet from X **that the L2 window judged fresh** (§4) has arrived on it — a replayed packet
-verifies but is never fresh; proactive mailbox pushes, card answers and card forwarding all gate
+verifies but is never fresh (a sender of whom nothing is kept has no window and attributes nothing: §7.2 (3), as built); proactive mailbox pushes, card answers and card forwarding all gate
 on attribution (an attacker replaying a public announce gets nothing but a silent socket). Frames above the length
 cap are refused; reconnect on link events with back-off; no timers in the protocol itself (keepalive interval is a
 transport detail). The stream leaks `dest_hint`, counters and sizes to an on-path observer (§18); content, sender and
@@ -414,6 +421,22 @@ whose hub is not yours stays `queued`, reason "their hub is not yours; it is del
   `MAILBOX_ITEM {custody_seq = the fetched cursor}` meaning "nothing above your cursor", which the member stores
   nothing for (no item processed, no drop counted, cursor unchanged) and which, like any fresh hub packet, attributes the
   connection (§15 `reachable`).
+  *As built (2026-12-25, two power cuts in a row):* a `MAILBOX_COMMIT` opens the hub's stream on that connection as a fetch does. A
+  `CUSTODY_ACK` makes the member send again the unanswered puts it last sent before that put's first fragment, and its unanswered fetch,
+  the fetch once per link-up: a packet the hub dropped (an unproven counter) is repeated on the hub's next word, never on a timer.
+  *As built (2026-12-25, a hub killed with a receipt on its way):* a delivery ACK (§6.1) that goes through the hub is owed until the hub
+  answers its `CUSTODY_PUT`, whatever the status. The member's stored cursor stays below the lowest item whose ACK has no answer: after a
+  crash the fetch starts there, that item comes again and the duplicate is re-ACKed. A member that lives fetches after the last item it
+  took, so links that each die early still bring the whole backlog, and nothing twice. What a lost connection took goes again at the next
+  link-up, and so does what the hub had no room for; what the hub ignored goes on its next answer. `MAILBOX_COMMIT` waits too, for 32 items
+  at most (half the hub's push window), so a hub that answers no put still streams all it holds. An ACK that can never be put (a forgotten
+  contact, a pending request) holds nothing. An item whose sender is connected directly is ACKed there and through the hub: a sender sends
+  again what a direct connection lost, but not what the hub holds for it. An item that the store could not write (a full disk) keeps the
+  cursor below it too: the member asks for it again as soon as the store takes an item, once per link-up, else at the next link-up. A commit
+  may pass it after 32 more items, so that one bad spot on a disk does not stop the mailbox: the hub evicts a committed item first, and
+  hands it out until then. At a change of home hub nothing counted at the old one is kept; the owed ACKs go to the new one. **Left:** two
+  ACKs wait in memory only, that of a request accepted while the hub was away and one that the hub had no room for. If the member stops
+  before the next link-up, their sender reads "relayed" until the next message between the two.
 - **Cross-hub custody (Layer 7 §5)** is single-copy push: the origin hub hands each held item to the dest's hub, or to its carrier, with `CUSTODY_PUT`, and the receiving hub applies its own gate. Multi-copy replication, if built, reconciles `pkt_ref` sets; the §4 vectors are not computable by a hub (`n` is sealed).
 - The hub never opens items; it sees `dest`, size, `prio_flags`, `dest_hint`, counters.
 
@@ -433,6 +456,10 @@ x86_64 and aarch64 — measured +6.4 / +5.4 MB). **File format pinned to SQLCiph
 PBKDF2 at open), WAL, `synchronous = FULL` on sequence-allocating transactions, `temp_store = MEMORY` (transient files
 are not encrypted), `auto_vacuum = INCREMENTAL` so pruning frees disk, `secure_delete = ON`, `journal_size_limit` = 4 MiB (Layer 8 §13.5), a clean-shutdown record
 (`settings.clean = 1` **and** the L2 `announce_last` value, written on close; the §4 epoch rules read both at open). One DB: `fabric/store.db`, 0600, owner `node111`. Layer 8 keeps a second file, `node/state.db`, for the node's own state (Layer 8 §2).
+
+**As built (2026-12-26):** SQLite reports itself ready before SQLCipher's own start has run, so a process whose first two opens come from two threads
+could refuse one of them. Every production open goes through `store::engine_ready`, which opens one in-memory database per process first, and lets no
+second thread by until it is done; a test that opens a raw connection calls it too (`tests/first_use.rs`).
 
 ### 10.2 Key custody (`KeyProvider` seam)
 
@@ -564,7 +591,9 @@ source_offer = "THIRD-PARTY-NOTICES.md" # names the pinned tag; CI builds the bu
   `state/panel-sessions.json` (0600) and revoked on `111 dashboard rotate`, panel disable and LAN-off; the ticket query
   is redacted from logs. Each cookie is read by exact name and every copy is tried (D16 f).
 - **Guards on every panel request, every method:** exact Host match against the dashboard's accepted host list
-  (`localhost` excluded — the client prefills its connect dialog from it); refuse `Sec-Fetch-Site: cross-site` for any
+  (`localhost` excluded — the client prefills its connect dialog from it) *[as built (security review, 2026-12-25):
+  `111.localhost` too, which the dashboard now sends on to `127.0.0.1`, and the `.local` names while LAN sharing is off;
+  Layer 4 §11]*; refuse `Sec-Fetch-Site: cross-site` for any
   method and mode, and on API paths anything but `same-origin`; when `Sec-Fetch-*` is absent (browsers send none to a
   non-trustworthy origin such as `http://<LAN IP>` or `http://111.local`), `Origin` (else `Referer`) authority (host
   **and** port) must equal the request authority for non-GET, WebSocket upgrades and SSE opens, and on API paths for
@@ -784,7 +813,7 @@ Termux). Tools run inside `111-agent`; writes only via the proposal path (L3 "on
 
 1. Verify before state: `pair_mac` → L2 window verdict (bookkeeping only for `msg_seq` kinds: fresh or stale, never
    rejection; the verdict gates attribution, card answers and pushes) → `msg_seq` dedup (or the kind's idempotency
-   rule) → store. A failure at any step
+   rule) → store. A sender of whom nothing is kept skips the window and leaves no record in it (§7.2 (3), as built). A failure at any step
    leaves no trace except a bounded log counter. A valid `sig` alone never advances any state.
 2. Fail closed on unknown `version`, `crypto_mode`, reserved bits (outer and inner), unknown `kind`, non-empty
    delegation trailer, `frag_count > 16`, `frag_idx ≥ frag_count`.

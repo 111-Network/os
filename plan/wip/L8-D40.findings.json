@@ -1,0 +1,10 @@
+[
+ {
+  "severity": "low",
+  "verdict": "CONFIRMED",
+  "where": "1-bootstrap/crates/node111/src/daemon/components/mod.rs:981-990 (start_on_demand), :1003-1014 and :1293-1325 (the health wait under the lock), :1043-1047 (stop), :1341 (turn_off), :1381 and :1398 (remove)",
+  "defect": "A first use holds the `runners` lock from the install through the whole health wait, which is `health_timeout_secs` (20 s by default, up to 300 s by the parser). `stop`, `disable`, `remove_files` and `remove_cache` take the same lock, so a person's Stop or Disable cannot end a start in progress; it waits for the health wait to finish first. The author declared this only for `GET /bridge/components`. Only the daemon's own stop cuts the wait short (`closing`, checked each 50 ms).",
+  "scenario": "kiwix-serve starts but never listens (a bad library, a slow SD card). The person presses Stop or Disable on Storage \u2192 Datasets. The request hangs for up to the health timeout, as does every component list the UI asks for meanwhile, although the answer is already known to be 'stop it'. With a declaration that sets `health_timeout_secs = 300` the wait is five minutes.",
+  "fix": "Let `stop`/`turn_off` flag the component (a per-id cancel bit beside `closing`) before they take the lock, and have `listens` check it each poll and return a start failure, so the waiting start ends within one poll and the stop then takes the lock. No new task or timer is needed. Alternatively decide with the lead (open question 2) that the wait is acceptable and bound `health_timeout_secs` lower for `on_demand`."
+ }
+]

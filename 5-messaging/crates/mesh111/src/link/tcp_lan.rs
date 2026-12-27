@@ -32,7 +32,10 @@
 //!   checked against the peer's first announce inside the handshake: a
 //!   mismatch (a stale hub address, a mistyped enrollment address) is a
 //!   failed attempt — the back-off grows and no connection is reported —
-//!   so a misdial never becomes a redial loop with full handshakes.
+//!   so a misdial never becomes a redial loop with full handshakes. Nor
+//!   does a peer that ends each connection at once (a paired hub that can
+//!   answer nothing, `fabric` module doc): only a connection that outlived
+//!   its own back-off (`handshake_timeout` at most) starts it over.
 //! - **Back-pressure, not buffering:** frames read from every connection
 //!   wait in one bounded queue (`inbound_queue`) for [`Link::recv`]; a full
 //!   queue stops the readers, so TCP flow control pushes back on a peer that
@@ -322,7 +325,7 @@ struct Target {
     released: AtomicBool,
     wake: Notify,
     /// The back-off the redial loop last slept or now sleeps, in ms (0 before the first
-    /// sleep; back to `backoff_min` after a completed handshake). Read by
+    /// sleep; back to `backoff_min` after a connection that lasted, module doc). Read by
     /// [`TcpLan::redial_at_max`] (Layer 7 §7.7).
     backoff_ms: AtomicU64,
 }
@@ -837,13 +840,17 @@ impl Dialer for TcpLan {
                     return; // §2: loopback is never a peer
                 }
                 if !shared.at_capacity() {
+                    let dialed = tokio::time::Instant::now();
                     let connect = TcpStream::connect(addr);
                     if let Ok(Ok(stream)) =
                         tokio::time::timeout(shared.cfg.handshake_timeout, connect).await
                     {
                         let remote = stream.peer_addr().unwrap_or(addr);
                         let how = Opened::Dialed { addr, expected };
-                        if open(shared.clone(), stream, remote, how).await {
+                        let lasted = backoff.min(shared.cfg.handshake_timeout);
+                        if open(shared.clone(), stream, remote, how).await
+                            && dialed.elapsed() >= lasted
+                        {
                             backoff = shared.cfg.backoff_min;
                         }
                     }
@@ -1000,6 +1007,53 @@ mod tests {
         }
         t.release(at);
         assert!(!t.redial_at_max(at), "a released address is no target");
+        t.shutdown();
+    }
+
+    /// A peer that completes the handshake and ends the connection at once
+    /// is redialed with a growing back-off; a connection that outlives it
+    /// starts it over.
+    #[tokio::test]
+    async fn only_a_connection_that_lasted_starts_the_back_off_over() {
+        let mut cfg = TcpLanConfig::new(ident(1).1);
+        cfg.refuse_loopback = false;
+        cfg.backoff_min = Duration::from_millis(100);
+        cfg.backoff_max = Duration::from_millis(400);
+        let (events, _rx) = mpsc::unbounded_channel();
+        let t = TcpLan::new(
+            LinkId::new("tcp-lan"),
+            cfg,
+            events,
+            Arc::new(super::super::AdmitAll),
+        );
+        let far = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = far.local_addr().unwrap();
+        let theirs = ident(2).1;
+        let accept = || async {
+            let next = tokio::time::timeout(Duration::from_secs(5), far.accept());
+            let (mut s, _) = next.await.expect("redialed").unwrap();
+            s.write_all(&HELLO).await.unwrap();
+            let ann = encode_frame(T_ANNOUNCE, &theirs).unwrap();
+            s.write_all(&ann).await.unwrap();
+            read_hello(&mut s).await.unwrap();
+            read_frame(&mut s).await.unwrap();
+            s
+        };
+        t.maintain(at, None);
+        // four at best: 100, 200 and 400 ms (more where a handshake is slow)
+        for n in 0.. {
+            assert!(n < 30, "never reached the maximum");
+            drop(accept().await);
+            if t.redial_at_max(at) {
+                break;
+            }
+        }
+        let s = accept().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(s);
+        let s = accept().await;
+        assert!(!t.redial_at_max(at), "it lasted: the first back-off again");
+        drop(s);
         t.shutdown();
     }
 

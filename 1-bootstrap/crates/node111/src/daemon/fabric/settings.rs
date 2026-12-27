@@ -571,6 +571,21 @@ fn salvage_pairs(text: &str) -> Vec<NodeId> {
         .unwrap_or_default()
 }
 
+/// Whether the file as it is on disk now names `id`, as the home hub or a
+/// paired hub (read leniently, never moved aside or rewritten); `None` when
+/// it cannot be read.
+pub fn saved_names(fabric_dir: &Path, id: &NodeId) -> Option<bool> {
+    let p = path(fabric_dir);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.file_type().is_file() && m.len() <= MAX_FILE => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        _ => return None,
+    }
+    let text = std::fs::read_to_string(&p).ok()?;
+    let hub = salvage_hub(&text, false).is_some_and(|h| h.node_id == *id);
+    Some(hub || salvage_pairs(&text).contains(id))
+}
+
 /// Load `fabric/settings` (see the module doc for defaults and failures).
 pub fn load(fabric_dir: &Path, hub_default: bool, refuse_loopback: bool) -> Loaded {
     let p = path(fabric_dir);

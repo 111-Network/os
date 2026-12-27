@@ -19,7 +19,7 @@ const ADDON_WORD: Record<string, string> = {
 };
 
 // Partial: an action with no entry here reads "Confirm". The four after `uplink_send` are Layer 7's (os/7-relay/README.md §12), the six
-// after `origin_serve` Layer 8's (os/8-storage/README.md §15.2).
+// after `origin_serve` Layer 8's (os/8-storage/README.md §15.2), the last four Layer 9's (os/9-evolution/README.md §17.2).
 const ACTION_WORD: Partial<Record<ConsentRequired["action"], string>> = {
   edge_enable: "Start this relay",
   edge_resume: "Resume this relay",
@@ -36,6 +36,10 @@ const ACTION_WORD: Partial<Record<ConsentRequired["action"], string>> = {
   components_serve: "Serve program files to this network",
   update_without_copy: "Update without a rollback copy",
   store_start_empty: "Start an empty store",
+  heal_remove: "Turn this off or remove what it holds",
+  fix_send: "Send this fix",
+  heal_delegate: "Ask the home hub about problems here",
+  heal_serve: "Look into other nodes' problems",
 };
 
 type Facts = NonNullable<ConsentRequired["facts"]>;

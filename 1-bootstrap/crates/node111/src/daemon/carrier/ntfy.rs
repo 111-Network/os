@@ -18,8 +18,10 @@
 //!   token as `Authorization: Bearer`, *unverified from this box*); drain `GET
 //!   <server>/<topic(peer→me)>/json?poll=1&since=<id>` (NDJSON); a `since` miss is
 //!   [`CarrierError::SinceMiss`] and the next read is `since=all` (*unverified from this box*).
-//! - **Outcomes** (§5.9): 2xx ⇒ `Taken`; 413, 401, 403 ⇒ `Rejected`; 429, 5xx, no route ⇒ `Retry`;
-//!   a status §5.9 does not name ⇒ `Rejected` (fail closed: the row returns, never dropped).
+//! - **Outcomes** (§5.9): 2xx ⇒ `Taken`; 413 ⇒ `Rejected`; 429, 5xx, no route ⇒ `Retry`. A 401, a
+//!   403 and a status §5.9 does not name refuse the request, not the message: a post's rows stay
+//!   (`Retry`), and the drain, the held stream and [`NtfyCarrier::post`] report
+//!   [`CarrierError::Rejected`].
 //!
 //! The §5.9 re-post triggers, the consent record, the metered budget and the licensed-board rule
 //! (§6.1 rule 6, §12) are the daemon's runtime in [`super`] (row D11), which also counts
@@ -30,9 +32,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader};
-use std::net::IpAddr;
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
@@ -40,7 +42,8 @@ use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, StreamExt};
 use id111::keyset::NodeId;
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
+    RustlsConnector, Transport,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -74,7 +77,8 @@ pub const THREAD_5B: &str = "111d-ntfy-5b";
 pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(45);
 /// 5A and 5B: TCP connect plus the TLS handshake.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// 5A: one whole request, from the DNS lookup to the end of the response body.
+/// 5A: one whole request, from the DNS lookup to the end of the response body; and at most this long
+/// from the connection on, whatever a server does below HTTP ([`CountedTcp`]).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One NDJSON line: a message event is ≈ 4,096 B of body plus ≈ 200 B of JSON.
@@ -95,14 +99,16 @@ const MAX_SERVER_URL: usize = 2048;
 /// 5B reconnect back-off bounds (the `tcp-lan` dial bounds, `M/link/tcp_lan.rs:128-129`).
 const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// The same after an answer that is not an ntfy server's (§5.9): the bound of the 5A wake.
+const BACKOFF_FOREIGN_MAX: Duration = Duration::from_secs(15 * 60);
+/// A 5B connection that lasted this long starts the back-off over.
+const BACKOFF_FRESH: Duration = Duration::from_secs(600);
+/// The longest `Retry-After` honoured (a server cannot park the rows for longer).
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(15 * 60);
 /// Deliveries the 5B thread queues ahead of the consumer (backpressure beyond: the socket).
 const HOLD_QUEUE: usize = 16;
 /// Request records kept when [`NtfyConfig::trace`] is on (the smoke log's instrument).
 const TRACE_CAP: usize = 64;
-/// The request header bytes ureq adds that this module does not see (`Host`, `User-Agent`,
-/// `Accept`, `Accept-Encoding`, `Content-Length`, the line ends): a fixed estimate for the
-/// metered count (§12), on the high side.
-pub const REQUEST_HEAD_EXTRA: u64 = 160;
 
 // ---------------------------------------------------------------- topics (§6.2 "Topic")
 
@@ -389,21 +395,24 @@ enum Outcome {
     Ok,
     /// Transient: no route, 429, 5xx.
     Retry(String),
-    /// Permanent: 413, 401, 403, and every other status (fail closed).
+    /// Permanent for this message: 413.
     Rejected(&'static str),
+    /// The request is refused whatever it carries: 401, 403, and every other status. A put it
+    /// carried stays (`Retry`): the token or the server is wrong, not the message.
+    Refused(&'static str),
 }
 
-/// The §5.9 status mapping. A status the spec does not name (a redirect, which the agent never
-/// follows, or another 4xx) is permanent: the row returns to the other targets, never dropped.
+/// The §5.9 status mapping. A status the spec does not name is a redirect, which the agent never
+/// follows, or another 4xx (a captive portal, a server that is not ntfy).
 fn status_outcome(status: u16) -> Outcome {
     match status {
         200..=299 => Outcome::Ok,
         413 => Outcome::Rejected("ntfy: 413 message too large"),
-        401 => Outcome::Rejected("ntfy: 401 unauthorized"),
-        403 => Outcome::Rejected("ntfy: 403 forbidden"),
+        401 => Outcome::Refused("ntfy: 401 unauthorized"),
+        403 => Outcome::Refused("ntfy: 403 forbidden"),
         429 => Outcome::Retry("ntfy: 429 too many requests".into()),
         500..=599 => Outcome::Retry(format!("ntfy: {status} server error")),
-        _ => Outcome::Rejected("ntfy: unexpected status"),
+        _ => Outcome::Refused("ntfy: unexpected status"),
     }
 }
 
@@ -411,7 +420,7 @@ impl Outcome {
     fn done(&self) -> ForwardDone {
         match self {
             Outcome::Ok => ForwardDone::Taken,
-            Outcome::Retry(_) => ForwardDone::Retry,
+            Outcome::Retry(_) | Outcome::Refused(_) => ForwardDone::Retry,
             Outcome::Rejected(why) => ForwardDone::Rejected { why },
         }
     }
@@ -420,19 +429,15 @@ impl Outcome {
         match self {
             Outcome::Ok => None,
             Outcome::Retry(why) => Some(CarrierError::Retry(why)),
-            Outcome::Rejected(why) => Some(CarrierError::Rejected(why)),
+            Outcome::Rejected(why) | Outcome::Refused(why) => Some(CarrierError::Rejected(why)),
         }
     }
 
     /// A publish answer after which the rest of a flush is not posted: a transient failure (the
-    /// limiter or the route would refuse the next one too) or an auth refusal. A 413 concerns its
-    /// own batch only.
+    /// limiter or the route would refuse the next one too) or a refused request. A 413 concerns
+    /// its own batch only.
     fn stops_flush(&self) -> bool {
-        match self {
-            Outcome::Ok => false,
-            Outcome::Retry(_) => true,
-            Outcome::Rejected(why) => !why.starts_with("ntfy: 413"),
-        }
+        matches!(self, Outcome::Retry(_) | Outcome::Refused(_))
     }
 }
 
@@ -641,11 +646,31 @@ pub struct NtfyConfig {
     /// Keep the last [`TRACE_CAP`] request records ([`NtfyCarrier::take_trace`]): the smoke log's
     /// per-request method, status, bytes and latency. Off in the daemon.
     pub trace: bool,
+    /// The one 5B thread this carrier may hold ([`HoldSlot`]); its own by default.
+    pub hold_slot: Arc<HoldSlot>,
+}
+
+/// The one 5B thread of a carrier and of those built after it: a daemon hands each carrier it
+/// builds the same slot, so a rebuilt one opens its stream only once the thread of the one before
+/// has ended (never two held streams, §6.2 "Held").
+#[derive(Debug, Default)]
+pub struct HoldSlot {
+    /// The 5B thread is alive.
+    holding: AtomicBool,
+    /// Woken when it ends ([`NtfyCarrier::released`]).
+    released: tokio::sync::Notify,
+}
+
+impl HoldSlot {
+    /// The 5B thread is alive (a stream is held, or its thread is still closing).
+    pub fn holding(&self) -> bool {
+        self.holding.load(Ordering::Acquire)
+    }
 }
 
 impl NtfyConfig {
     /// The defaults for `server`: no token, [`DEFAULT_KEEPALIVE`], [`DEFAULT_CONNECT_TIMEOUT`],
-    /// [`DEFAULT_REQUEST_TIMEOUT`], no trace.
+    /// [`DEFAULT_REQUEST_TIMEOUT`], no trace, a hold slot of its own.
     pub fn new(server: impl Into<String>) -> Self {
         NtfyConfig {
             server: server.into(),
@@ -654,6 +679,7 @@ impl NtfyConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             trace: false,
+            hold_slot: Arc::default(),
         }
     }
 }
@@ -701,10 +727,9 @@ pub struct NtfyStats {
     pub keepalive_gap_ms: u64,
     /// 5B connections opened after the first.
     pub reconnects: u64,
-    /// Carrier bytes both ways (§12 metered budget): request lines and headers as sent (the
-    /// fixed headers ureq adds estimated at [`REQUEST_HEAD_EXTRA`]), request bodies, response
-    /// status lines, headers and the body bytes read; for 5B every streamed line. Counted for
-    /// failed requests too (fail closed).
+    /// Carrier bytes both ways (§12 metered budget), as they pass the socket ([`CountedTcp`]): the
+    /// TLS handshake, whose size the server chooses, and a failed request's too. What the kernel
+    /// adds (TCP and IP headers) and name lookups are not in it.
     pub wire_bytes: u64,
 }
 
@@ -720,7 +745,33 @@ struct Counters {
     keepalives: AtomicU64,
     keepalive_gap_ms: AtomicU64,
     reconnects: AtomicU64,
-    wire_bytes: AtomicU64,
+}
+
+/// What passes this carrier's sockets (§12).
+#[derive(Debug)]
+struct Wire {
+    /// [`NtfyStats::wire_bytes`].
+    bytes: AtomicU64,
+    /// No connection goes on once `bytes` is here: the metered budget the daemon has left
+    /// (`u64::MAX`: none). A buffer that is being written goes out whole, and two connections that
+    /// read at the same moment can each take what is left.
+    limit: AtomicU64,
+}
+
+impl Wire {
+    fn spent(&self) -> bool {
+        self.left().is_err()
+    }
+
+    /// The bytes that may still pass, never 0. Asked before every wait: a server can keep a
+    /// connection busy below HTTP, where no line and no answer ever ends.
+    fn left(&self) -> io::Result<usize> {
+        let limit = self.limit.load(Ordering::Acquire);
+        match limit.saturating_sub(self.bytes.load(Ordering::Relaxed)) {
+            0 => Err(io::Error::other("the metered budget is spent")),
+            n => Ok(n.try_into().unwrap_or(usize::MAX)),
+        }
+    }
 }
 
 fn bump(c: &AtomicU64, by: u64) {
@@ -734,6 +785,8 @@ struct Cursor {
     committed: Option<String>,
     /// The last id a read returned since the last commit.
     seen: Option<String>,
+    /// A drain met a `since` miss that [`NtfyCarrier::take_missed`] has not reported yet.
+    missed: bool,
 }
 
 struct Inner {
@@ -747,13 +800,12 @@ struct Inner {
     cursors: Mutex<HashMap<String, Cursor>>,
     counters: Counters,
     trace: Option<Mutex<VecDeque<RequestRecord>>>,
-    /// The 5B thread is alive.
-    holding: AtomicBool,
-    /// Woken when the 5B thread ends ([`NtfyCarrier::released`]).
-    released: tokio::sync::Notify,
-    /// The 5B thread stops once [`NtfyStats::wire_bytes`] reaches this (§12: the metered budget
-    /// the daemon has left; `u64::MAX`: none).
-    wire_limit: AtomicU64,
+    slot: Arc<HoldSlot>,
+    wire: Arc<Wire>,
+    /// [`NtfyCarrier::take_retry_after`], in seconds.
+    retry_after: AtomicU64,
+    /// Wakes the 5B thread out of its back-off ([`NtfyCarrier::hurry`]); dead without a stream.
+    hurry: Mutex<Weak<std::sync::mpsc::Sender<()>>>,
 }
 
 /// What the 5B held stream of [`NtfyCarrier::hold_owned`] yields besides errors.
@@ -830,19 +882,33 @@ impl NtfyCarrier {
             .timeout_connect(Some(cfg.connect_timeout))
             .timeout_global(Some(cfg.request_timeout))
             .build();
+        let wire = Arc::new(Wire {
+            bytes: AtomicU64::new(0),
+            limit: AtomicU64::new(u64::MAX),
+        });
+        let agent = ureq::Agent::with_parts(
+            config,
+            tls_over(CountedTcp {
+                wire: wire.clone(),
+                stop: None,
+                within: Some(cfg.request_timeout),
+            }),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
         Ok(NtfyCarrier {
             inner: Arc::new(Inner {
                 server,
                 auth,
-                agent: ureq::Agent::new_with_config(config),
+                agent,
                 keepalive: cfg.keepalive,
                 connect_timeout: cfg.connect_timeout,
                 cursors: Mutex::new(HashMap::new()),
                 counters: Counters::default(),
                 trace: cfg.trace.then(|| Mutex::new(VecDeque::new())),
-                holding: AtomicBool::new(false),
-                released: tokio::sync::Notify::new(),
-                wire_limit: AtomicU64::new(u64::MAX),
+                slot: cfg.hold_slot,
+                wire,
+                retry_after: AtomicU64::new(0),
+                hurry: Mutex::default(),
             }),
         })
     }
@@ -907,7 +973,7 @@ impl NtfyCarrier {
             keepalives: g(&c.keepalives),
             keepalive_gap_ms: g(&c.keepalive_gap_ms),
             reconnects: g(&c.reconnects),
-            wire_bytes: g(&c.wire_bytes),
+            wire_bytes: g(&self.inner.wire.bytes),
         }
     }
 
@@ -922,25 +988,48 @@ impl NtfyCarrier {
         }
     }
 
-    /// The 5B thread is alive (a held stream is open, or its thread is still closing: it ends
-    /// within one keepalive interval of the stream's drop, at once while it waits to reconnect).
+    /// The 5B thread of this carrier's [`HoldSlot`] is alive (a held stream is open, or its
+    /// thread is still closing: dropping the stream closes its connection and ends it at once,
+    /// except while it connects, at most the connect timeout).
     pub fn holding(&self) -> bool {
-        self.inner.holding.load(Ordering::Acquire)
+        self.inner.slot.holding()
     }
 
     /// Waits until the 5B thread has ended (at once when none runs): a new hold after a dropped
-    /// one starts only then (one held stream per carrier).
+    /// one starts only then (one held stream per [`HoldSlot`]).
     pub async fn released(&self) {
         while self.holding() {
-            self.inner.released.notified().await;
+            self.inner.slot.released.notified().await;
         }
     }
 
-    /// The 5B thread stops (and its stream ends with `Err(Retry)`) once
-    /// [`NtfyStats::wire_bytes`] reaches `limit` (§12; the daemon sets it from the metered budget
-    /// left; `u64::MAX`: no limit). Checked before every connect and after every line read.
+    /// Nothing passes a socket any more once [`NtfyStats::wire_bytes`] reaches `limit` (§12; the
+    /// daemon sets it from the metered budget left; `u64::MAX`: no limit): a request under way fails
+    /// as if the route were gone, and the 5B thread ends, its stream with `Err(Retry)`.
     pub fn set_wire_limit(&self, limit: u64) {
-        self.inner.wire_limit.store(limit, Ordering::Release);
+        self.inner.wire.limit.store(limit, Ordering::Release);
+    }
+
+    /// The wait the last publish or drain answered 429 was told (`Retry-After`), once.
+    pub fn take_retry_after(&self) -> Option<Duration> {
+        match self.inner.retry_after.swap(0, Ordering::SeqCst) {
+            0 => None,
+            s => Some(Duration::from_secs(s)),
+        }
+    }
+
+    /// The held stream's thread, waiting out a back-off, tries once now; the back-off goes on from
+    /// where it was. Nothing without a held stream.
+    pub fn hurry(&self) {
+        let tx = self
+            .inner
+            .hurry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
     }
 
     /// The server's health route, `GET <server>/v1/health` (one request, in `spawn_blocking`):
@@ -976,6 +1065,8 @@ impl NtfyCarrier {
             Ok(f) => f,
             Err(CarrierError::SinceMiss) => {
                 since_miss = true;
+                self.inner
+                    .with_cursor(&inbound_topic(pair), |c| c.missed = true);
                 self.drain(pair).await?
             }
             Err(e) => return Err(e),
@@ -998,6 +1089,63 @@ impl NtfyCarrier {
             all_taken,
             committed,
         })
+    }
+
+    /// Whether a drain of `pair` met a `since` miss since this was last asked, also one whose read
+    /// after it failed: the server lost what it held, the puts posted to it too (§5.9 re-post
+    /// trigger (3)).
+    pub fn take_missed(&self, pair: &Pair) -> bool {
+        self.inner
+            .with_cursor(&inbound_topic(pair), |c| std::mem::take(&mut c.missed))
+    }
+
+    /// Post `out` to `topic(own→peer)` in custody order, packed into as few batches as fit, in one
+    /// `spawn_blocking` (§6.2 "Publish"). One outcome per frame, in `out`'s order: a frame over
+    /// [`MAX_FRAME`] or empty is `Rejected` and never posted; a batch's answer applies to each of
+    /// its frames; after a 429, a 5xx, no route, a 401, a 403 or an unexpected status the rest
+    /// are not posted and stay (`Retry`). With them, what stopped the flush there (§5.9).
+    pub async fn post(
+        &self,
+        pair: &Pair,
+        out: Vec<CarrierFrame>,
+    ) -> (Vec<(Option<u64>, ForwardDone)>, Option<CarrierError>) {
+        let topic = outbound_topic(pair);
+        let (slots, bodies) = plan_batches(&out);
+        let mut sizes = vec![0usize; bodies.len()];
+        for s in &slots {
+            if let Slot::Batch(i) = s {
+                sizes[*i] += 1;
+            }
+        }
+        let batches: Vec<(String, usize)> = bodies.into_iter().zip(sizes).collect();
+        let n = batches.len();
+        let inner = self.inner.clone();
+        let outcomes = if n == 0 {
+            Vec::new()
+        } else {
+            tokio::task::spawn_blocking(move || inner.post_all(&topic, &batches))
+                .await
+                .unwrap_or_else(|e| vec![Outcome::Retry(join_error(e).to_string()); n])
+        };
+        let done = out
+            .iter()
+            .zip(slots)
+            .map(|(f, slot)| {
+                let done = match slot {
+                    Slot::Refused(why) => ForwardDone::Rejected { why },
+                    Slot::Batch(i) => outcomes
+                        .get(i)
+                        .map(Outcome::done)
+                        .unwrap_or(ForwardDone::Retry),
+                };
+                (f.custody_seq, done)
+            })
+            .collect();
+        let stopped = outcomes
+            .into_iter()
+            .find(Outcome::stops_flush)
+            .and_then(Outcome::error);
+        (done, stopped)
     }
 
     /// The §6.2 5A flush over `handoff`: drain (acks first, so acked rows are not posted again),
@@ -1043,6 +1191,16 @@ impl NtfyCarrier {
     }
 }
 
+/// The seconds a 429's `Retry-After` asks for, at most [`RETRY_AFTER_MAX`]. Its date form is not
+/// read: it needs a wall clock both sides agree on.
+fn retry_after(resp: &ureq::http::Response<ureq::Body>) -> u64 {
+    resp.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |s| s.min(RETRY_AFTER_MAX.as_secs()))
+}
+
 /// The agent settings 5A and 5B share: the WebPKI roots as `wan_probe` uses them, statuses as
 /// answers, no redirect followed (a redirect is an unexpected status), no idle connection kept.
 fn base_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
@@ -1057,21 +1215,11 @@ fn base_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
         .max_idle_connections_per_host(0)
 }
 
-/// The bytes of a request's line and headers (§12 metered count): `METHOD url HTTP/1.1`, the
-/// token header when set, and [`REQUEST_HEAD_EXTRA`].
-fn request_head_bytes(method: &str, url: &str, auth: Option<&Zeroizing<String>>) -> u64 {
-    let auth = auth.map_or(0, |a| "Authorization: ".len() + a.len() + 2);
-    (method.len() + 1 + url.len() + 11 + auth) as u64 + REQUEST_HEAD_EXTRA
-}
-
-/// The bytes of a response's status line and headers as received (§12 metered count).
-fn response_head_bytes<B>(resp: &ureq::http::Response<B>) -> u64 {
-    let headers: usize = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| k.as_str().len() + 2 + v.as_bytes().len() + 2)
-        .sum();
-    (17 + headers + 2) as u64
+/// ureq's default chain for this build (a CONNECT proxy, TCP, rustls) with our TCP step.
+fn tls_over(tcp: CountedTcp) -> impl Connector<(), Out = impl Transport> {
+    ().chain(ConnectProxyConnector::default())
+        .chain(tcp)
+        .chain(RustlsConnector::default())
 }
 
 impl Inner {
@@ -1123,6 +1271,23 @@ impl Inner {
         req.call()
     }
 
+    /// Read an answer whose body says nothing here, at most [`MAX_PUBLISH_ANSWER`] of it, and
+    /// drop it: the bytes read.
+    fn discard(&self, resp: ureq::http::Response<ureq::Body>) -> usize {
+        let mut body = io::Read::take(resp.into_body().into_reader(), MAX_PUBLISH_ANSWER);
+        let _ = io::copy(&mut body, &mut io::sink());
+        (MAX_PUBLISH_ANSWER - body.limit()) as usize
+    }
+
+    /// The status of a publish's or a drain's answer, a 429's `Retry-After` kept.
+    fn answered(&self, resp: &ureq::http::Response<ureq::Body>) -> u16 {
+        let status = resp.status().as_u16();
+        if status == 429 {
+            self.retry_after.store(retry_after(resp), Ordering::SeqCst);
+        }
+        status
+    }
+
     /// One publish (blocking).
     fn post_blocking(&self, topic: &str, body: &str, frames: usize) -> Outcome {
         let url = format!("{}/{}", self.server, topic);
@@ -1131,22 +1296,10 @@ impl Inner {
         if let Some(a) = &self.auth {
             req = req.header("Authorization", a.as_str());
         }
-        bump(
-            &self.counters.wire_bytes,
-            request_head_bytes("POST", &url, self.auth.as_ref()) + body.len() as u64 + 26,
-        );
         match req.send(body) {
-            Ok(mut resp) => {
-                let status = resp.status().as_u16();
-                bump(&self.counters.wire_bytes, response_head_bytes(&resp));
-                let received = resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_PUBLISH_ANSWER)
-                    .read_to_vec()
-                    .map(|v| v.len())
-                    .unwrap_or(0);
-                bump(&self.counters.wire_bytes, received as u64);
+            Ok(resp) => {
+                let status = self.answered(&resp);
+                let received = self.discard(resp);
                 self.record(RequestRecord {
                     method: "POST",
                     kind: "publish",
@@ -1202,11 +1355,7 @@ impl Inner {
     fn health_blocking(&self) -> Result<(), CarrierError> {
         let url = format!("{}/v1/health", self.server);
         let started = Instant::now();
-        bump(
-            &self.counters.wire_bytes,
-            request_head_bytes("GET", &url, self.auth.as_ref()),
-        );
-        let mut resp = match self.get(&self.agent, &url) {
+        let resp = match self.get(&self.agent, &url) {
             Ok(r) => r,
             Err(e) => {
                 self.record(RequestRecord {
@@ -1222,15 +1371,7 @@ impl Inner {
             }
         };
         let status = resp.status().as_u16();
-        bump(&self.counters.wire_bytes, response_head_bytes(&resp));
-        let received = resp
-            .body_mut()
-            .with_config()
-            .limit(MAX_PUBLISH_ANSWER)
-            .read_to_vec()
-            .map(|v| v.len())
-            .unwrap_or(0);
-        bump(&self.counters.wire_bytes, received as u64);
+        let received = self.discard(resp);
         self.record(RequestRecord {
             method: "GET",
             kind: "health",
@@ -1255,10 +1396,6 @@ impl Inner {
             since.query()
         );
         let started = Instant::now();
-        bump(
-            &self.counters.wire_bytes,
-            request_head_bytes("GET", &url, self.auth.as_ref()),
-        );
         let resp = match self.get(&self.agent, &url) {
             Ok(r) => r,
             Err(e) => {
@@ -1274,8 +1411,7 @@ impl Inner {
                 return Err(CarrierError::Retry(format!("ntfy: poll: {e}")));
             }
         };
-        let status = resp.status().as_u16();
-        bump(&self.counters.wire_bytes, response_head_bytes(&resp));
+        let status = self.answered(&resp);
         if let Some(err) = status_outcome(status).error() {
             self.record(RequestRecord {
                 method: "GET",
@@ -1292,35 +1428,33 @@ impl Inner {
             }
             return Err(err);
         }
-        let mut reader = BufReader::new(
+        // the whole of it, counted for the trace
+        let mut reader = BufReader::new(io::Read::take(
             resp.into_body()
                 .into_with_config()
                 .limit(MAX_DRAIN_BYTES)
                 .reader(),
-        );
+            u64::MAX,
+        ));
         let mut polled = Polled::default();
         let mut line = Vec::new();
-        let mut received = 0usize;
         let mut cut = None;
         while polled.messages < MAX_DRAIN_MESSAGES {
             match read_line_capped(&mut reader, &mut line, MAX_LINE) {
                 Ok(Line::Eof) => break,
                 Ok(Line::TooLong) => polled.malformed += 1,
-                Ok(Line::Complete) => {
-                    received += line.len() + 1;
-                    match parse_event(&line, topic) {
-                        Event::Message { id, frames } => {
-                            polled.messages += 1;
-                            match frames {
-                                Ok(f) => polled.frames.extend(f),
-                                Err(_) => polled.malformed += 1,
-                            }
-                            polled.last_id = Some(id);
+                Ok(Line::Complete) => match parse_event(&line, topic) {
+                    Event::Message { id, frames } => {
+                        polled.messages += 1;
+                        match frames {
+                            Ok(f) => polled.frames.extend(f),
+                            Err(_) => polled.malformed += 1,
                         }
-                        Event::Malformed => polled.malformed += 1,
-                        Event::Keepalive | Event::Other => {}
+                        polled.last_id = Some(id);
                     }
-                }
+                    Event::Malformed => polled.malformed += 1,
+                    Event::Keepalive | Event::Other => {}
+                },
                 Err(e) => {
                     cut = Some(e.to_string());
                     break;
@@ -1332,12 +1466,11 @@ impl Inner {
             kind: "poll",
             status: Some(status),
             sent: 0,
-            received,
+            received: (u64::MAX - reader.get_ref().limit()) as usize,
             latency: started.elapsed(),
             error: cut.clone(),
         });
         bump(&self.counters.malformed, polled.malformed as u64);
-        bump(&self.counters.wire_bytes, received as u64);
         if let (Some(why), None) = (&cut, &polled.last_id) {
             return Err(CarrierError::Retry(format!("ntfy: poll: {why}")));
         }
@@ -1369,52 +1502,13 @@ impl Carrier for NtfyCarrier {
         MAX_FRAME
     }
 
-    /// Post `out` to `topic(own→peer)` in custody order, packed into as few batches as fit, in one
-    /// `spawn_blocking` (§6.2 "Publish"). One outcome per frame, in `out`'s order: a frame over
-    /// [`MAX_FRAME`] or empty is `Rejected` and never posted; a batch's answer applies to each of
-    /// its frames; after a 429, a 5xx, no route, a 401 or a 403 the rest stay (`Retry`).
+    /// [`NtfyCarrier::post`]'s outcomes.
     fn flush<'a>(
         &'a self,
         pair: &'a Pair,
         out: Vec<CarrierFrame>,
     ) -> BoxFuture<'a, Vec<(Option<u64>, ForwardDone)>> {
-        async move {
-            if out.is_empty() {
-                return Vec::new();
-            }
-            let topic = outbound_topic(pair);
-            let (slots, bodies) = plan_batches(&out);
-            let mut sizes = vec![0usize; bodies.len()];
-            for s in &slots {
-                if let Slot::Batch(i) = s {
-                    sizes[*i] += 1;
-                }
-            }
-            let batches: Vec<(String, usize)> = bodies.into_iter().zip(sizes).collect();
-            let n = batches.len();
-            let inner = self.inner.clone();
-            let outcomes = if n == 0 {
-                Vec::new()
-            } else {
-                tokio::task::spawn_blocking(move || inner.post_all(&topic, &batches))
-                    .await
-                    .unwrap_or_else(|e| vec![Outcome::Retry(join_error(e).to_string()); n])
-            };
-            out.iter()
-                .zip(slots)
-                .map(|(f, slot)| {
-                    let done = match slot {
-                        Slot::Refused(why) => ForwardDone::Rejected { why },
-                        Slot::Batch(i) => outcomes
-                            .get(i)
-                            .map(Outcome::done)
-                            .unwrap_or(ForwardDone::Retry),
-                    };
-                    (f.custody_seq, done)
-                })
-                .collect()
-        }
-        .boxed()
+        async move { self.post(pair, out).await.0 }.boxed()
     }
 
     /// One 5A poll of `topic(peer→own)` from the saved id (or `since=all`), in `spawn_blocking`
@@ -1450,11 +1544,12 @@ impl Carrier for NtfyCarrier {
 
     /// 5B (§6.2 "Held"): the held `GET …/json?since=<id|all>` of `topic(peer→own)` on the one
     /// thread [`THREAD_5B`]; frames as they arrive. The stream yields `Err(Retry)` when the
-    /// connection drops (it reconnects with back-off), `Err(SinceMiss)` when the saved id is gone
-    /// (it reconnects at once with `since=all`), and ends after `Err(Rejected)` (401, 403, …).
-    /// One held stream per carrier: a second `hold` while the thread lives yields one
-    /// `Err(Retry)` and ends. Dropping the stream ends the thread (within one keepalive interval
-    /// while it reads, at once while it waits to reconnect). The cursor moves only through
+    /// connection drops and `Err(Rejected)` for an answer that is not the server's (it reconnects
+    /// with back-off), `Err(SinceMiss)` when the saved id is gone (it reconnects at once with
+    /// `since=all`), and ends after a refused token (401, 403).
+    /// One held stream per [`HoldSlot`]: a second `hold` while the thread lives yields one
+    /// `Err(Retry)` and ends. Dropping the stream shuts its connection down and ends the thread
+    /// ([`StreamStop`]). The cursor moves only through
     /// [`NtfyCarrier::commit_drain`].
     fn hold<'a>(&'a self, pair: &'a Pair) -> BoxStream<'a, Result<Vec<u8>, CarrierError>> {
         hold_stream(self.inner.clone(), inbound_topic(pair))
@@ -1486,8 +1581,8 @@ enum Msg {
 
 type HoldItem = Result<Msg, CarrierError>;
 
-/// Clears [`Inner::holding`] when the 5B thread ends (or when its closure is dropped unrun).
-struct HoldFlag(Arc<Inner>);
+/// Frees the [`HoldSlot`] when the 5B thread ends (or when its closure is dropped unrun).
+struct HoldFlag(Arc<HoldSlot>);
 
 impl Drop for HoldFlag {
     fn drop(&mut self) {
@@ -1497,10 +1592,58 @@ impl Drop for HoldFlag {
     }
 }
 
+/// The 5B thread's end when its stream is dropped (§6.3: no socket and no thread while off): the
+/// thread's blocked read has no other wake before the server's next line or the read timeout, so
+/// [`CountedTcp`] shows the socket it opens here and [`StreamStop::stop`] shuts it down.
+#[derive(Debug)]
+struct StreamStop(
+    /// The socket of the open connection (dead while there is none); `None` once stopped.
+    Mutex<Option<Weak<TcpStream>>>,
+);
+
+impl StreamStop {
+    fn new() -> Arc<StreamStop> {
+        Arc::new(StreamStop(Mutex::new(Some(Weak::new()))))
+    }
+
+    fn stop(&self) {
+        let open = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(s) = open.and_then(|w| w.upgrade()) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// The connection just opened; refused once stopped.
+    fn opened(&self, s: &Arc<TcpStream>) -> io::Result<()> {
+        match self.0.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            Some(open) => {
+                *open = Arc::downgrade(s);
+                Ok(())
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the stream was dropped",
+            )),
+        }
+    }
+}
+
+/// [`StreamStop::stop`] when the stream is dropped.
+struct StopOnDrop(Arc<StreamStop>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Dropped in this order: the thread finds its queue closed once its read is woken.
 struct HoldState {
     rx: tokio::sync::mpsc::Receiver<HoldItem>,
-    /// Dropped with the stream: wakes the thread out of its back-off wait.
-    _cancel: std::sync::mpsc::Sender<()>,
+    /// Its end wakes the thread out of its back-off wait (the only strong one: [`Inner::hurry`]).
+    _cancel: Arc<std::sync::mpsc::Sender<()>>,
+    /// Wakes it out of a read.
+    _stop: StopOnDrop,
     buf: VecDeque<Vec<u8>>,
     pending_id: Option<String>,
     inner: Arc<Inner>,
@@ -1515,6 +1658,7 @@ fn hold_stream(
         futures_util::stream::once(async move { Err(CarrierError::Retry(why)) }).boxed()
     };
     if inner
+        .slot
         .holding
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -1523,14 +1667,18 @@ fn hold_stream(
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<HoldItem>(HOLD_QUEUE);
     let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
-    let flag = HoldFlag(inner.clone());
+    let cancel_tx = Arc::new(cancel_tx);
+    *inner.hurry.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&cancel_tx);
+    let flag = HoldFlag(inner.slot.clone());
+    let stop = StreamStop::new();
+    let thread_stop = stop.clone();
     let thread_inner = inner.clone();
     let thread_topic = topic.clone();
     let spawned = std::thread::Builder::new()
         .name(THREAD_5B.into())
         .spawn(move || {
             let _flag = flag;
-            hold_thread(&thread_inner, &thread_topic, &tx, &cancel_rx);
+            hold_thread(&thread_inner, &thread_topic, &tx, &cancel_rx, thread_stop);
         });
     if let Err(e) = spawned {
         return refused(format!("ntfy: 5B: thread: {e}"));
@@ -1538,6 +1686,7 @@ fn hold_stream(
     let state = HoldState {
         rx,
         _cancel: cancel_tx,
+        _stop: StopOnDrop(stop),
         buf: VecDeque::new(),
         pending_id: None,
         inner,
@@ -1571,35 +1720,37 @@ fn hold_stream(
 enum StreamEnd {
     /// The stream was dropped.
     Closed,
-    /// A permanent refusal: the stream ends.
+    /// The token was refused: the stream ends.
     Rejected(&'static str),
     /// The saved id is gone: reconnect at once with `since=all`.
     SinceMiss,
-    /// A drop or a transient refusal: reconnect after the back-off. `progress`: an event arrived
-    /// after the open, so the back-off starts over.
-    Dropped { progress: bool, why: String },
-    /// [`Inner::wire_limit`] reached (§12): the thread ends.
+    /// A drop, a transient refusal or an answer that is not an ntfy server's (a sign-in page's
+    /// redirect): reconnect after the back-off.
+    Dropped(CarrierError),
+    /// [`Wire::limit`] reached (§12): the thread ends.
     Budget,
 }
 
-/// The metered budget the daemon left is spent ([`NtfyCarrier::set_wire_limit`]).
-fn over_budget(inner: &Inner) -> bool {
-    inner.counters.wire_bytes.load(Ordering::Relaxed) >= inner.wire_limit.load(Ordering::Acquire)
-}
-
-/// The 5B thread: hold, read, reconnect with back-off, until the stream is dropped or refused.
+/// The 5B thread: hold, read, reconnect with back-off, until the stream is dropped or the token
+/// refused.
 fn hold_thread(
     inner: &Arc<Inner>,
     topic: &str,
     tx: &tokio::sync::mpsc::Sender<HoldItem>,
     cancel: &std::sync::mpsc::Receiver<()>,
+    stop: Arc<StreamStop>,
 ) {
     let config = base_config()
         .timeout_connect(Some(inner.connect_timeout))
         .build();
     let agent = ureq::Agent::with_parts(
         config,
-        DefaultConnector::new().chain(ReadCap(inner.keepalive.saturating_mul(3))),
+        tls_over(CountedTcp {
+            wire: inner.wire.clone(),
+            stop: Some(stop),
+            within: None,
+        })
+        .chain(ReadCap(inner.keepalive.saturating_mul(3))),
         ureq::unversioned::resolver::DefaultResolver::default(),
     );
     let mut since = inner.since(topic);
@@ -1609,7 +1760,7 @@ fn hold_thread(
         if tx.is_closed() {
             return;
         }
-        if over_budget(inner) {
+        if inner.wire.spent() {
             let _ = tx.blocking_send(Err(CarrierError::Retry(
                 "ntfy: 5B: the metered budget is spent".into(),
             )));
@@ -1619,6 +1770,7 @@ fn hold_thread(
             bump(&inner.counters.reconnects, 1);
         }
         first = false;
+        let opened = Instant::now();
         match stream_once(inner, &agent, topic, &mut since, tx) {
             StreamEnd::Closed => return,
             // the next turn of the loop reports it and ends
@@ -1630,25 +1782,44 @@ fn hold_thread(
             StreamEnd::SinceMiss => {
                 inner.since_missed(topic);
                 since = Since::All;
-                backoff = BACKOFF_MIN;
                 if tx.blocking_send(Err(CarrierError::SinceMiss)).is_err() {
                     return;
                 }
             }
-            StreamEnd::Dropped { progress, why } => {
-                if progress {
-                    backoff = BACKOFF_MIN;
-                }
-                if tx.blocking_send(Err(CarrierError::Retry(why))).is_err() {
+            // so does this one
+            StreamEnd::Dropped(_) if inner.wire.spent() => {}
+            StreamEnd::Dropped(why) => {
+                // Each connection is a TLS handshake, and all that comes over it is the server's
+                // to choose: only the time it lasted says that it was one worth having. The
+                // back-off is from start to start, so a server that cuts each after 50 s costs
+                // little of the stream.
+                let lasted = opened.elapsed();
+                let max = backoff_max(&why);
+                backoff = if lasted >= BACKOFF_FRESH {
+                    BACKOFF_MIN
+                } else {
+                    backoff.min(max)
+                };
+                if tx.blocking_send(Err(why)).is_err() {
                     return;
                 }
-                match cancel.recv_timeout(backoff) {
+                match cancel.recv_timeout(backoff.saturating_sub(lasted).max(BACKOFF_MIN)) {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => return,
+                    // [`NtfyCarrier::hurry`], however often it came: one try
+                    Ok(()) => while cancel.try_recv().is_ok() {},
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-                backoff = backoff.saturating_mul(2).min(BACKOFF_MAX);
+                backoff = backoff.saturating_mul(2).min(max);
             }
         }
+    }
+}
+
+/// The longest wait before a held stream dropped with `why` reconnects.
+fn backoff_max(why: &CarrierError) -> Duration {
+    match why {
+        CarrierError::Rejected(_) => BACKOFF_FOREIGN_MAX,
+        _ => BACKOFF_MAX,
     }
 }
 
@@ -1678,62 +1849,42 @@ fn stream_once(
         latency: started.elapsed(),
         error,
     };
-    bump(
-        &inner.counters.wire_bytes,
-        request_head_bytes("GET", &url, inner.auth.as_ref()),
-    );
     let resp = match inner.get(agent, &url) {
         Ok(r) => r,
         Err(e) => {
             inner.record(record(None, Some(e.to_string())));
-            return StreamEnd::Dropped {
-                progress: false,
-                why: format!("ntfy: 5B: {e}"),
-            };
+            return StreamEnd::Dropped(CarrierError::Retry(format!("ntfy: 5B: {e}")));
         }
     };
     let status = resp.status().as_u16();
-    bump(&inner.counters.wire_bytes, response_head_bytes(&resp));
     inner.record(record(Some(status), None));
     match status_outcome(status) {
         Outcome::Ok => {}
         _ if status == 400 && matches!(since, Since::Id(_)) => return StreamEnd::SinceMiss,
-        Outcome::Retry(why) => {
-            return StreamEnd::Dropped {
-                progress: false,
-                why,
-            }
+        Outcome::Refused(why) if matches!(status, 401 | 403) => return StreamEnd::Rejected(why),
+        Outcome::Rejected(why) | Outcome::Refused(why) => {
+            return StreamEnd::Dropped(CarrierError::Rejected(why))
         }
-        Outcome::Rejected(why) => return StreamEnd::Rejected(why),
+        Outcome::Retry(why) => return StreamEnd::Dropped(CarrierError::Retry(why)),
     }
     if tx.blocking_send(Ok(Msg::Opened)).is_err() {
         return StreamEnd::Closed;
     }
     let mut reader = BufReader::new(resp.into_body().into_reader());
     let mut line = Vec::new();
-    let mut progress = false;
     let mut last_keepalive: Option<Instant> = None;
     loop {
         if tx.is_closed() {
             return StreamEnd::Closed;
         }
-        let read = read_line_capped(&mut reader, &mut line, MAX_LINE);
-        match read {
-            Ok(Line::Complete) => bump(&inner.counters.wire_bytes, line.len() as u64 + 1),
-            Ok(Line::TooLong) => bump(&inner.counters.wire_bytes, MAX_LINE as u64 + 1),
-            _ => {}
-        }
-        match read {
+        match read_line_capped(&mut reader, &mut line, MAX_LINE) {
             Ok(Line::Eof) => {
-                return StreamEnd::Dropped {
-                    progress,
-                    why: "ntfy: 5B: the stream ended".into(),
-                }
+                let why = CarrierError::Retry("ntfy: 5B: the stream ended".into());
+                return StreamEnd::Dropped(why);
             }
             Ok(Line::TooLong) => bump(&inner.counters.malformed, 1),
             Ok(Line::Complete) => match parse_event(&line, topic) {
                 Event::Keepalive => {
-                    progress = true;
                     bump(&inner.counters.keepalives, 1);
                     let now = Instant::now();
                     if let Some(prev) = last_keepalive {
@@ -1746,7 +1897,6 @@ fn stream_once(
                     last_keepalive = Some(now);
                 }
                 Event::Message { id, frames } => {
-                    progress = true;
                     let frames = frames.unwrap_or_else(|_| {
                         bump(&inner.counters.malformed, 1);
                         Vec::new()
@@ -1769,11 +1919,11 @@ fn stream_once(
                 } else {
                     format!("ntfy: 5B: {e}")
                 };
-                return StreamEnd::Dropped { progress, why };
+                return StreamEnd::Dropped(CarrierError::Retry(why));
             }
         }
         // after the line was handed on: what was read is not read again
-        if over_budget(inner) {
+        if inner.wire.spent() {
             return StreamEnd::Budget;
         }
     }
@@ -1781,21 +1931,165 @@ fn stream_once(
 
 /// The 5B read timeout as a ureq connector (§6.2): ureq 3's own body timeout is one budget for
 /// the whole body, so the held stream instead caps every single wait for input (and every write)
-/// at 3 × the keepalive interval, last in the default chain (TCP, then TLS). It uses ureq's
+/// at 3 × the keepalive interval, last in the chain (TCP, then TLS). It uses ureq's
 /// `unversioned` transport API (`Agent::with_parts`), which ureq may change in a minor release;
 /// the lockfile pins 3.4.2, and a bump that breaks it fails to compile here, never silently.
 #[derive(Debug)]
 struct ReadCap(Duration);
 
-impl Connector<Box<dyn Transport>> for ReadCap {
+impl<In: Transport> Connector<In> for ReadCap {
     type Out = CappedTransport;
 
     fn connect(
         &self,
         _details: &ConnectionDetails,
-        chained: Option<Box<dyn Transport>>,
+        chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| CappedTransport { inner, cap: self.0 }))
+        Ok(chained.map(|t| CappedTransport {
+            inner: Box::new(t),
+            cap: self.0,
+        }))
+    }
+}
+
+/// Least time one address of a host is given to connect.
+const MIN_CONNECT: Duration = Duration::from_millis(10);
+
+/// The TCP step of both chains: ureq's own keeps its socket to itself, this one counts what passes
+/// it and shows the held stream's to its [`StreamStop`]. A connection the proxy step already made
+/// (through this same step) passes.
+#[derive(Debug)]
+struct CountedTcp {
+    wire: Arc<Wire>,
+    stop: Option<Arc<StreamStop>>,
+    /// How long a connection may last. ureq gives every read inside a TLS handshake the same
+    /// timeout, so a server that sends a byte now and then never meets it.
+    within: Option<Duration>,
+}
+
+impl<In: Transport> Connector<In> for CountedTcp {
+    type Out = Either<In, CountedSocket>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(t) = chained {
+            return Ok(Some(Either::A(t)));
+        }
+        let started = Instant::now();
+        let budget = details.timeout.not_zero().map(|t| *t);
+        let mut failed = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let n = details.addrs.len();
+        for (i, addr) in details.addrs.iter().enumerate() {
+            // half of what is left for each address, all of it for the last
+            let tried = match budget {
+                Some(b) => {
+                    let left = b.saturating_sub(started.elapsed());
+                    let share = if i + 1 < n { left / 2 } else { left };
+                    TcpStream::connect_timeout(addr, share.max(MIN_CONNECT))
+                }
+                None => TcpStream::connect(addr),
+            };
+            match tried {
+                Ok(s) => {
+                    s.set_nodelay(details.config.no_delay())?;
+                    let stream = Arc::new(s);
+                    if let Some(stop) = &self.stop {
+                        stop.opened(&stream)?;
+                    }
+                    let c = details.config;
+                    return Ok(Some(Either::B(CountedSocket {
+                        stream,
+                        wire: self.wire.clone(),
+                        until: self.within.map(|d| Instant::now() + d),
+                        buffers: LazyBuffers::new(c.input_buffer_size(), c.output_buffer_size()),
+                    })));
+                }
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed.into())
+    }
+}
+
+/// [`CountedTcp`]'s connection: a blocking socket whose every wait has ureq's timeout.
+#[derive(Debug)]
+struct CountedSocket {
+    stream: Arc<TcpStream>,
+    wire: Arc<Wire>,
+    /// [`CountedTcp::within`], from the connect on.
+    until: Option<Instant>,
+    buffers: LazyBuffers,
+}
+
+impl CountedSocket {
+    /// How long the next wait may be: ureq's timeout or what is left of the connection's time, the
+    /// shorter one.
+    fn patience(&self, timeout: NextTimeout) -> Result<Option<Duration>, ureq::Error> {
+        let asked = timeout.not_zero().map(|t| *t);
+        let Some(until) = self.until else {
+            return Ok(asked);
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Global));
+        }
+        Ok(Some(asked.map_or(left, |a| a.min(left))))
+    }
+}
+
+/// A socket error as ureq names it: a wait that ran out is [`ureq::Error::Timeout`].
+fn socket_error(e: io::Error, timeout: NextTimeout) -> ureq::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => ureq::Error::Timeout(timeout.reason),
+        _ => e.into(),
+    }
+}
+
+impl Transport for CountedSocket {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.wire.left()?;
+        // before the write: what of a failed one went out nobody tells
+        bump(&self.wire.bytes, amount as u64);
+        let mut sent = 0;
+        while sent < amount {
+            self.stream.set_write_timeout(self.patience(timeout)?)?;
+            let out = &self.buffers.output()[sent..amount];
+            match io::Write::write(&mut &*self.stream, out) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(socket_error(e, timeout)),
+            }
+        }
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let left = self.wire.left()?;
+        self.stream.set_read_timeout(self.patience(timeout)?)?;
+        let n = loop {
+            let room = self.buffers.input_append_buf();
+            let most = room.len().min(left);
+            match io::Read::read(&mut &*self.stream, &mut room[..most]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => break r.map_err(|e| socket_error(e, timeout))?,
+            }
+        };
+        bump(&self.wire.bytes, n as u64);
+        self.buffers.input_appended(n);
+        Ok(n > 0)
+    }
+
+    /// Asked before a connection is used again: none ever is.
+    fn is_open(&mut self) -> bool {
+        false
     }
 }
 
@@ -2082,15 +2376,15 @@ mod tests {
     #[test]
     fn status_mapping_follows_5_9() {
         assert_eq!(status_outcome(200), Outcome::Ok);
-        for s in [413, 401, 403] {
-            assert!(matches!(status_outcome(s), Outcome::Rejected(_)), "{s}");
-        }
         for s in [429, 500, 502, 503, 507] {
             assert!(matches!(status_outcome(s), Outcome::Retry(_)), "{s}");
         }
-        // statuses §5.9 does not name fail closed (permanent; the row is returned, never lost)
-        for s in [301, 400, 404, 418] {
-            assert!(matches!(status_outcome(s), Outcome::Rejected(_)), "{s}");
+        // a refused request: the put it carried stays, and the caller learns why
+        for s in [401, 403, 301, 400, 404, 418] {
+            let o = status_outcome(s);
+            assert!(matches!(o, Outcome::Refused(_)) && o.stops_flush(), "{s}");
+            assert!(matches!(o.done(), ForwardDone::Retry), "{s}");
+            assert!(matches!(o.error(), Some(CarrierError::Rejected(_))), "{s}");
         }
         assert!(matches!(
             status_outcome(413).done(),
@@ -2099,8 +2393,12 @@ mod tests {
         assert!(matches!(status_outcome(429).done(), ForwardDone::Retry));
         assert!(matches!(status_outcome(201).done(), ForwardDone::Taken));
         assert!(!status_outcome(413).stops_flush());
-        assert!(status_outcome(403).stops_flush());
         assert!(status_outcome(429).stops_flush());
+        // the held stream: a wrong address is asked less often than a server that is away
+        let away = CarrierError::Retry("ntfy: 502 server error".into());
+        assert_eq!(backoff_max(&away), Duration::from_secs(60));
+        let foreign = CarrierError::Rejected("ntfy: unexpected status");
+        assert_eq!(backoff_max(&foreign), Duration::from_secs(900));
     }
 
     #[test]

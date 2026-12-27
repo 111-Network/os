@@ -6,14 +6,16 @@
 [Unit]
 Description=111 node privileged update helper (root)
 Documentation=https://111.network/docs/node
+RequiresMountsFor=/var/lib/111
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/111 update-helper
 
-# Root, writes only inside /var/lib/111 (StateDirectory=111, root-owned).
+# Root, writes only inside /var/lib/111. Never StateDirectory= here: systemd then
+# gives the whole tree to root and the daemon can write nothing any more.
 ProtectSystem=strict
-StateDirectory=111
+ReadWritePaths=/var/lib/111
 ProtectHome=true
 PrivateTmp=true
 # No capabilities needed beyond filesystem writes + systemctl over the dbus socket.

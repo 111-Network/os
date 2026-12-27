@@ -24,7 +24,7 @@ import { applyingProposalsOf, openProposalsOf } from "../../lib/api/store";
 import { consumeParam } from "../../lib/params";
 import { Adv } from "../../lib/mode";
 import { takePrompt } from "../../lib/prompts";
-import { OfferCard, PreparedBanner, StateNotice } from "./banners";
+import { HistoryNotice, OfferCard, PreparedBanner, StateNotice } from "./banners";
 import { Composer } from "./composer";
 import { chatSession as session } from "./instance";
 import { Greeting, QueuedList, Transcript } from "./messages";
@@ -176,6 +176,7 @@ export default function AgentView() {
         <OfferCard state={state} loopback={status?.auth.loopback} />
       ) : null}
       {snap.queued.length === 0 ? <StateNotice state={state} /> : null}
+      <HistoryNotice />
 
       <div
         ref={listRef}

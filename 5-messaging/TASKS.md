@@ -90,3 +90,18 @@ multi-hop discovery (L7), INTRO over LoRa, the foreign-radio links (`kiss-modem`
 reverse proxy with WebSocket/SSE, MeshMonitor, `<id>.111.localhost` panel origins, TLS, camera QR on LAN origins, read marks in memory only. Residuals
 stated: panel-guard #2 (LAN origin, header-less same-site GET), A12's memory-only floor, cleartext announce before the peer's hello (m6), Termux loopback
 (any app reaches the downlink), the read-only presence reader's lost texts while no client reads. External gates listed in D24 and above._
+
+_after the build (2026-12-24): `PATCH /fabric/settings` sets the quotas first, then writes the file, then changes the switches: a file that cannot be
+written is a 500 and no switch changes (a quota sent with it stays set, and the answer says so). A pairing's half and an enrolment that could not be
+saved are a 500 too._
+
+_after the build (2026-12-25, lab scenario S4): two power cuts of a hub in a row left its members deaf. A put the hub ignored goes again on the
+hub's answer to a put first sent later, an unanswered fetch once per link-up, and a commit opens the stream (§9, as built); the cause itself was
+id111's receive jump (`2-identity/README.md` §13.1, A12)._
+
+_after the security review (2026-12-26): the panel listeners refuse `111.localhost`, and the `.local` names while LAN sharing is off (§13 as built).
+`Fabric::forget_unpaired` forgets a contact unless it is a paired hub, in one step of the fabric task (Layer 7 I15)._
+
+_after the security review (2026-12-26, S3): a sender of whom nothing is kept leaves no counter record and attributes no connection; the refusal of its
+`ENROLL` is `seal_to_stranger`; the fabric tells id111 whose records stay (`Core::keep_counters`) and keeps a forgotten peer's highest received
+counter in `settings` (`forgotten.high.<hex>`). §7.2 (3) as built; tests `tests/strangers.rs`._

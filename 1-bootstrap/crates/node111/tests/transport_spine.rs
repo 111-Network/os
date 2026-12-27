@@ -397,7 +397,7 @@ fn migration_from_devices_json_and_rns_config_then_divergence() {
     let mut d = Store::load(&devices);
     d.devices.get_mut("bbbb0000bbbb0000").unwrap().meshtastic = Some(other);
     d.mark_dirty();
-    d.flush(true);
+    d.flush(true).unwrap();
     let div = interfaces::startup(&st, &devices, &config::config_path(&l));
     assert_eq!(div.notes.len(), 1, "{:?}", div.notes);
     let line = &div.notes[0];

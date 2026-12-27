@@ -39,17 +39,21 @@
 //! `GET /fabric` carries every mesh111 counter under `counters`; the
 //! contract's `hub_not_yours` names the `sent` case of §9.
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use mesh111::link::lossy::{self, EndSpec, LossyConfig, LossyEnd};
 use mesh111::link::{LinkId, LinkKind, PathProfile};
 use node111::daemon::dashboard::api_v1::auth;
 use node111::daemon::dashboard::api_v1::events::Frame;
+use node111::daemon::dashboard::api_v1::messages::SINCE_SCAN_MAX;
 use node111::daemon::dashboard::{
     routes, serve_listener, ApiConfig, ApiState, DashboardState, SharedState,
 };
 use node111::daemon::fabric::cli::{self as fcli, FabricCmd};
 use node111::daemon::fabric::{self, json as fjson, FabricConfig, FabricHandle};
 use node111::daemon::housekeeping::{self, Housekeeping};
+use node111::daemon::state::{service::StateService, Durability, StateError};
 use node111::daemon::DaemonLayout;
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
@@ -546,6 +550,7 @@ async fn node(o: Opts) -> Node {
     let dash: SharedState = Arc::new(RwLock::new(DashboardState::new("2026.10.14")));
     dash.write().unwrap().node_id = Some(id.clone());
     let api = ApiState::new(dash, ApiConfig::new(layout.clone(), false));
+    api.insert_ext(common::state_service(&layout.root));
     let fabric = fabric::start(test_config(&layout, o), Some(identity), &api).await;
     assert!(fabric.running(), "{:?}", fabric.down_reason());
     api.insert_ext(Arc::clone(&fabric));
@@ -873,6 +878,11 @@ async fn hub_offer_enroll_send_and_every_route() {
     assert_eq!(r.header("cache-control"), Some("no-store"));
     let offer = r.json();
     assert_eq!(offer["address"], a_addr.to_string());
+    // a listener bound to one address offers that one
+    assert_eq!(
+        offer["addresses"],
+        json!([{ "address": a_addr.to_string(), "interface": null }])
+    );
     assert!(offer["bundle"]["text"]
         .as_str()
         .unwrap()
@@ -1068,7 +1078,12 @@ async fn hub_offer_enroll_send_and_every_route() {
     let r = b.post(&format!("/api/v1/messages/{qid}/retry"), json!({}));
     check_op("retryMessage", &r);
     assert_eq!(r.json()["state"], "queued");
-    assert_eq!(r.json()["reason_code"], "waiting_for_key");
+    // why it waits is known a moment later: the fabric looks at a peer's queue after it has answered
+    until(10, "the reason it waits", || {
+        let r = b.get(&format!("/api/v1/messages/threads/{stranger}"));
+        (r.json()["messages"][0]["reason_code"] == "waiting_for_key").then_some(())
+    })
+    .await;
     // cancelMessage (lead's additive route): an own message that has not
     // left ⇒ 202, still `queued`, `reason_code: cancelled` (§4 tombstone)
     let r = b.post(&format!("/api/v1/messages/{qid}/cancel"), json!({}));
@@ -1368,6 +1383,122 @@ async fn sse_coalesces_a_sixteen_fragment_transfer() {
     b.shutdown().await;
 }
 
+/// Layer 9 §23 L5 item 13: an own op is no message of the chat. A `since_seq`
+/// page is counted, cut and continued as if it lay in no thread, however many
+/// there are, and the stream carries no `message` event for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_shows_no_own_op() {
+    use mesh111::envelope::Kind;
+    use mesh111::store::{Class, NewMessage};
+    let a = node(Opts::default()).await;
+    let b = node(Opts::default()).await;
+    a.add(&b);
+    let peer = fjson::parse_node_id(&b.id).unwrap();
+    let f = a.fabric.fabric().unwrap();
+    let mut rx = a.sub();
+    let send = |text: &str| {
+        let r = a.post("/api/v1/messages", json!({ "to": b.id, "text": text }));
+        assert_eq!(r.status, 202, "{}", r.body);
+    };
+    let page = |since: u64, limit: usize| {
+        let r = a.get(&format!(
+            "/api/v1/messages/threads/{}?since_seq={since}&limit={limit}",
+            b.id
+        ));
+        check_op("getThread", &r);
+        let v = r.json();
+        let of = |k: &str| -> Vec<Value> {
+            let m = v["messages"].as_array().unwrap();
+            m.iter().map(|m| m[k].clone()).collect()
+        };
+        (of("text"), of("local_seq"), v["more"] == true)
+    };
+    send("one");
+    f.send_op(peer, Kind::Patch, b"a fix".to_vec(), false, false)
+        .await
+        .expect("queued");
+    send("two");
+    let (texts, seqs, more) = page(0, 2);
+    assert_eq!((texts, more), (vec![json!("one"), json!("two")], false));
+    let (one, two) = (seqs[0].as_u64().unwrap(), seqs[1].as_u64().unwrap());
+    assert!(two > one + 1, "the op's row lies between");
+    assert_eq!(page(0, 1), (vec![json!("one")], vec![json!(one)], true));
+    for after in one..two {
+        assert_eq!(
+            page(after, 1),
+            (vec![json!("two")], vec![json!(two)], false)
+        );
+    }
+    assert_eq!(page(u64::MAX, 1), (vec![], vec![], false));
+
+    let frames = drain(&mut rx, Duration::from_millis(400)).await;
+    check_frames(&frames);
+    let mut said: Vec<Value> = frames
+        .iter()
+        .filter(|f| f.event == "message")
+        .map(|f| serde_json::from_str::<Value>(&f.data).unwrap()["message"]["text"].clone())
+        .collect();
+    said.dedup();
+    assert_eq!(said, ["one", "two"], "no event for the op");
+    // and none of the bounded display times goes to it
+    let times = a.layout.root.join("fabric").join(fabric::times::TIMES_FILE);
+    let timed: Vec<i64> = std::fs::read(times)
+        .unwrap()
+        .chunks(16)
+        .map(|r| i64::from_le_bytes(r[..8].try_into().unwrap()))
+        .collect();
+    assert_eq!(timed.len(), 2, "one per text: {timed:?}");
+
+    // nor does a route that acts on a message take its id, though ids are
+    // sequential: it waits on as it was
+    let row = || async {
+        let rows = f.with_store(move |s| s.messages_newest(&peer.to_bytes(), 10));
+        let mut rows = rows.await.unwrap().unwrap();
+        rows.retain(|r| r.kind == Kind::Patch.byte());
+        assert_eq!(rows.len(), 1);
+        rows.remove(0)
+    };
+    let op = row().await;
+    assert_eq!(op.body.as_deref(), Some(&b"a fix"[..]));
+    for (act, operation) in [("retry", "retryMessage"), ("cancel", "cancelMessage")] {
+        let r = a.post(
+            &format!("/api/v1/messages/{}/{act}", fjson::msg_id(op.id)),
+            json!({}),
+        );
+        check_op(operation, &r);
+        r.problem(404, "not_found");
+        assert_eq!(row().await, op, "{act}");
+    }
+
+    // more ops than a page may load messages, then a text
+    let own = fjson::parse_node_id(&a.id).unwrap().to_bytes();
+    f.with_store(move |s| {
+        for _ in 0..=SINCE_SCAN_MAX {
+            s.queue_own_message(&NewMessage {
+                peer: peer.to_bytes(),
+                sender: own,
+                stream: 0,
+                kind: Kind::AgentOp.byte(),
+                class: Class::Agent,
+                body: b"an op",
+                blob_refs: Some(&[1, 1, 1]),
+                reason: None,
+                pinned: false,
+            })
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    send("three");
+    let (texts, _, more) = page(0, 2);
+    assert_eq!((texts, more), (vec![json!("one"), json!("two")], true));
+    let (texts, _, more) = page(two, 2);
+    assert_eq!((texts, more), (vec![json!("three")], false));
+    a.shutdown().await;
+    b.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn message_proposals_are_checked_then_applied_once() {
     let a = node(Opts::default()).await;
@@ -1460,11 +1591,13 @@ async fn message_proposals_are_checked_then_applied_once() {
     let r = decide(&a, "prop-ok", "accepted");
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["decision"]["decision"], "accepted");
-    let file: Value = serde_json::from_str(
-        &std::fs::read_to_string(a.layout.root.join("agent/decisions/prop-ok.json")).unwrap(),
-    )
-    .unwrap();
-    let mid = file["applied"]["message_id"].as_str().unwrap().to_string();
+    let svc = a.api.ext::<StateService>().unwrap();
+    let rec = common::decision(&svc, "prop-ok").unwrap();
+    let mid = rec["applied"]["message_id"].as_str().unwrap().to_string();
+    let one = a.get("/api/v1/proposals/prop-ok");
+    check_op("getProposal", &one);
+    assert_eq!(one.json()["decision"]["applied"]["message_id"], mid);
+    assert_eq!(one.json()["decision"], r.json()["decision"]);
     let t = thread_of(&a, &bid);
     let msgs = t["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 1, "exactly one message: {msgs:?}");
@@ -1479,22 +1612,24 @@ async fn message_proposals_are_checked_then_applied_once() {
     // proposal decided, `applied.pending` — a retried accept, in this or any
     // later daemon, never sends it.
     write_proposal(&a, "prop-crash", Some(&aid), &format!("to: {bid}\n\nonce"));
-    std::fs::write(
-        a.layout.root.join("agent/decisions/prop-crash.json"),
-        json!({"schema": 1, "decision": "accepted", "at": "2026-10-15T08:00:00Z",
-               "applied": {"pending": true}})
-        .to_string(),
-    )
-    .unwrap();
+    let pending = json!({"schema": 1, "decision": "accepted", "at": "2026-10-15T08:00:00Z"});
+    svc.decision_begin("prop-crash", &pending).unwrap();
     decide(&a, "prop-crash", "accepted").problem(409, "already_decided");
     assert_eq!(thread_of(&a, &bid)["messages"].as_array().unwrap().len(), 1);
     // the record is written before the send: no record, no send
     write_proposal(&a, "prop-ro", Some(&aid), &format!("to: {bid}\n\nnever"));
-    let decisions = a.layout.root.join("agent/decisions");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&decisions, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let sql = |sql: &str| {
+        let ran = svc.store().write(Durability::Normal, |w| {
+            w.tx().execute_batch(sql).map_err(StateError::from)
+        });
+        ran.unwrap();
+    };
+    sql(
+        "CREATE TRIGGER no_decision BEFORE INSERT ON records WHEN NEW.ns = 'agent/decisions' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    );
     let r = decide(&a, "prop-ro", "accepted");
-    std::fs::set_permissions(&decisions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    sql("DROP TRIGGER no_decision");
     r.problem(500, "internal");
     assert_eq!(thread_of(&a, &bid)["messages"].as_array().unwrap().len(), 1);
     assert!(a.get("/api/v1/proposals/prop-ro").json()["decision"].is_null());
@@ -1771,6 +1906,136 @@ async fn peers_from_settings_dial_a_listen_lan_node() {
     assert_eq!(thread_of(&a, &b.id)["messages"][0]["text"], "direct");
     a.shutdown().await;
     b.shutdown().await;
+}
+
+/// Nothing can replace `fabric/settings` until [`unblock_settings`] (a full
+/// disk; this box may run as root, so a directory in the file's place stands
+/// for it).
+fn block_settings(n: &Node) {
+    let file = n.layout.root.join("fabric/settings");
+    if file.exists() {
+        std::fs::rename(&file, n.layout.root.join("aside")).unwrap();
+    }
+    std::fs::create_dir(&file).unwrap();
+}
+
+fn unblock_settings(n: &Node) {
+    let (file, aside) = (
+        n.layout.root.join("fabric/settings"),
+        n.layout.root.join("aside"),
+    );
+    std::fs::remove_dir(&file).unwrap();
+    if aside.exists() {
+        std::fs::rename(aside, file).unwrap();
+    }
+}
+
+/// §15 `PATCH /fabric/settings`: a switch that could not be written is `500`
+/// and does not change in this run either (the listener, the role), so nobody
+/// is told that a switch is off which a restart turns on again. The quotas,
+/// which the store holds, are set before the file is touched: what the store
+/// refuses never reaches it, so nothing has to be put back on a full disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settings_change_that_was_not_saved_changes_nothing() {
+    let mut n = node(Opts {
+        hub: true,
+        ..Opts::default()
+    })
+    .await;
+    let path = "/api/v1/fabric/settings";
+    let r = n.patch(
+        path,
+        json!({ "listen_lan": true, "quotas": { "kb": 7000 } }),
+    );
+    check_op("patchFabricSettings", &r);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let settings = |n: &Node| n.get("/api/v1/fabric").json()["settings"].clone();
+    let before = settings(&n);
+    assert_eq!(before["listen_lan"], true);
+
+    let refused = |r: Resp| {
+        check_op("patchFabricSettings", &r);
+        r.problem(500, "internal");
+        r.json()
+    };
+    block_settings(&n);
+    let off = json!({ "listen_lan": false, "hub_role": false });
+    let p = refused(n.patch(path, off.clone()));
+    assert!(p["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("Nothing changed."));
+    assert_eq!(settings(&n), before);
+    // the store refuses this quota: the file, which would refuse too, is not asked
+    let bad = json!({ "listen_lan": false, "quotas": { "kb": u64::MAX } });
+    let p = refused(n.patch(path, bad.clone()));
+    assert_eq!(p["title"], "The message store failed.");
+    assert_eq!(settings(&n), before);
+    // a quota it takes is kept, and the answer says so
+    let p = refused(n.patch(
+        path,
+        json!({ "listen_lan": false, "quotas": { "kb": 8000 } }),
+    ));
+    assert!(p["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("The quotas are saved"));
+    let mut quota_set = before.clone();
+    quota_set["quotas"]["kb"] = json!(8000);
+    assert_eq!(settings(&n), quota_set);
+    // quotas alone need no file
+    let r = n.patch(path, json!({ "quotas": { "kb": 7000 } }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(settings(&n), before);
+    assert!(n.fabric.listen_addr().await.is_some(), "still listening");
+    unblock_settings(&n);
+
+    refused(n.patch(path, bad));
+    assert_eq!(settings(&n), before);
+    let file = std::fs::read(n.layout.root.join("fabric/settings")).unwrap();
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!(
+        (&file["listen_lan"], &file["hub_role"]),
+        (&json!(true), &json!(true))
+    );
+
+    // the same request again, and what a restart then reads
+    let r = n.patch(path, off);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(n.fabric.listen_addr().await.is_none());
+    let again = n.restart(Opts::default(), |_| None).await;
+    let s = again.persisted().fabric;
+    assert!(!s.listen_lan && !s.hub_role, "{s:?}");
+    n.shutdown().await;
+}
+
+/// §15 `POST /fabric/hub/enroll`: enrolled, but the home hub could not be
+/// written, so a restart would forget it: `500`, not "Enrolled". The next
+/// settings change that is saved keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enrollment_that_was_not_saved_is_not_answered_as_done() {
+    let hub = node(Opts {
+        hub: true,
+        ..Opts::default()
+    })
+    .await;
+    let m = node(Opts::default()).await;
+    let (code, card, address) = offer_of(&hub);
+    block_settings(&m);
+    let r = m.post(
+        "/api/v1/fabric/hub/enroll",
+        json!({ "address": address, "code": code, "card": card }),
+    );
+    check_op("enrollHub", &r);
+    r.problem(500, "internal");
+    assert_eq!(m.get("/api/v1/fabric").json()["hub"]["enrolled"], true);
+    unblock_settings(&m);
+    let r = m.patch("/api/v1/fabric/settings", json!({}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let saved = std::fs::read_to_string(m.layout.root.join("fabric/settings")).unwrap();
+    assert!(saved.contains(&hub.id), "{saved}");
+    m.shutdown().await;
+    hub.shutdown().await;
 }
 
 /// F2P (three-node smoke gap): a member that presents a spent code is

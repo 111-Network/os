@@ -1,5 +1,6 @@
 // Region and callsign (D17 #10), the rnsd posture (D17 #5; §15.8 routing warning) and the phone-relay join (§11), on Settings, Transport.
 import { useState, type FormEvent } from "react";
+import { hrefTo } from "../../../app/location";
 import { announce } from "../../../app/LiveRegion";
 import { Badge } from "../../../components/badge";
 import { Button } from "../../../components/button";
@@ -7,31 +8,64 @@ import { CopyButton } from "../../../components/copy-button";
 import { Input } from "../../../components/input";
 import { Toggle } from "../../../components/toggle";
 import { apiStore } from "../../../lib/api";
+import type { Adapter } from "../../../lib/api/adapter";
+import { isApiError } from "../../../lib/api/problem";
 import type { TransportJoin, TransportPosturePatch, TransportStatus } from "../../../lib/api/types";
-import { INTERFACES_STATE_TEXT, ROUTING_WARNING, REGION_UNSET_TEXT, interfaceText, postureOutcomeText, regionText, routesOthers } from "../../../lib/api/transport";
+import { INTERFACES_STATE_TEXT, ROUTING_WARNING, REGION_UNSET_TEXT, interfaceText, postureBusyText, postureOutcomeText, regionText, routesOthers } from "../../../lib/api/transport";
 import { useAction } from "../essentials";
 import { Feedback, FEEDBACK, Row } from "../row";
 import { CALLSIGN_HELP, IFAC_HELP, JOIN_HELP, JOIN_QR_NOTE, LAN_HELP, POSTURE_HELP, REGION_CONFIRM_TEXT, REGION_HELP, SHARE_INSTANCE_HELP, TRANSPORT_HELP } from "./model";
+
+/** One posture patch. A `409 busy` answer is not a result (nothing was applied, so nothing is adopted); any other failure throws. */
+async function postPosture(a: Adapter, patch: TransportPosturePatch) {
+  try {
+    return { result: await a.transport.patchPosture(patch) };
+  } catch (err) {
+    if (isApiError(err) && err.code === "busy") return { busy: postureBusyText(err.problem.detail) };
+    throw err;
+  }
+}
+
+/** The line under a posture control: busy with the way to Repairs, else the outcome or the problem. */
+function PostureFeedback({ busy, error, note }: { busy: string | null; error: string | null; note: string | null }) {
+  if (busy === null) return <Feedback text={error ?? note} problem={error !== null} />;
+  return (
+    <p className={`mt-2 text-foreground ${FEEDBACK}`} data-testid="posture-busy">
+      {busy}{" "}
+      <a href={hrefTo("/settings/l9")} className="underline">
+        Open Repairs
+      </a>
+    </p>
+  );
+}
 
 /** Run a posture patch, adopt the status the node answers with, and say whether it applied or went back. */
 function usePosture() {
   const [action, run] = useAction();
   const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
   const apply = async (patch: TransportPosturePatch) => {
     setNote(null);
-    const result = await run((a) => a.transport.patchPosture(patch));
-    if (!result) return false;
+    setBusy(null);
+    const answer = await run((a) => postPosture(a, patch));
+    if (!answer) return false;
+    if (!answer.result) {
+      setBusy(answer.busy);
+      announce(answer.busy);
+      return false;
+    }
+    const { result } = answer;
     apiStore.adoptTransport(result.status);
     const text = postureOutcomeText(result);
     setNote(text);
     announce(text);
     return !result.reverted;
   };
-  return { action, note, apply };
+  return { action, note, busy, apply };
 }
 
 export function RegionRows({ t }: { t: TransportStatus }) {
-  const { action, note, apply } = usePosture();
+  const { action, note, busy, apply } = usePosture();
   const [region, setRegion] = useState("");
   const [call, setCall] = useState(t.callsign ?? "");
   const wanted = region.trim().toUpperCase();
@@ -57,7 +91,7 @@ export function RegionRows({ t }: { t: TransportStatus }) {
               set region
             </Button>
           </div>
-          <Feedback text={action.error ?? note} problem={action.error !== null} />
+          <PostureFeedback busy={busy} error={action.error} note={note} />
         </div>
       </Row>
       <Row id="callsign" label="Callsign" help={CALLSIGN_HELP}>
@@ -89,7 +123,7 @@ function PostureToggle({ id, label, help, on, onChange, busy }: { id: string; la
 }
 
 export function PostureRows({ t }: { t: TransportStatus }) {
-  const { action, note, apply } = usePosture();
+  const { action, note, busy, apply } = usePosture();
   const p = t.posture;
   const warn = routesOthers(p);
   return (
@@ -105,7 +139,7 @@ export function PostureRows({ t }: { t: TransportStatus }) {
               {ROUTING_WARNING}
             </p>
           ) : null}
-          <Feedback text={action.error ?? note} problem={action.error !== null} />
+          <PostureFeedback busy={busy} error={action.error} note={note} />
         </div>
       </Row>
       <Row id="interfaces" label="Interfaces" help={INTERFACES_STATE_TEXT[t.interfaces_state]}>

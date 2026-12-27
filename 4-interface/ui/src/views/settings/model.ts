@@ -218,8 +218,6 @@ export function layerStatusRows(n: number, status: Status | null | undefined, ct
       }
       return rows;
     }
-    case 8:
-      return [{ label: "Status", value: `arrives with Layer ${n}` }];
     case 9: {
       const c = ctx.openProposals;
       return [{ label: "Open proposals", value: c === null || c === undefined ? "loading" : String(c) }];

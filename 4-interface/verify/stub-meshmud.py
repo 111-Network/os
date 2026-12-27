@@ -24,6 +24,7 @@ the lint installs under the scratch root pass it):
                    sends want_config once, writes DIR/meshtastic.json atomically from
                    the node_info frames once config_complete_id arrives. Without it the `meshtastic` service never
                    leaves "waiting for the board's list of nodes" and has no Panel tab.
+                   `--role presence --selfcheck`: hold the file it writes to presence.schema.json (exit 0 or 1).
   --role board     the fake board's TCP API (--listen host:port): accepts and holds.
 
 Log lines go to stdout (111d appends them to meshtastic/meshmud.log); the lint greps:
@@ -36,6 +37,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 
@@ -225,7 +227,44 @@ def role_meshmud(argv):
 # ---------------------------------------------------------------- presence reader
 
 
+PRESENCE_TESTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "5-messaging", "sidecars",
+                              "meshtastic-presence", "tests")
+
+
+def selfcheck():
+    """The meshmud and presence roles over a loopback socket: the meshtastic.json they end in must conform to the schema
+    the real reader and 111d are tested against."""
+    sys.path.insert(0, PRESENCE_TESTS)
+    import presence_schema
+
+    srv = listen("127.0.0.1", 0)
+    threading.Thread(target=lambda: serve_conn(srv.accept()[0], 1), daemon=True).start()
+    with tempfile.TemporaryDirectory(prefix="stub-meshmud-") as out:
+        argv = ["--endpoint", "127.0.0.1:%d" % srv.getsockname()[1], "--out", out]
+        threading.Thread(target=role_presence, args=(argv,), daemon=True).start()
+        path = os.path.join(out, "meshtastic.json")
+        deadline = time.monotonic() + 20
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError as e:
+            log("selfcheck: FAIL: no presence file: %s" % e)
+            return 1
+    bad = presence_schema.errors(raw)
+    if not bad and len(json.loads(raw)["nodes"]) != len(nodes()):
+        bad = ["not every node of the board is in the file"]
+    for e in bad:
+        log("selfcheck: FAIL: %s" % e)
+    if not bad:
+        log("selfcheck: ok: meshtastic.json conforms to presence.schema.json")
+    return 1 if bad else 0
+
+
 def role_presence(argv):
+    if argv == ["--selfcheck"]:
+        return selfcheck()
     ap = argparse.ArgumentParser(prog="meshtastic_presence.py")
     ap.add_argument("--endpoint", required=True)
     ap.add_argument("--out", required=True)

@@ -23,6 +23,7 @@ import {
   titleFor,
   visibleNav,
 } from "../src/lib/nav";
+import { growth, LINEAR } from "./helpers/growth";
 
 function svc(id: ServiceRecord["id"], plain: string, over: Partial<ServiceRecord> = {}): ServiceRecord {
   return {
@@ -266,6 +267,12 @@ describe("location helpers", () => {
     expect(cleanPath("")).toBe("/");
     expect(cleanPath("/#x")).toBe("/");
     expect(cleanPath("kb/a/b.md")).toBe("/kb/a/b.md");
+    expect(cleanPath("//a//b//")).toBe("//a//b");
+    expect(cleanPath("///")).toBe("/");
+  });
+
+  it("cleanPath reads a link full of slashes once", { timeout: 60_000 }, () => {
+    expect(growth(cleanPath, (n) => `/${"/".repeat(n)}x`, 16_000)).toBeLessThan(LINEAR);
   });
 
   it("routeFragment reads the second #", () => {

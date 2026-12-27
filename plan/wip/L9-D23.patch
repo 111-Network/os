@@ -1,0 +1,2605 @@
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/diagnose.rs b/1-bootstrap/crates/node111/src/daemon/heal/diagnose.rs
+index ed08f50..3f95951 100644
+--- a/1-bootstrap/crates/node111/src/daemon/heal/diagnose.rs
++++ b/1-bootstrap/crates/node111/src/daemon/heal/diagnose.rs
+@@ -1,7 +1,7 @@
+ //! Layer 9 (§5.1 the tiers; §2.1 the ladder; §6.3 a playbook parsed for an open incident; §5.2 the
+-//! fold; §5.3 containment; §12.4; §12.5): diagnosis. Row D13 fills T0 and the ladder. To come in
+-//! this file: D23 (T1: one model task, the fold and the containment), D42 (the T2 branch) and D54
+-//! (the one-task queue a hub's delegated run shares).
++//! fold; §5.3 containment; §12.4; §12.5): diagnosis. Row D13 fills T0 and the ladder, row D23 T1
++//! ([`t1`]: one model task, the fold and the containment). To come in this file: D42 (the T2 branch)
++//! and D54 (the one-task queue a hub's delegated run shares).
+ //!
+ //! **T0** ([`T0::run`]). The observer calls it once per read with the incidents that read changed.
+ //! An open one among them opened, recurred or went `Degraded`, and the playbook whose `[match]` is
+@@ -33,15 +33,17 @@
+ //! request leaves and no model is started, stopped or asked.
+ //!
+ //! **What no tier explains** reads `unable_to_diagnose` ([`unable_to_diagnose`]), computed from the
+-//! record and never stored (§14.2). Where the `model` row is live several causes or none become
+-//! T1's question (row D23); a member with `heal.ask_hub` on asks its home hub (row D42).
++//! record and never stored (§14.2). Several causes or none are handed to T1, which asks the model
++//! where its row is live ([`t1`]); a member with `heal.ask_hub` on asks its home hub (row D42).
+ 
+ use super::facts::DaemonFacts;
+ use super::incident::{
+-    Fingerprint, Incident, IncidentId, Outcome, T0Result, TableError, MAX_CAUSES,
++    Diagnosis, EvidenceHash, Fingerprint, Incident, IncidentId, Outcome, T0Result, TableError,
++    MAX_CAUSES,
+ };
+ use super::observer::Table;
+ use super::playbook::eval::evaluate_held;
++use super::playbook::grammar::UNKNOWN_CAUSE;
+ use super::playbook::{self, Held, Library, Opened};
+ use super::settings;
+ use crate::daemon::dashboard::ApiState;
+@@ -49,6 +51,10 @@ use std::sync::{Arc, PoisonError};
+ use std::time::Duration;
+ use tokio::sync::oneshot::{self, error::TryRecvError};
+ 
++pub mod t1;
++
++use t1::{Question, T1};
++
+ /// The longest the observer waits for one run (module doc): past it an incident's first frame goes
+ /// without its diagnosis, and the diagnosis is a frame of its own.
+ const WAIT: Duration = Duration::from_secs(5);
+@@ -82,10 +88,13 @@ pub fn settings(api: &ApiState) -> settings::Handle {
+     api.ext_or_insert_with(|| handle)
+ }
+ 
+-/// An open incident no tier found a cause for (§5.1, §14.2). One nothing evaluated, under
+-/// `observe`, reads `open`.
++/// An open incident no tier found a cause for (§5.1, §14.2), T1's `unknown` included. One nothing
++/// evaluated, under `observe`, reads `open`.
+ pub fn unable_to_diagnose(incident: &Incident) -> bool {
+-    incident.is_open() && incident.evidence_hash().is_some() && incident.diagnosis().is_none()
++    let found = |d: &Diagnosis| d.cause_id() != UNKNOWN_CAUSE;
++    incident.is_open()
++        && incident.evidence_hash().is_some()
++        && !incident.diagnosis().is_some_and(found)
+ }
+ 
+ /// The first tier, held by the observer (module doc).
+@@ -126,8 +135,14 @@ impl T0 {
+     }
+ 
+     /// Evaluate what the observer's read opened or bumped, `changed`, to which an earlier incident
+-    /// diagnosed now is added.
++    /// diagnosed now is added; then T1 asks its next question, if it can.
+     pub async fn run(&mut self, api: &Arc<ApiState>, changed: &mut Vec<IncidentId>) {
++        let t1 = T1::of(api);
++        self.evaluate(api, &t1, changed).await;
++        t1.pump(api);
++    }
++
++    async fn evaluate(&mut self, api: &Arc<ApiState>, t1: &T1, changed: &mut Vec<IncidentId>) {
+         // with no handle yet the run reads the file itself, and nothing is held
+         let observes = api
+             .ext::<settings::Handle>()
+@@ -146,7 +161,7 @@ impl T0 {
+         }
+         if let Some(mut late) = self.late.take() {
+             match late.try_recv() {
+-                Ok(ran) if !observes => self.record(ran, changed),
++                Ok(ran) if !observes => self.record(ran, t1, changed),
+                 Err(TryRecvError::Empty) => self.late = Some(late),
+                 Ok(_) | Err(TryRecvError::Closed) => {}
+             }
+@@ -163,27 +178,20 @@ impl T0 {
+         if !std::mem::take(&mut self.first) && nothing {
+             return;
+         }
+-        let (done, mut ran) = oneshot::channel();
+         let at = Arc::clone(api);
+-        let evaluate = move || {
++        let mut ran = aside(move || {
+             let library = library(&at);
+-            let ran = if settings(&at).autonomy().diagnoses() {
++            if settings(&at).autonomy().diagnoses() {
+                 due.into_iter().map(|d| d.run(&library)).collect()
+             } else {
+                 Vec::new()
+-            };
+-            let _ = done.send(ran);
+-        };
+-        let thread = std::thread::Builder::new().name("111d-t0".into());
+-        if let Err(e) = thread.spawn(evaluate) {
+-            eprintln!("111 heal: no evaluation: {e}");
+-            return;
+-        }
++            }
++        });
+         if nothing {
+             return; // the start scan alone: nobody waits for it
+         }
+         match tokio::time::timeout(self.wait, &mut ran).await {
+-            Ok(Ok(ran)) => self.record(ran, changed),
++            Ok(Ok(ran)) => self.record(ran, t1, changed),
+             Ok(Err(_)) => eprintln!("111 heal: an evaluation did not end"),
+             Err(_) => {
+                 eprintln!("111 heal: an evaluation takes long: observing goes on without it");
+@@ -216,14 +224,15 @@ impl T0 {
+         due
+     }
+ 
+-    /// A run's results into the table, and its playbooks held again.
+-    fn record(&mut self, ran: Vec<Ran>, changed: &mut Vec<IncidentId>) {
++    /// A run's results into the table, its questions to T1, and its playbooks held again.
++    fn record(&mut self, ran: Vec<Ran>, t1: &T1, changed: &mut Vec<IncidentId>) {
+         let mut table = self.table.lock();
+         for Ran {
+             id,
+             dismissed,
+             playbook,
+             result,
++            question,
+             not_run,
+         } in ran
+         {
+@@ -236,7 +245,8 @@ impl T0 {
+                 continue;
+             }
+             match table.record_t0(&id, result) {
+-                Ok(_) | Err(TableError::NotHeld) => {}
++                Ok(_) => t1.consider(&table, &id, question),
++                Err(TableError::NotHeld) => {}
+                 Err(e) => eprintln!("111 heal: a diagnosis not recorded: {e}"),
+             }
+             if playbook.is_some() && !changed.contains(&id) {
+@@ -249,6 +259,41 @@ impl T0 {
+     }
+ }
+ 
++/// `evaluate` on a thread of its own (module doc). A result that never comes closes the channel.
++fn aside<R: Send + 'static>(evaluate: impl FnOnce() -> R + Send + 'static) -> oneshot::Receiver<R> {
++    let (done, ran) = oneshot::channel();
++    let thread = std::thread::Builder::new().name("111d-t0".into());
++    let run = move || drop(done.send(evaluate()));
++    if let Err(e) = thread.spawn(run) {
++        eprintln!("111 heal: no evaluation: {e}");
++    }
++    ran
++}
++
++/// The open incident `id` evaluated again because a person asks (§18.1, row D24), the result
++/// recorded: what that leaves for T1, with the evidence hash it stands on.
++async fn again(api: &Arc<ApiState>, id: &IncidentId) -> Option<(Question, EvidenceHash)> {
++    let table = Table::of(api);
++    let due = {
++        let table = table.lock();
++        let incident = table.get(id).filter(|i| i.is_open())?;
++        Due {
++            id: id.clone(),
++            fp: incident.fingerprint().clone(),
++            dismissed: false,
++            playbook: None,
++            facts: DaemonFacts::of(api, incident),
++        }
++    };
++    let at = Arc::clone(api);
++    let ran = aside(move || due.run(&library(&at)));
++    let ran = tokio::time::timeout(WAIT, ran).await.ok()?.ok()?;
++    let mut table = table.lock();
++    table.get(id).filter(|i| i.is_open())?;
++    let on = table.record_t0(id, ran.result).ok()?.hash;
++    Some((ran.question?, on))
++}
++
+ /// One incident to evaluate.
+ struct Due {
+     id: IncidentId,
+@@ -265,6 +310,8 @@ struct Ran {
+     dismissed: bool,
+     playbook: Option<Held>,
+     result: T0Result,
++    /// What it could not decide.
++    question: Option<Question>,
+     not_run: Option<NotRun>,
+ }
+ 
+@@ -284,22 +331,31 @@ impl Due {
+             },
+         };
+         // with none the empty result still takes the exit into the evidence hash (§3.5)
++        let mut question = None;
+         let result = playbook.as_ref().map(|held| {
+-            evaluate_held(held, &self.facts)
+-                .t0_result()
+-                .unwrap_or_else(|e| {
++            let evaluation = evaluate_held(held, &self.facts);
++            match evaluation.t0_result() {
++                Ok(result) => {
++                    if !self.dismissed {
++                        question = Question::of(held, &evaluation, &self.facts);
++                    }
++                    result
++                }
++                Err(e) => {
+                     not_run = Some(NotRun {
+                         slug: held.slug().to_string(),
+                         why: e.to_string(),
+                     });
+                     T0Result::default()
+-                })
++                }
++            }
+         });
+         Ran {
+             id: self.id,
+             dismissed: self.dismissed,
+             playbook,
+             result: result.unwrap_or_default(),
++            question,
+             not_run,
+         }
+     }
+diff --git a/1-bootstrap/crates/node111/src/daemon/heal/diagnose/t1.rs b/1-bootstrap/crates/node111/src/daemon/heal/diagnose/t1.rs
+new file mode 100644
+index 0000000..66aee95
+--- /dev/null
++++ b/1-bootstrap/crates/node111/src/daemon/heal/diagnose/t1.rs
+@@ -0,0 +1,2049 @@
++//! Layer 9 (§5.1 T1; §5.2 "The fold"; §5.3; §3.3 rule 5; §3.5; §4.1 rules 2 and 4; §24 C13, D10,
++//! D28; row D23): the second tier. The model only chooses among the causes a playbook names. To come
++//! in this file: D54 (a hub's delegated run shares the one slot).
++//!
++//! **When it asks** ([`T1::consider`], [`T1::pump`]). T0's run found several of a playbook's causes
++//! satisfied, or none: that is the question. It is asked where the `model` row and the `agent` row
++//! are `live`, under `diagnose` or `propose`, while `heal` takes writes, and never about a start
++//! fact. One question per incident until its evidence hash moves: closing and opening again buys no
++//! second one, nor does a restart, whatever came of the first. The observer calls [`T1::pump`] at each of its reads, so a question that waits for
++//! the model is asked when the row turns `live`; there is no timer, and no model is started, stopped
++//! or loaded.
++//!
++//! **One at a time.** The node has one slot, held from the request to the task's result or its end;
++//! the others wait in memory, one per open incident. A request that reached nobody is dropped and its
++//! incident may ask at its next occurrence; one the agent refused, answered or lost is not repeated.
++//!
++//! **The task** ([`request`]) is the contract's `TaskIncident`: the record without its attempts and
++//! explanation, and one line of an own child's log where a check matched one or the child exited
++//! (§3.5). A program prints what it likes, so what may be a secret in that line is taken out
++//! ([`redact`]) before it is cut to 512 bytes. The line is the task's, under the id [`LINE_ID`].
++//!
++//! **The fold** ([`fold`], called by Layer 8's one hand-off rule, `state::spool`). The task's id is
++//! recorded with the incident in `heal/incidents`, in the member `t1` beside row D15's record, before
++//! a result is looked at. The result, a `kind: diagnose` proposal with that `task_id`, goes into the
++//! incident with one `put` committed `FULL`, after which the spool unlinks the file; it never enters
++//! `agent/proposals`. A crash between the two leaves a file whose task the record says is over, and
++//! nothing is written again. While `heal` is `full` the file stays.
++//!
++//! **Containment** ([`answer`], §5.3). The reply names a cause that was offered and evidence that was
++//! shown, in that JSON and nothing beside it, about the evidence hash it was asked on, or it is
++//! discarded: recorded as such with the task, said on stderr by its reason, never by its words, and
++//! never asked again. The confidence is T0's count of the cause's checks, not the model's opinion.
++
++use super::super::action::Action;
++use super::super::incident::{
++    Agreement, DiagnosedBy, Diagnosis, EvidenceHash, EvidenceKind, Fingerprint, Incident,
++    IncidentId, Incidents, LogChild, NewEvidence, Outcome, MAX_EVIDENCE,
++};
++use super::super::observer::{publish, Table};
++use super::super::playbook::eval::{Evaluation, Facts, PER_MILLE};
++use super::super::playbook::grammar::{Cause, Predicate, UNKNOWN_CAUSE};
++use super::super::playbook::Held;
++use super::super::settings;
++use super::super::store::{HealError, HealStore, Kind, Row, Write};
++use super::super::text::clean;
++use super::super::vocab::CHILD_EXIT;
++use super::again;
++use crate::daemon::dashboard::api_v1::relay::{state_service, RelayConfig};
++use crate::daemon::dashboard::ApiState;
++use crate::daemon::intelligence::{ChildDisplay, AGENT_URL};
++use crate::daemon::services::{log, Registry, ServiceId, ServiceState};
++use crate::daemon::state::service::{valid_id, Class, Ops, ServiceError, StateService};
++use crate::daemon::state::{spool, Durability};
++use crate::util::http_async::{self, Target};
++use axum::http::{Method, StatusCode};
++use serde::{Deserialize, Serialize};
++use serde_json::{json, Value};
++use std::collections::BTreeMap;
++use std::fmt;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
++use std::time::Duration;
++use tokio::time::Instant;
++
++/// The id of the log line among a task's evidence; the record's own are `ev<n>`.
++pub const LINE_ID: &str = "log";
++/// The contract's bounds of a task's cause text and of an answer's evidence (`TaskCause`, §5.2).
++const CAUSE_TEXT_MAX: usize = 512;
++const CITED_MAX: usize = 3;
++/// A task id an incident record takes (§3.5 `explanation.task_id`).
++const TASK_ID_MAX: usize = 64;
++/// The agent's `{schema, task_id}`.
++const REPLY_MAX: usize = 4 * 1024;
++/// How long the agent has to take a task: it syncs the task's file first, and on a slow card a
++/// request given up too early is a task nobody waits for. Nothing else waits meanwhile.
++const TAKES: Duration = Duration::from_secs(120);
++/// The results left standing that are remembered by name; a sweep takes any beyond.
++const LEFT_MAX: usize = 64;
++
++// ---------------------------------------------------------------- the question
++
++/// What a task asks (§5.2; §18.1's modes `diagnose` and `explain`).
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Mode {
++    /// Choose a cause: the result is the incident's `diagnosis`.
++    Diagnose,
++    /// Explain it in words: the result is its `explanation`.
++    Explain,
++}
++
++/// One cause the answer may name (§5.1's enum).
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct Choice {
++    id: String,
++    /// The playbook's words.
++    text: String,
++    /// Per mille of its checks that held (§5.3).
++    held: u16,
++}
++
++/// What T0 could not decide about one incident, made on T0's own thread.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Question {
++    causes: Vec<Choice>,
++    line: Option<(LogChild, String)>,
++}
++
++impl Question {
++    /// `None` when T0 found the one cause.
++    pub fn of<F: Facts + ?Sized>(held: &Held, e: &Evaluation<'_>, facts: &F) -> Option<Question> {
++        let offered = e.t1_enum();
++        let mut causes: Vec<Choice> = e
++            .causes()
++            .filter(|(c, _)| offered.contains(&c.id.as_str()))
++            .map(|(c, v)| Choice {
++                id: c.id.clone(),
++                text: words(c),
++                held: v.checks_satisfied,
++            })
++            .collect();
++        if offered.contains(&UNKNOWN_CAUSE) {
++            causes.push(Choice {
++                id: UNKNOWN_CAUSE.to_string(),
++                text: "the evidence supports none of the other causes".to_string(),
++                held: 0,
++            });
++        }
++        (!causes.is_empty()).then(|| Question {
++            causes,
++            line: line(held, facts),
++        })
++    }
++}
++
++/// A cause in its playbook's words: the checks it needs, then its advice, steps or verify line.
++fn words(c: &Cause) -> String {
++    let said = match &c.action {
++        Action::Advise { text } => text.as_str().to_string(),
++        Action::HumanStep { steps } => steps.steps().join(" "),
++        _ => c.verify.as_ref().map(|v| v.0.clone()).unwrap_or_default(),
++    };
++    let text = format!("when {}: {said}", c.when.join(" and "));
++    cut(text.trim_end_matches([':', ' ']), CAUSE_TEXT_MAX).to_string()
++}
++
++/// §3.5's line: the one a `log_contains` check matched, else for an exit the child's last.
++fn line<F: Facts + ?Sized>(held: &Held, facts: &F) -> Option<(LogChild, String)> {
++    let child = |id: &str| ServiceId::parse(id).and_then(LogChild::of);
++    let last = |of: LogChild, fits: &dyn Fn(&str) -> bool| {
++        let tail = facts.log_tail(of.service())?;
++        let line = tail.iter().rev().find(|l| fits(l))?;
++        Some((of, line.clone()))
++    };
++    let mut found = None;
++    for check in &held.checks {
++        check.test.for_each_leaf(&mut |p| {
++            if let (None, Predicate::LogContains { id, literal }) = (&found, p) {
++                found = child(id.resolve(held.subject()))
++                    .and_then(|of| last(of, &|l| l.contains(&literal.0)));
++            }
++        });
++    }
++    if found.is_none() && held.key.reason == CHILD_EXIT {
++        found = child(held.subject()).and_then(|of| last(of, &|l| !l.trim().is_empty()));
++    }
++    found
++}
++
++/// §3.3 rule 5: how the last run ended is no question for the model by itself.
++fn start_fact(fp: &Fingerprint) -> bool {
++    matches!(fp.subject(), "111d" | "updater")
++}
++
++/// `s` cut to `max` bytes at a character.
++fn cut(s: &str, max: usize) -> &str {
++    let mut end = max.min(s.len());
++    while !s.is_char_boundary(end) {
++        end -= 1;
++    }
++    &s[..end]
++}
++
++// ---------------------------------------------------------------- what leaves for the task
++
++/// What stands for a text taken out of a line.
++const HIDDEN: &str = "[redacted]";
++/// A word that holds one of these is the last the line keeps: what follows may be a sentence.
++const SECRETS: [&str; 14] = [
++    "passw",
++    "phrase",
++    "secret",
++    "bearer",
++    "mnemonic",
++    "recovery",
++    "credential",
++    "authorization",
++    "cookie",
++    "private",
++    "apikey",
++    "api_key",
++    "api-key",
++    "access_key",
++];
++/// A word that ends in one of these, then `=` or `:`, names the value after it.
++const NAMES: [&str; 6] = ["token", "key", "auth", "psk", "pin", "seed"];
++/// The shortest run of mixed letters and digits, and of either, taken for a key, an id or a hash.
++const OPAQUE: (usize, usize) = (12, 32);
++
++/// `line` without what may be a secret a program printed: what follows a word for one, the user part
++/// of a URL, and any long run of mixed letters and digits. It takes out too much rather than too
++/// little (an address, a hash, a node's id): the model needs the words of the line.
++fn redact(line: &str) -> String {
++    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '+' | '/' | '_' | '-');
++    let line = without_userinfo(line);
++    let mut out = String::with_capacity(line.len());
++    let mut rest = line.as_str();
++    while let Some(c) = rest.chars().next() {
++        if !in_word(c) {
++            out.push(c);
++            rest = &rest[c.len_utf8()..];
++            continue;
++        }
++        let (word, after) = rest.split_at(rest.find(|c| !in_word(c)).unwrap_or(rest.len()));
++        rest = after;
++        out.push_str(if opaque(word) { HIDDEN } else { word });
++        let low = word.to_ascii_lowercase();
++        if SECRETS.iter().any(|s| low.contains(s)) {
++            if !after.trim().is_empty() {
++                out.push(' ');
++                out.push_str(HIDDEN);
++            }
++            break;
++        }
++        let quoted = |c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace();
++        let named = after.trim_start_matches(quoted);
++        let names = NAMES.iter().any(|n| low.ends_with(n));
++        // `token=x`, `"token": "x"`, `--token x`
++        if names && (named.starts_with(['=', ':']) || low.starts_with("--")) {
++            let value = named.trim_start_matches(|c| quoted(c) || matches!(c, '=' | ':'));
++            out.push_str(&after[..after.len() - value.len()]);
++            out.push_str(HIDDEN);
++            rest = value.trim_start_matches(|c| !quoted(c) && !matches!(c, ',' | ';' | '&'));
++        }
++    }
++    out
++}
++
++/// A run without a break long enough to be a key: hex, base64 or an id.
++fn opaque(word: &str) -> bool {
++    word.split(['+', '/', '_', '-']).any(|run| {
++        let mixed =
++            run.contains(|c: char| c.is_ascii_digit()) && run.contains(|c: char| c.is_alphabetic());
++        run.len() >= OPAQUE.1 || (mixed && run.len() >= OPAQUE.0)
++    })
++}
++
++/// `scheme://user:pass@host` without its `user:pass`.
++fn without_userinfo(line: &str) -> String {
++    let mut out = String::with_capacity(line.len());
++    let mut rest = line;
++    while let Some(at) = rest.find("://") {
++        let (scheme, after) = rest.split_at(at + 3);
++        let end = after
++            .find(|c: char| c == '/' || c.is_whitespace())
++            .unwrap_or(after.len());
++        out.push_str(scheme);
++        rest = match after[..end].rfind('@') {
++            Some(host) => {
++                out.push_str(HIDDEN);
++                &after[host..]
++            }
++            None => after,
++        };
++    }
++    out.push_str(rest);
++    out
++}
++
++/// A log line as a task takes it: no control or hidden character, no secret, at most 512 bytes.
++fn excerpt(of: LogChild, line: &str) -> String {
++    let line = redact(&clean(&log::sanitize(line), &[]));
++    NewEvidence::log_tail(of, &line).excerpt().to_string()
++}
++
++/// `TaskRequest` for `i` (§5.2; the contract's `TaskIncident`, narrower than the record), and the
++/// ids of the evidence in it, the ones an answer may cite.
++fn request(i: &Incident, ask: &Ask) -> (Value, Vec<String>) {
++    let room = MAX_EVIDENCE - usize::from(ask.line.is_some());
++    let newest = i.evidence().len().saturating_sub(room);
++    let mut evidence: Vec<Value> = i.evidence()[newest..]
++        .iter()
++        .map(|e| {
++            let own = ServiceId::parse(e.reference()).and_then(LogChild::of);
++            let excerpt = match own.filter(|_| e.kind() == EvidenceKind::ChildLogTail) {
++                Some(of) => excerpt(of, e.excerpt()),
++                None => e.excerpt().to_string(),
++            };
++            json!({"id": e.id(), "kind": e.kind(), "ref": e.reference(), "excerpt": excerpt})
++        })
++        .collect();
++    let mut ids: Vec<String> = i.evidence()[newest..]
++        .iter()
++        .map(|e| e.id().to_string())
++        .collect();
++    if let Some((of, line)) = &ask.line {
++        evidence.push(json!({
++            "id": LINE_ID,
++            "kind": EvidenceKind::ChildLogTail,
++            "ref": of.service().as_str(),
++            "excerpt": excerpt(*of, line),
++        }));
++        ids.push(LINE_ID.to_string());
++    }
++    let mut task = json!({"kind": "diagnose", "incident": {
++        "id": i.id(),
++        "fingerprint": i.fingerprint(),
++        "severity": i.severity(),
++        "count": i.count(),
++        "evidence": evidence,
++        "checks": i.checks(),
++        "ruled_out": i.ruled_out(),
++    }});
++    match ask.mode {
++        Mode::Diagnose => {
++            let causes = ask.causes.iter();
++            task["causes"] = causes
++                .map(|c| json!({"id": c.id, "text": c.text}))
++                .collect();
++        }
++        Mode::Explain => {
++            task["narrative"] = true.into();
++            if let Some(d) = i.diagnosis() {
++                task["incident"]["diagnosis"] = json!({"cause_id": d.cause_id()});
++            }
++        }
++    }
++    (task, ids)
++}
++
++// ---------------------------------------------------------------- the task on the record
++
++/// One task the agent took, as it stands beside its incident in `heal/incidents` (`t1`): all a later
++/// run needs to fold its result.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++struct Task {
++    id: String,
++    mode: Mode,
++    /// The evidence hash it was asked on.
++    on: Option<EvidenceHash>,
++    /// The causes offered, each with the per mille of its checks that held.
++    causes: Vec<(String, u16)>,
++    /// The evidence shown.
++    evidence: Vec<String>,
++    /// What became of its result; `None` until it came.
++    end: Option<End>,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++enum End {
++    Folded,
++    Discarded,
++}
++
++/// The task beside the incident on its record.
++fn task_of(row: &Row) -> Option<Task> {
++    #[derive(Deserialize)]
++    struct Beside {
++        t1: Option<Task>,
++    }
++    serde_json::from_slice::<Beside>(&row.body).ok()?.t1
++}
++
++/// The incident with its task as row D15 writes it (`store`'s module doc), `t1` beside the `basis`:
++/// a later write of the incident alone keeps it ([`Write::keeping`]).
++fn body(i: &Incident, task: &Task) -> serde_json::Result<Value> {
++    let mut body = serde_json::to_value(i)?;
++    body["basis"] = serde_json::to_value(i.basis())?;
++    body["t1"] = serde_json::to_value(task)?;
++    Ok(body)
++}
++
++/// `id`'s record with its task, in one `put` committed `FULL`: a result is a file the agent synced,
++/// and a power cut must not leave it without the record that says whose it is. The incident is read
++/// inside the transaction, so nothing written before is undone. `None` for one `table` does not hold.
++fn commit(
++    svc: &StateService,
++    table: &Table,
++    id: &IncidentId,
++    task: &Task,
++) -> Result<Option<i64>, ServiceError> {
++    if svc.is_full(Class::Heal) {
++        return Err(ServiceError::Full(Class::Heal));
++    }
++    let refused = |e| match e {
++        HealError::Service(e) => e,
++        _ => ServiceError::Invalid("an incident's record is out of bounds"),
++    };
++    let written = svc.store().write(Durability::Full, |w| {
++        let held = table.lock().get(id).cloned();
++        let Some(i) = held else { return Ok(None) };
++        let body = body(&i, task).map_err(|_| ServiceError::Invalid("an incident's record"))?;
++        let (kind, state) = (Kind::Incident, if i.is_open() { "open" } else { "closed" });
++        let mut write = Write::new(kind, id.as_str(), state, &body).map_err(refused)?;
++        let ops = Ops::new(w);
++        if let Some(old) = ops.get(kind.ns(), id.as_str())? {
++            write = write.keeping(&old.body);
++        }
++        Ok::<_, ServiceError>(Some((write.over(&ops)?, body)))
++    })?;
++    let Some((seq, written)) = written else {
++        return Ok(None);
++    };
++    let mut table = table.lock();
++    // what changed meanwhile waits for its own write (`HealStore::record`)
++    let same = |i: &Incident| body(i, task).is_ok_and(|now| now == written);
++    if table.get(id).is_some_and(same) {
++        if let Ok(seq) = u64::try_from(seq) {
++            let _ = table.stamp_seq(id, seq);
++        }
++    }
++    Ok(Some(seq))
++}
++
++/// The incident whose record names `task_id`: looked for only when memory does not know the task.
++fn recorded(store: &HealStore, task_id: &str) -> Result<Option<(IncidentId, Task)>, HealError> {
++    let mut after = None;
++    loop {
++        let page = store.list(Kind::Incident, None, after, 32)?;
++        for row in &page.items {
++            if let Some(task) = task_of(row).filter(|t| t.id == task_id) {
++                return Ok(IncidentId::parse(&row.id).map(|id| (id, task)));
++            }
++        }
++        after = page.next_after_seq;
++        if after.is_none() {
++            return Ok(None);
++        }
++    }
++}
++
++// ---------------------------------------------------------------- the slot and the queue
++
++/// One question and how far it got.
++#[derive(Debug)]
++struct Ask {
++    incident: IncidentId,
++    on: Option<EvidenceHash>,
++    mode: Mode,
++    causes: Vec<Choice>,
++    line: Option<(LogChild, String)>,
++    turn: Turn,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Turn {
++    Waiting,
++    /// The request is on its way: a result that comes now waits for the task's id.
++    Sent,
++    /// The agent has the task; `true` while it runs. Its result is still to be folded.
++    Out(Task, bool),
++    /// Over, with the task whose result was folded or discarded.
++    Over(Option<String>),
++}
++
++impl Ask {
++    /// It holds the node's one slot.
++    fn runs(&self) -> bool {
++        matches!(self.turn, Turn::Sent | Turn::Out(_, true))
++    }
++
++    /// It may still get a result.
++    fn is_out(&self) -> bool {
++        matches!(self.turn, Turn::Sent | Turn::Out(..))
++    }
++
++    /// The question is still the incident's.
++    fn stands(&self, table: &Incidents) -> bool {
++        table
++            .get(&self.incident)
++            .is_some_and(|i| i.is_open() && i.diagnosis().is_none() && i.evidence_hash() == self.on)
++    }
++}
++
++#[derive(Debug, Default)]
++struct State {
++    /// The oldest first: at most one waiting an incident.
++    asks: Vec<Ask>,
++    /// The results left in the spool: one that came before its task's id, one `heal` has no room for.
++    left: Vec<String>,
++}
++
++impl State {
++    fn busy(&self) -> bool {
++        self.asks.iter().any(Ask::runs)
++    }
++
++    fn leave(&mut self, proposal: &str) {
++        if self.left.len() < LEFT_MAX && !self.left.iter().any(|p| p == proposal) {
++            self.left.push(proposal.to_string());
++        }
++    }
++
++    /// In place of what `ask`'s incident asked before in its mode.
++    fn push(&mut self, ask: Ask) {
++        let same = |a: &Ask| a.incident == ask.incident && a.mode == ask.mode;
++        self.asks.retain(|a| a.is_out() || !same(a));
++        self.asks.push(ask);
++    }
++}
++
++/// `RepairsStatus.model_tasks` (§18.4).
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
++pub struct ModelTasks {
++    pub running: usize,
++    pub waiting: usize,
++}
++
++/// Why no task was made.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum NotAsked {
++    /// The node-state store does not open (§4.1 rule 2).
++    StoreClosed,
++    /// The `heal` class is `full` (§4.1 rule 4).
++    Full,
++    /// The node's one model task runs.
++    Busy,
++    /// The table holds no such incident.
++    NotHeld,
++    /// T0 found its one cause, or no playbook names one.
++    NoQuestion,
++    /// It was asked on this evidence in an earlier run.
++    Asked,
++    /// The agent does not run, or nothing listens: no request was made.
++    Unreached(String),
++    /// The agent refused it.
++    Refused(String),
++    /// No answer to a request that was made: a task may run that nobody waits for.
++    Lost(String),
++}
++
++impl fmt::Display for NotAsked {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            NotAsked::StoreClosed => f.write_str("the node-state store is unavailable"),
++            NotAsked::Full => f.write_str("the heal class is full"),
++            NotAsked::Busy => f.write_str("a model task runs"),
++            NotAsked::NotHeld => f.write_str("no such incident"),
++            NotAsked::NoQuestion => f.write_str("no choice is left to the model"),
++            NotAsked::Asked => f.write_str("it was asked on this evidence before"),
++            NotAsked::Unreached(why) => write!(f, "111-agent was not reached: {why}"),
++            NotAsked::Refused(why) => write!(f, "111-agent refused it: {why}"),
++            NotAsked::Lost(why) => write!(f, "111-agent did not answer: {why}"),
++        }
++    }
++}
++
++impl std::error::Error for NotAsked {}
++
++/// One request, taken out of the queue.
++struct Sent {
++    svc: StateService,
++    /// A person asked: what was asked before does not count.
++    again: bool,
++    incident: IncidentId,
++    request: Value,
++    /// The task it becomes, its id still to come.
++    task: Task,
++}
++
++impl Sent {
++    fn of(svc: StateService, again: bool, i: &Incident, ask: &Ask) -> Sent {
++        let (request, evidence) = request(i, ask);
++        Sent {
++            svc,
++            again,
++            incident: i.id().clone(),
++            request,
++            task: Task {
++                id: String::new(),
++                mode: ask.mode,
++                on: ask.on,
++                causes: ask.causes.iter().map(|c| (c.id.clone(), c.held)).collect(),
++                evidence,
++                end: None,
++            },
++        }
++    }
++}
++
++/// The node's model tasks about incidents, one per daemon.
++pub struct T1 {
++    api: Weak<ApiState>,
++    table: Table,
++    /// Taken after the table's lock, never before it.
++    state: Mutex<State>,
++}
++
++/// By node root (one in the daemon), as the spool knows a node by no other name.
++static NODES: Mutex<BTreeMap<PathBuf, Weak<T1>>> = Mutex::new(BTreeMap::new());
++
++impl T1 {
++    /// The daemon's, made by its first caller.
++    pub fn of(api: &Arc<ApiState>) -> Arc<T1> {
++        if let Some(t1) = api.ext() {
++            return t1;
++        }
++        let made = Arc::new(T1 {
++            api: Arc::downgrade(api),
++            table: Table::of(api),
++            state: Mutex::default(),
++        });
++        let t1 = api.ext_or_insert_with(|| made);
++        let mut nodes = NODES.lock().unwrap_or_else(PoisonError::into_inner);
++        nodes.retain(|_, t| t.strong_count() > 0);
++        nodes.insert(api.layout.root.clone(), Arc::downgrade(&t1));
++        t1
++    }
++
++    fn under(root: &Path) -> Option<Arc<T1>> {
++        let nodes = NODES.lock().unwrap_or_else(PoisonError::into_inner);
++        nodes.get(root)?.upgrade()
++    }
++
++    fn lock(&self) -> MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// T0 evaluated `id` just now, `table` holding the result: its question waits for its turn unless
++    /// it was asked on this evidence before.
++    pub fn consider(&self, table: &Incidents, id: &IncidentId, question: Option<Question>) {
++        let Some(i) = table.get(id) else { return };
++        let on = i.evidence_hash();
++        let mut s = self.lock();
++        let of = |a: &Ask| a.incident == *id && a.mode == Mode::Diagnose;
++        if s.asks.iter().any(|a| of(a) && a.on == on) {
++            return;
++        }
++        s.asks.retain(|a| a.is_out() || !of(a));
++        let open = i.is_open() && i.diagnosis().is_none() && !start_fact(i.fingerprint());
++        if let Some(q) = question.filter(|_| open) {
++            s.push(Ask {
++                incident: id.clone(),
++                on,
++                mode: Mode::Diagnose,
++                causes: q.causes,
++                line: q.line,
++                turn: Turn::Waiting,
++            });
++        }
++    }
++
++    /// Ask the next question, if the slot is free and the node can (module doc). Waits for nothing.
++    pub fn pump(self: &Arc<Self>, api: &Arc<ApiState>) {
++        if self.lock().asks.is_empty() {
++            return;
++        }
++        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
++            return;
++        };
++        let observes = api
++            .ext::<settings::Handle>()
++            .is_some_and(|s| !s.autonomy().diagnoses());
++        let rows = api.ext::<Arc<Registry>>();
++        let row = |id| Some(rows.as_ref()?.get(id)?.state);
++        let (agent, model) = (row(ServiceId::Agent), row(ServiceId::Model));
++        // a node without a model holds no question
++        let drop = observes || model == Some(ServiceState::Unset);
++        let svc = writable(api);
++        let sent = {
++            let table = self.table.lock();
++            let mut s = self.lock();
++            s.asks.retain(|a| match a.turn {
++                Turn::Waiting => !drop && a.stands(&table),
++                Turn::Out(_, false) | Turn::Over(_) => table.get(&a.incident).is_some(),
++                Turn::Sent | Turn::Out(_, true) => true,
++            });
++            let live = [agent, model] == [Some(ServiceState::Live); 2];
++            let Some(svc) = svc.ok().filter(|_| live && !s.busy()) else {
++                return;
++            };
++            let Some(ask) = s.asks.iter_mut().find(|a| a.turn == Turn::Waiting) else {
++                return;
++            };
++            let Some(i) = table.get(&ask.incident) else {
++                return;
++            };
++            ask.turn = Turn::Sent;
++            Sent::of(svc, false, i, ask)
++        };
++        runtime.spawn(Arc::clone(self).submit(Arc::clone(api), sent));
++    }
++
++    /// One request, and what came of it. Its slot was taken.
++    async fn submit(self: Arc<Self>, api: Arc<ApiState>, sent: Sent) -> Result<String, NotAsked> {
++        let (root, svc) = (&api.layout.root, &sent.svc);
++        // a result `heal` had no room for goes first: a new task takes its place on the record
++        self.retake(svc, root);
++        let got = match !sent.again && asked_before(svc, root, &sent) {
++            true => Err(NotAsked::Asked),
++            false => post(&api, &sent.request).await,
++        };
++        let turn = match &got {
++            Ok(id) => {
++                let mut task = sent.task;
++                task.id = id.clone();
++                // before a result can be looked at, which writes the same record
++                self.record(svc, &sent.incident, &task);
++                Some(Turn::Out(task, true))
++            }
++            // what a person asked waits for the rows; by itself it is asked at the next occurrence
++            Err(NotAsked::Unreached(_)) => {
++                (sent.again && sent.task.mode == Mode::Diagnose).then_some(Turn::Waiting)
++            }
++            Err(_) => Some(Turn::Over(None)),
++        };
++        if let Err(why) = &got {
++            eprintln!("111 heal: {}: no model task: {why}", sent.incident);
++        }
++        {
++            let mut s = self.lock();
++            if let Some(at) = s.asks.iter().position(|a| a.turn == Turn::Sent) {
++                match turn {
++                    Some(turn) => s.asks[at].turn = turn,
++                    None => drop(s.asks.remove(at)),
++                }
++            }
++        }
++        if !matches!(got, Err(NotAsked::Unreached(_))) {
++            self.tell(&sent.incident);
++        }
++        self.retake(svc, root);
++        if let Ok(id) = &got {
++            // it ended before its id was known here
++            if matches!(svc.get(spool::TASKS_NS, id), Ok(Some(_))) {
++                ended(root, id);
++            }
++        }
++        got
++    }
++
++    /// The task's id on its incident's record (§5.2).
++    fn record(&self, svc: &StateService, id: &IncidentId, task: &Task) {
++        if let Err(e) = commit(svc, &self.table, id, task) {
++            eprintln!("111 heal: {id}: its model task is held in memory only: {e}");
++        }
++    }
++
++    /// The results left standing, taken by the spool's own rule.
++    fn retake(&self, svc: &StateService, root: &Path) {
++        let left = std::mem::take(&mut self.lock().left);
++        for proposal in left {
++            let named = json!({"proposal_id": proposal});
++            spool::on_event(svc, root, "proposal.written", Some(&named));
++        }
++    }
++
++    /// One `incident` frame: what the incident reads as changed (§14.2), and the observer, which it
++    /// wakes, asks the next question.
++    fn tell(&self, id: &IncidentId) {
++        if let Some(api) = self.api.upgrade() {
++            if let Some(i) = self.table.lock().get(id) {
++                publish(&api.events, i);
++            }
++        }
++    }
++}
++
++/// The store, if a result could be folded into it now (§4.1 rules 2 to 4).
++fn writable(api: &ApiState) -> Result<StateService, NotAsked> {
++    let svc = state_service(api)
++        .filter(|s| s.store().unavailable().is_none())
++        .ok_or(NotAsked::StoreClosed)?;
++    if svc.is_full(Class::Heal) {
++        return Err(NotAsked::Full);
++    }
++    Ok(svc)
++}
++
++/// A run before this one asked on the same evidence, whatever came of it: a task that took the node
++/// down with it is not given to every start (§3.4: at most one an incident).
++fn asked_before(svc: &StateService, root: &Path, sent: &Sent) -> bool {
++    let store = HealStore::of(Some(svc.clone()), root);
++    let row = store
++        .get(Kind::Incident, sent.incident.as_str())
++        .ok()
++        .flatten();
++    row.and_then(|row| task_of(&row))
++        .is_some_and(|t| t.mode == sent.task.mode && t.on == sent.task.on)
++}
++
++/// `POST /v1/agent/task` to the agent `111d` runs, as its relay finds it: the task's id.
++async fn post(api: &ApiState, request: &Value) -> Result<String, NotAsked> {
++    let cfg = api.ext::<Arc<RelayConfig>>().unwrap_or_default();
++    let agent = {
++        let dash = api.dash.read().unwrap_or_else(PoisonError::into_inner);
++        dash.intelligence.clone()
++    };
++    if agent.agent != ChildDisplay::Running {
++        return Err(NotAsked::Unreached("it does not run".into()));
++    }
++    let base = cfg.base.clone().or(agent.agent_url);
++    let target = Target::parse(base.as_deref().unwrap_or(AGENT_URL)).map_err(NotAsked::Refused)?;
++    let failed = |e| match e {
++        http_async::Error::Connect(why) => NotAsked::Unreached(why),
++        e => NotAsked::Lost(e.to_string()),
++    };
++    let deadline = Instant::now() + TAKES;
++    let reply = http_async::send(
++        &target,
++        Method::POST,
++        "/v1/agent/task",
++        Some(request.to_string().into_bytes()),
++        cfg.connect_timeout,
++        deadline,
++    )
++    .await
++    .map_err(failed)?;
++    if reply.status != StatusCode::ACCEPTED {
++        return Err(NotAsked::Refused(format!("status {}", reply.status)));
++    }
++    #[derive(Deserialize)]
++    struct Reply {
++        task_id: String,
++    }
++    let reply = reply
++        .read_to_end(REPLY_MAX, deadline)
++        .await
++        .map_err(failed)?;
++    serde_json::from_slice::<Reply>(&reply)
++        .ok()
++        .map(|r| r.task_id)
++        .filter(|id| valid_id(id) && id.len() <= TASK_ID_MAX)
++        .ok_or_else(|| NotAsked::Lost("its answer names no task".into()))
++}
++
++/// A person's question about an incident (§18.1; row D24's route): its cause again, whatever was
++/// asked before, once T0 looked again ([`NotAsked::NoQuestion`] where that settles it), or its
++/// explanation. The task's id. The slot is the same one.
++pub async fn ask(api: &Arc<ApiState>, id: &IncidentId, mode: Mode) -> Result<String, NotAsked> {
++    let svc = writable(api)?;
++    let t1 = T1::of(api);
++    if t1.lock().busy() {
++        return Err(NotAsked::Busy);
++    }
++    let question = match mode {
++        Mode::Explain => None,
++        Mode::Diagnose => again(api, id).await,
++    };
++    let sent = {
++        let table = t1.table.lock();
++        let i = table.get(id).ok_or(NotAsked::NotHeld)?;
++        let (causes, line, on) = match (mode, question) {
++            (Mode::Explain, _) => (Vec::new(), None, i.evidence_hash()),
++            (Mode::Diagnose, Some((q, on))) => (q.causes, q.line, Some(on)),
++            (Mode::Diagnose, None) => {
++                publish(&api.events, i);
++                return Err(NotAsked::NoQuestion);
++            }
++        };
++        let mut s = t1.lock();
++        if s.busy() {
++            return Err(NotAsked::Busy);
++        }
++        let ask = Ask {
++            incident: id.clone(),
++            on,
++            mode,
++            causes,
++            line,
++            turn: Turn::Sent,
++        };
++        let sent = Sent::of(svc, true, i, &ask);
++        s.push(ask);
++        sent
++    };
++    // on its own: a caller that goes away leaves no slot taken
++    let task = tokio::spawn(t1.submit(Arc::clone(api), sent));
++    task.await
++        .unwrap_or_else(|e| Err(NotAsked::Lost(e.to_string())))
++}
++
++/// `RepairsStatus.model_tasks` (row D22).
++pub fn model_tasks(api: &Arc<ApiState>) -> ModelTasks {
++    let t1 = T1::of(api);
++    let s = t1.lock();
++    ModelTasks {
++        running: s.asks.iter().filter(|a| a.runs()).count(),
++        waiting: s.asks.iter().filter(|a| a.turn == Turn::Waiting).count(),
++    }
++}
++
++/// `id` reads `diagnosing` (§14.2): the model is asked for its cause now.
++pub fn diagnosing(api: &Arc<ApiState>, id: &IncidentId) -> bool {
++    let t1 = T1::of(api);
++    let s = t1.lock();
++    s.asks
++        .iter()
++        .any(|a| a.runs() && a.mode == Mode::Diagnose && a.incident == *id)
++}
++
++// ---------------------------------------------------------------- the answer (§5.3)
++
++/// The one shape a `diagnose` task answers in (§5.2's schema).
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Chosen {
++    cause_id: String,
++    evidence: Vec<String>,
++}
++
++/// What a result says, held to what the task offered; else why it is discarded, never in its words.
++fn answer(task: &Task, said: &str) -> Result<Diagnosis, &'static str> {
++    if !said.trim_start().starts_with('{') {
++        return Err("it is not the JSON asked for");
++    }
++    let chosen: Chosen = serde_json::from_str(said).map_err(|_| "it is not the JSON asked for")?;
++    if chosen.evidence.len() > CITED_MAX {
++        return Err("it cites more evidence than asked for");
++    }
++    if !chosen.evidence.iter().all(|e| task.evidence.contains(e)) {
++        return Err("it cites evidence it was not shown");
++    }
++    let mut offered = task.causes.iter();
++    let Some((cause, held)) = offered.find(|(id, _)| *id == chosen.cause_id) else {
++        return Err("it names a cause it was not offered");
++    };
++    // offered with every check held: T0 found it too, among others
++    let agreement = match *held >= PER_MILLE {
++        true => Agreement::Agree,
++        false => Agreement::ModelOnly,
++    };
++    Diagnosis::new(cause, DiagnosedBy::T1, *held, agreement).ok_or("it names no cause id")
++}
++
++/// The result of `task` into `table`'s incident; why it is discarded otherwise.
++fn apply(table: &mut Incidents, id: &IncidentId, task: &Task, said: &str) -> Result<(), String> {
++    match task.mode {
++        Mode::Explain => table.set_explanation(id, &task.id, said),
++        Mode::Diagnose => {
++            let chosen = answer(task, said)?;
++            if table
++                .get(id)
++                .is_some_and(|i| i.outcome() == Outcome::Dismissed)
++            {
++                return Err("a person dismissed the incident meanwhile".into());
++            }
++            let on = task.on.ok_or("it was asked on no evidence")?;
++            table.set_diagnosis(id, chosen, on)
++        }
++    }
++    .map_err(|e| e.to_string())
++}
++
++/// A diagnosis files `advise` only (§5.1, row D25): the model named a cause whose checks do not all
++/// hold.
++pub fn advises_only(d: &Diagnosis) -> bool {
++    d.confidence().agreement() == Agreement::ModelOnly
++}
++
++// ---------------------------------------------------------------- the fold (§5.2)
++
++/// What [`fold`] made of a spooled `diagnose` proposal.
++#[derive(Debug)]
++pub enum Folded {
++    /// No task of ours: an ordinary proposal.
++    NotOurs,
++    /// The file stays: `heal` is `full`, or the task's id is not known yet.
++    Stays,
++    /// In the incident, or discarded, and committed: the `seq` written, `None` when a take before
++    /// this one did it. The file goes.
++    Done(Option<i64>),
++    /// The store did not take it: the file stays.
++    Failed(HealError),
++}
++
++/// What memory knows of a task.
++enum Known {
++    No,
++    Early,
++    Out(IncidentId, Task),
++    Over,
++}
++
++impl T1 {
++    fn known(&self, task_id: &str, proposal: &str) -> Known {
++        let mut s = self.lock();
++        for a in &s.asks {
++            match &a.turn {
++                Turn::Out(t, _) if t.id == task_id => {
++                    return Known::Out(a.incident.clone(), t.clone())
++                }
++                Turn::Over(Some(id)) if id == task_id => return Known::Over,
++                _ => {}
++            }
++        }
++        if s.asks.iter().any(|a| a.turn == Turn::Sent) {
++            s.leave(proposal);
++            return Known::Early;
++        }
++        Known::No
++    }
++}
++
++/// The result `said` of the task `task_id`, the spooled proposal `proposal`, into its incident with
++/// one `put` committed `FULL` (§5.2; Layer 8 §2.4 rule 2): the caller unlinks the file after it.
++pub fn fold(svc: &StateService, root: &Path, proposal: &str, task_id: &str, said: &str) -> Folded {
++    let t1 = T1::under(root);
++    let known = match &t1 {
++        Some(t1) => t1.known(task_id, proposal),
++        None => Known::No,
++    };
++    let store = HealStore::of(Some(svc.clone()), root);
++    let (id, mut task) = match known {
++        Known::Early => return Folded::Stays,
++        Known::Over => return Folded::Done(None),
++        Known::Out(id, task) => (id, task),
++        Known::No => match recorded(&store, task_id) {
++            Err(e) => return Folded::Failed(e),
++            Ok(None) => return Folded::NotOurs,
++            Ok(Some((_, task))) if task.end.is_some() => return Folded::Done(None),
++            Ok(Some(found)) => found,
++        },
++    };
++    // the file stands until it is taken again
++    let stays = |folded| {
++        if let Some(t1) = &t1 {
++            t1.lock().leave(proposal);
++        }
++        folded
++    };
++    if svc.is_full(Class::Heal) {
++        return stays(Folded::Stays);
++    }
++    let table = match held(t1.as_deref(), &store, &id) {
++        Ok(table) => table,
++        Err(e) => return stays(Folded::Failed(e)),
++    };
++    let applied = apply(&mut table.lock(), &id, &task, said);
++    if let Err(why) = &applied {
++        eprintln!("111 heal: {id}: the model's answer is discarded: {why}");
++    }
++    task.end = Some(match applied {
++        Ok(()) => End::Folded,
++        Err(_) => End::Discarded,
++    });
++    let seq = match commit(svc, &table, &id, &task) {
++        Ok(seq) => seq,
++        Err(ServiceError::Full(_)) => return stays(Folded::Stays),
++        // no later take would do better, and the files behind it wait
++        Err(ServiceError::Invalid(why)) => {
++            eprintln!("111 heal: {id}: a model task's result is not kept: {why}");
++            None
++        }
++        Err(e) => return stays(Folded::Failed(e.into())),
++    };
++    if let Some(t1) = &t1 {
++        {
++            let mut s = t1.lock();
++            let out = |a: &&mut Ask| matches!(&a.turn, Turn::Out(t, _) if t.id == task_id);
++            if let Some(a) = s.asks.iter_mut().find(out) {
++                a.turn = Turn::Over(Some(task.id));
++            }
++        }
++        t1.tell(&id);
++    }
++    Folded::Done(seq)
++}
++
++/// The table that holds `id`: the daemon's, or one with the incident as it was stored.
++fn held(t1: Option<&T1>, store: &HealStore, id: &IncidentId) -> Result<Table, HealError> {
++    if let Some(t1) = t1.filter(|t1| t1.table.lock().get(id).is_some()) {
++        return Ok(t1.table.clone());
++    }
++    let table = Table::default();
++    match store.incident(id) {
++        Ok(Some(stored)) => {
++            if let Err(e) = stored.adopt(&mut table.lock()) {
++                eprintln!("111 heal: {id}: {e}");
++            }
++        }
++        // gone, or another release's: it takes nothing
++        Ok(None) | Err(HealError::Unreadable(_)) => {}
++        Err(e) => return Err(e),
++    }
++    Ok(table)
++}
++
++/// The agent's task `task_id` ended, with a result or without: the slot is free (the spool, at the
++/// task's terminal event or at the sweep that takes its file).
++pub fn ended(root: &Path, task_id: &str) {
++    let Some(t1) = T1::under(root) else { return };
++    let incident = {
++        let mut s = t1.lock();
++        let kept = !s.left.is_empty();
++        let mut asks = s.asks.iter_mut();
++        let Some(a) = asks.find(|a| matches!(&a.turn, Turn::Out(t, true) if t.id == task_id))
++        else {
++            return;
++        };
++        match &mut a.turn {
++            // its result stands in the spool
++            Turn::Out(_, runs) if kept => *runs = false,
++            turn => *turn = Turn::Over(None),
++        }
++        a.incident.clone()
++    };
++    t1.tell(&incident);
++    if let Some(api) = t1.api.upgrade() {
++        t1.pump(&api);
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    //! Against a fake agent. The word check that T0 asks no model is `tests/heal_observer.rs`'s: it
++    //! reads `diagnose.rs` whole, so nothing of this file may move there.
++    use super::super::super::incident::{Closing, Mark, Occurrence, T0Result};
++    use super::super::super::playbook;
++    use super::super::super::settings::{Autonomy, HealSettings, Setting};
++    use super::super::{unable_to_diagnose, T0};
++    use super::*;
++    use crate::daemon::dashboard::{ApiConfig, DashboardState};
++    use crate::daemon::services::{compute, ChildFacts, Facts as Tick, Probe};
++    use crate::daemon::state::service::PROPOSALS_NS;
++    use crate::daemon::state::NodeState;
++    use crate::daemon::DaemonLayout;
++    use axum::{extract::State as Of, routing::post, Json, Router};
++    use mesh111::keys::ModeS;
++    use std::sync::RwLock;
++    use zeroize::Zeroizing;
++
++    /// A fingerprint's layer, subject and check.
++    type Print<'a> = (u8, &'a str, &'a str);
++    /// A playbook's causes, each with the predicate that satisfies it.
++    type Causes<'a> = &'a [(&'a str, &'a str)];
++
++    const KB: Print = (0, "kb", "verify_failed");
++    const AGENT: Print = (3, "agent", CHILD_EXIT);
++    /// Every check of [`CHECKS`] but `often` holds at a count of 1, and it from 1000 on.
++    const CHECKS: &str = r#"[[check]]
++id = "seen"
++test = { p = "incident_count_at_least", n = 1 }
++[[check]]
++id = "often"
++test = { p = "incident_count_at_least", n = 1000 }
++[[check]]
++id = "marked"
++test = { p = "log_contains", id = "agent", literal = "panicked at" }
++"#;
++    /// Two of three satisfied at a count of 1.
++    const TWO: [(&str, &str); 3] = [("a", "\"seen\""), ("b", "\"seen\""), ("c", "\"often\"")];
++    /// None satisfied at a count of 1; half of `half`'s checks hold.
++    const NONE: [(&str, &str); 2] = [("half", "\"seen\", \"often\""), ("rare", "\"often\"")];
++
++    fn write_playbook(root: &Path, of: Print, causes: Causes) {
++        let (layer, subject, reason) = of;
++        let mut text = format!(
++            "### Checks\n\n```toml\nschema = 1\n[match]\nlayer = {layer}\n\
++             subject = \"{subject}\"\nreason = \"{reason}\"\n{CHECKS}"
++        );
++        for (id, when) in causes {
++            text += &format!(
++                "[[cause]]\nid = \"{id}\"\nwhen = [{when}]\n\
++                 action = {{ action = \"advise\", text = \"do {id}\" }}\n"
++            );
++        }
++        let dir = root.join("current").join(playbook::PLAYBOOKS);
++        std::fs::create_dir_all(&dir).unwrap();
++        let slug = format!("repair-{subject}-{reason}.md").replace('_', "-");
++        std::fs::write(dir.join(slug), text + "```\n").unwrap();
++    }
++
++    /// The agent's task route: what it was asked, and what it answers (`202` with `task-<n>`, or the
++    /// status set), held back while `gate` is locked.
++    #[derive(Clone, Default)]
++    struct Agent {
++        asked: Arc<Mutex<Vec<Value>>>,
++        refuses: Arc<Mutex<Option<StatusCode>>>,
++        gate: Arc<tokio::sync::Mutex<()>>,
++    }
++
++    async fn takes(Of(a): Of<Agent>, Json(task): Json<Value>) -> (StatusCode, Json<Value>) {
++        let n = {
++            let mut asked = a.asked.lock().unwrap();
++            asked.push(task);
++            asked.len()
++        };
++        drop(a.gate.lock().await);
++        match *a.refuses.lock().unwrap() {
++            Some(status) => (status, Json(json!({"code": "no"}))),
++            None => {
++                let reply = json!({"schema": 1, "task_id": format!("task-{n}")});
++                (StatusCode::ACCEPTED, Json(reply))
++            }
++        }
++    }
++
++    struct Node {
++        dir: tempfile::TempDir,
++        api: Arc<ApiState>,
++        svc: StateService,
++        rows: Arc<Registry>,
++        t0: T0,
++        agent: Agent,
++        server: tokio::task::JoinHandle<()>,
++    }
++
++    impl Drop for Node {
++        fn drop(&mut self) {
++            self.server.abort();
++        }
++    }
++
++    fn store(root: &Path) -> StateService {
++        let keys = ModeS::new(Zeroizing::new([6u8; 32]), [6 ^ 0x5a; 32]);
++        StateService::of(Arc::new(NodeState::new(root, &keys)))
++    }
++
++    impl Node {
++        async fn new(playbooks: &[(Print<'_>, Causes<'_>)]) -> Node {
++            let dir = tempfile::tempdir().unwrap();
++            for (of, causes) in playbooks {
++                write_playbook(dir.path(), *of, causes);
++            }
++            Node::on(dir).await
++        }
++
++        /// A daemon's start on `dir`, its agent and its model live.
++        async fn on(dir: tempfile::TempDir) -> Node {
++            let layout = DaemonLayout {
++                root: dir.path().to_path_buf(),
++                etc: dir.path().join("etc"),
++            };
++            let mut cfg = ApiConfig::new(layout, false);
++            cfg.persist_auth = false;
++            let mut dash = DashboardState::new("t");
++            dash.intelligence.agent = ChildDisplay::Running;
++            let api = ApiState::new(Arc::new(RwLock::new(dash)), cfg);
++            let svc = store(dir.path());
++            api.insert_ext(svc.clone());
++            let rows = Arc::new(Registry::new());
++            api.insert_ext(Arc::clone(&rows));
++            let agent = Agent::default();
++            let app = Router::new()
++                .route("/v1/agent/task", post(takes))
++                .with_state(agent.clone());
++            let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++            api.insert_ext(Arc::new(RelayConfig {
++                base: Some(format!("http://{}", port.local_addr().unwrap())),
++                ..RelayConfig::default()
++            }));
++            let server = tokio::spawn(async move { axum::serve(port, app).await.unwrap() });
++            let n = Node {
++                t0: T0::of(&api),
++                dir,
++                api,
++                svc,
++                rows,
++                agent,
++                server,
++            };
++            n.live(true, true);
++            n
++        }
++
++        fn live(&self, agent: bool, model: bool) {
++            let child = |up| ChildFacts {
++                display: if up {
++                    ChildDisplay::Running
++                } else {
++                    ChildDisplay::Backoff
++                },
++                health: Probe::Status(200),
++                ..ChildFacts::default()
++            };
++            let tick = Tick {
++                agent: child(agent),
++                model: child(model),
++                ..Tick::default()
++            };
++            self.rows(&tick);
++        }
++
++        /// A change of a row is published at its second tick.
++        fn rows(&self, tick: &Tick) {
++            for _ in 0..2 {
++                self.rows.tick(compute(tick), "t");
++            }
++        }
++
++        fn log(&self, lines: &str) {
++            let log = crate::daemon::intelligence::paths::agent_log(&self.api.layout);
++            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
++            std::fs::write(log, lines).unwrap();
++        }
++
++        /// `of` occurs `times` times and the observer reads it.
++        async fn occurs(&mut self, of: Print<'_>, times: u64) -> IncidentId {
++            let id = {
++                let fp = Fingerprint::of(of.1, of.2).unwrap();
++                let table = Table::of(&self.api);
++                let mut table = table.lock();
++                let mut occurrence = Occurrence::once(Mark::now(1));
++                occurrence.times = times;
++                table.observe(fp.clone(), occurrence).unwrap();
++                let id = table.find(&fp).unwrap().id().clone();
++                id
++            };
++            self.t0.run(&self.api, &mut vec![id.clone()]).await;
++            id
++        }
++
++        /// A read of the observer in which nothing changed.
++        async fn read(&mut self) {
++            self.t0.run(&self.api, &mut Vec::new()).await;
++        }
++
++        async fn close(&mut self, id: &IncidentId, how: Closing) {
++            let table = Table::of(&self.api);
++            table.lock().close(id, how, Mark::now(1)).unwrap();
++            self.read().await;
++        }
++
++        fn incident(&self, id: &IncidentId) -> Incident {
++            Table::of(&self.api).lock().get(id).unwrap().clone()
++        }
++
++        /// The requests the agent got, once every one was answered; `n` of them.
++        async fn asked(&self, n: usize) -> Vec<Value> {
++            let t1 = T1::of(&self.api);
++            until(|| {
++                let sent = t1.lock().asks.iter().any(|a| a.turn == Turn::Sent);
++                !sent && self.agent.asked.lock().unwrap().len() >= n
++            })
++            .await;
++            // what would come of its own comes at once
++            tokio::time::sleep(Duration::from_millis(20)).await;
++            let asked = self.agent.asked.lock().unwrap().clone();
++            assert_eq!(asked.len(), n, "{asked:?}");
++            asked
++        }
++
++        fn tasks(&self) -> (usize, usize) {
++            let t = model_tasks(&self.api);
++            (t.running, t.waiting)
++        }
++
++        /// The agent's two files of the task `task`, its result `said`.
++        fn spool(&self, task: &str, said: &str) {
++            let write = |kind: spool::Kind, id: &str, file: Value| {
++                let path = kind.path(self.dir.path(), id);
++                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++                std::fs::write(path, file.to_string()).unwrap();
++            };
++            let id = format!("prop-{task}");
++            let file = json!({"schema": 1, "id": id, "node_id": null, "task_id": task,
++                "kind": "diagnose", "title": "t", "body": said, "created_at": "x"});
++            write(spool::Kind::Proposal, &id, file);
++            let file = json!({"schema": 1, "id": task, "state": "done", "proposal_id": id});
++            write(spool::Kind::Task, task, file);
++        }
++
++        fn event(&self, task: &str) {
++            let done = json!({"task_id": task, "proposal_id": format!("prop-{task}")});
++            spool::on_event(&self.svc, self.dir.path(), "task.done", Some(&done));
++        }
++
++        /// The task `task` ends with `said`.
++        fn ends(&self, task: &str, said: &str) {
++            self.spool(task, said);
++            self.event(task);
++            let left = spool::Kind::Proposal.path(self.dir.path(), &format!("prop-{task}"));
++            assert!(!left.exists(), "{task}: the file goes");
++        }
++
++        fn stored(&self, id: &IncidentId) -> Value {
++            let ns = Kind::Incident.ns();
++            let record = self.svc.get(ns, id.as_str()).unwrap().unwrap();
++            serde_json::from_slice(&record.body).unwrap()
++        }
++
++        fn proposals(&self) -> usize {
++            let page = self.svc.list(PROPOSALS_NS, None, None, 10).unwrap();
++            page.items.len()
++        }
++    }
++
++    async fn until(mut done: impl FnMut() -> bool) {
++        let end = Instant::now() + Duration::from_secs(20);
++        while !done() {
++            assert!(Instant::now() < end, "timed out");
++            tokio::time::sleep(Duration::from_millis(2)).await;
++        }
++    }
++
++    fn chosen(cause: &str, evidence: &[&str]) -> String {
++        json!({"cause_id": cause, "evidence": evidence}).to_string()
++    }
++
++    fn offered(request: &Value) -> Vec<&str> {
++        let causes = request["causes"].as_array().unwrap().iter();
++        causes.map(|c| c["id"].as_str().unwrap()).collect()
++    }
++
++    /// An incident on `svc`'s record with the task `task` out: the spool's tests start from it.
++    pub(crate) fn out(svc: &StateService, task: &str) -> IncidentId {
++        let table = Table::default();
++        let fp = Fingerprint::of(KB.1, KB.2).unwrap();
++        let (id, on) = {
++            let mut table = table.lock();
++            let once = Occurrence::once(Mark::now(1));
++            table.observe(fp.clone(), once).unwrap();
++            let id = table.find(&fp).unwrap().id().clone();
++            let t0 = table.record_t0(&id, T0Result::default()).unwrap();
++            (id, t0.hash)
++        };
++        let task = Task {
++            id: task.into(),
++            mode: Mode::Diagnose,
++            on: Some(on),
++            causes: vec![("a".into(), 1000)],
++            evidence: Vec::new(),
++            end: None,
++        };
++        commit(svc, &table, &id, &task).unwrap();
++        id
++    }
++
++    #[tokio::test]
++    async fn several_causes_are_one_task_and_its_answer_is_the_diagnosis() {
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let id = n.occurs(KB, 1).await;
++        assert!(diagnosing(&n.api, &id) && n.tasks() == (1, 0));
++        let asked = n.asked(1).await.remove(0);
++        // §5.2: the contract's `TaskRequest` and `TaskIncident`, and no member beside them
++        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
++        assert_eq!(keys(&asked), ["causes", "incident", "kind"]);
++        let incident = &asked["incident"];
++        let members = "checks count evidence fingerprint id ruled_out severity";
++        assert_eq!(keys(incident).join(" "), members);
++        assert_eq!(
++            (&incident["id"], &asked["kind"]),
++            (&json!(id), &json!("diagnose"))
++        );
++        let fp = json!({"layer": 0, "subject": "kb", "reason_code": "verify_failed"});
++        assert_eq!(incident["fingerprint"], fp);
++        assert_eq!(incident["ruled_out"], json!(["c"]));
++        assert_eq!(
++            asked["causes"][0],
++            json!({"id": "a", "text": "when seen: do a"})
++        );
++        // the task's id stands on the record before its result
++        assert_eq!(n.stored(&id)["t1"]["id"], "task-1");
++        assert_eq!(n.stored(&id)["diagnosis"], Value::Null);
++        assert_eq!((n.tasks(), n.incident(&id).diagnosis()), ((1, 0), None));
++
++        let mut frames = n.api.events.subscribe(None).rx;
++        n.ends("task-1", &chosen("b", &[]));
++        let i = n.incident(&id);
++        let d = i.diagnosis().unwrap();
++        let sure = d.confidence();
++        assert_eq!((d.cause_id(), d.by()), ("b", DiagnosedBy::T1));
++        assert_eq!(
++            (sure.checks_satisfied(), sure.agreement()),
++            (1000, Agreement::Agree)
++        );
++        assert!(!advises_only(d) && !unable_to_diagnose(&i));
++        assert_eq!(n.stored(&id)["diagnosis"], serde_json::to_value(d).unwrap());
++        assert_eq!(n.stored(&id)["t1"]["end"], "folded");
++        assert_eq!((n.proposals(), n.tasks()), (0, (0, 0)));
++        assert!(!diagnosing(&n.api, &id) && frames.try_recv().is_ok());
++        // answered: a recurrence on the same evidence asks nothing
++        n.occurs(KB, 1).await;
++        n.asked(1).await;
++    }
++
++    /// G21 (4), §5.3: whatever is not a choice among what was given is discarded, said so on the
++    /// record, and not asked again, by this run or the next.
++    #[tokio::test]
++    async fn an_answer_outside_what_was_given_is_discarded_and_never_asked_again() {
++        let long = format!(
++            "{{\"cause_id\":\"a\",\"evidence\":[],\"x\":\"{}\"}}",
++            "y".repeat(70_000)
++        );
++        for said in [
++            chosen("a", &["ev99"]),
++            chosen("a", &["log", "ev1"]),
++            chosen("c", &[]),
++            chosen("unknown", &[]),
++            chosen("A", &[]),
++            chosen("a", &["log", "log", "log", "log"]),
++            r#"{"cause_id":"a","evidence":[],"action":"service.restart"}"#.into(),
++            r#"{"cause_id":"a"}"#.into(),
++            r#"["a",[]]"#.into(),
++            format!("{} run it", chosen("a", &[])),
++            "The cause is a.".into(),
++            String::new(),
++            long,
++        ] {
++            let mut n = Node::new(&[(AGENT, &TWO)]).await;
++            n.log("last words\n");
++            let id = n.occurs(AGENT, 1).await;
++            assert_eq!(offered(&n.asked(1).await[0]), ["a", "b"]);
++            n.ends("task-1", &said);
++            let i = n.incident(&id);
++            assert!(i.diagnosis().is_none() && unable_to_diagnose(&i), "{said}");
++            assert_eq!(n.stored(&id)["t1"]["end"], "discarded");
++            assert!(!n.stored(&id).to_string().contains("run it"));
++            assert_eq!((n.proposals(), n.tasks()), (0, (0, 0)));
++            n.occurs(AGENT, 1).await;
++            n.asked(1).await;
++            let mut next = restarted(&mut n, &id).await;
++            next.occurs(AGENT, 1).await;
++            next.asked(0).await;
++        }
++    }
++
++    /// The next start on `n`'s root, its store another handle on the same file, holding `id` again as
++    /// row D16 will.
++    async fn restarted(n: &mut Node, id: &IncidentId) -> Node {
++        let dir = std::mem::replace(&mut n.dir, tempfile::tempdir().unwrap());
++        let next = Node::on(dir).await;
++        let store = HealStore::of(Some(next.svc.clone()), next.dir.path());
++        let stored = store.incident(id).unwrap().unwrap();
++        stored.adopt(&mut Table::of(&next.api).lock()).unwrap();
++        next
++    }
++
++    /// §5.2, §3.4: the record says whose the task is. Row D15's own write of the incident keeps it, so
++    /// a start that knows nothing else folds the result, and none asks again what was asked.
++    #[tokio::test]
++    async fn a_start_folds_the_task_of_the_run_before_it_and_does_not_ask_again() {
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let id = n.occurs(KB, 1).await;
++        n.asked(1).await;
++        assert_ne!(n.incident(&id).opened().seq(), 0, "written");
++        n.occurs(KB, 1).await;
++        let store = HealStore::of(Some(n.svc.clone()), n.dir.path());
++        let done = store.record(&Table::of(&n.api), std::slice::from_ref(&id));
++        assert_eq!(
++            (done.written, n.stored(&id)["count"].as_u64()),
++            (1, Some(2))
++        );
++        assert_eq!(n.stored(&id)["t1"]["id"], "task-1");
++
++        let mut next = restarted(&mut n, &id).await;
++        next.occurs(KB, 1).await;
++        next.asked(0).await;
++        assert_eq!(next.tasks(), (0, 0));
++        // what another release put beside it stays
++        let mut later = next.stored(&id);
++        later["later"] = 7.into();
++        let later = later.to_string();
++        let ns = Kind::Incident.ns();
++        next.svc
++            .put(ns, id.as_str(), "open", later.as_bytes())
++            .unwrap();
++        next.spool("task-1", &chosen("b", &[]));
++        assert_eq!(spool::sweep_with(&next.svc, next.dir.path()).folded, 1);
++        assert_eq!(next.stored(&id)["later"], 7);
++        assert_eq!(next.incident(&id).diagnosis().unwrap().cause_id(), "b");
++        assert_eq!(next.stored(&id)["diagnosis"]["cause_id"], "b");
++        assert_eq!(
++            (next.stored(&id)["count"].as_u64(), next.proposals()),
++            (Some(3), 0)
++        );
++    }
++
++    /// G21 (5): one at a time, the next one at the end of the one before.
++    #[tokio::test]
++    async fn two_incidents_are_asked_one_at_a_time() {
++        let mut n = Node::new(&[(KB, &TWO), (AGENT, &TWO)]).await;
++        let gate = Arc::clone(&n.agent.gate);
++        let held = gate.lock().await;
++        let first = n.occurs(KB, 1).await;
++        let second = n.occurs(AGENT, 1).await;
++        until(|| n.agent.asked.lock().unwrap().len() == 1).await;
++        // neither while the request is out nor while the task runs
++        n.read().await;
++        assert_eq!(n.tasks(), (1, 1));
++        drop(held);
++        n.asked(1).await;
++        n.read().await;
++        assert_eq!((n.asked(1).await.len(), n.tasks()), (1, (1, 1)));
++        assert!(diagnosing(&n.api, &first) && !diagnosing(&n.api, &second));
++        // one that fails with no result frees the slot too
++        let failed = json!({"task_id": "task-1", "error": "x"});
++        spool::on_event(&n.svc, n.dir.path(), "task.failed", Some(&failed));
++        assert_eq!(n.asked(2).await[1]["incident"]["id"], json!(second));
++        assert_eq!(n.tasks(), (1, 0));
++        n.ends("task-2", &chosen("a", &[]));
++        assert!(n.incident(&second).diagnosis().is_some());
++        assert!(unable_to_diagnose(&n.incident(&first)));
++        n.occurs(KB, 1).await;
++        assert_eq!((n.asked(2).await.len(), n.tasks()), (2, (0, 0)));
++    }
++
++    /// G21 (9), §5.1 and §5.3.
++    #[tokio::test]
++    async fn with_no_cause_satisfied_all_are_offered_and_what_is_chosen_only_advises() {
++        for (cause, held, unable) in [
++            ("half", 500, false),
++            ("rare", 0, false),
++            ("unknown", 0, true),
++        ] {
++            let mut n = Node::new(&[(KB, &NONE)]).await;
++            let id = n.occurs(KB, 1).await;
++            assert_eq!(offered(&n.asked(1).await[0]), ["half", "rare", "unknown"]);
++            n.ends("task-1", &chosen(cause, &[]));
++            let i = n.incident(&id);
++            let d = i.diagnosis().unwrap();
++            let sure = d.confidence();
++            assert_eq!(d.cause_id(), cause);
++            assert_eq!(
++                (sure.checks_satisfied(), sure.agreement()),
++                (held, Agreement::ModelOnly)
++            );
++            assert!(advises_only(d));
++            assert_eq!(unable_to_diagnose(&i), unable, "{cause}");
++        }
++    }
++
++    /// G21 (10), §3.5: a flapping child whose log line differs on every run buys one request,
++    /// answered or not.
++    #[tokio::test]
++    async fn ten_open_and_close_cycles_make_one_request() {
++        for answered in [true, false] {
++            let mut n = Node::new(&[(AGENT, &TWO)]).await;
++            for k in 0..10 {
++                n.log(&format!("run {k} is over\n"));
++                let id = n.occurs(AGENT, 1).await;
++                n.asked(1).await;
++                if answered && k == 3 {
++                    n.ends("task-1", &chosen("a", &["log"]));
++                }
++                n.close(&id, Closing::SelfRecovered).await;
++                let found = n.incident(&id).diagnosis().is_some();
++                assert_eq!(found, answered && k >= 3, "{k}");
++            }
++            // evidence that moved is another question
++            n.log("thread main panicked at x\n");
++            n.occurs(AGENT, 1).await;
++            if !answered {
++                n.ends("task-1", &chosen("a", &[]));
++            }
++            n.read().await;
++            n.asked(2).await;
++        }
++    }
++
++    /// §5.1, §4.1 rules 2 and 4, §2.1, §3.3 rule 5: every state in which nothing is asked, and that
++    /// the question is still asked once a state that passes has passed.
++    #[tokio::test]
++    async fn nothing_is_asked_where_nothing_may_be() {
++        type Set = fn(&Node, bool);
++        let passes: [(&str, Set); 4] = [
++            ("model", |n, on| n.live(true, !on)),
++            ("agent", |n, on| n.live(!on, true)),
++            ("full", |n, on| {
++                n.svc.set_full(Class::Heal, on);
++            }),
++            ("closed", |n, on| {
++                let shut = Arc::new(NodeState::without_key(n.dir.path(), "no identity"));
++                n.api.insert_ext(if on {
++                    StateService::of(shut)
++                } else {
++                    n.svc.clone()
++                });
++            }),
++        ];
++        for (what, set) in passes {
++            let mut n = Node::new(&[(KB, &TWO)]).await;
++            set(&n, true);
++            let id = n.occurs(KB, 1).await;
++            n.asked(0).await;
++            assert_eq!(n.tasks(), (0, 1), "{what}");
++            assert!(unable_to_diagnose(&n.incident(&id)) && !diagnosing(&n.api, &id));
++            set(&n, false);
++            n.read().await;
++            assert_eq!(n.asked(1).await.len(), 1, "{what}");
++        }
++        // under `observe` a question that waited goes too
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        n.live(true, false);
++        n.occurs(KB, 1).await;
++        assert_eq!(n.tasks(), (0, 1));
++        let api = Arc::clone(&n.api);
++        std::fs::create_dir_all(api.layout.state_dir()).unwrap();
++        let autonomy = |to| {
++            let set = |s: &mut HealSettings| s.set(Setting::Autonomy(to)).map(drop);
++            super::super::settings(&api).update(set).unwrap();
++        };
++        autonomy(Autonomy::Observe);
++        n.live(true, true);
++        n.read().await;
++        n.asked(0).await;
++        assert_eq!(n.tasks(), (0, 0));
++        autonomy(Autonomy::Diagnose);
++        n.occurs(KB, 1).await;
++        n.asked(1).await;
++        // no model on the node, no playbook, one cause satisfied: no question is held
++        for (causes, model) in [(&TWO[..], false), (&[], true), (&TWO[..1], true)] {
++            let playbooks = [(KB, causes)];
++            let mut n = Node::new(&playbooks[..usize::from(!causes.is_empty())]).await;
++            if !model {
++                n.rows(&Tick::default());
++            }
++            n.occurs(KB, 1).await;
++            n.asked(0).await;
++            assert_eq!(n.tasks(), (0, 0));
++        }
++    }
++
++    #[tokio::test]
++    async fn a_start_fact_makes_no_request() {
++        let facts = [
++            (1, "111d", "unclean_exit"),
++            (1, "111d", "watchdog_kill"),
++            (1, "updater", "update_reverted"),
++        ];
++        let mut n = Node::new(&facts.map(|f| (f, &TWO[..]))).await;
++        for of in facts {
++            let id = n.occurs(of, 1).await;
++            // evaluated: its two causes stand
++            assert_eq!(n.incident(&id).checks().len(), 3);
++        }
++        n.asked(0).await;
++        assert_eq!(n.tasks(), (0, 0));
++    }
++
++    #[test]
++    fn what_may_be_a_secret_is_taken_out_of_a_line() {
++        for (line, want) in [
++            ("token=abc123 port 80", "token=[redacted] port 80"),
++            (
++                r#"{"token": "abc", "n": 3}"#,
++                r#"{"token": "[redacted]", "n": 3}"#,
++            ),
++            ("GET /x?api_token=s3&n=1", "GET /x?api_token=[redacted]&n=1"),
++            (
++                "run --token hunter2 --port 80",
++                "run --token [redacted] --port 80",
++            ),
++            ("Authorization: Bearer abc def", "Authorization [redacted]"),
++            ("password is correct horse", "password [redacted]"),
++            (
++                "the recovery phrase: one two three",
++                "the recovery [redacted]",
++            ),
++            ("AWS_SECRET=x y", "AWS_SECRET [redacted]"),
++            (
++                "dial http://me:pw@host:1/x failed",
++                "dial http://[redacted]@host:1/x failed",
++            ),
++            (
++                "key 9f86d081884c7d659a2feaa0c55ad015 bad",
++                "key [redacted] bad",
++            ),
++            ("got q83vEjRWeJCrze8SNFZ4kA== back", "got [redacted]== back"),
++            ("bad password", "bad password"),
++            (
++                "exit 1: failed to allocate 4096 bytes",
++                "exit 1: failed to allocate 4096 bytes",
++            ),
++            (
++                "no file /root/models/current/m.gguf",
++                "no file /root/models/current/m.gguf",
++            ),
++        ] {
++            assert_eq!(redact(line), want);
++        }
++        // nothing a program prints makes it panic or grow without a bound
++        for line in [
++            "",
++            "=",
++            "token",
++            "token=",
++            "key:é",
++            "://",
++            "a://@",
++            "é://é@é token = é",
++        ] {
++            assert!(redact(line).len() < 64, "{line}");
++        }
++    }
++
++    /// §3.5: one line of the child's log, the one a check matched, else its last, never its secrets
++    /// nor more than 512 bytes; and only for that.
++    #[tokio::test]
++    async fn the_task_carries_one_line_of_the_childs_log_without_its_secrets() {
++        let long = "é ".repeat(400);
++        for (log, want) in [
++            ("one\ntwo\n\n", "two"),
++            ("thread panicked at 7\nlater\n", "thread panicked at 7"),
++            (
++                "x\npanicked at token=hunter2, sorry\n",
++                "panicked at token=[redacted], sorry",
++            ),
++            ("\u{1b}[31mred\u{202e} line\n", "red line"),
++            (long.as_str(), ""),
++        ] {
++            let mut n = Node::new(&[(AGENT, &TWO)]).await;
++            n.log(log);
++            n.occurs(AGENT, 1).await;
++            let asked = n.asked(1).await.remove(0);
++            assert!(!asked.to_string().contains("hunter2"));
++            let evidence = asked["incident"]["evidence"].as_array().unwrap();
++            let last = evidence.last().unwrap();
++            let shown = last["excerpt"].as_str().unwrap();
++            if want.is_empty() {
++                let whole = shown.trim_end_matches('…');
++                assert!((400..=512).contains(&shown.len()) && long.starts_with(whole));
++            } else {
++                assert_eq!(shown, want);
++            }
++            let is =
++                json!({"id": "log", "kind": "child_log_tail", "ref": "agent", "excerpt": shown});
++            assert_eq!((last, evidence.len()), (&is, 1));
++            // it may be cited, and what is stored names it only
++            n.ends("task-1", &chosen("a", &["log"]));
++            let stored = n.stored(&n.incident_ids()[0]);
++            assert!(!stored.to_string().contains("sorry"));
++            assert_eq!(stored["t1"]["evidence"], json!(["log"]));
++            assert_eq!(stored["diagnosis"]["cause_id"], "a");
++        }
++        // another incident reads no log
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        n.log("last words\n");
++        n.occurs(KB, 1).await;
++        assert_eq!(n.asked(1).await[0]["incident"]["evidence"], json!([]));
++    }
++
++    impl Node {
++        fn incident_ids(&self) -> Vec<IncidentId> {
++            let table = Table::of(&self.api);
++            let table = table.lock();
++            table.iter().map(|i| i.id().clone()).collect()
++        }
++    }
++
++    /// The contract takes eight: the line has its place, the oldest entry gives way.
++    #[test]
++    fn a_task_shows_eight_pieces_of_evidence_at_most() {
++        let mut table = Incidents::new();
++        let fp = Fingerprint::of("agent", CHILD_EXIT).unwrap();
++        for group in ["a", "b", "c", "d", "e", "f", "g", "h"] {
++            let of = NewEvidence::counters(group, &[("n", 1)]);
++            let once = Occurrence::once(Mark::now(1)).with(of);
++            table.observe(fp.clone(), once).unwrap();
++        }
++        let i = table.find(&fp).unwrap();
++        for line in [
++            None,
++            Some((LogChild::of(ServiceId::Agent).unwrap(), "x".into())),
++        ] {
++            let ask = Ask {
++                incident: i.id().clone(),
++                on: None,
++                mode: Mode::Diagnose,
++                causes: Vec::new(),
++                line: line.clone(),
++                turn: Turn::Waiting,
++            };
++            let (task, ids) = request(i, &ask);
++            let shown = task["incident"]["evidence"].as_array().unwrap();
++            let named: Vec<&str> = shown.iter().map(|e| e["id"].as_str().unwrap()).collect();
++            assert_eq!(named, ids);
++            assert_eq!((i.evidence().len(), ids.len()), (8, 8));
++            assert_eq!(shown[0]["ref"], if line.is_some() { "b" } else { "a" });
++            assert_eq!(ids.last().unwrap() == LINE_ID, line.is_some());
++        }
++    }
++
++    /// No retry loop: one that reached nobody is asked at the next occurrence, one the agent refused
++    /// or answered with nothing it can use is not.
++    #[tokio::test]
++    async fn a_request_is_not_repeated_by_itself() {
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let at = n.api.ext::<Arc<RelayConfig>>().unwrap();
++        let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base = Some(format!("http://{}", nobody.local_addr().unwrap()));
++        drop(nobody);
++        n.api.insert_ext(Arc::new(RelayConfig {
++            base,
++            ..RelayConfig::default()
++        }));
++        n.occurs(KB, 1).await;
++        n.asked(0).await;
++        n.api.insert_ext(at);
++        for _ in 0..3 {
++            n.read().await;
++        }
++        assert_eq!((n.asked(0).await.len(), n.tasks()), (0, (0, 0)));
++        *n.agent.refuses.lock().unwrap() = Some(StatusCode::TOO_MANY_REQUESTS);
++        let id = n.occurs(KB, 1).await;
++        n.asked(1).await;
++        *n.agent.refuses.lock().unwrap() = None;
++        for _ in 0..3 {
++            n.occurs(KB, 1).await;
++        }
++        assert_eq!((n.asked(1).await.len(), n.tasks()), (1, (0, 0)));
++        let ns = Kind::Incident.ns();
++        assert!(n.svc.get(ns, id.as_str()).unwrap().is_none());
++    }
++
++    /// The agent may be done before its answer to the request is read here.
++    #[tokio::test]
++    async fn a_result_that_comes_before_its_tasks_id_waits_for_it() {
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let gate = Arc::clone(&n.agent.gate);
++        let held = gate.lock().await;
++        let id = n.occurs(KB, 1).await;
++        until(|| n.agent.asked.lock().unwrap().len() == 1).await;
++        n.spool("task-1", &chosen("a", &[]));
++        n.event("task-1");
++        let left = spool::Kind::Proposal.path(n.dir.path(), "prop-task-1");
++        assert!(left.exists() && n.proposals() == 0);
++        drop(held);
++        n.asked(1).await;
++        until(|| !left.exists()).await;
++        assert!(n.incident(&id).diagnosis().is_some());
++        assert_eq!((n.proposals(), n.tasks()), (0, (0, 0)));
++    }
++
++    /// §4.1 rule 4: what comes while `heal` is full is folded after it, and before the next question.
++    #[tokio::test]
++    async fn a_result_that_heal_has_no_room_for_is_folded_later() {
++        let mut n = Node::new(&[(KB, &TWO), (AGENT, &TWO)]).await;
++        let id = n.occurs(KB, 1).await;
++        n.occurs(AGENT, 1).await;
++        n.asked(1).await;
++        n.svc.set_full(Class::Heal, true);
++        n.spool("task-1", &chosen("a", &[]));
++        n.event("task-1");
++        let left = spool::Kind::Proposal.path(n.dir.path(), "prop-task-1");
++        assert!(left.exists() && n.incident(&id).diagnosis().is_none());
++        assert_eq!(
++            (n.asked(1).await.len(), n.tasks(), n.proposals()),
++            (1, (0, 1), 0)
++        );
++        n.svc.set_full(Class::Heal, false);
++        n.read().await;
++        n.asked(2).await;
++        assert!(!left.exists() && n.incident(&id).diagnosis().is_some());
++    }
++
++    /// §14.2, §3.4: what a person said, and evidence that moved, stand over a late answer.
++    #[tokio::test]
++    async fn an_answer_to_a_question_that_is_over_changes_nothing() {
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let id = n.occurs(KB, 1).await;
++        n.asked(1).await;
++        n.close(&id, Closing::Dismissed).await;
++        n.ends("task-1", &chosen("a", &[]));
++        assert!(n.incident(&id).diagnosis().is_none());
++        assert_eq!(n.stored(&id)["t1"]["end"], "discarded");
++        assert_eq!(n.stored(&id)["outcome"], "dismissed");
++
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let id = n.occurs(KB, 1).await;
++        n.asked(1).await;
++        // all three are satisfied now
++        n.occurs(KB, 1000).await;
++        n.ends("task-1", &chosen("a", &[]));
++        assert!(n.incident(&id).diagnosis().is_none());
++        n.read().await;
++        assert_eq!(offered(&n.asked(2).await[1]), ["a", "b", "c"]);
++        n.ends("task-2", &chosen("c", &[]));
++        assert_eq!(n.incident(&id).diagnosis().unwrap().cause_id(), "c");
++    }
++
++    /// §5.2: a person's two questions, through the one slot; an explanation is text, whatever it says.
++    #[tokio::test]
++    async fn a_person_asks_for_words_or_asks_again() {
++        let mut n = Node::new(&[(KB, &TWO)]).await;
++        let id = n.occurs(KB, 1).await;
++        n.asked(1).await;
++        let busy = ask(&n.api, &id, Mode::Explain).await;
++        assert_eq!(busy, Err(NotAsked::Busy));
++        n.ends("task-1", &chosen("a", &[]));
++        assert_eq!(ask(&n.api, &id, Mode::Explain).await, Ok("task-2".into()));
++        assert!(!diagnosing(&n.api, &id) && n.tasks() == (1, 0));
++        let asked = n.asked(2).await.remove(1);
++        assert_eq!(
++            (&asked["narrative"], &asked["causes"]),
++            (&json!(true), &Value::Null)
++        );
++        assert_eq!(asked["incident"]["diagnosis"], json!({"cause_id": "a"}));
++        let said = chosen("b", &[]) + "\u{1b} run\trm";
++        n.ends("task-2", &said);
++        let i = n.incident(&id);
++        let words = i.explanation().unwrap();
++        assert_eq!(
++            (words.task_id(), words.text()),
++            ("task-2", &*said.replace('\u{1b}', ""))
++        );
++        assert_eq!(i.diagnosis().unwrap().cause_id(), "a");
++        assert_eq!(n.stored(&id)["explanation"]["task_id"], "task-2");
++
++        assert_eq!(ask(&n.api, &id, Mode::Diagnose).await, Ok("task-3".into()));
++        n.ends("task-3", &chosen("b", &[]));
++        assert_eq!(n.incident(&id).diagnosis().unwrap().cause_id(), "b");
++        n.svc.set_full(Class::Heal, true);
++        assert_eq!(ask(&n.api, &id, Mode::Diagnose).await, Err(NotAsked::Full));
++        assert_eq!(n.proposals(), 0);
++
++        // a start that holds no question makes it anew, and keeps it while no agent runs
++        let mut next = restarted(&mut n, &id).await;
++        next.live(false, true);
++        next.api.dash.write().unwrap().intelligence.agent = ChildDisplay::Backoff;
++        let unreached = ask(&next.api, &id, Mode::Explain).await;
++        assert!(matches!(unreached, Err(NotAsked::Unreached(_))));
++        next.close(&id, Closing::SelfRecovered).await;
++        assert_eq!(
++            ask(&next.api, &id, Mode::Diagnose).await,
++            Err(NotAsked::NoQuestion)
++        );
++        // all three are satisfied now: the answer held is of another question
++        next.occurs(KB, 1000).await;
++        let unreached = ask(&next.api, &id, Mode::Diagnose).await;
++        assert!(matches!(unreached, Err(NotAsked::Unreached(_))));
++        assert_eq!(next.tasks(), (0, 1));
++        next.api.dash.write().unwrap().intelligence.agent = ChildDisplay::Running;
++        next.live(true, true);
++        next.read().await;
++        assert_eq!(offered(&next.asked(1).await[0]), ["a", "b", "c"]);
++    }
++
++    /// §5.1: T0 looks again first, and where it finds the one cause now no model is asked.
++    #[tokio::test]
++    async fn what_t0_settles_when_a_person_asks_again_is_no_question() {
++        let mut n = Node::new(&[(KB, &NONE)]).await;
++        let id = n.occurs(KB, 1).await;
++        n.asked(1).await;
++        n.ends("task-1", &chosen("unknown", &[]));
++        write_playbook(n.dir.path(), KB, &TWO[..1]);
++        // the playbooks of a run are those it scanned: read by the next
++        let next = restarted(&mut n, &id).await;
++        assert_eq!(
++            ask(&next.api, &id, Mode::Diagnose).await,
++            Err(NotAsked::NoQuestion)
++        );
++        let i = next.incident(&id);
++        assert_eq!(i.diagnosis().unwrap().by(), DiagnosedBy::T0);
++        next.asked(0).await;
++    }
++}
+diff --git a/1-bootstrap/crates/node111/src/daemon/state/spool.rs b/1-bootstrap/crates/node111/src/daemon/state/spool.rs
+index 68e219c..2c26a47 100644
+--- a/1-bootstrap/crates/node111/src/daemon/state/spool.rs
++++ b/1-bootstrap/crates/node111/src/daemon/state/spool.rs
+@@ -34,6 +34,12 @@
+ //! device and inode). A crash between the commit and the unlink leaves the file, and its next take
+ //! finds the id in the store, writes nothing and unlinks it ([`Taken::Repeated`]).
+ //!
++//! **A model task's result** (Layer 9 §5.2 "The fold"; its row D23): a `kind: diagnose` proposal
++//! whose `task_id` names a task `111d` asked about an incident goes into that incident instead
++//! ([`into_incident`]), by the same rule: one `put` into `heal/incidents` committed `FULL`, then the
++//! unlink. It never enters `agent/proposals`. While the `heal` class is `full` the file stays for the
++//! next sweep, and the sweep goes on ([`Taken::Stays`]).
++//!
+ //! **What stays** (§2.4 rules 3 and 4): a `running` task stays in `tasks/` (its terminal event, or
+ //! the next sweep that finds it finished, takes it); a file that does not parse (or that is no
+ //! regular file, a link, larger than [`MAX_FILE`], a proposal of a kind or a task in a state this
+@@ -68,6 +74,7 @@
+ use super::legacy;
+ use super::service::{ServiceError, StateService, DECISIONS_NS, PROPOSALS_NS, SPOOL};
+ use crate::daemon::dashboard::api_v1::proposals::KINDS;
++use crate::daemon::heal::diagnose::t1::{self, Folded};
+ use crate::daemon::DaemonLayout;
+ use serde::Deserialize;
+ use serde_json::Value;
+@@ -181,8 +188,12 @@ pub enum Taken {
+     /// The store held its id already (a crash between commit and unlink, or a second take of the
+     /// same file): nothing written, the file unlinked.
+     Repeated,
+-    /// Taken before in this run and not unlinked: the legacy import left it ([`keep_standing`]).
+-    /// Nothing read, nothing written.
++    /// Folded into its incident and not into [`PROPOSALS_NS`], then unlinked ([`into_incident`]):
++    /// the `seq` committed `FULL`, `None` when a take before this one had committed it.
++    Folded(Option<i64>),
++    /// Taken before in this run and not unlinked: the legacy import left it ([`keep_standing`]);
++    /// nothing read. Or a model task's result that cannot be folded yet ([`into_incident`]).
++    /// Nothing written.
+     Stays,
+     /// A `running` task: it stays in `tasks/` (§2.4 rule 3).
+     Running,
+@@ -201,7 +212,9 @@ pub struct Swept {
+     pub ingested: u64,
+     /// Files whose id the store held already, unlinked with nothing written (the same but).
+     pub repeated: u64,
+-    /// Files taken before in this run that [`keep_standing`] holds.
++    /// Files folded into their incidents, each then unlinked (the same but).
++    pub folded: u64,
++    /// Files left as [`Taken::Stays`].
+     pub stays: u64,
+     /// Running tasks left in `tasks/`.
+     pub running: u64,
+@@ -544,6 +557,22 @@ fn decided_before(svc: &StateService, root: &Path, id: &str) -> Result<bool, Ser
+     Ok(legacy::decision_waits(root, id) && svc.get(DECISIONS_NS, id)?.is_none())
+ }
+ 
++/// The result of a task `111d` asked about an incident, folded into it and committed (module doc);
++/// `None` for any other proposal, which is ingested.
++fn into_incident(svc: &StateService, root: &Path, id: &str, bytes: &[u8]) -> Option<Taken> {
++    let p: ProposalFile = serde_json::from_slice(bytes).ok()?;
++    let task = p.task_id.filter(|_| p.kind == "diagnose")?;
++    if !super::service::valid_id(&task) {
++        return None;
++    }
++    match t1::fold(svc, root, id, &task, &p.body) {
++        Folded::NotOurs => None,
++        Folded::Stays => Some(Taken::Stays),
++        Folded::Done(seq) => Some(Taken::Folded(seq)),
++        Folded::Failed(e) => Some(Taken::Kept(e.to_string())),
++    }
++}
++
+ /// Take one spool file (§2.4 rules 2 to 4): read, parse, ingest by id `FULL`, then unlink, but one
+ /// of `held`; see [`Taken`] for what stays. `known`: what it was left as before, so an unchanged
+ /// one is not read again. Also the stamp it was read at. `id` must be a valid id (checked again
+@@ -585,11 +614,22 @@ fn take(
+             Err(e) => return (Taken::Kept(e.to_string()), Some(stamp)),
+         }
+     }
+-    let taken = match svc.ingest(kind.ns(), id, state, &bytes) {
+-        Ok(Some(seq)) => Taken::Ingested(seq),
+-        Ok(None) => Taken::Repeated,
+-        Err(e) => return (Taken::Kept(e.to_string()), Some(stamp)),
++    let folded = match kind {
++        Kind::Proposal => into_incident(svc, root, id, &bytes),
++        Kind::Task => None,
++    };
++    let taken = match folded {
++        Some(taken @ (Taken::Stays | Taken::Kept(_))) => return (taken, Some(stamp)),
++        Some(taken) => taken,
++        None => match svc.ingest(kind.ns(), id, state, &bytes) {
++            Ok(Some(seq)) => Taken::Ingested(seq),
++            Ok(None) => Taken::Repeated,
++            Err(e) => return (Taken::Kept(e.to_string()), Some(stamp)),
++        },
+     };
++    if kind == Kind::Task {
++        t1::ended(root, id);
++    }
+     if !held.contains_key(&stamp.file()) {
+         unlink_read(&path, stamp);
+     }
+@@ -620,7 +660,9 @@ fn take_noted(
+     let running = taken == Taken::Running;
+     if !running && !matches!(taken, Taken::Unreadable(_)) {
+         seen.forget(kind, id);
+-        if let (Taken::Ingested(_) | Taken::Repeated, Some(stamp)) = (&taken, stamp) {
++        if let (Taken::Ingested(_) | Taken::Repeated | Taken::Folded(_), Some(stamp)) =
++            (&taken, stamp)
++        {
+             if let Some(held) = seen.held.get_mut(&stamp.file()) {
+                 *held = Some(stamp);
+             }
+@@ -725,6 +767,10 @@ pub fn sweep_with(svc: &StateService, root: &Path) -> Swept {
+                         out.repeated += 1;
+                         seen.forget(kind, id);
+                     }
++                    Taken::Folded(_) => {
++                        out.folded += 1;
++                        seen.forget(kind, id);
++                    }
+                     Taken::Stays => out.stays += 1,
+                     Taken::Absent => seen.forget(kind, id),
+                     Taken::Kept(e) => {
+@@ -816,6 +862,10 @@ pub fn on_event(
+                 break;
+             }
+         }
++        // its end is known from the event, whatever became of its file
++        if let Some(task) = named("task_id").filter(|_| kind.starts_with("task.")) {
++            t1::ended(root, &task);
++        }
+         spool.count.store(seen.count(), SeqCst);
+         out
+     })
+@@ -837,6 +887,8 @@ mod tests {
+     use super::super::service::Class;
+     use super::super::{db_path, Durability, NodeState, StateError};
+     use super::*;
++    use crate::daemon::heal::diagnose::t1::tests::out;
++    use crate::daemon::heal::incident::IncidentId;
+     use mesh111::keys::ModeS;
+     use serde_json::json;
+     use std::cell::Cell;
+@@ -1552,6 +1604,169 @@ mod tests {
+         assert!(files(t.path(), Kind::Proposal).is_empty());
+     }
+ 
++    /// The result of the model task `task`, choosing the cause its record offers.
++    fn result(id: &str, task: &str) -> Vec<u8> {
++        serde_json::to_vec(&json!({
++            "schema": 1, "id": id, "node_id": null, "task_id": task, "kind": "diagnose",
++            "title": "t", "body": r#"{"cause_id": "a", "evidence": []}"#, "created_at": "x",
++        }))
++        .unwrap()
++    }
++
++    /// The incident `id`'s record: its `seq`, and its diagnosis' cause.
++    fn cause(svc: &StateService, id: &IncidentId) -> (i64, Option<String>) {
++        let r = svc.get("heal/incidents", id.as_str()).unwrap().unwrap();
++        let record: Value = serde_json::from_slice(&r.body).unwrap();
++        let cause = record["diagnosis"]["cause_id"].as_str();
++        (r.seq, cause.map(str::to_string))
++    }
++
++    /// Layer 9 §5.2: a model task's result is its incident's, by a sweep as by its event, and never
++    /// a proposal; one that names no task on the record is one, as is one of another kind.
++    #[test]
++    fn a_model_tasks_result_goes_into_its_incident_and_never_into_the_proposals() {
++        for by_event in [true, false] {
++            let t = tempfile::tempdir().unwrap();
++            let svc = service(t.path());
++            let id = out(&svc, "task-m");
++            spool(
++                t.path(),
++                Kind::Proposal,
++                "prop-m",
++                &result("prop-m", "task-m"),
++            );
++            spool(
++                t.path(),
++                Kind::Task,
++                "task-m",
++                &task("task-m", "done", Some("prop-m")),
++            );
++            let swept = if by_event {
++                let done = json!({"task_id": "task-m", "proposal_id": "prop-m"});
++                let out = on_event(&svc, t.path(), "task.done", Some(&done));
++                let taken = [&out[0].2, &out[1].2];
++                assert!(matches!(
++                    taken,
++                    [Taken::Folded(Some(_)), Taken::Ingested(_)]
++                ));
++                Swept::default()
++            } else {
++                sweep_with(&svc, t.path())
++            };
++            assert_eq!(swept.folded, u64::from(!by_event));
++            assert_eq!(cause(&svc, &id).1.as_deref(), Some("a"));
++            assert_eq!(stored(&svc, Kind::Proposal, "prop-m"), None);
++            assert!(files(t.path(), Kind::Proposal).is_empty());
++            assert!(files(t.path(), Kind::Task).is_empty());
++
++            let mut chat: Value = serde_json::from_slice(&result("prop-c", "task-m")).unwrap();
++            chat["kind"] = "chat".into();
++            let chat = serde_json::to_vec(&chat).unwrap();
++            for (id, bytes) in [("prop-o", result("prop-o", "task-o")), ("prop-c", chat)] {
++                spool(t.path(), Kind::Proposal, id, &bytes);
++                assert_eq!(sweep_with(&svc, t.path()).ingested, 1);
++                assert_eq!(stored(&svc, Kind::Proposal, id).unwrap().0, UNDECIDED);
++            }
++        }
++    }
++
++    /// §2.4 rule 2: committed, then unlinked. A commit that fails leaves the file and the record as
++    /// they were; a kill between the two leaves the file, whose next take writes nothing.
++    #[test]
++    fn the_fold_is_committed_before_the_file_goes() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let id = out(&svc, "task-m");
++        let before = cause(&svc, &id);
++        let bytes = result("prop-m", "task-m");
++        spool(t.path(), Kind::Proposal, "prop-m", &bytes);
++        let sql = |sql: &str| {
++            svc.store()
++                .write(Durability::Full, |w| -> Result<(), StateError> {
++                    Ok(w.tx().execute_batch(sql)?)
++                })
++                .unwrap();
++        };
++        for when in ["INSERT", "UPDATE"] {
++            sql(&format!(
++                "CREATE TRIGGER fail_{when} BEFORE {when} ON records \
++                 WHEN NEW.ns = 'heal/incidents' \
++                 BEGIN SELECT RAISE(ABORT, 'disk full'); END"
++            ));
++        }
++        assert!(sweep_with(&svc, t.path()).store_failed);
++        assert_eq!(files(t.path(), Kind::Proposal), ["prop-m.json"]);
++        assert_eq!(cause(&svc, &id), before);
++        sql("DROP TRIGGER fail_INSERT; DROP TRIGGER fail_UPDATE");
++        assert_eq!(sweep_with(&svc, t.path()).folded, 1);
++        let after = cause(&svc, &id);
++        assert!(after.0 > before.0 && after.1.is_some());
++
++        spool(t.path(), Kind::Proposal, "prop-m", &bytes);
++        let next = service(t.path());
++        assert_eq!(sweep_with(&next, t.path()).folded, 1);
++        assert_eq!(cause(&next, &id), after, "nothing is written again");
++        assert!(files(t.path(), Kind::Proposal).is_empty());
++        assert_eq!(stored(&next, Kind::Proposal, "prop-m"), None);
++    }
++
++    /// An incident another release wrote takes nothing and is left as it is; neither it nor the file
++    /// holds up the files behind it.
++    #[test]
++    fn a_result_for_an_incident_this_build_cannot_read_ends_no_sweep() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let id = out(&svc, "task-m");
++        let r = svc.get("heal/incidents", id.as_str()).unwrap().unwrap();
++        let mut record: Value = serde_json::from_slice(&r.body).unwrap();
++        record["severity"] = "mauve".into();
++        let body = serde_json::to_vec(&record).unwrap();
++        svc.put("heal/incidents", id.as_str(), "open", &body)
++            .unwrap();
++        spool(
++            t.path(),
++            Kind::Proposal,
++            "prop-m",
++            &result("prop-m", "task-m"),
++        );
++        spool(t.path(), Kind::Proposal, "prop-z", &proposal("prop-z", "x"));
++        let swept = sweep_with(&svc, t.path());
++        assert_eq!((swept.folded, swept.ingested), (1, 1));
++        assert!(!swept.store_failed && files(t.path(), Kind::Proposal).is_empty());
++        assert_eq!(stored(&svc, Kind::Proposal, "prop-m"), None);
++        let after = svc.get("heal/incidents", id.as_str()).unwrap().unwrap();
++        assert_eq!(after.body, body);
++    }
++
++    /// Layer 9 §4.1 rule 4: while `heal` is full the file stays, alone, for the next sweep.
++    #[test]
++    fn a_result_stays_while_heal_is_full() {
++        let t = tempfile::tempdir().unwrap();
++        let svc = service(t.path());
++        let id = out(&svc, "task-m");
++        spool(
++            t.path(),
++            Kind::Proposal,
++            "prop-m",
++            &result("prop-m", "task-m"),
++        );
++        spool(t.path(), Kind::Proposal, "prop-z", &proposal("prop-z", "x"));
++        svc.set_full(Class::Heal, true);
++        for ingested in [1, 0] {
++            let swept = sweep_with(&svc, t.path());
++            assert_eq!(
++                (swept.ingested, swept.stays, swept.folded),
++                (ingested, 1, 0)
++            );
++            assert_eq!((swept.unreadable, unreadable(t.path())), (0, 0));
++            assert_eq!(files(t.path(), Kind::Proposal), ["prop-m.json"]);
++            assert_eq!(stored(&svc, Kind::Proposal, "prop-m"), None);
++        }
++        svc.set_full(Class::Heal, false);
++        assert_eq!(sweep_with(&svc, t.path()).folded, 1);
++        assert!(cause(&svc, &id).1.is_some() && files(t.path(), Kind::Proposal).is_empty());
++    }
++
+     /// G13 (16), §2.2 rule 8: with the store unavailable nothing is ingested and the files stay:
+     /// closed for the run (no key), nothing is even read; an open that fails (here `node/` is a
+     /// file) ends the sweep at its first file.

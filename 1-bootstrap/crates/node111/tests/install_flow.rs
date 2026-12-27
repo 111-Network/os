@@ -192,7 +192,6 @@ fn script(
     hostname_only_loopback: bool,
 ) -> Vec<(String, Output)> {
     let root = layout.root.to_string_lossy().into_owned();
-    let state = layout.state_dir().to_string_lossy().into_owned();
     let cache = format!("{root}/cache/packages");
     let lock = format!("{cache}/python/rns-lock.txt");
     let tool = format!("{root}/{}", node111::install::packages::RNS_PIP_VENV);
@@ -231,29 +230,37 @@ fn script(
         ("getent group uucp".into(), out(2, "")), // absent → stripped from unit
         ("usermod -aG dialout node111".into(), out(0, "")),
     ]);
-    for dir in [
-        state.clone(),
-        format!("{state}/staging"),
-        format!("{root}/identity"),
-        format!("{root}/rns"),
-        format!("{root}/venvs"),
-    ] {
-        s.push((format!("chown -R node111:node111 {dir}"), out(0, "")));
+    s.push(("systemctl daemon-reload".into(), out(0, "")));
+    if !user_exists {
+        // a first run: the journal namespace's configuration is new
+        let restart = "systemctl try-restart systemd-journald@111node.service";
+        s.push((restart.into(), out(0, "")));
     }
-    s.push((format!("chmod 0700 {root}/identity"), out(0, "")));
     s.extend([
-        ("systemctl daemon-reload".into(), out(0, "")),
         ("udevadm control --reload".into(), out(0, "")),
         ("udevadm trigger".into(), out(0, "")),
-        (
-            "systemctl enable --now 111node.service 111node-update.path".into(),
-            out(0, ""),
-        ),
     ]);
+    let start = "systemctl enable --now 111node.service 111node-update.path";
+    s.push((start.into(), out(0, "")));
+    if !user_exists {
+        s = restarting(s);
+    }
     if hostname_only_loopback {
         s.push(("hostname -I".into(), out(0, "127.0.0.1\n")));
     }
     s
+}
+
+/// `script` for a run that changes what the daemon starts from: it is restarted.
+fn restarting(mut script: Vec<(String, Output)>) -> Vec<(String, Output)> {
+    let start = script.iter().position(|(c, _)| c.contains("enable --now"));
+    let calls = [
+        "systemctl enable 111node.service 111node-update.path",
+        "systemctl restart 111node-update.path 111node.service",
+    ];
+    let start = start.unwrap();
+    script.splice(start..=start, calls.map(|c| (c.into(), out(0, ""))));
+    script
 }
 
 fn ctx_for<'a>(
@@ -273,6 +280,7 @@ fn ctx_for<'a>(
         manifest_fallback: None,
         health_base: format!("http://127.0.0.1:{}", flow.port),
         probe_204: vec![format!("http://127.0.0.1:{}/204", flow.port)],
+        node_ids: || None,
         check_root: false,
     }
 }
@@ -373,6 +381,12 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
         .path()
         .join("etc/udev/rules.d/99-111-lora.rules")
         .exists());
+    // lab finding 6: the 100M cap where systemd reads it (journald.conf(5): journald@NAMESPACE.conf)
+    let etc_systemd = flow.fs_root.path().join("etc/systemd");
+    let cap = std::fs::read_to_string(etc_systemd.join("journald@111node.conf")).unwrap();
+    assert!(cap.lines().any(|l| l == "SystemMaxUse=100M"), "{cap}");
+    let old = etc_systemd.join("journald.111node.conf");
+    assert!(!old.exists());
     // L2 §13 identity file set with perms (written by id111's atomic writer)
     use std::os::unix::fs::PermissionsExt;
     let id_dir = root.join("identity");
@@ -402,6 +416,9 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
     );
     runner.assert_exhausted();
 
+    // a former installer's file, at the name systemd does not read
+    std::fs::write(&old, cap).unwrap();
+
     // --- idempotent re-run (same release): all steps probe, nothing breaks ---
     let runner2 = MockRunner::new(script(&flow.layout, true, true));
     let ctx2 = ctx_for(&flow, &runner2, &env, false);
@@ -421,6 +438,13 @@ fn happy_path_end_to_end_and_idempotent_rerun() {
             .unwrap();
     assert_eq!(offer["state"], "offered");
     runner2.assert_exhausted();
+    assert!(!old.exists(), "ours at the old name is removed");
+
+    // an operator's own file at that name stays
+    std::fs::write(&old, "[Journal]\nCompress=no\n").unwrap();
+    let runner3 = MockRunner::new(supervise_script(&flow.layout, true));
+    supervise::run(&ctx_for(&flow, &runner3, &env, false), false, false).unwrap();
+    assert!(old.exists());
 }
 
 #[test]
@@ -511,10 +535,68 @@ fn supervise_unit_rendering_is_embedded() {
         "ExecStartPre=+/usr/local/bin/111 update-guard",
         "LogNamespace=111node",
         "ProtectSystem=strict",
-        "StateDirectory=111",
+        "ReadWritePaths=/var/lib/111",
     ] {
         assert!(unit.contains(anchor), "unit missing {anchor}");
     }
+}
+
+/// The part of [`script`] step 7 runs, without the health check after it.
+fn supervise_script(layout: &DaemonLayout, again: bool) -> Vec<(String, Output)> {
+    let all = script(layout, again, false);
+    let step7 = all.iter().position(|(c, _)| c == "id node111").unwrap();
+    all.into_iter().skip(step7).collect()
+}
+
+/// Lab finding 3: `StateDirectory=` in the update unit gave the tree to root and locked the daemon
+/// out, in the daemon's unit it gave root's part to node111 (finding 1). Of what the installer writes,
+/// no unit re-owns anything and both write exactly the node root.
+#[test]
+fn no_installed_unit_re_owns_the_tree() {
+    let flow = setup(None);
+    let env = base_env("debian");
+    let runner = MockRunner::new(supervise_script(&flow.layout, false));
+    let ctx = ctx_for(&flow, &runner, &env, false);
+    std::fs::create_dir_all(flow.layout.state_dir()).unwrap();
+    supervise::run(&ctx, true, false).unwrap();
+    runner.assert_exhausted();
+    let system = flow.fs_root.path().join("etc/systemd/system");
+    let read = |name: &str| std::fs::read_to_string(system.join(name)).unwrap();
+    let values = |text: &str, key: &str| -> Vec<String> {
+        text.lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix(key)?
+                    .strip_prefix('=')
+                    .map(String::from)
+            })
+            .collect()
+    };
+    for name in ["111node.service", "111node-update.service"] {
+        let unit = read(name);
+        assert_eq!(values(&unit, "ReadWritePaths"), ["/var/lib/111"], "{name}");
+        assert_eq!(values(&unit, "ProtectSystem"), ["strict"], "{name}");
+    }
+    let mut seen = 0;
+    for dir in [system.clone(), system.join("111node.service.d")] {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            for owned in ["State", "Cache", "Logs", "Configuration"] {
+                let key = format!("{owned}Directory");
+                assert!(
+                    values(&text, &key).is_empty(),
+                    "{key} in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 4, "two services, the path unit, the drop-in");
 }
 
 const MESHMUD: &[u8] = b"meshmud v1.0.0 linux/amd64 static";
@@ -585,6 +667,7 @@ fn stage_ctx<'a>(
         manifest_fallback: None,
         health_base: String::new(),
         probe_204: Vec::new(),
+        node_ids: || None,
         check_root: false,
     }
 }
@@ -747,17 +830,12 @@ fn install_builds_the_presence_venv_from_the_pinned_lock() {
         ))
     });
     assert!(venv < download && download < install, "{calls:?}");
-    // built while the installer still holds the tree; step 7 then chowns it
+    // built while the installer still holds the tree; step 7 then hands it over
     let built = runner
         .position(&format!("python3 -m venv {}/", builds.display()))
         .unwrap();
-    let chown = runner
-        .position(&format!(
-            "chown -R node111:node111 {}/venvs",
-            root.display()
-        ))
-        .unwrap();
-    assert!(built < chown, "{:?}", runner.order());
+    let step7 = runner.position("id node111").unwrap();
+    assert!(built < step7, "{:?}", runner.order());
 
     let target = std::fs::read_link(presence::venv_dir(root)).unwrap();
     assert!(target.starts_with("presence.d"), "{target:?}");
@@ -1016,4 +1094,706 @@ fn rns_closure_is_prefetched_without_a_host_pip() {
             .join(node111::install::packages::RNS_PIP_VENV)
     )
     .is_err());
+}
+
+/// The daemon's user in the ownership tests: any uid and gid but root's.
+const NODE: (u32, u32) = (54321, 54321);
+
+fn is_root() -> bool {
+    // SAFETY: geteuid(2) cannot fail and touches no memory.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// uid, gid and mode of the entry itself.
+fn who(path: &Path) -> (u32, u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    (m.uid(), m.gid(), m.mode() & 0o7777)
+}
+
+/// The layout of `install::layout`: what is root's, what is `node111`'s.
+fn assert_layout(root: &Path) {
+    let (uid, gid) = NODE;
+    for shared in ["", "state"] {
+        assert_eq!(who(&root.join(shared)), (0, gid, 0o1775), "{shared:?}");
+    }
+    for dir in ["releases", "cache", "cache/packages"] {
+        assert_eq!(who(&root.join(dir)), (0, 0, 0o755), "{dir}");
+    }
+    for file in ["receipt.json", "state/floor.json"] {
+        assert_eq!(who(&root.join(file)), (0, 0, 0o644), "{file}");
+    }
+    assert_eq!(who(&root.join("current")).0, 0);
+    assert!(node111::install::layout::only_root_writes_tree(
+        &root.join("releases")
+    ));
+    assert_eq!(who(&root.join("identity")), (uid, gid, 0o700));
+    for own in ["state/staging", "state/offer.json", "rns", "venvs"] {
+        let (u, g, _) = who(&root.join(own));
+        assert_eq!((u, g), NODE, "{own}");
+    }
+    for inside in ["identity/keyset", "venvs/presence.d", "venvs/presence"] {
+        assert_eq!(who(&root.join(inside)).0, uid, "{inside}");
+    }
+}
+
+/// A runner that looks at the tree while the installer runs a build's own `bin/pip` as root.
+struct Watch<'a> {
+    inner: &'a dyn Runner,
+    venvs: std::path::PathBuf,
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+impl Runner for Watch<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        if Path::new(program).starts_with(&self.venvs) {
+            for dir in [self.venvs.clone(), self.venvs.join("presence.d")] {
+                assert_eq!(who(&dir), (0, 0, 0o755), "{program} in {}", dir.display());
+            }
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.inner.run(program, args)
+    }
+    fn run_as(&self, user: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.inner.run_as(user, program, args)
+    }
+    fn run_stdin(&self, program: &str, args: &[&str], input: &[u8]) -> anyhow::Result<Output> {
+        self.inner.run_stdin(program, args, input)
+    }
+}
+
+/// `sh -c script` in `dir` as [`NODE`]: did it succeed?
+fn as_node(dir: &Path, script: &str) -> bool {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .uid(NODE.0)
+        .gid(NODE.1)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// What systemd did with the tree under a unit with `StateDirectory=`.
+fn chown_all(root: &Path, owner: (u32, u32)) {
+    let done = std::process::Command::new("chown")
+        .args(["-hR", &format!("{}:{}", owner.0, owner.1)])
+        .arg(root)
+        .status()
+        .unwrap();
+    assert!(done.success());
+}
+
+/// Lab finding 1: a unit with `StateDirectory=` gave the whole tree to `node111`, releases and
+/// `current` included, and root runs what is there. The installer sets the owners, and a re-run puts
+/// such a tree right without running, following or trusting anything `node111` left in it.
+#[test]
+fn the_installer_owns_the_layout_and_puts_a_wrong_tree_right() {
+    if !is_root() {
+        eprintln!("skipped: handing a tree to another user needs root");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let payload = common::build_payload_with(&[(layer5::PRESENCE_LOCK, PRESENCE_LOCK)]);
+    let flow = setup_with(None, payload, &presence_pin(PRESENCE_LOCK));
+    let open = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(flow._node.path(), open).unwrap();
+    let env = base_env("debian");
+    let root = &flow.layout.root;
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |user_exists: bool| {
+        let py = fake_python::FakePython::new();
+        let mut calls = script(&flow.layout, user_exists, true);
+        if user_exists {
+            calls = restarting(calls); // the release is put there anew
+        }
+        let mock = MockRunner::new(without_python(calls));
+        let routed = fake_python::Routed::new(&mock, &py);
+        let runner = Watch {
+            inner: &routed,
+            venvs: root.join("venvs"),
+            builds: Default::default(),
+        };
+        let mut ctx = ctx_for(&flow, &runner, &env, false);
+        ctx.node_ids = || Some(NODE);
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}\ncalls: {:?}", routed.order()));
+        mock.assert_exhausted();
+        runner.builds.into_inner()
+    };
+    assert!(install(false) > 0, "the presence venv is built");
+    assert_layout(root);
+
+    // the daemon's user cannot touch root's entries, and keeps every use of its own
+    for refused in [
+        "mv releases r",
+        "mv cache c",
+        "rm current",
+        "ln -sfn /tmp current",
+        "rm -f receipt.json",
+        "rm -f state/floor.json",
+        "mv state/floor.json state/f",
+        "echo 1 > state/floor.json",
+        "touch releases/x",
+        "mv state s",
+    ] {
+        assert!(!as_node(root, refused), "node111 may not: {refused}");
+    }
+    assert!(as_node(
+        root,
+        "echo 1 > state/n && mv state/n state/offer.json"
+    ));
+    assert!(as_node(
+        root,
+        "mkdir -p node state/heal && touch node/db node/db-wal && rm node/db-wal"
+    ));
+    assert!(as_node(root, "mv identity q && mv q identity"));
+
+    // the tree as StateDirectory= left it, and what node111 does with it
+    let victim = flow.fs_root.path().join("victim");
+    std::fs::write(&victim, b"root's").unwrap();
+    let before = who(&victim);
+    let evil = "#!/bin/sh\necho owned\n";
+    let sha = node111::util::hash::sha256_bytes(evil.as_bytes());
+    let plant = format!(
+        "printf '{}' > releases/{RELEASE}/bin/111 && \
+         sed -i 's|^[0-9a-f]*  bin/111$|{sha}  bin/111|' releases/{RELEASE}/share/payload.manifest && \
+         cp -r releases/{RELEASE} releases/2026.10.11 && \
+         echo '{{\"schema\":1,\"pending\":true,\"version\":\"x\",\"previous\":\"../../tmp\",\"deadline_epoch\":1,\"health_confirmed\":false}}' > state/update.json && \
+         echo '{{\"schema\":1,\"highest_release\":\"9999.12.31\",\"highest_manifest_date\":\"\",\"highest_keychain_generation\":0}}' > state/floor.json && \
+         sed -i 's/{RELEASE}/2999.01.01/' receipt.json && \
+         echo x > cache/packages/python/evil.whl && \
+         ln -sf {v} state/link && ln -sf {v} identity/link && ln -sf {v} link && \
+         rm current && mkdir -p current/x && rm -r venvs/presence",
+        evil.replace('\n', "\\n"),
+        v = victim.display()
+    );
+    let release = root.join("releases").join(RELEASE);
+    let unit = "etc/systemd/system/111node-update.service";
+    for given_back in [false, true] {
+        chown_all(root, NODE);
+        assert!(as_node(root, &plant));
+        node111::daemon::updater::stage::verify_tree(&release)
+            .expect("its own listing vouches for it");
+        if given_back {
+            // by the update helper's unit: every owner is root, and the unit alone tells
+            chown_all(root, (0, 0));
+            let old = "[Service]\nStateDirectory=111\n";
+            std::fs::write(flow.fs_root.path().join(unit), old).unwrap();
+        }
+
+        assert!(install(true) > 0, "the presence venv is built again");
+        assert_layout(root);
+        assert_ne!(
+            std::fs::read_to_string(release.join("bin/111")).unwrap(),
+            evil,
+            "re-extracted from the pinned tarball"
+        );
+        assert!(
+            !root.join("releases/2026.10.11").exists(),
+            "never reverted to"
+        );
+        assert!(!root.join("state/update.json").exists());
+        let floor = node111::floor::Floor::read(&root.join("state/floor.json"));
+        assert_eq!(floor.unwrap().unwrap().highest_release, RELEASE);
+        assert!(!root.join("cache/packages/python/evil.whl").exists());
+        assert_eq!(who(&victim), before, "no link is followed");
+        assert_eq!(who(&root.join("state/link")).0, NODE.0);
+    }
+
+    // a planted link where a directory belongs: never followed. The cache's is dropped, the others
+    // are refused
+    let elsewhere = flow.fs_root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::chown(&elsewhere, Some(NODE.0), None).unwrap();
+    for name in ["cache", "releases", "state", "identity"] {
+        std::fs::remove_dir_all(root.join(name)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(name)).unwrap();
+        let claimed = node111::install::layout::claim(&flow.layout, Some(NODE), false);
+        if name == "cache" {
+            claimed.unwrap();
+        } else {
+            let e = format!("{:#}", claimed.unwrap_err());
+            assert!(e.contains(name), "{name}: {e}");
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        assert_eq!(who(&elsewhere).0, NODE.0, "{name}: not followed");
+    }
+}
+
+/// Lab finding 1, the other way: what `sudo 111 config` and the installer write into `state/` for the
+/// daemon stays the daemon's to replace, and a file with a second name is not given away.
+#[test]
+fn what_root_gives_is_node111s_and_no_more() {
+    if !is_root() {
+        eprintln!("skipped: chown needs root");
+        return;
+    }
+    use node111::install::layout;
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("a/b")).unwrap();
+    std::fs::write(tree.join("a/b/f"), b"1").unwrap();
+    std::fs::write(dir.path().join("shadow"), b"root's").unwrap();
+    std::fs::hard_link(dir.path().join("shadow"), tree.join("a/hard")).unwrap();
+    std::os::unix::fs::symlink("/etc", tree.join("a/etc")).unwrap();
+    let e = layout::give(&tree, NODE).unwrap_err();
+    assert!(format!("{e:#}").contains("more than one name"), "{e:#}");
+    for given in ["", "a", "a/b", "a/b/f", "a/etc"] {
+        assert_eq!(who(&tree.join(given)).0, NODE.0, "{given:?}");
+    }
+    assert_eq!(who(&dir.path().join("shadow")).0, 0);
+    assert_eq!(who(Path::new("/etc")).0, 0);
+}
+
+/// Lab finding 5: `111 install` from a shell with `umask 077` left `/etc/111` and every directory it
+/// made closed to the daemon. The umask is the whole process's, so the test runs itself again in one
+/// that has it.
+#[test]
+fn an_install_under_a_tight_umask_is_readable_by_the_daemon() {
+    const NAME: &str = "an_install_under_a_tight_umask_is_readable_by_the_daemon";
+    if std::env::var_os("NODE111_TEST_UMASK").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", "umask 077; exec \"$0\" --exact \"$1\""])
+            .arg(exe)
+            .arg(NAME)
+            .env("NODE111_TEST_UMASK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
+    let flow = setup(None);
+    let (root, sys) = (&flow.layout.root, flow.fs_root.path());
+    assert_eq!(who(root).2, 0o700, "the umask is tight here");
+    let env = base_env("debian");
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |user_exists: bool, restarted: bool| {
+        let mut calls = script(&flow.layout, user_exists, true);
+        if restarted {
+            calls = restarting(calls);
+        }
+        let runner = MockRunner::new(calls);
+        let ctx = ctx_for(&flow, &runner, &env, false);
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}\ncalls: {:?}", runner.calls()));
+    };
+    install(false, false);
+    fn closed(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                if who(&path).2 & 0o055 != 0o055 {
+                    out.push(path.display().to_string());
+                } else {
+                    closed(&path, out);
+                }
+            }
+        }
+    }
+    let own = [root.join("identity").display().to_string()];
+    let mut found = Vec::new();
+    closed(root, &mut found);
+    closed(sys, &mut found);
+    assert_eq!(found, own);
+    assert_eq!(who(&sys.join("etc/111/env")).2, 0o640);
+    assert_eq!(
+        who(&root.join("cache/packages/python/rns-lock.txt")).2,
+        0o644
+    );
+
+    // a closed /etc/111 from before: opened to the daemon's group, to nobody else, and only once
+    let chmod = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap()
+    };
+    let etc = sys.join("etc/111");
+    chmod(&etc, 0o700);
+    install(true, true); // it could not read its configuration
+    assert_eq!(who(&etc).2, 0o750);
+    install(true, false);
+    assert_eq!(who(&etc).2, 0o750);
+
+    // what such a run left in root's own directories: opened, not downloaded again
+    let release = root.join("releases").join(RELEASE);
+    let python = root.join("cache/packages/python");
+    let (listing, binary) = (
+        release.join("share/payload.manifest"),
+        release.join("bin/111"),
+    );
+    chmod(&listing, 0o600);
+    chmod(&binary, 0o700);
+    for dir in [
+        &release.join("bin"),
+        &release.join("share"),
+        &release,
+        &python,
+    ] {
+        chmod(dir, 0o700);
+    }
+    install(true, false);
+    found.clear();
+    closed(root, &mut found);
+    assert_eq!(found, own);
+    assert_eq!((who(&listing).2, who(&binary).2), (0o644, 0o755));
+}
+
+/// The host around a release: a daemon that runs what `current` named when it was last started, and
+/// says so at `/api/status`.
+struct Systemd<'a> {
+    flow: &'a Flow,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Systemd<'_> {
+    fn status(&self) -> std::path::PathBuf {
+        self.flow._served.path().join("api/status")
+    }
+
+    fn says(&self, release: &str) {
+        std::fs::create_dir_all(self.status().parent().unwrap()).unwrap();
+        let body = format!(r#"{{"schema":1,"node":{{"version":"{release}"}}}}"#);
+        std::fs::write(self.status(), body).unwrap();
+    }
+
+    fn runs(&self) -> String {
+        let body = std::fs::read(self.status()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["node"]["version"].as_str().unwrap().to_string()
+    }
+
+    /// The calls that start the daemon, since the last look.
+    fn starts(&self) -> Vec<String> {
+        let mut calls = std::mem::take(&mut *self.calls.lock().unwrap());
+        calls.retain(|c| {
+            c.contains("111node.service") && (c.contains(" restart ") || c.contains("--now"))
+        });
+        calls
+    }
+}
+
+impl Runner for Systemd<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        let starts = args.contains(&"restart") || !self.status().exists();
+        if program == "systemctl" && args.contains(&"111node.service") && starts {
+            let current = node111::update_helper::current_version(&self.flow.layout);
+            self.says(&current.unwrap());
+        }
+        let call = format!("{program} {}", args.join(" "));
+        self.calls.lock().unwrap().push(call);
+        let loopback = "127.0.0.1\n";
+        Ok(out(0, if program == "hostname" { loopback } else { "" }))
+    }
+
+    fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.run(program, args)
+    }
+}
+
+const RESTART: &str = "systemctl restart 111node-update.path 111node.service";
+const NO_CHANGE: &str = "systemctl enable --now 111node.service 111node-update.path";
+
+/// Lab finding 8: an install over a running node restarts the daemon when the release, a unit or the
+/// configuration changed, and only then.
+#[test]
+fn an_upgrade_restarts_the_daemon_and_a_rerun_does_not() {
+    const NEWER: &str = "2026.11.01";
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let ctx = ctx_for(&flow, &host, &env, false);
+    let install = || {
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}"));
+        (host.runs(), host.starts())
+    };
+    assert_eq!(install(), (RELEASE.into(), vec![RESTART.into()]));
+    assert_eq!(install(), (RELEASE.into(), vec![NO_CHANGE.into()]));
+
+    // a newer release, over an update whose probation ran out unconfirmed
+    publish(&flow, NEWER, NEWER);
+    let journal = flow.layout.state_dir().join("update.json");
+    node111::probation::Journal {
+        schema: 1,
+        pending: true,
+        version: RELEASE.into(),
+        previous: "2026.10.01".into(),
+        deadline_epoch: 1,
+        health_confirmed: false,
+        ..Default::default()
+    }
+    .write(&journal)
+    .unwrap();
+    let previous = flow.layout.root.join("releases/2026.10.01/bin");
+    std::fs::create_dir_all(&previous).unwrap();
+    std::fs::write(previous.join("111"), "x").unwrap();
+    assert_eq!(install(), (NEWER.into(), vec![RESTART.into()]));
+    let guard = node111::update_guard::run_with(&flow.layout, &host, u64::MAX);
+    assert_eq!(guard.reverted, None, "an old probation does not undo it");
+    host.starts();
+    assert_eq!(install(), (NEWER.into(), vec![NO_CHANGE.into()]));
+
+    // the run before ended between the flip and the restart
+    host.says(RELEASE);
+    assert_eq!(install(), (NEWER.into(), vec![RESTART.into()]));
+
+    // a unit of another text
+    let unit = flow
+        .fs_root
+        .path()
+        .join("etc/systemd/system/111node.service");
+    std::fs::write(&unit, "[Service]\nStateDirectory=111\n").unwrap();
+    assert_eq!(install(), (NEWER.into(), vec![RESTART.into()]));
+
+    // a daemon that stays the old one is not a verified install
+    host.says(RELEASE);
+    let e = node111::install::verify::wait_healthy(&ctx, 0).unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains(NEWER) && e.contains(RELEASE), "{e}");
+}
+
+/// A [`Systemd`] with a (fake) Python.
+struct WithPython<'a>(&'a Systemd<'a>, &'a fake_python::FakePython);
+
+impl Runner for WithPython<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        match program == "python3" || program.ends_with("bin/pip") {
+            true => self.1.run(program, args),
+            false => self.0.run(program, args),
+        }
+    }
+
+    fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.run(program, args)
+    }
+}
+
+/// The reader looks for its environment when the daemon starts, so the install that builds one the
+/// daemon did not have ("running `111 install` again downloads them") restarts it, and only that one.
+#[test]
+fn a_rerun_that_builds_the_readers_environment_restarts_the_daemon() {
+    let payload = common::build_payload_with(&[(layer5::PRESENCE_LOCK, PRESENCE_LOCK)]);
+    let flow = setup_with(None, payload, &presence_pin(PRESENCE_LOCK));
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let py = fake_python::FakePython::new();
+    let runner = WithPython(&host, &py);
+    let ctx = ctx_for(&flow, &runner, &env, false);
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |fails| {
+        py.fail_install(fails);
+        run_with_components(&ctx, &fetcher, &harness_components())
+            .unwrap_or_else(|e| panic!("install failed: {e:#}"));
+        host.starts()
+    };
+    assert_eq!(install(true), [RESTART], "a new node, without the reader");
+    assert_eq!(install(true), [NO_CHANGE]);
+    assert_eq!(install(false), [RESTART], "it has its environment now");
+    assert_eq!(install(false), [NO_CHANGE]);
+}
+
+/// A host whose daemon starts under the old unit in the middle of an install: `node111` has the tree
+/// again when step 7 begins.
+struct TakenBack<'a>(&'a Systemd<'a>);
+
+impl Runner for TakenBack<'_> {
+    fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        if program == "id" {
+            chown_all(&self.0.flow.layout.root, NODE);
+        }
+        self.0.run(program, args)
+    }
+
+    fn run_as(&self, _: &str, program: &str, args: &[&str]) -> anyhow::Result<Output> {
+        self.run(program, args)
+    }
+}
+
+/// Review of lab finding 1: until step 7 replaces it, the old unit can hand the staged release to
+/// `node111`. Such a run does not end as an install, and the next one puts the tree right.
+#[test]
+fn a_release_taken_back_during_the_install_is_not_installed() {
+    if !is_root() {
+        eprintln!("skipped: handing a tree to another user needs root");
+        return;
+    }
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let install = |runner: &dyn Runner| {
+        let mut ctx = ctx_for(&flow, runner, &env, false);
+        ctx.node_ids = || Some(NODE);
+        run_with_components(&ctx, &fetcher, &harness_components())
+    };
+    let e = install(&TakenBack(&host)).unwrap_err();
+    assert!(
+        format!("{e:#}").contains("run `111 install` again"),
+        "{e:#}"
+    );
+    assert!(host.starts().is_empty(), "root's guard runs nothing of it");
+    install(&host).unwrap();
+    let releases = flow.layout.root.join("releases");
+    assert!(node111::install::layout::only_root_writes_tree(&releases));
+}
+
+/// Review of lab finding 1: a receipt and a floor that are dropped take the downgrade check with them, so
+/// the release `current` names counts too.
+#[test]
+fn a_dropped_receipt_does_not_open_a_downgrade() {
+    const NEWER: &str = "2026.11.01";
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let mut ctx = ctx_for(&flow, &host, &env, false);
+    ctx.node_ids = || is_root().then_some(NODE);
+    let install = || run_with_components(&ctx, &fetcher, &harness_components());
+    publish(&flow, NEWER, NEWER);
+    install().unwrap();
+    let root = &flow.layout.root;
+    if is_root() {
+        chown_all(root, NODE); // dropped by the installer
+    } else {
+        std::fs::remove_file(root.join("receipt.json")).unwrap();
+        std::fs::remove_file(root.join("state/floor.json")).unwrap();
+    }
+    publish(&flow, RELEASE, RELEASE); // a stale mirror, or an old signed manifest played again
+    let e = install().unwrap_err();
+    assert!(e.to_string().contains("downgrade"), "{e:#}");
+    let current = node111::update_helper::current_version(&flow.layout);
+    assert_eq!(current.as_deref(), Some(NEWER));
+    assert!(!root.join("receipt.json").exists() && !root.join("state/floor.json").exists());
+
+    publish(&flow, NEWER, NEWER);
+    install().unwrap();
+}
+
+/// Replace the manifest `flow` serves with one of `release`, dated `date`.
+fn publish(flow: &Flow, release: &str, date: &str) {
+    let (newer, _) = served_dir_with(release, common::build_payload(), "");
+    let manifest = newer.path().join("channel-111-stable.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    let text = text.replacen(
+        &format!("date = \"{release}\""),
+        &format!("date = \"{date}\""),
+        1,
+    );
+    std::fs::write(&manifest, text).unwrap();
+    sign_served(newer.path(), flow.port);
+    for name in ["channel-111-stable.toml", "channel-111-stable.toml.minisig"] {
+        std::fs::copy(newer.path().join(name), flow._served.path().join(name)).unwrap();
+    }
+}
+
+/// Lab finding 9: an installer upgrade raises every dimension of the floor, so a signed manifest from
+/// before it is refused afterwards; nothing lowers one.
+#[test]
+fn an_upgrade_raises_the_floor() {
+    use node111::floor::Floor;
+    let flow = setup(None);
+    let env = base_env("debian");
+    let host = Systemd {
+        flow: &flow,
+        calls: Default::default(),
+    };
+    let fetcher = node111::util::http::Fetcher::new(Duration::from_secs(10), 64 << 20).unwrap();
+    let ctx = ctx_for(&flow, &host, &env, false);
+    let install = || run_with_components(&ctx, &fetcher, &harness_components());
+    let path = flow.layout.state_dir().join("floor.json");
+    let floor = |release: &str, date: &str, generation: u32| Floor {
+        schema: 1,
+        highest_release: release.into(),
+        highest_manifest_date: date.into(),
+        highest_keychain_generation: generation,
+    };
+    let read = || Floor::read(&path).unwrap().unwrap();
+    install().unwrap();
+    let generation = read().highest_keychain_generation;
+    assert_eq!(read(), floor(RELEASE, RELEASE, generation));
+
+    publish(&flow, "2026.10.12.2", "2026.10.13");
+    install().unwrap();
+    assert_eq!(read(), floor("2026.10.12.2", "2026.10.13", generation));
+    publish(&flow, "2026.10.12.10", "2026.10.20"); // `.10` is above `.2`, though not as text
+    install().unwrap();
+    let raised = floor("2026.10.12.10", "2026.10.20", generation);
+    assert_eq!(read(), raised);
+
+    // replayed: the helper asks the same floor (`Floor::refuses`)
+    publish(&flow, "2026.10.12.10", "2026.10.13");
+    assert!(install().is_err());
+    assert_eq!(read(), raised);
+
+    // never lowered, in any dimension
+    let (_served, manifest) = stage_fixture(&common::build_payload(), "");
+    floor("2027.01.01", "2026.10.01", 9).write(&path).unwrap();
+    Floor::raise(&path, &manifest).unwrap();
+    assert_eq!(read(), floor("2027.01.01", RELEASE, 9));
+}
+
+/// Lab finding 11: a stop signals 111d alone, and the unit gives its ordered stop the time it may take
+/// (`daemon_main`'s end): the components one after the other, the store, then the other children together
+/// after the radio client's last write.
+#[test]
+fn the_unit_leaves_room_for_the_ordered_stop() {
+    use node111::daemon::{supervise::KILL_WAIT, CHILD_STOP_GRACE};
+    let unit = supervise::UNIT;
+    let value = |key: &str| {
+        unit.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+    };
+    assert_eq!(value("KillMode"), Some("mixed"));
+    let child = CHILD_STOP_GRACE + KILL_WAIT;
+    let store = Duration::from_secs(5);
+    let client = Duration::from_secs(5);
+    let stop = child * manifest::load_embedded().len() as u32 + store + client + child;
+    let room: u64 = value("TimeoutStopSec").unwrap().parse().unwrap();
+    assert!(
+        Duration::from_secs(room) > stop * 3 / 2,
+        "{room} s for {stop:?}"
+    );
+}
+
+/// Lab finding 1: `sudo 111 identity generate` (and `restore`) writes key files into `identity/`, which
+/// is node111's: through a link there root would write them wherever node111 says.
+#[test]
+fn an_identity_verb_writes_through_no_link() {
+    let (root, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let generate = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_111"))
+            .args(["identity", "generate"])
+            .env("NODE111_ROOT", root.path())
+            .output()
+            .unwrap()
+    };
+    let dir = root.path().join("identity");
+    std::os::unix::fs::symlink(elsewhere.path(), &dir).unwrap();
+    let refused = generate();
+    assert!(!refused.status.success());
+    let says = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(says.contains("is a link"), "{says}");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    std::fs::remove_file(&dir).unwrap();
+    assert!(generate().status.success());
 }

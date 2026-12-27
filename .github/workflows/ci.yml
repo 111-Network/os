@@ -95,8 +95,8 @@ jobs:
 
   knowledge-contract-hygiene:
     # The knowledge base (the pre-commit hook's check), the LXMF sidecar's offline tests, the
-    # API contract's generated TypeScript (must be committed current), the Layer 7+ verify
-    # scripts' lint, and two repo-hygiene rules from AGENTS.md: no two-digit layer paths, no
+    # API contract's generated TypeScript (must be committed current), the Layer 7 stub's
+    # compile, and two repo-hygiene rules from AGENTS.md: no two-digit layer paths, no
     # attribution lines in commits.
     name: Knowledge base, sidecar, contract drift, repo hygiene
     runs-on: ubuntu-latest
@@ -127,14 +127,8 @@ jobs:
           pnpm --dir 4-interface/ui install --frozen-lockfile
           pnpm --dir 4-interface/ui gen:types
           git diff --exit-code -- 4-interface/ui/src/lib/api
-      - name: Layer 7 and later verify scripts (stub-ntfy.py compiles; shellcheck on the netns harnesses, which CI does not run)
-        # The harnesses (7-relay/verify/*.sh) need unshare -Urnm, so CI only lints them. 8-storage/verify and
-        # 9-evolution/verify are globbed and may be absent or hold no .sh file; the lint tolerates both.
-        run: |
-          python3 -I -c "import py_compile; py_compile.compile('7-relay/verify/stub-ntfy.py', cfile='/tmp/stub-ntfy.pyc', doraise=True)"
-          shopt -s nullglob
-          files=(7-relay/verify/*.sh 8-storage/verify/*.sh 9-evolution/verify/*.sh)
-          if [ "${#files[@]}" -gt 0 ]; then shellcheck -x "${files[@]}"; fi
+      - name: stub-ntfy.py compiles (the Layer 7 harness stub; the harness scripts are linted in cross-layer)
+        run: python3 -I -c "import py_compile; py_compile.compile('7-relay/verify/stub-ntfy.py', cfile='/tmp/stub-ntfy.pyc', doraise=True)"
       - name: Layer folders are one-digit (AGENTS.md; journals, the move records and the Layer 5 tag's tree excepted)
         # 6-transport/verify/bridge.sh reads the mesh111 tree at the checkpoint-layer-5 tag, whose folders carry the old names.
         run: |
@@ -150,3 +144,81 @@ jobs:
           if git log --format=%B "$BASE".."$HEAD" | grep -inE '^(co-authored-by:.*(claude|anthropic)|claude-session:|generated with \[?claude)'; then
             echo "::error::attribution lines in a commit message; AGENTS.md forbids them"; exit 1
           fi
+
+  cross-layer:
+    # verify/run.py, the fast tier (D37 F6): the seam-map lint, the knowledge base, contract
+    # freshness, vectors, notices and the hermetic gates. results.jsonl is uploaded so a reader
+    # gets records, not a log (verify/README.md says how to read one). The slow tier stays in the
+    # jobs above; the namespace tier stays local. Pull requests run with this read-only token and
+    # no secrets; never move this to pull_request_target.
+    name: Cross-layer checks (verify/run.py fast tier, harness shellcheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: PyYAML (the KB generator) and cryptography (the Layer 2 vector crosscheck)
+        run: python3 -m pip install --quiet --disable-pip-version-check pyyaml==6.0.3 cryptography==50.0.1
+      - name: busybox (the shim tests run under it; without it that check is SKIPPED)
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends busybox-static
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 1-bootstrap
+          cache-targets: "false"
+      - name: Crate sources (the native-notices test reads SQLCipher's licence from them)
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu --manifest-path 1-bootstrap/Cargo.toml
+      - name: verify/run.py --tier fast
+        run: python3 -I -B verify/run.py --tier fast --ci --scratch "$RUNNER_TEMP/verify"
+      - name: results.jsonl is there, finished, holds no FAIL and no check skipped for a missing tool
+        if: always()
+        run: |
+          python3 -I -B - "$RUNNER_TEMP/verify" <<'PY'
+          import json, pathlib, sys
+
+          runs = list(pathlib.Path(sys.argv[1]).glob("*/results.jsonl"))
+          if len(runs) != 1:
+              sys.exit(f"::error::expected one results.jsonl, found {len(runs)}")
+          records = [json.loads(line) for line in runs[0].read_text(encoding="utf-8").splitlines()]
+          checks = [r for r in records if r.get("kind") == "check"]
+          failed = [r["id"] for r in checks if r["status"] == "FAIL"]
+          summary = runs[0].with_name("summary.txt")
+          last = summary.read_text(encoding="utf-8").splitlines()[-1:] if summary.is_file() else []
+          if failed:
+              sys.exit(f"::error::{len(failed)} FAIL record(s), first: {failed[0]!r}")
+          # a tool this job should provide is gone: a green run would prove less than it says
+          skipped = [r for r in checks if r["status"] == "SKIPPED"]
+          missing = [r for r in skipped if r["reason"].startswith("needs ") and r["reason"].endswith("(missing)")]
+          if missing:
+              sys.exit(f"::error::{len(missing)} check(s) not run, first: {missing[0]['id']!r}: {missing[0]['reason']!r}")
+          for r in skipped:
+              print(f"::warning::SKIPPED {r['id']!r}: {r['reason']!r}")
+          if not checks or not last or not last[0].startswith("VERIFY GREEN"):
+              sys.exit("::error::the run did not finish (no check record, or no VERIFY GREEN line)")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cross-layer-results
+          path: |
+            ${{ runner.temp }}/verify/*/results.jsonl
+            ${{ runner.temp }}/verify/*/summary.txt
+            ${{ runner.temp }}/verify/*/*/out.log
+          if-no-files-found: error
+      - name: shellcheck (the layer scripts, the verify harnesses, which CI does not run, and the hooks)
+        # 6-transport and 7-relay hold info-level findings and two false positives (SC2100 on
+        # NETM=stub-mesh, SC2034 on a read placeholder), so they are held at warning level.
+        if: always()
+        env:
+          LC_ALL: C.UTF-8
+        run: |
+          shopt -s globstar nullglob
+          shellcheck -x {3-intelligence/scripts,4-interface/verify,8-storage/verify,9-evolution/verify,verify}/**/*.sh hooks/*
+          shellcheck -x -S warning -e SC2034,SC2100 {6-transport,7-relay}/verify/**/*.sh

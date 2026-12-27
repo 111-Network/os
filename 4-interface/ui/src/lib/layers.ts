@@ -72,7 +72,7 @@ export const LAYERS: readonly LayerInfo[] = [
     n: 9,
     slug: "l9",
     title: "Repairs",
-    description: "The agent watches every layer, diagnoses failures, tests fixes in a sandbox and prepares a change for a human to approve.",
+    description: "The node watches its services, records what fails and shows a known cause; it does not apply repairs yet.",
   },
 ];
 

@@ -6,6 +6,7 @@ import { redirectIfUnauthenticated } from "../../app/AuthGate";
 import { formatAgo } from "../../app/format";
 import { useNow } from "../../app/hooks";
 import { announce } from "../../app/LiveRegion";
+import { hrefTo } from "../../app/location";
 import { Badge } from "../../components/badge";
 import { Button } from "../../components/button";
 import { Disclosure } from "../../components/disclosure";
@@ -15,11 +16,20 @@ import { useConsentFlow } from "../messages/net/consent";
 import { ProposalBody, isBridgeKind } from "./proposal-body";
 
 /**
- * Accepting a bridge (Layer 6), a relay (Layer 7) or a storage (Layer 8) proposal runs the same validation as the direct route, so it can
- * answer 409 `consent_required`: the card shows the dialog and repeats the decision with the hash. Every other kind is recorded as it is.
+ * Accepting a bridge (Layer 6), a relay (Layer 7), a storage (Layer 8) or a repair (Layer 9, `heal_remove`) proposal runs the same
+ * validation as the direct route, so it can answer 409 `consent_required`: the card shows the dialog and repeats the decision with the
+ * hash. Every other kind is recorded as it is.
  */
 export const acceptRunsConsent = (kind: string | undefined): boolean =>
-  isBridgeKind(kind) || kind === "relay" || kind === "storage";
+  isBridgeKind(kind) ||
+  kind === "relay" ||
+  kind === "storage" ||
+  kind === "repair" ||
+  kind === "fix";
+
+/** A fix another node sent is accepted only on its full review screen, never by one tap on a row (os/9-evolution/README.md §11.4 step 7). */
+export const acceptedHere = (kind: string | undefined): boolean =>
+  kind !== "fix";
 
 /**
  * A decision's `applied` record (Layer 8, os/8-storage/README.md §2.4 rule 5) in one line: "being applied" while it is `{pending: true}`
@@ -133,16 +143,31 @@ function ProposalCard({ proposal, now, onWhy, onDecided }: CardProps) {
         <ProposalBody body={proposal.body} kind={proposal.kind} />
       </Disclosure>
       <div className="mt-1 flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          variant="primary"
-          arrow={false}
-          loading={busy === "accepted"}
-          aria-disabled={busy !== null || undefined}
-          onClick={() => void decide("accepted")}
-        >
-          Mark accepted
-        </Button>
+        {acceptedHere(proposal.kind) ? (
+          <Button
+            size="sm"
+            variant="primary"
+            arrow={false}
+            loading={busy === "accepted"}
+            aria-disabled={busy !== null || undefined}
+            onClick={() => void decide("accepted")}
+          >
+            Mark accepted
+          </Button>
+        ) : (
+          <p className="basis-full text-xs text-muted-foreground">
+            A fix from another node is accepted on its review screen, on the
+            Repairs page.{" "}
+            <a
+              className="underline"
+              href={hrefTo(
+                `/settings/l9#fix=${encodeURIComponent(proposal.id)}`,
+              )}
+            >
+              Open it
+            </a>
+          </p>
+        )}
         <Button
           size="sm"
           loading={busy === "dismissed"}
@@ -239,8 +264,7 @@ export function ProposalCards({
           ))}
         </ul>
         <p className="mt-2 text-xs text-muted-foreground">
-          Applying accepted proposals arrives with Layer 9 (Repairs); for now
-          follow the steps or ask the agent.
+          This version does not apply an accepted repair yet: follow the steps or ask the agent.
         </p>
       </section>
     </>

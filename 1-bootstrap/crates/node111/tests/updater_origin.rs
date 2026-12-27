@@ -37,7 +37,7 @@ use node111::daemon::housekeeping::{self, Housekeeping};
 use node111::daemon::origin::Origin as OriginStore;
 use node111::daemon::relay::settings::{self as rs, ConsentKind, RelaySettings};
 use node111::daemon::updater::fetch::{
-    check_origins_with, origin_records, FetchOutcome, Origin, UpdaterConfig, UNVERIFIED,
+    check_origins_with, origin_records, Answer, FetchOutcome, Origin, UpdaterConfig, UNVERIFIED,
 };
 use node111::daemon::updater::hub::{self, HubReads, HubWatch};
 use node111::daemon::updater::stage::{LockTake, LockWait, StagingLock};
@@ -46,6 +46,7 @@ use node111::daemon::DaemonLayout;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -130,7 +131,28 @@ impl LogServer {
 /// An origin directory: the signed manifest of `release` (its payload pinned for this build's
 /// target, `payload.url` a decoy) and `blob/<sha256>`.
 fn origin_dir(release: &str, payload: &[u8]) -> tempfile::TempDir {
+    origin_dir_with(release, payload, None)
+}
+
+/// [`origin_dir`] with a second target's `(triple, payload)`.
+fn origin_dir_with(
+    release: &str,
+    payload: &[u8],
+    other: Option<(&str, &[u8])>,
+) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
+    let second = other.map_or(String::new(), |(triple, bytes)| {
+        format!(
+            r#"
+[payload.{triple}]
+url = "http://127.0.0.1:9/never-fetched.tar.gz"
+sha256 = "{}"
+size = {}
+"#,
+            sha(bytes),
+            bytes.len()
+        )
+    });
     let triple = node111::daemon::updater::fetch::TARGET_TRIPLE;
     let manifest = format!(
         r#"manifest-version = 1
@@ -148,7 +170,7 @@ size = 100
 url = "http://127.0.0.1:9/never-fetched.tar.gz"
 sha256 = "{psha}"
 size = {plen}
-
+{second}
 [rns-lock]
 url = "https://example.invalid/rns-lock.txt"
 sha256 = "{a64}"
@@ -171,7 +193,9 @@ pubkey = "RWRoot00000000000000000000000000000000000000000="
     std::fs::write(&path, manifest).unwrap();
     common::sign_file(&common::minisign_fixture_key(), &path);
     std::fs::create_dir_all(dir.path().join("blob")).unwrap();
-    std::fs::write(dir.path().join("blob").join(sha(payload)), payload).unwrap();
+    for bytes in [Some(payload), other.map(|(_, b)| b)].into_iter().flatten() {
+        std::fs::write(dir.path().join("blob").join(sha(bytes)), bytes).unwrap();
+    }
     dir
 }
 
@@ -240,8 +264,9 @@ impl Reads {
 }
 
 impl HubReads for Reads {
-    fn home_hub(&self) -> Option<HomeHub> {
-        self.hub
+    fn home_hub(&self) -> impl Future<Output = Option<HomeHub>> + Send {
+        let v = self.hub;
+        async move { v }
     }
     fn attributed(&self, _hub: NodeId) -> impl Future<Output = Option<bool>> + Send {
         let v = *self.attributed.lock().unwrap();
@@ -382,6 +407,38 @@ async fn a_hub_without_the_origin_role_gets_no_request() {
     assert!(origin_records(&layout.state_dir()).is_empty());
 }
 
+/// A payload of the right size and the wrong bytes (security.md S8): nothing is staged, and what the
+/// hub answered is on record with the reason, where the dashboard shows it.
+#[test]
+fn a_hub_whose_payload_is_not_the_pinned_one_is_on_record() {
+    let payload = common::build_payload();
+    let dir = origin_dir(RELEASE, &payload);
+    let (hub, served) = hub_server(dir.path());
+    let blob = served.path().join("origin/v1/blob").join(sha(&payload));
+    std::fs::write(&blob, vec![0u8; payload.len()]).unwrap();
+    let node = tempfile::tempdir().unwrap();
+    let layout = layout_at(node.path());
+    let check = updater::hub_check(cfg(&hub.base(), false), layout.clone(), dash(), None);
+    let base = format!("{}/origin/v1/", hub.base());
+    check(Origin::HomeHub { base });
+    assert!(!layout.state_dir().join("update-request.json").exists());
+    let record = &origin_records(&layout.state_dir())[0];
+    assert_eq!(record.answer, Answer::Refused);
+    assert_eq!(record.release.as_deref(), Some(RELEASE));
+    let detail = record.detail.as_deref().unwrap();
+    assert!(detail.starts_with("payload sha256"), "{detail}");
+
+    // the right bytes and a disk of our own that does not take them: not the hub's answer
+    std::fs::write(&blob, &payload).unwrap();
+    std::fs::remove_file(layout.state_dir().join("update-origins.json")).unwrap();
+    let staging = layout.state_dir().join("staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::write(&staging, "in the way").unwrap();
+    let base = format!("{}/origin/v1/", hub.base());
+    check(Origin::HomeHub { base });
+    assert!(origin_records(&layout.state_dir()).is_empty());
+}
+
 // ---------------------------------------------------------------- 111 update --from
 
 /// A node root with `current` → `releases/<RUNNING>` (the release the verb reads).
@@ -482,6 +539,7 @@ fn a_held_lock_exits_75_and_stages_nothing() {
     assert!(!root.path().join("state/update-request.json").exists());
     assert!(origin_records(&root.path().join("state")).is_empty());
     drop(held);
+    common::wait_lock_free(&root.path().join("state/staging.lock"));
     let out = verb(
         root.path(),
         &["update", "--from", dir.path().to_str().unwrap()],
@@ -796,6 +854,155 @@ async fn a_serving_hub_admits_what_it_stages_and_no_other_does() {
     }
 }
 
+/// Integrated review (V10), carrier 14: an admission that failed when the release was staged is
+/// owed at the next start (the update went on, and every later check answers "up to date"): a
+/// serving hub admits the release it runs from its staging bundle. Only when the origin holds no
+/// release or an older one, and only while the hub serves.
+#[tokio::test]
+async fn a_failed_admission_is_made_good_at_the_next_start() {
+    let payload = common::build_payload();
+    let dir = origin_dir(RELEASE, &payload);
+    let old = origin_dir(RUNNING, &payload);
+    // (the hub serves, its origin still holds the release before)
+    for (serve, held) in [(true, false), (true, true), (false, false)] {
+        let (api, _house, _root) = hub_api(serve).await;
+        let layout = api.layout.clone();
+        let store = OriginStore::shared(&api);
+        // the origin cannot be written while the release is staged (a full disk, an I/O error)
+        std::fs::write(store.dir(), b"in the way").unwrap();
+        let hook = updater::daemon_after_stage(Arc::clone(&api));
+        let from = Origin::Dir {
+            path: dir.path().to_path_buf(),
+        };
+        let at = layout.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            check_origins_with(
+                &cfg("http://127.0.0.1:9", true),
+                &at,
+                &[from],
+                LockWait::Wait,
+                Some(&*hook),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap();
+        // the hub's own update never waits for its origin
+        assert!(
+            matches!(outcome, FetchOutcome::Staged { .. }),
+            "{outcome:?}"
+        );
+        std::fs::remove_file(store.dir()).unwrap();
+        assert_eq!(store.held_release(), None);
+        if held {
+            let read = |name: &str| std::fs::read(old.path().join(name)).unwrap();
+            store
+                .admit(
+                    &read("channel-111-stable.toml"),
+                    &String::from_utf8(read("channel-111-stable.toml.minisig")).unwrap(),
+                    &[&old.path().join("blob").join(sha(&payload))],
+                )
+                .unwrap();
+            assert_eq!(store.held_release(), Some(RUNNING.parse().unwrap()));
+        }
+        // the helper adopted it: the daemon starts as RELEASE
+        let mut running = cfg("http://127.0.0.1:9", true);
+        running.current_version = RELEASE.parse().unwrap();
+        api.insert_ext(Arc::new(running));
+        let fabric = api.ext::<Arc<FabricHandle>>().unwrap();
+        node111::daemon::relay::start(&api, &fabric);
+        let blob = store.dir().join("blob").join(sha(&payload));
+        if !serve {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!store.dir().exists(), "nothing while it does not serve");
+            continue;
+        }
+        until(20, "the origin serves the running release", || async {
+            store.held_release() == Some(RELEASE.parse().unwrap()) && blob.exists()
+        })
+        .await;
+        assert_eq!(std::fs::read(&blob).unwrap(), payload);
+        assert_eq!(
+            std::fs::read(store.dir().join("channel-111-stable.toml")).unwrap(),
+            std::fs::read(dir.path().join("channel-111-stable.toml")).unwrap()
+        );
+        // current: the next start opens no bundle (one with other bytes stays unread)
+        let bundle = layout.state_dir().join("staging").join(RELEASE);
+        std::fs::write(bundle.join("payload.tar.gz"), b"other bytes").unwrap();
+        let manifest = store.dir().join("channel-111-stable.toml");
+        let before = std::fs::metadata(&manifest).unwrap().ino();
+        node111::daemon::relay::start(&api, &fabric);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(store.pair_served());
+        assert_eq!(std::fs::metadata(&manifest).unwrap().ino(), before);
+    }
+}
+
+/// The second try never takes another target's update away (§9.1, `origin.targets`): its bundle
+/// holds this hub's payload alone, so an older release held whole stays; where the held payload is
+/// the new release's too, the new one is admitted.
+#[tokio::test]
+async fn the_second_try_never_narrows_a_whole_release() {
+    const OTHER: &str = "riscv64gc-unknown-linux-musl";
+    let payload = common::build_payload();
+    for (theirs, admitted) in [(&b"their new payload"[..], false), (b"their payload", true)] {
+        let old = origin_dir_with(RUNNING, &payload, Some((OTHER, b"their payload")));
+        let new = origin_dir_with(RELEASE, &payload, Some((OTHER, theirs)));
+        let (api, _house, _root) = hub_api(true).await;
+        let mut relay = serving_relay();
+        relay
+            .set_origin_targets(&[updater::fetch::TARGET_TRIPLE, OTHER])
+            .unwrap();
+        rs::save(&api.layout.state_dir(), &relay).unwrap();
+        let store = OriginStore::shared(&api);
+        let read = |name: &str| std::fs::read(old.path().join(name)).unwrap();
+        let blob = |dir: &Path, bytes: &[u8]| dir.join("blob").join(sha(bytes));
+        let held = store
+            .admit(
+                &read("channel-111-stable.toml"),
+                &String::from_utf8(read("channel-111-stable.toml.minisig")).unwrap(),
+                &[
+                    &blob(old.path(), &payload),
+                    &blob(old.path(), b"their payload"),
+                ],
+            )
+            .unwrap();
+        assert!(held.missing.is_empty(), "{held:?}");
+        // RELEASE was staged and adopted, its admission failed
+        let layout = api.layout.clone();
+        let from = Origin::Dir {
+            path: new.path().to_path_buf(),
+        };
+        let outcome = tokio::task::spawn_blocking(move || {
+            let c = cfg("http://127.0.0.1:9", true);
+            check_origins_with(&c, &layout, &[from], LockWait::Wait, None).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, FetchOutcome::Staged { .. }),
+            "{outcome:?}"
+        );
+        let mut running = cfg("http://127.0.0.1:9", true);
+        running.current_version = RELEASE.parse().unwrap();
+        api.insert_ext(Arc::new(running));
+        let fabric = api.ext::<Arc<FabricHandle>>().unwrap();
+        node111::daemon::relay::start(&api, &fabric);
+        if admitted {
+            until(20, "the origin serves the running release", || async {
+                store.held_release() == Some(RELEASE.parse().unwrap())
+            })
+            .await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(store.held_release(), Some(RUNNING.parse().unwrap()));
+        }
+        for bytes in [&payload[..], b"their payload"] {
+            assert!(blob(store.dir(), bytes).exists(), "both are served");
+        }
+    }
+}
+
 // ---------------------------------------------------------------- check_internet
 
 /// §9.3: `updates.check_internet = false` ⇒ the loop contacts no internet base, a wake
@@ -1106,6 +1313,9 @@ impl Drop for Flap {
     }
 }
 
+/// The watch's waits here: the link comes back within a second.
+const QUICK: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(1));
+
 /// A check that only counts the origins it is asked for.
 fn counting() -> (hub::Check, Arc<Mutex<Vec<Origin>>>) {
     let calls: Arc<Mutex<Vec<Origin>>> = Arc::default();
@@ -1138,7 +1348,7 @@ async fn the_watch_on_a_real_fabric_asks_its_hub_once_per_attribution() {
 
     let (check, calls) = counting();
     let n = || calls.lock().unwrap().len();
-    let watch = hub::spawn(&member.fabric, check).expect("the member's fabric runs");
+    let watch = hub::spawn(&member.fabric, check, QUICK).expect("the member's fabric runs");
     until(30, "the attribution is checked", || {
         let k = n();
         async move { k == 1 }
@@ -1192,7 +1402,7 @@ async fn a_real_hub_without_the_origin_role_is_never_asked() {
     let member = peer(false, false, None).await;
     let (check, calls) = counting();
     // watching before the enrolment: the enrolment and the attribution arrive as events
-    let watch = hub::spawn(&member.fabric, check).expect("the member's fabric runs");
+    let watch = hub::spawn(&member.fabric, check, QUICK).expect("the member's fabric runs");
     enrol(&member, &hub, hub.fabric.listen_addr().await.unwrap()).await;
     until(30, "the link to the hub attributes", || {
         attributed(&member, &hub)

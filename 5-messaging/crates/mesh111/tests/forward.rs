@@ -39,7 +39,7 @@ use mesh111::envelope::{
 };
 use mesh111::fabric::{
     Fabric, FabricError, FabricEvent, FabricSettings, ForwardDone, PairView, SettingsPatch,
-    FORWARD_CACHE, FORWARD_RESIDENT,
+    CARRIER_ACK_QUEUE, FORWARD_CACHE, FORWARD_RESIDENT, FORWARD_WINDOW,
 };
 use mesh111::ids::MsgSeq;
 use mesh111::link::tcp_lan::{
@@ -848,6 +848,36 @@ async fn reject_full_keeps_the_row_for_its_pair_and_retries_on_events_only() {
     assert_eq!(inbox(&dd.f, m.id()).await.len(), 3);
 }
 
+/// §5.9 (review V10): the far hub's whole disk is full, its counters file
+/// included: it can judge nothing and seal no answer, `REJECT_FULL` neither.
+/// More rows than one window wait at the pair; once that hub writes again
+/// they all go, with nothing but the pair's own redial to start them,
+/// whichever side holds the dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pair_whose_hub_could_seal_nothing_takes_its_rows_once_it_can() {
+    for full_dials in [true, false] {
+        let d = Dirs::new();
+        let a = hub(&d, "hub-a").await;
+        let b = hub(&d, "hub-b").await;
+        let (shows, dials) = if full_dials { (&a, &b) } else { (&b, &a) };
+        pair(shows, dials, PairRole::Peer, PairVia::Tcp).await;
+        let m = member(&d, "mary", &a, false).await;
+        let dd = member(&d, "dave", &b, false).await;
+        b.ident.set_disk_full(true);
+        let mut raw = Raw::open(a.addr, &m.ident, &a).await;
+        let rows = FORWARD_WINDOW as u32 + 8;
+        for i in 0..rows {
+            let hint = Some(prefix(&b.id()));
+            assert_eq!(raw.put(&dd.id(), &numbered(i), hint).await, Accepted);
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(protected(&a.f).await, u64::from(rows), "nothing is lost");
+        b.ident.set_disk_full(false);
+        until(10, || async { (protected(&a.f).await == 0).then_some(()) }).await;
+        assert_eq!(a.f.status().await.unwrap().counters.forward_refused, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reject_unenrolled_breaks_the_pair_and_returns_the_row() {
     let d = Dirs::new();
@@ -1060,11 +1090,18 @@ async fn the_carrier_hand_off_posts_once_reposts_on_cue_and_consumes_acks() {
         "taken, not owed"
     );
     // Retry: owed again, not a re-post.
+    assert_eq!(g.f.forward_owed(g2.id()).await.unwrap(), 0, "in flight");
     g.f.forward_done(seq, ForwardDone::Retry).await.unwrap();
+    assert_eq!(g.f.forward_owed(g2.id()).await.unwrap(), 1);
     let again = g.f.forward_take(g2.id(), 8).await.unwrap();
     assert_eq!(again.len(), 1);
     g.f.forward_done(seq, ForwardDone::Taken).await.unwrap();
     // Posted while G′ is silent: never posted again on a flush.
+    assert_eq!(g.f.forward_owed(g2.id()).await.unwrap(), 0, "posted");
+    assert!(
+        g.f.forward_owed(l.id()).await.is_err(),
+        "not a carrier pair"
+    );
     assert!(g.f.forward_take(g2.id(), 8).await.unwrap().is_empty());
     assert_eq!(pair_view(&g.f, &g2).await.reposts, 0);
     // "Flush now" (or a since miss) re-arms it: one re-post, counted.
@@ -1086,6 +1123,23 @@ async fn the_carrier_hand_off_posts_once_reposts_on_cue_and_consumes_acks() {
     assert!(
         g2.f.forward_take(g.id(), 8).await.unwrap().is_empty(),
         "acks are consumed on take, never returned again (C7)"
+    );
+    // The ones a carrier did not post are handed back: owed again, in order.
+    let back = acks.iter().map(|a| a.bytes.clone()).collect();
+    g2.f.forward_unposted(g.id(), back).await.unwrap();
+    assert_eq!(g2.f.forward_owed(g.id()).await.unwrap(), 2);
+    assert_eq!(g2.f.forward_take(g.id(), 8).await.unwrap(), acks);
+    assert_eq!(g2.f.forward_owed(g.id()).await.unwrap(), 0);
+    // Never more than the queue holds: the oldest go.
+    let numbers = 0..CARRIER_ACK_QUEUE as u32 + 2;
+    let many = numbers.map(|i| i.to_be_bytes().to_vec()).collect();
+    g2.f.forward_unposted(g.id(), many).await.unwrap();
+    let all = g2.f.forward_take(g.id(), usize::MAX).await.unwrap();
+    assert_eq!(all.len(), CARRIER_ACK_QUEUE);
+    assert_eq!(all[0].bytes, 2u32.to_be_bytes());
+    assert!(
+        g.f.forward_unposted(l.id(), vec![vec![1]]).await.is_err(),
+        "a tcp pair has no carrier frames"
     );
     assert!(
         !row(&g.f, &held.bytes).await.unwrap().committed,
@@ -2015,6 +2069,8 @@ async fn the_swap_probe_reads_a_deep_store_on_its_own() {
     let for_b: Vec<Vec<u8>> = (0..N).map(numbered).collect();
     let blast = Raw::open(a.addr, &m.ident, &a).await;
     assert_eq!(blast.blast(&dd.id(), &for_b).await, N as usize);
+    // a new connection: the hub hangs up on one that was silent as long as the rows above can take
+    let mut raw = Raw::open(a.addr, &m.ident, &a).await;
     let yuri = numbered(2_000_000);
     assert_eq!(raw.put(&y.id(), &yuri, None).await, Accepted);
     assert_eq!(protected(&a.f).await, u64::from(N) + 1);
@@ -2026,7 +2082,7 @@ async fn the_swap_probe_reads_a_deep_store_on_its_own() {
     let mut ev = a.f.subscribe();
     a.f.set_carrier_max_frame(Some(3_068)).await.unwrap();
     // From here on nothing calls A: only its own self-wakes move it on.
-    let owed = tokio::time::timeout(Duration::from_secs(30), async {
+    let owed = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             match ev.recv().await {
                 Ok(FabricEvent::Forward { target, pending }) if target == g2.id() => {

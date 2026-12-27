@@ -61,10 +61,10 @@
 //! text reads, no socket; lighter than a netlink dump, which needs a socket of the very kind
 //! whose bind failed, a request and a multipart parse). On Android the IPv4 main table is
 //! mostly empty (per-network policy tables), so a Wi-Fi / cellular switch may not move the
-//! routes; it moves the addresses. It delivers [`NetEvent::Poll`] to the carrier when that
-//! fingerprint changed (the counter columns and address lifetimes ignored) or when it cannot
-//! be read (then every tick: the check is the only way left to learn the network; an Android
-//! that hides `/proc/net/route` from apps is such a host). One bounded read per tick, nothing
+//! routes; it moves the addresses. It delivers [`NetEvent::Changed`] to the carrier when that
+//! fingerprint changed (the counter columns and address lifetimes ignored) and
+//! [`NetEvent::Poll`] when it cannot be read (then every tick: the check is the only way left
+//! to learn the network; an Android that hides `/proc/net/route` from apps is such a host). One bounded read per tick, nothing
 //! new resident. No other node, and no other consumer, polls. The last
 //! fingerprint the poll read lives in the watch's state, so a poll restarted for a new period
 //! (a changed `termux_poll_min`, a second carrier) compares against it and a change that
@@ -122,9 +122,10 @@ pub enum Consumer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetEvent {
     /// A debounced address, route or link change (§3.3): at most one per burst, and only when
-    /// [`change_fingerprint`] moved (or cannot be read; row D4b).
+    /// [`change_fingerprint`] moved (or cannot be read; row D4b); on Termux also a fallback tick
+    /// that saw it move (§3.4).
     Changed,
-    /// A Termux fallback tick that saw the routing tables change, or could not read them (§3.4).
+    /// A Termux fallback tick that could not read the tables (§3.4): a timer, no change seen.
     Poll,
     /// The bound socket stopped answering; [`Subscription::watching`] now reads
     /// [`Watching::Failed`] (mdns-sd: restore the 5 s check; carrier: §3.4 applies).
@@ -783,8 +784,9 @@ impl Inner {
                     if st.poll_gen != gen {
                         return; // replaced while this tick read the tables
                     }
+                    let bit = if now.is_none() { POLL } else { CHANGED };
                     if now.is_none() || st.poll_seen != Some(now) {
-                        deliver(&st, POLL, |c| matches!(c, Consumer::Carrier { .. }));
+                        deliver(&st, bit, |c| matches!(c, Consumer::Carrier { .. }));
                     }
                     st.poll_seen = Some(now);
                 }
@@ -1226,9 +1228,9 @@ mod tests {
         })
         .await;
         assert_eq!(quiet_for(&carrier, 20).await, None);
-        // a changed table: one Poll to the carrier, nothing to mdns-sd
+        // a changed table: one change to the carrier, nothing to mdns-sd
         *r.value.lock().unwrap() = Some(2);
-        assert_eq!(quiet_for(&carrier, 1_000).await, Some(NetEvent::Poll));
+        assert_eq!(quiet_for(&carrier, 1_000).await, Some(NetEvent::Changed));
         assert_eq!(quiet_for(&mdns, 100).await, None);
         // unreadable tables: every tick checks
         *r.value.lock().unwrap() = None;
@@ -1388,9 +1390,9 @@ mod tests {
             .subscribe(Consumer::Carrier { termux_poll_min: 9 })
             .unwrap();
         assert_eq!(w.polling(), Some(Duration::from_millis(180)));
-        // the restarted task's first tick delivers one Poll to each carrier
-        assert_eq!(quiet_for(&fast, 1_000).await, Some(NetEvent::Poll));
-        assert_eq!(quiet_for(&slow, 100).await, Some(NetEvent::Poll));
+        // the restarted task's first tick delivers one change to each carrier
+        assert_eq!(quiet_for(&fast, 1_000).await, Some(NetEvent::Changed));
+        assert_eq!(quiet_for(&slow, 100).await, Some(NetEvent::Changed));
         assert_eq!(quiet_for(&fast, 400).await, None, "once");
         // the slow carrier leaves: a restart again (back to 240 ms), nothing to deliver
         drop(fast);
@@ -1460,7 +1462,7 @@ mod tests {
             link("rmnet0", 5, LINK_FLAGS),
             addr("rmnet0", 5, 77, 30),
         ]);
-        assert_eq!(quiet_for(&carrier, 1_000).await, Some(NetEvent::Poll));
+        assert_eq!(quiet_for(&carrier, 1_000).await, Some(NetEvent::Changed));
         assert_eq!(quiet_for(&carrier, 200).await, None, "once");
         // the interfaces unreadable: every tick (the check is the only way left)
         *r.addrs.lock().unwrap() = None;

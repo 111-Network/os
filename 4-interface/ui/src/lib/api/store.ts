@@ -287,6 +287,16 @@ function reuse<T>(
   });
 }
 
+/** The `relay` frame names no topic (the agent reads it too): each pair keeps the names a person's GET gave it. */
+function keepTopics(prev: RelayStatus | null, next: RelayStatus): RelayStatus {
+  const held = new Map(prev?.paired_hubs.map((p) => [p.node_id, p.topics]));
+  const paired_hubs = next.paired_hubs.map((p) => {
+    const topics = p.topics ?? held.get(p.node_id);
+    return topics ? { ...p, topics } : p;
+  });
+  return { ...next, paired_hubs };
+}
+
 const byId = (x: { id: string }): string => x.id;
 const byPeer = (t: Thread): string => t.peer;
 const byNodeId = (c: Contact): string => c.node_id;
@@ -666,11 +676,13 @@ export class ApiStore {
         if (isNetworkFrame(frame.data)) this.networkFrame(frame.data);
         break;
       case "relay":
-        // A full RelayStatus snapshot (like `fabric`).
-        if (isRelayStatus(frame.data))
-          patch.relay = sameJson(this.state.relay, frame.data)
+        // A full RelayStatus snapshot (like `fabric`), less the topic names.
+        if (isRelayStatus(frame.data)) {
+          const next = keepTopics(this.state.relay, frame.data);
+          patch.relay = sameJson(this.state.relay, next)
             ? this.state.relay
-            : frame.data;
+            : next;
+        }
         break;
       case "registry":
         // The rows, as a full snapshot.

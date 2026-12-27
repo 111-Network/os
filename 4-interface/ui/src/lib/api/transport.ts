@@ -20,6 +20,12 @@ export function postureOutcomeText(r: Pick<TransportPostureResult, "applied" | "
   return r.applied ? "Applied. The node checked that it works." : "Saved.";
 }
 
+/** The sentence for a change refused `409 busy` (Layer 9 §7.4 step 2): the change that held the node is the attempt id in `detail`. Past tense: the line outlives the hold. */
+export function postureBusyText(detail: string | undefined): string {
+  const id = detail?.match(/\batt-[0-9a-f]{12}\b/)?.[0];
+  return `Busy: another change${id ? ` (${id})` : ""} held this node, so nothing was applied.`;
+}
+
 /** "AutoInterface · up · 3 peers" for one interface line. Names and types are rnsd's strings: text only. */
 export function interfaceText(i: TransportStatus["interfaces"][number]): string {
   const peers = i.peers === null ? "" : i.peers === 1 ? " · 1 peer" : ` · ${i.peers} peers`;

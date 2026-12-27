@@ -28,7 +28,7 @@ a = { layer = 0, files = ["0-knowledge/README.md", "1-bootstrap/manifest/gen-man
 b = { layer = 1, files = ["1-bootstrap/crates/node111/src/daemon/kb.rs", "1-bootstrap/crates/node111/src/daemon/health.rs"] }
 read_first = "b"
 symptom = "/health answers 503 with kb false; the log says 'payload manifest unreadable at ...'; no grounding"
-gap = "S1 builds payload.manifest by hand (make_root); the real generator gen-manifest.py never feeds a running node."
+gap = "S1 lists bin/111-agent and share/ with the release checklist's own command and gen-manifest.py gates the tarball; panels/, bin/meshmud and a real release's packer are not exercised."
 
 [[seam]]
 id = "L0-L3:kb-grounding"
@@ -148,7 +148,7 @@ a = { layer = 1, files = ["1-bootstrap/crates/node111/src/daemon/watchdog.rs"] }
 b = { layer = 1, files = ["1-bootstrap/systemd/111node.service"] }
 read_first = "a"
 symptom = "systemd logs 'watchdog timeout' for a hung daemon, or kills a healthy one"
-gap = "None: watchdog.rs has no tests and 'systemd-analyze verify ... || true' cannot fail."
+gap = "Unit tests on a real notify socket at the production interval, and systemd-analyze on the units; that systemd kills a hung daemon and starts it again is not run here."
 
 [[seam]]
 id = "L1-L2:cli-verbs"
@@ -501,7 +501,7 @@ a = { layer = 1, files = ["1-bootstrap/crates/node111/src/daemon/carrier/ntfy.rs
 b = { layer = 7, files = ["7-relay/verify/stub-ntfy.py", "7-relay/carriers/ntfy/server.yml"] }
 read_first = "a"
 symptom = "cross-island custody is stuck: 409 metered_cap, RelayStatus.carrier"
-gap = "G10 (carrier.sh, row V4, REQUIRE_G10=1 GREEN) runs two real gateways against stub-ntfy.py, the stdlib stand-in, which is unverified against a real ntfy server: NTFY_BIN is unset on this box, so the real-server items are SKIPPED (REQUIRE_NTFY=1 makes them a FAIL), and D12 waits for the owner-run smoke log."
+gap = "G10 (carrier.sh, row V4, REQUIRE_G10=1 GREEN) runs two real gateways and a paired leaf hub against stub-ntfy.py, the stdlib stand-in, which is unverified against a real ntfy server: NTFY_BIN is unset on this box, so the real-server items are SKIPPED (REQUIRE_NTFY=1 makes them a FAIL), and D12 waits for the owner-run smoke log."
 
 [[seam]]
 id = "L1-L7:origin"
@@ -564,7 +564,10 @@ gap = "None: a T0 stub; rows D1, D2, D9 to D12, D18, D20 and D25 build it, and G
 id = "L1-L8:updates-backup"
 status = "stub"
 spec = ["8-storage/README.md §13.2", "8-storage/README.md §13.6", "8-storage/README.md §11.3"]
-a = { layer = 1, files = ["1-bootstrap/crates/node111/src/store_export/mod.rs"] }
+a = { layer = 1, files = [
+  "1-bootstrap/crates/node111/src/store_export/mod.rs",
+  "1-bootstrap/crates/node111/src/update_guard.rs",
+] }
 b = { layer = 8, files = [
   "5-messaging/crates/mesh111/src/store/copy.rs",
   "1-bootstrap/crates/node111/src/daemon/storage/lock.rs",
@@ -610,7 +613,7 @@ a = { layer = 1, files = ["6-transport/verify/zero-weight.sh", "6-transport/veri
 b = { layer = "X", files = ["7-relay/verify/idle.sh", "AGENTS.md"] }
 read_first = "a"
 symptom = "the node is heavier on a Pi: an extra listener or pid in ss/ps against baseline-listeners.txt"
-gap = "G7 zero-weight.sh needs a live daemon and no harness runs it (N4 adds it to S1); here only 'no child left' after restart (S1) and G3's hygiene stand in."
+gap = "S1 runs G7 against its own daemon on x86_64; no check runs on a real Pi, and its RSS and cache figures are recorded, never compared."
 
 [[seam]]
 id = "L2-L3:signer-none"
@@ -649,7 +652,7 @@ spec = ["5-messaging/README.md §4", "2-identity/README.md §13.1"]
 a = { layer = 2, files = ["2-identity/crates/id111/src/counters.rs"] }
 b = { layer = 5, files = ["5-messaging/crates/mesh111/src/ids.rs", "1-bootstrap/crates/node111/src/daemon/fabric/sealer.rs"] }
 read_first = "b"
-symptom = "duplicates or drops after a restore or crash: a replayed message delivered twice or never"
+symptom = "duplicates or drops after a restore or crash: a replayed message delivered twice or never; or no new contact, member or paired hub gets an answer while the known ones do"
 gap = ""
 
 [[seam]]
@@ -730,13 +733,13 @@ gap = "None: a T0 stub; rows M1, D23, D24, D28 and L2 build it, and G13 and G15 
 
 [[seam]]
 id = "L2-L9:fix-signing"
-status = "stub"
+status = "built"
 spec = ["9-evolution/README.md §10.1", "9-evolution/README.md §10.2", "9-evolution/README.md §11.1", "2-identity/README.md §6.1"]
 a = { layer = 2, files = ["2-identity/crates/id111/src/keyset.rs"] }
 b = { layer = 9, files = ["1-bootstrap/crates/node111/src/daemon/heal/fix/body.rs"] }
 read_first = "b"
 symptom = "a fix or a vouch verifies where it must not, or not where it must: the receiver drops and counts a well-signed fix, a flipped body byte still verifies, or 9-evolution/verify/vectors/fix-v1.json disagrees with the build"
-gap = "None: a T0 stub; rows D7, D36, D37 and D39 build it, and G22 prints SKIPPED."
+gap = "The body, both tags and the vectors are built and checked (heal_fix); sending, receiving and vouching are rows D36, D37 and D39, and G22 prints SKIPPED until them."
 
 [[seam]]
 id = "L3-L4:agent-events"
@@ -833,7 +836,7 @@ b = { layer = 6, files = [
 ] }
 read_first = "b"
 symptom = "an accepted proposal is rejected unsupported_action: 409 on POST /proposals/{id}/decision"
-gap = "No real agent ever calls an L6 tool: a second stub-daemon copy stands in, and G5 decides only harness-written device proposals (N9)."
+gap = "G1 13b: the real agent calls bridge.read and bridge.propose_edge; device.propose is still called by the stub-daemon tests only, and G5 decides harness-written device proposals."
 
 [[seam]]
 id = "L3-L7:l7-tools"
@@ -842,7 +845,7 @@ spec = ["3-intelligence/README.md Layer 7 tools", "7-relay/README.md §13.3"]
 a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs"] }
 b = { layer = 7, files = ["1-bootstrap/crates/node111/src/daemon/relay/mod.rs"] }
 read_first = "a"
-symptom = "the tool-count pin moves: the agent offers 20 tools (17 and presence.read, gateway.read, relay.propose)"
+symptom = "the tool-count pin moves: the agent offers 25 tools (17, then presence.read, gateway.read, relay.propose of Layer 7, then storage.read, encyclopedia.search, storage.propose of Layer 8, then incident.read, service.log of Layer 9)"
 gap = "Rows A1, D2 and D10 landed: the agent's three Layer 7 tools (A/src/tools.rs) read GET /nearby's 111 source and GET /relay, both routed by the daemon now; layer7_tools still runs them against a hand-typed stub daemon (F), and no test drives the real daemon's routes from the agent."
 
 [[seam]]
@@ -857,7 +860,7 @@ gap = "Rows D8 and D9 landed: a hub's registry row carries the offload role (bit
 
 [[seam]]
 id = "L3-L8:agent-state"
-status = "stub"
+status = "built"
 spec = ["8-storage/README.md §2.3", "8-storage/README.md §2.4", "8-storage/README.md §2.5", "3-intelligence/README.md State ← Layer 8"]
 a = { layer = 3, files = [
   "3-intelligence/crates/agent111/src/chat.rs",
@@ -871,7 +874,7 @@ b = { layer = 8, files = [
 ] }
 read_first = "a"
 symptom = "a chat turn is answered but not kept: the chat view says 'History is not being saved: <reason>' or GET /api/v1/chat/history answers 503 store_unavailable; a proposal stays in agent/proposals/ and GET /api/v1/proposals does not list it"
-gap = "None: a T0 stub; rows D3, D5, D6, D8 and A1 build it, and G13 prints SKIPPED."
+gap = "The history, the turns' settling, the spool, the decisions and the legacy import are built and checked (node_state, decision_store, api_v1_messages, smoke.sh, devices.sh); G13 on a real node is row V2 and prints SKIPPED until it."
 
 [[seam]]
 id = "L3-L9:code-drafts"
@@ -904,14 +907,14 @@ gap = "None: a T0 stub; rows A2, A3, A9, D13, D23, D24 and D54 build it, and G21
 id = "L4-L1:tapes"
 status = "built"
 spec = ["4-interface/README.md §9"]
-a = { layer = 4, files = ["4-interface/ui/test/tapes.test.ts", "4-interface/ui/test/tapes/README.md"] }
+a = { layer = 4, files = ["4-interface/ui/test/tapes.test.ts", "4-interface/ui/test/tapes/", "6-transport/verify/tapes/", "7-relay/verify/tapes/"] }
 b = { layer = 1, files = [
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/events.rs",
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/relay.rs",
 ] }
 read_first = "b"
 symptom = "the UI parser rejects the live stream while the tests stay green on stale tapes; a failure names the tape and frame"
-gap = "Stale tapes stay green: the tapes change only when re-recorded with SMOKE_TAPES=1 in a namespace run, and the two Layer 6 tapes have no reader (N3)."
+gap = "Stale tapes stay green: the tapes change only when re-recorded with SMOKE_TAPES=1 in a namespace run."
 
 [[seam]]
 id = "L4-L4:budget"
@@ -1122,14 +1125,18 @@ gap = "Three fakes of one peer (two stub-meshmud.py with JSON payloads, one hand
 id = "L5-L6:presence-file"
 status = "built"
 spec = ["5-messaging/README.md §14"]
-a = { layer = 5, files = ["5-messaging/sidecars/meshtastic-presence/meshtastic_presence.py"] }
+a = { layer = 5, files = [
+  "5-messaging/sidecars/meshtastic-presence/meshtastic_presence.py",
+  "5-messaging/sidecars/meshtastic-presence/presence.schema.json",
+] }
 b = { layer = 6, files = [
   "1-bootstrap/crates/node111/src/daemon/meshtastic/presence.rs",
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/nearby.rs",
+  "1-bootstrap/crates/node111/tests/api_v1_meshtastic.rs",
 ] }
 read_first = "a"
 symptom = "Nearby is empty: GET /nearby shows no meshtastic source"
-gap = "No shared schema between the real reader and the daemon; S2 uses a stub presence role (N7)."
+gap = "presence.schema.json holds the reader, the daemon and the three stand-ins to one shape; what a real radio library feeds the reader is a hardware gate."
 
 [[seam]]
 id = "L5-L7:custody-store"
@@ -1260,10 +1267,10 @@ id = "L6-L6:lxmf-sidecar"
 status = "built"
 spec = ["6-transport/README.md §6"]
 a = { layer = 6, files = ["1-bootstrap/crates/node111/src/daemon/bridge/lxmf.rs", "1-bootstrap/crates/node111/src/daemon/supervise.rs"] }
-b = { layer = 6, files = ["6-transport/sidecars/lxmf-sidecar/lxmf_sidecar.py"] }
+b = { layer = 6, files = ["6-transport/sidecars/lxmf-sidecar/lxmf_sidecar.py", "6-transport/sidecars/lxmf-sidecar/tests/", "1-bootstrap/crates/node111/tests/fake_lxmf_sidecar.py"] }
 read_first = "b"
 symptom = "LXMF is dead: the network shows adapter_down; the component state is not running"
-gap = "The cargo fake (fake_lxmf_sidecar.py) and the helper's own tests share only the README text (N6)."
+gap = "Both the helper and the cargo fake replay one transcript, on a fake RNS; bridge_lxmf.rs still scripts a second `queued` line after `heard` that the helper never sends."
 
 [[seam]]
 id = "L6-L6:simplex"

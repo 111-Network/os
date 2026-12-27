@@ -161,10 +161,38 @@ pub struct TaskRequest {
     #[serde(default)]
     pub refs: Vec<String>,
     pub note: Option<String>,
+    /// Layer 9 §5.2: the incident a `diagnose` task is about (§3.5's fields,
+    /// minus `attempts` and `explanation`), checked by
+    /// [`tasks::IncidentInput::from_request`] with the three below.
+    pub incident: Option<serde_json::Value>,
+    /// `[{id, text}]`: the causes the diagnosis chooses among (§5.1).
+    pub causes: Option<serde_json::Value>,
+    /// The explanation instead of the choice (§5.2).
+    #[serde(default)]
+    pub narrative: bool,
+    /// A `propose` task's KB draft (§13 item 4).
+    #[serde(default)]
+    pub kb_draft: bool,
 }
 
 async fn task_handler(State(s): State<Arc<AppState>>, Json(req): Json<TaskRequest>) -> Response {
-    match s.tasks.submit(req.kind, req.refs, req.note) {
+    let incident = match tasks::IncidentInput::from_request(
+        req.kind,
+        req.incident,
+        req.causes,
+        req.narrative,
+        req.kb_draft,
+    ) {
+        Ok(input) => input,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"schema": 1, "error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    match s.tasks.submit_with(req.kind, req.refs, req.note, incident) {
         Ok(task_id) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({"schema": 1, "task_id": task_id})),

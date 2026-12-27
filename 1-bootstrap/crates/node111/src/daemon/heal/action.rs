@@ -39,6 +39,7 @@
 use crate::daemon::components::manifest::is_component_id;
 use crate::daemon::devices::valid_id;
 use crate::daemon::fabric::json::quota_class;
+use crate::daemon::heal::text::misleads;
 use crate::daemon::services::{catalogue, Kind as ServiceKind, ServiceId};
 use crate::daemon::transport::interfaces::{MAX_NAME_BYTES, MAX_ORDER};
 use serde::de::{self, Deserializer};
@@ -393,7 +394,7 @@ fn at_refusal(field: &str) -> String {
 
 // ---------------------------------------------------------------- checked values
 
-/// Plain text of 1 to `MAX` bytes (§6.2: no templating): no control character, and no `@` first
+/// Plain text of 1 to `MAX` bytes (§6.2: no templating): no hidden character, and no `@` first
 /// (only a subject field takes `"@subject"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
@@ -417,7 +418,7 @@ impl<'de, const MAX: usize> Deserialize<'de> for Text<MAX> {
     }
 }
 
-/// `what` is 1 to `max` bytes with no control character and no `@` first.
+/// `what` is 1 to `max` bytes with no `@` first and no character that [`misleads`] its reader.
 pub(crate) fn check_text(what: &str, s: &str, max: usize) -> Result<(), String> {
     if s.starts_with('@') {
         return Err(at_refusal(what));
@@ -425,8 +426,8 @@ pub(crate) fn check_text(what: &str, s: &str, max: usize) -> Result<(), String> 
     if s.is_empty() || s.len() > max {
         return Err(format!("{what} of 1 to {max} bytes"));
     }
-    if s.chars().any(char::is_control) {
-        return Err(format!("{what} holds a control character"));
+    if misleads(s) {
+        return Err(format!("{what} holds a hidden or control character"));
     }
     Ok(())
 }
@@ -580,7 +581,7 @@ impl<'de> Deserialize<'de> for Steps {
 /// `rns.interface.upsert`'s `params` (†), the applier's flat form (`N/devices/applier.rs`
 /// `toml_params`): a table of at most [`MAX_PARAMS`] keys of 1 to [`MAX_PARAM_KEY`] B of
 /// `[a-z0-9_]`, each key once, each value a boolean, a number or a text of 1 to
-/// [`MAX_PARAM_TEXT`] B with no control character and no `@` first ([`check_text`]); never a
+/// [`MAX_PARAM_TEXT`] B with no hidden character and no `@` first ([`check_text`]); never a
 /// table, an array or null. The stanza type's allowlist and each key's range stay the spine's,
 /// checked when the applier renders the entry (`N/transport/interfaces.rs` `param_specs`,
 /// `check_value`).

@@ -19,22 +19,24 @@
 //!   check against that origin alone under a non-blocking take of the staging
 //!   lock (held ⇒ exit 75); it writes only `state/staging/<ver>/` and
 //!   `state/update-request.json` (T5), plus `state/origin/` on a serving hub. It
-//!   runs only as the node user, the owner of `state/` ([`runs_as_node_user`]:
-//!   any other user, root included, exits 2 before anything is written).
+//!   runs only as the node user ([`runs_as_node_user`]: any other user, root
+//!   included, exits 2 before anything is written).
 //! - **Foreign text** never reaches a log, the terminal or the per-origin record
 //!   raw: a refused manifest is recorded and shown as one fixed class
 //!   ([`fetch::UNVERIFIED`]), other details are [`fetch::display_safe`].
 //! - **A serving hub** admits each release it stages into `state/origin/` (D7's
-//!   `Origin::admit`, [`admit_staged`]) and then calls `relay::changed()`.
+//!   `Origin::admit`, [`admit_staged`]) and then calls `relay::changed()`; one that
+//!   could not be admitted then is tried again at the next start ([`readmit_running`]).
 
 pub mod fetch;
 pub mod hub;
 pub mod stage;
 
 use crate::daemon::dashboard::{ApiState, SharedState};
-use crate::daemon::origin::{AdmitError, Admitted, Origin as OriginStore};
+use crate::daemon::origin::{self, AdmitError, Admitted, Origin as OriginStore};
 use crate::daemon::watchdog;
 use crate::daemon::DaemonLayout;
+use crate::manifest::{MANIFEST_MAX_BYTES, SIGNATURE_MAX_BYTES};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +47,37 @@ use tokio::sync::Notify;
 /// The minisign verify key compiled into the binary (keys/manifest-pub.key —
 /// DEV key in this tree; release machinery substitutes the real one, T15).
 pub const MANIFEST_PUBKEY: &str = include_str!("../../../../../keys/manifest-pub.key");
+
+/// The throwaway key this tree carries. Its secret half is public (`tests/fixtures/minisign/test.key`),
+/// so a node that trusts it takes an update from anyone.
+const DEV_PUBKEY: &str = "RWSwDusSn11Y2NID4fE2wwV6IZU8QwR7A5gtKtx1u6/ezzQ5WNzpjW4A";
+
+/// Whether `key` (a key file's text) holds the dev key, readable at compile time.
+const fn holds_dev_key(key: &str) -> bool {
+    let (k, d) = (key.as_bytes(), DEV_PUBKEY.as_bytes());
+    let mut at = 0;
+    while at + d.len() <= k.len() {
+        let mut n = 0;
+        while n < d.len() && k[at + n] == d[n] {
+            n += 1;
+        }
+        if n == d.len() {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+// A version-stamped build is a release: it does not compile while the dev key is the pinned one. A test
+// build of the release shape says so by name (`scripts/cross-build.sh --dev-key`).
+const _: () = assert!(
+    option_env!("NODE111_BUILD_VERSION").is_none()
+        || option_env!("NODE111_ALLOW_DEV_KEY").is_some()
+        || !holds_dev_key(MANIFEST_PUBKEY),
+    "keys/manifest-pub.key is the DEV key, whose secret half is public: replace it before a release \
+     (keys/README.md), or set NODE111_ALLOW_DEV_KEY=1 for a test build"
+);
 
 /// Poll interval and failure backoff (exp + jitter, capped).
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60 * 60); // 1h
@@ -60,6 +93,10 @@ pub enum LastResult {
     Refused,
     /// Fetch/clock problems and check errors.
     Degraded,
+    /// No rollback copy of a store the release migrates can be kept (Layer 8 §13.6 (5)). `/status`
+    /// shows it for as long as [`fetch::refused_space`] holds the refusal, of whatever origin's
+    /// release, and no longer.
+    RefusedSpace,
 }
 
 /// Live updater facts the dashboard reads (Layer 4 R2): whether a check is
@@ -182,6 +219,7 @@ pub async fn run_with_relay(
         // Read each round (row L4: the relay settings, `state/relay.json`).
         let internet = relay.internet(&cfg);
         if !internet {
+            fetch::only_asked(&layout.state_dir(), |o| !o.is_internet());
             hooks.status.settle();
             tokio::select! {
                 _ = tokio::time::sleep(DEFAULT_INTERVAL) => {}
@@ -203,15 +241,20 @@ pub async fn run_with_relay(
                 ..cfg.clone()
             };
             let after = relay.after_stage.clone();
-            move || fetch::check_once_with(&cfg, &layout, after_ref(&after))
+            move || fetch::check_round(&cfg, &layout, after_ref(&after))
         })
         .await;
+        let (outcome, no_copy) = match outcome {
+            Ok((outcome, no_copy)) => (Ok(outcome), no_copy),
+            Err(join_err) => (Err(join_err), false),
+        };
         let _ = watchdog::restore(30 * 1_000_000);
         hooks.status.finish(match &outcome {
             Ok(Ok(fetch::FetchOutcome::UpToDate)) => LastResult::UpToDate,
             Ok(Ok(
                 fetch::FetchOutcome::Staged { .. } | fetch::FetchOutcome::AlreadyStaged { .. },
             )) => LastResult::Staged,
+            Ok(Ok(fetch::FetchOutcome::Refused { .. })) if no_copy => LastResult::RefusedSpace,
             Ok(Ok(fetch::FetchOutcome::Refused { .. })) => LastResult::Refused,
             _ => LastResult::Degraded,
         });
@@ -233,8 +276,9 @@ pub async fn run_with_relay(
             }
             Ok(Ok(fetch::FetchOutcome::Refused { reason })) => {
                 eprintln!("111 updater: update refused: {reason}");
-                backoff = jittered(backoff.saturating_mul(2).min(MAX_BACKOFF));
-                backoff
+                let (sleep_for, next) = after_refusal(no_copy, backoff);
+                backoff = next;
+                sleep_for
             }
             Ok(Ok(fetch::FetchOutcome::Degraded {
                 reason,
@@ -268,6 +312,16 @@ pub async fn run_with_relay(
     }
 }
 
+/// The sleep after a refused release, and the backoff from there. One refused for want of a rollback
+/// copy is a good one, and the room may be made at any time.
+fn after_refusal(no_copy: bool, backoff: Duration) -> (Duration, Duration) {
+    if no_copy {
+        return (DEFAULT_INTERVAL, Duration::from_secs(60));
+    }
+    let longer = jittered(backoff.saturating_mul(2).min(MAX_BACKOFF));
+    (longer, longer)
+}
+
 fn jittered(d: Duration) -> Duration {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -287,10 +341,7 @@ pub fn admit_staged(
     state_dir: &Path,
     staged: &fetch::Staged<'_>,
 ) -> Result<Admitted, AdmitError> {
-    let targets = crate::daemon::relay::settings::load(state_dir)
-        .settings
-        .origin_targets()
-        .to_vec();
+    let targets = origin::served_targets(crate::daemon::relay::settings::load(state_dir))?;
     let mut blobs: Vec<PathBuf> = vec![staged.payload.to_path_buf()];
     blobs.extend(staged.other_blobs(&targets));
     let refs: Vec<&Path> = blobs.iter().map(PathBuf::as_path).collect();
@@ -336,7 +387,10 @@ pub fn daemon_after_stage(api: Arc<ApiState>) -> AfterStageHook {
 /// daemon's `Origin::bytes` sees the write by its directory stamps; no frame is sent from here.
 pub fn verb_after_stage(state_dir: PathBuf) -> AfterStageHook {
     Arc::new(move |staged: &fetch::Staged<'_>| {
-        let s = crate::daemon::relay::settings::load(&state_dir).settings;
+        let s = match crate::daemon::relay::settings::load(&state_dir).known() {
+            Ok(s) => s,
+            Err(why) => return report_admission(Err(AdmitError::Io(why))),
+        };
         let roles =
             crate::daemon::fabric::RelayRoles::from_settings(&s, crate::config::on_termux());
         if !roles.origin_serve {
@@ -350,6 +404,71 @@ pub fn verb_after_stage(state_dir: PathBuf) -> AfterStageHook {
     })
 }
 
+/// A serving hub's second try at the release it runs (§9.1, row L4). A release is admitted once,
+/// when it is staged; where that failed (a full disk, an I/O error) the hub updates all the same
+/// and every later check answers "up to date", so nothing offers the release to its origin again.
+/// `relay::start` calls this: while the hub serves, and the origin holds no release or an older
+/// one, the bundle the running release was staged in (`state/staging/<release>/`) is admitted,
+/// every byte checked again by [`OriginStore::admit`]. That bundle holds the own target's payload
+/// alone, so an older release that serves other targets too stays until their payloads are at hand
+/// (the next stage, or `111 update --from`). One blocking task and no timer; it ends after a look
+/// at the held pair when the origin is current.
+pub fn readmit_running(api: &Arc<ApiState>) {
+    if !origin::serving(api) {
+        return;
+    }
+    let (Some(cfg), Ok(rt)) = (
+        api.ext::<Arc<fetch::UpdaterConfig>>(),
+        tokio::runtime::Handle::try_current(),
+    ) else {
+        return;
+    };
+    let running = cfg.current_version;
+    let store = OriginStore::shared(api);
+    let state_dir = api.layout.state_dir();
+    rt.spawn_blocking(move || {
+        let current = || store.held_release().is_some_and(|held| held >= running);
+        let bundle = state_dir.join("staging").join(running.to_string());
+        if current() || !bundle.is_dir() {
+            return;
+        }
+        // `111 update --from`, another process, admits under this lock
+        let _lock = match stage::StagingLock::acquire(&state_dir, stage::LockWait::Wait) {
+            Ok(stage::LockTake::Taken(l)) => l,
+            Ok(stage::LockTake::Held) => return,
+            Err(e) => {
+                eprintln!("111 updater: the origin keeps what it held: staging.lock: {e}");
+                return;
+            }
+        };
+        if current() {
+            return;
+        }
+        let read = |name, max| origin::read_capped(&bundle.join(name), max as u64);
+        let manifest = read(fetch::MANIFEST_NAME, MANIFEST_MAX_BYTES);
+        let signature = read(fetch::SIGNATURE_NAME, SIGNATURE_MAX_BYTES)
+            .and_then(|b| String::from_utf8(b).ok());
+        let (Some(manifest), Some(signature)) = (manifest, signature) else {
+            return;
+        };
+        let payload = bundle.join("payload.tar.gz");
+        let admitted = match store.left_without(&manifest) {
+            Ok(lost) if !lost.is_empty() => {
+                eprintln!(
+                    "111 updater: the origin keeps what it held: {running} is staged without the \
+                     payload of {}",
+                    lost.join(", ")
+                );
+                return;
+            }
+            Ok(_) => store.admit(&manifest, &signature, &[&payload]),
+            Err(e) => Err(e),
+        };
+        report_admission(admitted);
+        crate::daemon::relay::changed();
+    });
+}
+
 /// The home hub's check (row L4, §9.3), run by [`hub::spawn`] on a rising edge of the link to a
 /// hub whose announce carries `ROLE_ORIGIN`: the one origin, waiting for the staging lock; a
 /// stage marks the update pending as the hourly loop does. Blocking.
@@ -361,6 +480,9 @@ pub fn hub_check(
 ) -> Arc<dyn Fn(fetch::Origin) + Send + Sync> {
     Arc::new(move |origin: fetch::Origin| {
         let label = origin.label();
+        // another home hub, or this one at another address: what the last one offered is gone
+        let asked = |o: &fetch::Origin| *o == origin || !matches!(o, fetch::Origin::HomeHub { .. });
+        fetch::only_asked(&layout.state_dir(), asked);
         let pending = || {
             state
                 .write()
@@ -443,13 +565,13 @@ pub fn from_origin(arg: &str) -> anyhow::Result<fetch::Origin> {
     Ok(fetch::Origin::Dir { path })
 }
 
-/// `111 update --from` run by a user other than the owner of `state/` (§9.2: the verb is a
-/// oneshot run as the node user). The verb exits 2 on it, before anything is read or written.
+/// `111 update --from` run by a user other than the node user (§9.2: the verb is a oneshot run
+/// as that user). The verb exits 2 on it, before anything is read or written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotNodeUser {
     /// The node's `state/`.
     pub state_dir: PathBuf,
-    /// Its owner (the node user).
+    /// The node user of that tree.
     pub owner: u32,
     /// The effective uid of this run.
     pub euid: u32,
@@ -459,7 +581,7 @@ impl std::fmt::Display for NotNodeUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "run this as the node user, the owner of {} (uid {}), not as uid {}: \
+            "run this as the node user of {} (uid {}), not as uid {}: \
              sudo -u node111 111 update --from <directory|URL>",
             self.state_dir.display(),
             self.owner,
@@ -470,21 +592,27 @@ impl std::fmt::Display for NotNodeUser {
 
 impl std::error::Error for NotNodeUser {}
 
-/// §9.2: `111 update --from` runs as the node user, the owner of `state/` (the `node111` user
-/// on a host; the invoking user under Termux or `$NODE111_ROOT`), so every file it writes (the
-/// staging tree, the lock, the request, the per-origin record, `state/origin/`) stays one the
-/// daemon can replace. Any other effective uid `euid`, root above all, is refused
-/// ([`NotNodeUser`]); an unreadable `state/` is an error of its own.
+/// §9.2: `111 update --from` runs as the node user (the `node111` user on a host; the invoking user
+/// under Termux or `$NODE111_ROOT`), so every file it writes (the staging tree, the lock, the
+/// request, the per-origin record, `state/origin/`) stays one the daemon can replace. On a host
+/// `state/` is root's and sticky (`install::layout`) and `state/staging/` is the node user's;
+/// elsewhere one user owns both. Any other effective uid `euid`, root above all, is refused
+/// ([`NotNodeUser`]); an unreadable directory is an error of its own.
 pub fn runs_as_node_user(state_dir: &Path, euid: u32) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(state_dir).map_err(|e| {
-        anyhow::anyhow!(
-            "the node's state directory {} cannot be read: {e}",
-            state_dir.display()
-        )
-    })?;
-    let owner = meta.uid();
-    if owner != euid {
+    let stat = |dir: &Path| {
+        std::fs::metadata(dir).map_err(|e| {
+            anyhow::anyhow!("the node's directory {} cannot be read: {e}", dir.display())
+        })
+    };
+    let state = stat(state_dir)?;
+    let host = state.uid() == 0 && state.mode() & libc::S_ISVTX != 0;
+    let owner = if host {
+        stat(&state_dir.join("staging"))?.uid()
+    } else {
+        state.uid()
+    };
+    if owner != euid || (host && euid == 0) {
         return Err(NotNodeUser {
             state_dir: state_dir.to_path_buf(),
             owner,
@@ -547,6 +675,36 @@ pub const EXIT_HELD: i32 = 75;
 mod tests {
     use super::*;
 
+    /// The guard knows the tree's throwaway key in every form a key file takes, and no other key.
+    #[test]
+    fn the_dev_key_is_recognised_and_no_other() {
+        let fixture = include_str!("../../../tests/fixtures/minisign/test.pub");
+        assert_eq!(fixture.lines().last(), Some(DEV_PUBKEY));
+        for text in [fixture, DEV_PUBKEY, &format!("{DEV_PUBKEY}\n")] {
+            assert!(holds_dev_key(text), "{text:?}");
+        }
+        let mut other = DEV_PUBKEY.to_owned();
+        other.replace_range(20..21, "x");
+        for text in ["", "\n", &DEV_PUBKEY[1..], &other] {
+            assert!(!holds_dev_key(text), "{text:?}");
+        }
+    }
+
+    /// Layer 8 §13.6 (5): the room for a copy is looked for every hour; any other refusal backs off.
+    #[test]
+    fn only_a_refusal_for_want_of_a_copy_keeps_the_hour() {
+        let mut backoff = Duration::from_secs(60);
+        for _ in 0..40 {
+            let (sleep_for, next) = after_refusal(false, backoff);
+            assert!(sleep_for >= backoff.saturating_mul(2).min(MAX_BACKOFF));
+            assert_eq!(sleep_for, next);
+            backoff = next;
+        }
+        assert!(backoff >= MAX_BACKOFF);
+        let start = (DEFAULT_INTERVAL, Duration::from_secs(60));
+        assert_eq!(after_refusal(true, backoff), start);
+    }
+
     #[test]
     fn from_origin_reads_a_url_or_a_directory() {
         assert_eq!(
@@ -602,7 +760,7 @@ mod tests {
         assert!(format!("{e:#}").contains("cannot be read"), "{e:#}");
     }
 
-    /// Review of row L4 (§9.2): only the owner of `state/` runs the verb; root is no exception.
+    /// Review of row L4 (§9.2): only the node user runs the verb; root is no exception.
     #[test]
     fn only_the_owner_of_state_runs_the_verb() {
         use std::os::unix::fs::MetadataExt;
@@ -626,6 +784,21 @@ mod tests {
             std::os::unix::fs::chown(dir.path(), Some(4242), Some(4242)).unwrap();
             let e = runs_as_node_user(dir.path(), 0).unwrap_err();
             assert!(e.downcast_ref::<NotNodeUser>().is_some(), "{e:#}");
+            // the installer's layout: state/ is root's and sticky, staging/ names the node user
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::chown(dir.path(), Some(0), Some(4242)).unwrap();
+            let sticky = std::fs::Permissions::from_mode(0o1775);
+            std::fs::set_permissions(dir.path(), sticky).unwrap();
+            assert!(runs_as_node_user(dir.path(), 4242).is_err(), "no staging/");
+            let staging = dir.path().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            for staging_owner in [4242, 0] {
+                std::os::unix::fs::chown(&staging, Some(staging_owner), None).unwrap();
+                let e = runs_as_node_user(dir.path(), 0).unwrap_err();
+                assert!(e.downcast_ref::<NotNodeUser>().is_some(), "{e:#}");
+            }
+            std::os::unix::fs::chown(&staging, Some(4242), None).unwrap();
+            runs_as_node_user(dir.path(), 4242).unwrap();
         }
         // no state/: an error, not a refusal of the user
         let e = runs_as_node_user(&dir.path().join("missing"), owner).unwrap_err();

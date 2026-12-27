@@ -34,12 +34,16 @@
 //! (an update that changes the text) has a new hash, so the user is asked
 //! again. Without a valid recorded or supplied acknowledgement nothing is
 //! installed or started ([`ConsentRequired`] → `409 consent_required`).
+//!
+//! **A switch that could not be cleared** (a full disk: [`switch_off`]) is
+//! remembered in this run and cleared with the next write of the file that
+//! succeeds: any of ours, or the daemon tick's ([`write_owed`]).
 
 use super::manifest::Component;
 use crate::daemon::dashboard::api_v1::Problem;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -56,8 +60,9 @@ const SCHEMA: u64 = 1;
 /// Attempts at a free `bridge.json.invalid-<n>` name.
 const MOVE_ASIDE_TRIES: u32 = 1000;
 
-/// Serialises every read-modify-write of the file in this process.
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// Serialises every read-modify-write of the file in this process, and holds
+/// what [`switch_off`] could not write: `(root, component)`.
+static WRITE_LOCK: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
 /// One recorded acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,13 +357,11 @@ pub fn update(
     id: &str,
     f: impl FnOnce(&mut ComponentRecord),
 ) -> anyhow::Result<ComponentRecord> {
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut file = load(root);
-    let rec = file.components.entry(id.to_string()).or_default();
-    f(rec);
-    let out = rec.clone();
-    save(root, &file)?;
-    Ok(out)
+    write(root, |file| {
+        let rec = file.components.entry(id.to_string()).or_default();
+        f(rec);
+        Ok(rec.clone())
+    })
 }
 
 /// Read-modify-write the whole file under the process-wide lock (the bridge
@@ -367,15 +370,59 @@ pub fn update_file<T>(
     root: &Path,
     f: impl FnOnce(&mut BridgeFile) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write(root, |file| {
+        let out = f(file)?;
+        // never write what `load` would refuse (and move aside) next time
+        if render(file)?.len() as u64 > MAX_FILE {
+            anyhow::bail!("state/bridge.json would be larger than 64 KiB");
+        }
+        Ok(out)
+    })
+}
+
+/// One read-modify-write; the switches owed ([`switch_off`]) go with it.
+fn write<T>(
+    root: &Path,
+    f: impl FnOnce(&mut BridgeFile) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut owed = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = load(root);
-    let out = f(&mut file)?;
-    // never write what `load` would refuse (and move aside) next time
-    if render(&file)?.len() as u64 > MAX_FILE {
-        anyhow::bail!("state/bridge.json would be larger than 64 KiB");
+    for (_, id) in owed.iter().filter(|(r, _)| r == root) {
+        if let Some(rec) = file.components.get_mut(id) {
+            rec.enabled = false;
+        }
     }
+    let out = f(&mut file)?;
     save(root, &file)?;
+    owed.retain(|(r, _)| r != root);
     Ok(out)
+}
+
+/// Clear the enable switch of `id` (nothing is written when it is off). When
+/// the write fails the switch is owed (module doc), and the same call writes
+/// again.
+pub fn switch_off(root: &Path, id: &str) -> anyhow::Result<()> {
+    if !load(root).record(id).enabled {
+        return Ok(());
+    }
+    update(root, id, |r| r.enabled = false)
+        .map(|_| ())
+        .inspect_err(|_| {
+            let mut owed = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            owed.insert((root.to_path_buf(), id.to_string()));
+        })
+}
+
+/// Write the switches owed ([`switch_off`]), if any. Its failure was logged
+/// when the switch was turned off; the next call tries again.
+pub fn write_owed(root: &Path) {
+    let owes = {
+        let owed = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        owed.iter().any(|(r, _)| r == root)
+    };
+    if owes {
+        let _ = write(root, |_| Ok(()));
+    }
 }
 
 /// The consent round-trip body (contract `ConsentRequired`, the Problem's

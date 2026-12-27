@@ -5,6 +5,11 @@
 // jsQR, the notices page), plus a 64 KB cap on each lazy chunk so one on-demand dependency can never eat
 // the lazy budget. Buckets printed: core = eager chunks that contain react-dom code, app = every other
 // eager .js, css, lazy. Fonts are listed separately and never counted. 1 KB = 1000 bytes.
+// A third, exempt bucket, map (Layer 8 spec §10 (2)): the on-demand files that hold the map libraries (Leaflet and
+// protomaps-leaflet with pmtiles) share 90 KB gzip of their own, outside the lazy budget and the per-chunk cap. A file is
+// put there by what it holds, never by its name, and a file index.html loads is never exempt.
+// The plain texts a page fetches when it is opened (.md, .txt: the license and the third-party notices) are no script the
+// browser parses: they stand on their own line, text, with a 64 KB gzip cap of their own.
 import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { dirname, join, relative, resolve } from "node:path";
@@ -12,6 +17,8 @@ import { fileURLToPath } from "node:url";
 
 const LIMIT_KB = 256;
 const LAZY_CHUNK_KB = 64;
+const MAP_KB = 90;
+const TEXT_KB = 64;
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const argValue = (flag) => {
@@ -21,9 +28,20 @@ const argValue = (flag) => {
 const dist = resolve(argValue("--dist") ?? join(here, "..", "dist"));
 const limitBytes = Number(argValue("--limit-kb") ?? LIMIT_KB) * 1000;
 const lazyChunkBytes = Number(argValue("--lazy-chunk-kb") ?? LAZY_CHUNK_KB) * 1000;
+const mapBytes = Number(argValue("--map-kb") ?? MAP_KB) * 1000;
+const textBytes = TEXT_KB * 1000;
 
 // Strings that only react-dom's production build contains.
 const REACT_DOM_MARKERS = ["__reactFiber$", "__reactContainer$", "_reactListening"];
+// Strings a map library's build keeps through minification. A file is a map file when it holds every string of one row:
+// Leaflet's script, the PMTiles reader (inside protomaps-leaflet), Leaflet's stylesheet.
+const MAP_SIGNATURES = {
+  js: [
+    ["_leaflet_id", "leaflet-tile-loaded"],
+    ["Wrong magic number for PMTiles archive", "PMTiles spec version"],
+  ],
+  css: [[".leaflet-pane", ".leaflet-tile-loaded"]],
+};
 
 function walk(dir) {
   const out = [];
@@ -43,7 +61,7 @@ if (!existsSync(dist) || !statSync(dist).isDirectory()) {
   process.exit(1);
 }
 
-// Eager = every script index.html loads or modulepreloads (basenames); the rest of the .js is lazy.
+// Eager = every script and stylesheet index.html loads or modulepreloads (basenames); the rest of the .js is lazy.
 const eager = (() => {
   const index = join(dist, "index.html");
   if (!existsSync(index)) return null;
@@ -51,6 +69,7 @@ const eager = (() => {
   const names = new Set();
   for (const m of html.matchAll(/<script[^>]*\ssrc="([^"]+)"[^>]*>/g)) names.add(m[1].split("/").pop());
   for (const m of html.matchAll(/<link[^>]*rel="modulepreload"[^>]*\shref="([^"]+)"[^>]*>/g)) names.add(m[1].split("/").pop());
+  for (const m of html.matchAll(/<link[^>]*rel="stylesheet"[^>]*\shref="([^"]+)"[^>]*>/g)) names.add(m[1].split("/").pop());
   return names;
 })();
 if (eager === null) console.error("check-budget: no dist/index.html — every .js counts as eager.");
@@ -62,16 +81,23 @@ for (const file of files) {
   const rel = relative(dist, file);
   if (/\.(js|css)$/.test(file)) {
     const buf = readFileSync(file);
-    const text = file.endsWith(".js") ? buf.toString("utf8") : "";
+    const css = file.endsWith(".css");
+    const text = buf.toString("utf8");
     const isEager = eager === null || eager.has(rel.split("/").pop());
-    const bucket = file.endsWith(".css")
-      ? "css"
-      : !isEager
-        ? "lazy"
-        : REACT_DOM_MARKERS.some((m) => text.includes(m))
-          ? "core"
-          : "app";
+    const isMap = !isEager && MAP_SIGNATURES[css ? "css" : "js"].some((row) => row.every((m) => text.includes(m)));
+    const bucket = isMap
+      ? "map"
+      : css
+        ? "css"
+        : !isEager
+          ? "lazy"
+          : REACT_DOM_MARKERS.some((m) => text.includes(m))
+            ? "core"
+            : "app";
     assets.push({ rel, bucket, raw: buf.length, gz: gzipSync(buf, { level: 9 }).length });
+  } else if (/\.(md|txt)$/i.test(file)) {
+    const buf = readFileSync(file);
+    assets.push({ rel, bucket: "text", raw: buf.length, gz: gzipSync(buf, { level: 9 }).length });
   } else if (/\.woff2?$/.test(file)) {
     fonts.push({ rel, raw: statSync(file).size });
   }
@@ -95,16 +121,18 @@ console.log(`${pad("file", W)}  ${pad("bucket", 6)}  ${"raw KB".padStart(8)}  ${
 console.log(`${"-".repeat(W)}  ${"-".repeat(6)}  ${"-".repeat(8)}  ${"-".repeat(8)}`);
 for (const a of assets) console.log(`${pad(a.rel, W)}  ${pad(a.bucket, 6)}  ${kb(a.raw)}  ${kb(a.gz)}`);
 
-const buckets = { core: 0, app: 0, css: 0, lazy: 0 };
+const buckets = { core: 0, app: 0, css: 0, lazy: 0, map: 0, text: 0 };
 for (const a of assets) buckets[a.bucket] += a.gz;
 const eagerTotal = buckets.core + buckets.app + buckets.css;
-const total = eagerTotal + buckets.lazy;
+const total = eagerTotal + buckets.lazy + buckets.map + buckets.text;
 
 console.log(`\n${pad("bucket", 10)}  ${"gzip KB".padStart(8)}`);
 console.log(`${"-".repeat(10)}  ${"-".repeat(8)}`);
-for (const [name, bytes] of Object.entries(buckets)) console.log(`${pad(name, 10)}  ${kb(bytes)}`);
+for (const name of ["core", "app", "css", "lazy"]) console.log(`${pad(name, 10)}  ${kb(buckets[name])}`);
 console.log(`${pad("eager", 10)}  ${kb(eagerTotal)}   limit ${kb(limitBytes).trim()} KB  (first paint: core + app + css)`);
 console.log(`${pad("lazy", 10)}  ${kb(buckets.lazy)}   limit ${kb(limitBytes).trim()} KB  (each chunk ≤ ${kb(lazyChunkBytes).trim()} KB)`);
+console.log(`${pad("map", 10)}  ${kb(buckets.map)}   limit ${kb(mapBytes).trim()} KB  (exempt from the two budgets and the chunk cap)`);
+console.log(`${pad("text", 10)}  ${kb(buckets.text)}   limit ${kb(textBytes).trim()} KB  (plain texts a page fetches when it is opened)`);
 console.log(`${pad("TOTAL", 10)}  ${kb(total)}   (information only)`);
 
 console.log(`\nFonts (listed only, not counted; woff2 is already compressed)\n`);
@@ -127,5 +155,13 @@ if (buckets.lazy > limitBytes) {
   console.error(`\nFAIL: lazy JS gzip ${kb(buckets.lazy).trim()} KB exceeds the ${kb(limitBytes).trim()} KB on-demand budget.`);
   failed = true;
 }
+if (buckets.map > mapBytes) {
+  console.error(`\nFAIL: map files gzip ${kb(buckets.map).trim()} KB exceed the ${kb(mapBytes).trim()} KB map bucket.`);
+  failed = true;
+}
+if (buckets.text > textBytes) {
+  console.error(`\nFAIL: plain texts gzip ${kb(buckets.text).trim()} KB exceed their ${kb(textBytes).trim()} KB cap.`);
+  failed = true;
+}
 if (failed) process.exit(1);
-console.log(`\nPASS: eager ${kb(eagerTotal).trim()} KB and lazy ${kb(buckets.lazy).trim()} KB gzip are within the ${kb(limitBytes).trim()} KB budgets (lazy chunks ≤ ${kb(lazyChunkBytes).trim()} KB).`);
+console.log(`\nPASS: eager ${kb(eagerTotal).trim()} KB and lazy ${kb(buckets.lazy).trim()} KB gzip are within the ${kb(limitBytes).trim()} KB budgets (lazy chunks ≤ ${kb(lazyChunkBytes).trim()} KB), map ${kb(buckets.map).trim()} KB within ${kb(mapBytes).trim()} KB, text ${kb(buckets.text).trim()} KB within ${kb(textBytes).trim()} KB.`);

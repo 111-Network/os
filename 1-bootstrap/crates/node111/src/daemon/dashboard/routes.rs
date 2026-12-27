@@ -32,7 +32,8 @@
 //!   see `localhost` (`[::1]` is matched bracketed and not redirected). The
 //!   Layer 1 machine contracts `/health`, `/api/status` and the origin files
 //!   `/origin/v1/*` (Layer 7 §9.1) are exempt (they stay unchanged for any
-//!   accepted Host).
+//!   accepted Host). `111.localhost` is sent on the same way (§11 as built),
+//!   `/api/status` included: it carries no loopback trust ([`auth::on_node`]).
 //! - Any `/api/*` error that is not already JSON (axum extractor rejections,
 //!   413, 405, unknown routes) is rewritten to `application/problem+json`
 //!   with the same status ([`api_problems`]).
@@ -137,20 +138,22 @@ async fn security_headers(State(api): State<Arc<ApiState>>, req: Request, next: 
     resp
 }
 
-/// Where a `Host: localhost` request is sent (Layer 5 §13): the same path and
-/// query on `127.0.0.1`, same port. `None` for any other host and for the
-/// Layer 1 machine contracts (`/health`, `/api/status`, `/origin/v1/*`).
+/// Where a `Host: localhost` (Layer 5 §13) or `111.localhost` (§11 as built)
+/// request is sent: the same path and query on `127.0.0.1`, same port. `None`
+/// for any other host and for the Layer 1 machine contracts, answered in place:
+/// `/health` and `/origin/v1/*`, and under `localhost` also `/api/status`,
+/// which needs the loopback trust `111.localhost` does not have
+/// ([`auth::on_node`]).
 pub fn localhost_location(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
-    if matches!(uri.path(), "/health" | "/api/status")
-        || uri.path().starts_with(crate::daemon::origin::ROUTE_PREFIX)
-    {
+    let path = uri.path();
+    if path == "/health" || path.starts_with(crate::daemon::origin::ROUTE_PREFIX) {
         return None;
     }
     let (host, port) = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_host)?;
-    if host != "localhost" {
+    if !(host == "111.localhost" || host == "localhost" && path != "/api/status") {
         return None;
     }
     let port = port.map(|p| format!(":{p}")).unwrap_or_default();
@@ -158,7 +161,7 @@ pub fn localhost_location(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<
     Some(format!("http://127.0.0.1{port}{pq}"))
 }
 
-/// `308` for `Host: localhost` ([`localhost_location`]).
+/// `308` for `Host: localhost` and `111.localhost` ([`localhost_location`]).
 async fn localhost_redirect(req: Request, next: Next) -> Response {
     match localhost_location(req.headers(), req.uri()) {
         Some(location) => {
@@ -286,19 +289,19 @@ fn is_renamed_mdns(host: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The §11 allowlist. `own` = the node's addresses, consulted only when `lan`.
+/// The §11 allowlist. The `.local` names and `own` (the node's addresses) are
+/// how a LAN visitor asks, so both count only when `lan`. Accepted is not
+/// trusted: [`auth::on_node`] has a shorter list.
 pub fn host_allowed(raw: &str, lan: bool, own: &[IpAddr]) -> bool {
     let Some((host, _port)) = parse_host(raw) else {
         return false;
     };
-    if matches!(
-        host.as_str(),
-        "127.0.0.1" | "localhost" | "::1" | "111.localhost" | "111.local"
-    ) || is_renamed_mdns(&host)
-    {
-        return true;
-    }
-    lan && host.parse::<IpAddr>().is_ok_and(|ip| own.contains(&ip))
+    let host = host.as_str();
+    matches!(host, "127.0.0.1" | "::1" | "localhost" | "111.localhost")
+        || lan
+            && (host == "111.local"
+                || is_renamed_mdns(host)
+                || host.parse::<IpAddr>().is_ok_and(|ip| own.contains(&ip)))
 }
 
 /// Host allowlist middleware. A missing Host (HTTP/1.0 health probes) passes.

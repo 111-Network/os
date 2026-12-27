@@ -1,0 +1,1 @@
+{"match": {"response_format": true}, "reply": {"content": "{\"cause_id\": \"${cause}\", \"evidence\": ${evidence}}"}}

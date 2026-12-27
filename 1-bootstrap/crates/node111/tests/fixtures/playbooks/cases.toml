@@ -118,6 +118,11 @@ verdict = "accept"
 renders = "repair-model-child-exit.md"
 
 [[case]]
+file = "accept-text-joiners.md"
+verdict = "accept"
+renders = "repair-model-child-exit.md"
+
+[[case]]
 file = "accept-transport-actions.md"
 verdict = "accept"
 renders = "repair-transport-child-exit.md"
@@ -148,6 +153,11 @@ verdict = "reject"
 rule = "block_size"
 
 [[case]]
+file = "reject-calver-newline.md"
+verdict = "reject"
+rule = "value"
+
+[[case]]
 file = "reject-cause-array-form.md"
 verdict = "reject"
 rule = "value"
@@ -169,6 +179,11 @@ rule = "value"
 
 [[case]]
 file = "reject-check-id-17.md"
+verdict = "reject"
+rule = "ids"
+
+[[case]]
+file = "reject-check-id-newline.md"
 verdict = "reject"
 rule = "ids"
 
@@ -251,6 +266,11 @@ rule = "checks_block"
 file = "reject-firmware-flash.md"
 verdict = "reject"
 rule = "unknown_action"
+
+[[case]]
+file = "reject-heading-control-byte.md"
+verdict = "reject"
+rule = "checks_block"
 
 [[case]]
 file = "reject-identify.md"
@@ -374,6 +394,11 @@ rule = "value"
 
 [[case]]
 file = "reject-rel-dotdot.md"
+verdict = "reject"
+rule = "value"
+
+[[case]]
+file = "reject-rel-newline.md"
 verdict = "reject"
 rule = "value"
 
@@ -506,6 +531,16 @@ rule = "ids"
 file = "reject-when-undefined.md"
 verdict = "reject"
 rule = "ids"
+
+[[case]]
+file = "reject-text-joiner-in-a-command.md"
+verdict = "reject"
+rule = "value"
+
+[[case]]
+file = "reject-text-reordered.md"
+verdict = "reject"
+rule = "value"
 
 [[case]]
 file = "reject-within-events.md"

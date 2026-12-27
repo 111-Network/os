@@ -610,6 +610,7 @@ notice = "Notice of {id}. You install it."
             manifest_fallback: None,
             health_base: String::new(),
             probe_204: Vec::new(),
+            node_ids: || None,
             check_root: false,
         };
         let here = crate::daemon::components::manifest::host_triple();

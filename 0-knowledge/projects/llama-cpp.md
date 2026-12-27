@@ -11,6 +11,8 @@ license: MIT
 last_verified: 2026-10-12
 sources:
   - https://github.com/ggml-org/llama.cpp
+relations:
+  required_by: ["[[repair-model-child-exit]]", "[[repair-model-health-503]]", "[[repair-model-health-error]]", "[[repair-model-health-unreachable]]"]
 ---
 Low-level portable C/C++ GGUF inference engine for CPU-first local inference.
 

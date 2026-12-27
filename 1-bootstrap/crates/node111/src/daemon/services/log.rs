@@ -9,6 +9,8 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::daemon::storage::logs::kept;
+
 /// Default and bounds of `n` (contract: 1..=500, default 100).
 pub const DEFAULT_LINES: usize = 100;
 pub const MAX_LINES: usize = 500;
@@ -54,9 +56,24 @@ pub fn sanitize(line: &str) -> String {
     out
 }
 
-/// The last `n` lines of `path` (sanitized). `Ok(None)` when the file does
-/// not exist.
+/// The last `n` lines of `path` (sanitized), going on in its kept older half when the log was just
+/// rotated (Layer 8 §13.8). `Ok(None)` when the file does not exist.
 pub fn tail(path: &Path, n: usize) -> std::io::Result<Option<Vec<String>>> {
+    let Some((mut lines, whole)) = window(path, n)? else {
+        return Ok(None);
+    };
+    if whole && lines.len() < n {
+        // a kept half that cannot be read is no reason to hide what the log holds
+        if let Ok(Some((mut older, _))) = window(&kept(path), n - lines.len()) {
+            older.append(&mut lines);
+            lines = older;
+        }
+    }
+    Ok(Some(lines))
+}
+
+/// The last `n` lines within [`WINDOW`] of the end of `path`, and whether the window held the whole file.
+fn window(path: &Path, n: usize) -> std::io::Result<Option<(Vec<String>, bool)>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -76,7 +93,8 @@ pub fn tail(path: &Path, n: usize) -> std::io::Result<Option<Vec<String>>> {
         lines.pop(); // trailing newline
     }
     let skip = lines.len().saturating_sub(n);
-    Ok(Some(lines[skip..].iter().map(|l| sanitize(l)).collect()))
+    let lines = lines[skip..].iter().map(|l| sanitize(l)).collect();
+    Ok(Some((lines, start == 0)))
 }
 
 #[cfg(test)]
@@ -112,6 +130,14 @@ mod tests {
         assert_eq!(tail(&p, 100).unwrap().unwrap(), ["one", "two", "three"]);
         std::fs::write(&p, "").unwrap();
         assert!(tail(&p, 5).unwrap().unwrap().is_empty());
+        // just rotated: the kept half is the older part, and no line is shown twice
+        std::fs::write(kept(&p), "zero\none\n").unwrap();
+        assert_eq!(tail(&p, 5).unwrap().unwrap(), ["zero", "one"]);
+        std::fs::write(&p, "two\n").unwrap();
+        assert_eq!(tail(&p, 5).unwrap().unwrap(), ["zero", "one", "two"]);
+        assert_eq!(tail(&p, 2).unwrap().unwrap(), ["one", "two"]);
+        assert_eq!(tail(&p, 1).unwrap().unwrap(), ["two"]);
+        std::fs::remove_file(kept(&p)).unwrap();
         // big file: only the window is read, the cut first line is dropped
         let mut big = String::new();
         for i in 0..40_000 {

@@ -33,6 +33,7 @@ pub mod playbook;
 pub mod proposal;
 pub mod settings;
 pub mod store;
+pub mod text;
 pub mod undo;
 pub mod vocab;
 pub mod witness;

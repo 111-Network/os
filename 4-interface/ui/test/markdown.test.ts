@@ -19,6 +19,9 @@ import {
   type Inline,
 } from "../src/lib/markdown";
 import { Blocks } from "../src/views/kb/render";
+import { growth, LINEAR, weight } from "./helpers/growth";
+import * as frozen from "./helpers/markdown-frozen";
+import { indexText, markdownText, seeded } from "./helpers/markdown-texts";
 
 const html = (md: string, base = "projects/meshtastic.md"): string => renderToStaticMarkup(h(Blocks, { blocks: parseMarkdown(md, { basePath: base }).blocks }));
 const blocks = (md: string): Block[] => parseMarkdown(md).blocks;
@@ -377,17 +380,115 @@ describe("document", () => {
     const doc = parseMarkdown(big);
     expect(doc.truncated).toBe(true);
   });
+});
 
-  it("pathological input stays fast", () => {
-    const t0 = Date.now();
-    parseMarkdown("[".repeat(60_000));
-    parseMarkdown("[a](".repeat(5000));
-    parseMarkdown("*a ".repeat(10_000));
-    parseMarkdown("`".repeat(30_000));
-    parseMarkdown("- ".repeat(5000) + "x");
-    parseMarkdown(Array.from({ length: 2000 }, (_, i) => `${" ".repeat(i % 12)}- item`).join("\n"));
-    parseMarkdown("> ".repeat(500) + "deep");
-    expect(Date.now() - t0).toBeLessThan(3000);
+// The tree is a safety property (no HTML, every link classified, a refused target without its link): a faster parser gives the same one.
+describe("the same tree as the frozen parser", () => {
+  it("for thousands of texts dense in syntax", { timeout: 120_000 }, () => {
+    const r = seeded(111);
+    const seen = new Map<string, number>();
+    const count = (x: unknown): void => {
+      if (Array.isArray(x)) x.forEach(count);
+      else if (x && typeof x === "object") {
+        const t = "t" in x ? String(x.t) : "kind" in x ? String(x.kind) : null;
+        if (t) seen.set(t, (seen.get(t) ?? 0) + 1);
+        Object.values(x).forEach(count);
+      }
+    };
+    for (let i = 0; i < 4000; i++) {
+      const md = markdownText(r);
+      const opts = { basePath: i % 2 ? "projects/a.md" : "", resolveWiki: (s: string) => (s === "u" ? "devices/u.md" : null) };
+      const doc = parseMarkdown(md, opts);
+      if (JSON.stringify(doc) !== JSON.stringify(frozen.parseMarkdown(md, opts))) expect(doc, JSON.stringify(md)).toEqual(frozen.parseMarkdown(md, opts));
+      const nodes = parseInline(md, opts, i % 5);
+      if (JSON.stringify(nodes) !== JSON.stringify(frozen.parseInline(md, opts, i % 5))) expect(nodes, JSON.stringify(md)).toEqual(frozen.parseInline(md, opts, i % 5));
+      count(doc);
+    }
+    // Every kind of node turned up often: the comparison is not of plain paragraphs.
+    for (const t of ["heading", "paragraph", "list", "code", "quote", "rule", "text", "strong", "em", "link", "external", "kb"]) expect(seen.get(t), t).toBeGreaterThan(200);
+  });
+
+  it("at the last character of a label (500) and of a target (2000)", () => {
+    for (let n = 490; n < 510; n++) {
+      for (const md of [`[${"x".repeat(n)}](a.md)`, `[a](${"x".repeat(n + 1500)})`]) expect(parseInline(md), `${n}`).toEqual(frozen.parseInline(md));
+    }
+  });
+
+  it("and the same slug index", () => {
+    const r = seeded(7);
+    for (let i = 0; i < 4000; i++) {
+      const md = indexText(r);
+      expect([...buildSlugIndex(md)], JSON.stringify(md)).toEqual([...frozen.buildSlugIndex(md)]);
+    }
+  });
+});
+
+// One hostile line must not stop the page: the cost of a text grows with its length, whatever it holds.
+describe("the cost of a text is linear in its length", () => {
+  const sp = (n: number): string => " ".repeat(n);
+  // [what, the text of about n characters, n]; the ones that were cubic are short enough for a failing run to end.
+  const lines: Array<[string, (n: number) => string, number]> = [
+    ["a run of tildes and a backtick", (n) => `${"~".repeat(n)}\``, 1920],
+    ["a fence's info string and a backtick", (n) => `~~~${"x".repeat(n)}\``, 16_000],
+    ["a fence's info string of spaces and a backtick", (n) => `~~~${sp(n)}\``, 16_000],
+    ["a closing fence with a word after it", (n) => `~~~\n${"~".repeat(n)}x`, 64_000],
+    ["spaces inside a heading", (n) => `# a${sp(n)}b`, 8000],
+    ["spaces before a heading's text with a line separator in it", (n) => `# ${sp(n)}a\u2028b`, 1920],
+    ["spaces before an item's text with a line separator in it", (n) => `- ${sp(n)}a\u2028b`, 16_000],
+    ["spaces before a frontmatter value with a line separator in it", (n) => `---\nk: ${sp(n)}a\u2028b\n---\n`, 16_000],
+    ["spaces before a frontmatter item with a line separator in it", (n) => `---\nk:\n  - ${sp(n)}a\u2028b\n---\n`, 16_000],
+    ["a frontmatter that never closes", (n) => `---\n${"--- x\n".repeat(n / 6)}`, 64_000],
+    ["a rule with a word after it", (n) => `${"- ".repeat(n / 2)}x`, 64_000],
+    ["a comment's markers in one line", (n) => `<!--${"-->  ".repeat(n / 5)}x`, 64_000],
+    ["nested quotes", (n) => "> > > > > x\n".repeat(n / 12), 64_000],
+    ["one quote mark after the other", (n) => `${"> ".repeat(n / 2)}deep`, 64_000],
+    ["items at every indent", (n) => Array.from({ length: n / 12 }, (_, i) => `${sp(i % 12)}- item`).join("\n"), 64_000],
+  ];
+  it.each(lines)("%s", { timeout: 60_000 }, (_, shape, size) => {
+    expect(growth(parseMarkdown, shape, size)).toBeLessThan(LINEAR);
+  });
+
+  // One paragraph, which is cut at MAX_INLINE_CHARS.
+  const paragraphs: Array<[string, (n: number) => string, number]> = [
+    ["emphasis that never closes", (n) => "*a ".repeat(n / 3), 19_200],
+    ["emphasis whose closers are not closers", (n) => "*a*** ".repeat(n / 6), 19_200],
+    ["bold that never closes", (n) => "**a ".repeat(n / 4), 19_200],
+    ["wikilinks that never close", (n) => "[[a] ]".repeat(n / 6), 19_200],
+    ["wikilinks that close far away", (n) => `${"[[a] ]".repeat(n / 6 - 1)}]]`, 19_200],
+    ["labels, then targets, that never close", (n) => "[".repeat(n / 3) + "](".repeat(n / 3), 19_200],
+    ["one run of backticks", (n) => "`".repeat(n), 19_200],
+    ["code runs that an escape made one shorter", (n) => "\\```".repeat(n / 4), 19_200],
+    ["code runs of falling length", (n) => Array.from({ length: Math.sqrt(2 * n) - 1 }, (_, k) => "`".repeat(Math.sqrt(2 * n) - 1 - k)).join(" "), 19_200],
+    ["a refused URL with dots inside", (n) => `http://a@${".".repeat(n)}-`, 19_200],
+    ["URLs too long to be links", (n) => "-http://a@".repeat(n / 10), 19_200],
+    ["URLs too long to be links, with dots inside", (n) => `${"-http://".repeat(n / 16)}${".".repeat(n / 2)}-`, 3840],
+  ];
+  it.each(paragraphs)("%s", { timeout: 60_000 }, (_, shape, size) => {
+    expect(growth(parseInline, shape, size)).toBeLessThan(LINEAR);
+  });
+
+  // A label is up to 500 characters long, a target up to 2000, a comment up to 200 lines. A scan of that window for every opener is linear, so
+  // growth does not see it, and far too heavy: [what, the text, one like it with nothing to look for].
+  const windows: Array<[string, string, string]> = [
+    ["labels that never close", "[", "]"],
+    ["targets that never close", "[](", "]]("],
+    ["targets that never close, under a label", "[a](", "]a]("],
+    ["spaces inside a link's target", `[a](b${sp(1900)}c)`, `[a] (b${sp(1900)}c)`],
+    ["question marks before a line separator in a link's target", `[a](${"?".repeat(1900)}\u2028c)`, `[a] (${"?".repeat(1900)}\u2028c)`],
+    ["comments that never close", `<!--${"-".repeat(60)}\n\n`, `<!-+${"-".repeat(60)}\n\n`],
+  ];
+  it.each(windows)("%s", { timeout: 60_000 }, (_, hostile, harmless) => {
+    const text = (s: string): string => `${s.repeat(Math.floor(19_200 / s.length))}\n\n`.repeat(8);
+    expect(weight(parseMarkdown, text(hostile), text(harmless))).toBeLessThan(LINEAR);
+  });
+
+  it("an index of links that never close", { timeout: 60_000 }, () => {
+    expect(growth(buildSlugIndex, (n) => "](".repeat(n / 2), 16_000)).toBeLessThan(LINEAR);
+  });
+
+  it("and the measure sees a parser that is not", { timeout: 60_000 }, () => {
+    expect(growth(frozen.parseMarkdown, (n) => `- ${sp(n)}a\u2028b`, 16_000)).toBeGreaterThan(LINEAR);
+    expect(weight(frozen.parseMarkdown, "[".repeat(19_200), "]".repeat(19_200))).toBeGreaterThan(LINEAR);
   });
 });
 

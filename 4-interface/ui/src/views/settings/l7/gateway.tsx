@@ -15,7 +15,7 @@ import { PeerText } from "../../services/shared";
 import { FEEDBACK, Row } from "../row";
 import { useRelayCall, type RelayCall } from "./actions";
 import { CallOutput } from "./call-view";
-import { EMPTY_SECRET, GATEWAY_HELP, HUB_ONLY_TEXT, isPlainHttp, MODE_HELP, PATCH, SECRET_HELP, secretState, TOKEN_CLEAR_NOTE, typeSecret, type SecretDraft } from "./model";
+import { EMPTY_SECRET, GATEWAY_HELP, HUB_ONLY_TEXT, isPlainHttp, MODE_HELP, PATCH, SECRET_HELP, secretState, TOKEN_CLEAR_NOTE, TOKEN_SERVER_NOTE, typeSecret, type SecretDraft } from "./model";
 
 const LABEL = "font-mono text-[10px] uppercase tracking-widest text-muted-foreground";
 
@@ -116,6 +116,11 @@ function CarrierForm({ relay, call, gated }: { relay: RelayStatus; call: RelayCa
                 {TOKEN_CLEAR_NOTE}
               </p>
             ) : null}
+            {c.token.set ? (
+              <p className={`max-w-prose text-muted-foreground ${FEEDBACK}`} data-testid="token-server-note">
+                {TOKEN_SERVER_NOTE}
+              </p>
+            ) : null}
           </div>
           <div className="flex flex-col gap-2">
             <Segmented<"5A" | "5B"> label="Mode" value={mode} onChange={setMode} options={[{ value: "5A", label: "5A on events" }, { value: "5B", label: "5B held" }]} />
@@ -185,7 +190,7 @@ export function GatewaySection({ relay, hubGate }: { relay: RelayStatus; hubGate
         <CallOutput call={toggle} />
       </Row>
 
-      <Row id="carrier" label="Carrier" help="A carrier moves sealed packets between two hubs that cannot reach each other directly. You run the server it uses; nothing is sent while the carrier is none.">
+      <Row id="carrier" label="Carrier" help="A carrier moves sealed packets between two hubs that cannot reach each other directly. You run the server it uses; no carrier request is made while the carrier is none.">
         <div className="flex flex-col gap-3">
           <CarrierForm key={`${c.kind}|${c.server ?? ""}|${c.mode}`} relay={relay} call={carrier} gated={hubGate} />
           <p className={`text-muted-foreground ${FEEDBACK}`} data-testid="carrier-consent">

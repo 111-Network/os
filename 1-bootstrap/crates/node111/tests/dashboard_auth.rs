@@ -9,6 +9,8 @@
 //! layer, which makes every request look like it came from `addr` (how a LAN
 //! peer is simulated over a loopback socket — no production test hook).
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use node111::daemon::dashboard::api_v1::auth;
 use node111::daemon::dashboard::{
@@ -529,10 +531,6 @@ async fn host_guard_matrix() {
         "[::1]:11180",
         "111.localhost",
         "111.localhost:11180",
-        "111.local",
-        "111.local.",
-        "111-2.local",
-        "111-12.local:80",
     ];
     for h in allowed {
         let r = request(port, "GET", "/health", Some(h), &[], None);
@@ -553,6 +551,8 @@ async fn host_guard_matrix() {
         "127.0.0.1:99999",
         "127.0.0.1:80x",
         "192.168.1.5", // own address, but LAN is off
+        "111.local",   // announced only with LAN on
+        "111-2.local",
     ];
     for h in refused {
         let r = request(port, "GET", "/health", Some(h), &[], None);
@@ -563,18 +563,34 @@ async fn host_guard_matrix() {
     let r = request(port, "GET", "/health", None, &[], None);
     assert!(matches!(r.status, 200 | 503), "{}", r.status);
 
-    // LAN on: the node's own addresses are allowed, other IPs still refused
+    // LAN on: the node's own addresses and `.local` names are allowed, other IPs still refused
     let on = node_with(true, |_| {});
     on.api.set_own_addrs(vec![
         "192.168.1.5".parse::<IpAddr>().unwrap(),
         "fe80::1".parse().unwrap(),
     ]);
     let port = serve(&on.api, None).await;
-    for h in ["192.168.1.5", "192.168.1.5:11180", "[fe80::1]", "111.local"] {
+    for h in [
+        "192.168.1.5",
+        "192.168.1.5:11180",
+        "[fe80::1]",
+        "111.local",
+        "111.local.",
+        "111-2.local",
+        "111-12.local:80",
+    ] {
         let r = request(port, "GET", "/health", Some(h), &[], None);
         assert!(matches!(r.status, 200 | 503), "{h} refused with LAN on");
     }
-    for h in ["192.168.1.6", "10.0.0.1:80", "[fe80::2]", "evil.com"] {
+    for h in [
+        "192.168.1.6",
+        "10.0.0.1:80",
+        "[fe80::2]",
+        "evil.com",
+        "111-.local",
+        "111-x.local",
+        "111.local.evil.com",
+    ] {
         request(port, "GET", "/health", Some(h), &[], None).problem(400, "bad_request");
     }
     // the guard covers /api/v1 and static too
@@ -1368,8 +1384,8 @@ async fn daemon_bearer_on_a_trusted_loopback_node() {
 // ---------------------------------------------------------------- the global write gate
 
 /// Every contract operation (`4-interface/ui/test/contract.gen.ts`): `(operationId,
-/// method, path)`.
-fn contract_ops() -> Vec<(String, String, String)> {
+/// method, path, bearer refused)`.
+fn contract_ops() -> Vec<(String, String, String, bool)> {
     let path = format!(
         "{}/../../../4-interface/ui/test/contract.gen.ts",
         env!("CARGO_MANIFEST_DIR")
@@ -1388,6 +1404,7 @@ fn contract_ops() -> Vec<(String, String, String)> {
                 id,
                 o["method"].as_str().unwrap().to_string(),
                 o["path"].as_str().unwrap().to_string(),
+                o["bearerRefused"].as_bool().unwrap_or(false),
             )
         })
         .collect()
@@ -1402,6 +1419,16 @@ fn concrete(path: &str) -> String {
         .replace("{node_id}", &"cd".repeat(32))
 }
 
+/// The GETs the contract marks `x-bearer: refused`: the one exception to "the bearer
+/// reads every GET" the walk holds by name (`operationId`, path).
+fn bearer_refused_gets() -> Vec<(String, String)> {
+    contract_ops()
+        .into_iter()
+        .filter(|o| o.3 && o.1 == "GET")
+        .map(|(id, _, path, _)| (id, path))
+        .collect()
+}
+
 /// Contract operations 111d serves no route for (contract-only: `404` for everyone, so a
 /// bearer reaches nothing there either). The Layer 7 writes are in the contract ahead of
 /// their routes (`7-relay/TASKS.md` C1 before the D-rows; Layer 8's, `8-storage/TASKS.md` C1, likewise): the row that routes one removes
@@ -1409,8 +1436,6 @@ fn concrete(path: &str) -> String {
 const UNROUTED: &[&str] = &[
     "flashDevice",
     // Layer 8 (`8-storage/TASKS.md` C1 before the D-rows): the row that routes one removes it
-    "patchStorageSettings",
-    "answerStorageExportOffer",
     "acceptUpdateWithoutCopy",
     "deleteStorageSetAside",
     "startEmptyStore",
@@ -1426,6 +1451,23 @@ const UNROUTED: &[&str] = &[
     "stopBridgeComponent",
     // Layer 9 (`9-evolution/TASKS.md` C1 before D22): the incident dismissal; the row that routes it removes it. The reads need no entry: the walk holds writes only.
     "dismissRepairIncident",
+    // Layer 9, part 2 (C2 before D24): the incident task; the playbooks read needs no entry
+    "startRepairIncidentTask",
+    // Layer 9, part 3 (C3 before D25 and D26): the Undo and the attempt's confirm, restore and dismissal; the changes list needs no entry
+    "undoRepairChange",
+    "confirmRepairAttempt",
+    "restoreRepairAttempt",
+    "dismissRepairAttempt",
+    // Layer 9, part 4 (C4 before D35 and D36): the settings write and the send of a fix; the settings and fixes reads need no entry
+    "patchRepairsSettings",
+    "sendRepairFix",
+    // Layer 9, part 5 (C5 before D47): the drafts routes, D47 removes them; the two downloads are GETs the bearer is refused
+    "listRepairDrafts",
+    "getRepairDraftMbox",
+    "getRepairDraftPr",
+    // the two other GETs the bearer is refused: D22 and D35 remove them
+    "listRepairAudit",
+    "getRepairsSettings",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1435,6 +1477,7 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
     let n = node();
     let token = auth::DaemonToken::mint().unwrap();
     n.api.insert_ext(token.clone());
+    n.api.insert_ext(common::state_service(&n.api.layout.root));
     let lo = serve(&n.api, None).await;
     let lan = serve(&n.api, Some("192.168.1.50:40000")).await;
     let good = bearer(&token);
@@ -1448,7 +1491,7 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
     assert_eq!(paired.status, 200, "{}", paired.body);
     let cookie = format!("s111={}", cookie_of(&paired));
     let ops = contract_ops();
-    let writes: Vec<_> = ops.iter().filter(|(_, m, _)| m != "GET").collect();
+    let writes: Vec<_> = ops.iter().filter(|(_, m, _, _)| m != "GET").collect();
     assert!(
         writes.len() >= 37,
         "{} writes in the contract",
@@ -1464,9 +1507,9 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
         "joinTransport",
         "patchTransportPosture",
     ] {
-        assert!(writes.iter().any(|(id, _, _)| id == must), "{must}");
+        assert!(writes.iter().any(|(id, _, _, _)| id == must), "{must}");
     }
-    for (id, method, path) in &writes {
+    for (id, method, path, _) in &writes {
         let path = concrete(path);
         let with = |port: u16, extra: &[(&str, &str)]| {
             let mut h = vec![("Content-Type", "application/json")];
@@ -1494,7 +1537,23 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
             assert_ne!(r.status, 401, "{id} {method} {path} (paired): {}", r.body);
         }
     }
-    // the bearer still reads every GET (here: the routes that need no subsystem)
+    let refused = bearer_refused_gets();
+    for must in [
+        "getRepairDraftMbox",
+        "getRepairDraftPr",
+        "listRepairAudit",
+        "getRepairsSettings",
+    ] {
+        assert!(refused.iter().any(|(id, _)| id == must), "{must}");
+    }
+    for (id, path) in &refused {
+        let r = get_with(lo, &concrete(path), &[("Authorization", &good)]);
+        // a refusal is right even while the id is still listed
+        if !(r.status == 404 && UNROUTED.contains(&id.as_str())) {
+            r.problem(401, "unauthenticated");
+        }
+    }
+    // the bearer still reads every other GET (here: the routes that need no subsystem)
     for path in ["/api/v1/status", "/api/v1/settings", "/api/v1/proposals"] {
         let r = get_with(lo, path, &[("Authorization", &good)]);
         assert_eq!(r.status, 200, "{path}: {}", r.body);
@@ -1524,4 +1583,162 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
         );
         assert!(matches!(r.status, 401 | 405), "{method}: {}", r.status);
     }
+}
+
+// ---------------------------------------------------------------- loopback trust and the Host
+
+/// A name a LAN neighbour can answer for over mDNS, resolved to 127.0.0.1 (DNS
+/// rebinding): the page is same-origin with the dashboard and its requests come
+/// from a loopback peer. §11: it gets no more than a LAN visitor does, and with
+/// LAN sharing off the node has no `.local` name to accept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebound_mdns_name_gets_no_loopback_trust() {
+    let on = node_with(true, |_| {});
+    on.api
+        .set_own_addrs(vec!["192.168.1.5".parse::<IpAddr>().unwrap()]);
+    let port = serve(&on.api, None).await;
+    let json = ("Content-Type", "application/json");
+    let lan_patch = r#"{"lan_enabled":false}"#;
+    for h in ["111-7.local", "111.local", "192.168.1.5"] {
+        let host = format!("{h}:{port}");
+        let origin = format!("http://{host}");
+        let post = [json, ("Origin", origin.as_str())];
+        for path in ["/api/v1/status", "/api/v1/events", "/api/status", "/v1"] {
+            request(port, "GET", path, Some(&host), &[], None).problem(401, "unauthenticated");
+        }
+        let patch = |headers: &[(&str, &str)]| {
+            let p = "/api/v1/settings";
+            request(port, "PATCH", p, Some(&host), headers, Some(lan_patch))
+        };
+        patch(&post).problem(401, "unauthenticated");
+        let r = request(port, "GET", "/api/v1/auth/session", Some(&host), &[], None);
+        assert_eq!(r.json()["loopback"], false, "{h}: {}", r.body);
+
+        // paired under that name: a LAN visitor, so the loopback-only rules hold
+        let code = format!(r#"{{"code":"{}"}}"#, pair_code(&on.api));
+        let r = request(
+            port,
+            "POST",
+            "/api/v1/auth/pair",
+            Some(&host),
+            &post,
+            Some(&code),
+        );
+        assert_eq!(r.status, 200, "{h}: {}", r.body);
+        assert_eq!(r.json()["loopback"], false, "{h}");
+        assert!(r.json()["device_id"].is_string(), "{h}: {}", r.body);
+        let cookie = format!("s111={}", cookie_of(&r));
+        let paired = [post[0], post[1], ("Cookie", cookie.as_str())];
+        let r = request(port, "GET", "/api/v1/status", Some(&host), &paired, None);
+        assert_eq!(r.status, 200, "{h}: {}", r.body);
+        assert_eq!(r.json()["auth"]["loopback"], false, "{h}");
+        patch(&paired).problem(403, "loopback_only");
+        for (method, path) in [
+            ("PATCH", "/api/v1/fabric/settings"),
+            ("POST", "/api/v1/fabric/hub/offer"),
+            ("DELETE", "/api/v1/fabric/hub/offer"),
+            ("POST", "/api/v1/relay/pair/offer"),
+            ("POST", "/api/v1/relay/pair"),
+            ("DELETE", "/api/v1/relay/paired/00"),
+            ("PATCH", "/api/v1/storage/settings"),
+        ] {
+            let r = request(port, method, path, Some(&host), &paired, Some("{}"));
+            assert_eq!(r.status, 403, "{h} {method} {path}: {}", r.body);
+            r.problem(403, "loopback_only");
+        }
+    }
+    // the daemon token is for the agent's loopback URL only
+    let token = auth::DaemonToken::mint().unwrap();
+    let b = bearer(&token);
+    on.api.insert_ext(token);
+    let b = [("Authorization", b.as_str())];
+    let status = |h: &str| request(port, "GET", "/api/v1/status", Some(h), &b, None);
+    status("111-7.local").problem(401, "unauthenticated");
+    assert_eq!(status("127.0.0.1").status, 200);
+
+    // the names that never leave the machine keep the trust, on any port (an
+    // `ssh -L` forward shows the browser its own)
+    for h in ["127.0.0.1", "127.0.0.1:8080", "[::1]:11180"] {
+        let r = request(port, "GET", "/api/v1/status", Some(h), &[], None);
+        assert_eq!(r.status, 200, "{h}: {}", r.body);
+        assert_eq!(r.json()["auth"]["loopback"], true, "{h}");
+    }
+    let r = request(
+        port,
+        "GET",
+        "/api/status",
+        Some("localhost:11180"),
+        &[],
+        None,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    // no Host, or two of them: nothing says which name was asked for
+    request(port, "GET", "/api/v1/status", None, &[], None).problem(401, "unauthenticated");
+    let two = [("Host", "111-7.local")];
+    let r = request(port, "GET", "/api/v1/status", Some("127.0.0.1"), &two, None);
+    r.problem(401, "unauthenticated");
+
+    // LAN sharing off: the node announces no `.local` name
+    let off = node();
+    let port = serve(&off.api, None).await;
+    for h in ["111.local", "111-7.local:11180"] {
+        request(port, "GET", "/", Some(h), &[], None).problem(400, "bad_request");
+        request(port, "GET", "/api/v1/status", Some(h), &[], None).problem(400, "bad_request");
+    }
+}
+
+/// The same attack over unicast DNS: a resolver that does not know `*.localhost`
+/// (glibc with `hosts: files dns`) asks the network for `111.localhost`. The name
+/// is sent on to `127.0.0.1`, another origin than the page's, and earns nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebound_111_localhost_gets_no_loopback_trust() {
+    let n = node();
+    let token = auth::DaemonToken::mint().unwrap();
+    let b = bearer(&token);
+    n.api.insert_ext(token);
+    let port = serve(&n.api, None).await;
+    for (h, at) in [
+        ("111.localhost", "http://127.0.0.1"),
+        ("111.localhost:11180", "http://127.0.0.1:11180"),
+        ("111.LOCALHOST.:8080", "http://127.0.0.1:8080"),
+    ] {
+        let origin = format!("http://{h}");
+        for (method, path, body) in [
+            ("GET", "/", None),
+            ("GET", "/v1", None),
+            ("GET", "/api/status", None),
+            ("GET", "/api/v1/status?x=1", None),
+            ("GET", "/api/v1/events", None),
+            ("PATCH", "/api/v1/settings", Some(r#"{"lan_enabled":true}"#)),
+            ("POST", "/api/v1/relay/pair/offer", Some("{}")),
+        ] {
+            let headers = [
+                ("Content-Type", "application/json"),
+                ("Origin", origin.as_str()),
+                ("Authorization", b.as_str()),
+            ];
+            // as a page, then as the agent's bearer
+            for hs in [&headers[..2], &headers[..]] {
+                let r = request(port, method, path, Some(h), hs, body);
+                assert_eq!(r.status, 308, "{h} {method} {path}: {}", r.body);
+                assert_eq!(r.header("location"), Some(format!("{at}{path}").as_str()));
+                assert!(r.body.is_empty(), "{h} {path}: {}", r.body);
+            }
+        }
+        // no session behind it: still answered in place
+        let r = request(port, "GET", "/health", Some(h), &[], None);
+        assert!(matches!(r.status, 200 | 503), "{h}: {}", r.status);
+    }
+    // the check itself does not rest on the redirect
+    let on_node = |h: &'static str| {
+        let mut ext = axum::http::Extensions::new();
+        ext.insert(MockConnectInfo::<SocketAddr>(
+            "127.0.0.1:5000".parse().unwrap(),
+        ));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("host", h.parse().unwrap());
+        auth::on_node(&headers, &ext)
+    };
+    assert!(!on_node("111.localhost") && !on_node("111.localhost:11180"));
+    assert!(on_node("127.0.0.1:11180") && on_node("[::1]") && on_node("localhost"));
 }

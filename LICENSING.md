@@ -102,19 +102,20 @@ The count includes compile-time proc-macro crates. The full `Cargo.lock` graph, 
 
 | License family | `111` (bootstrap, includes `id111`) | `111-agent` |
 |---|---|---|
-| `MIT OR Apache-2.0` (all spellings) | 146 | 39 |
+| `MIT OR Apache-2.0` (all spellings) | 146 | 41 |
 | MIT only | 45 | 19 |
 | Apache-2.0 only (`ciborium` and its two helper crates, `prost`, `prost-derive`, `sync_wrapper`) | 6 | 1 |
 | Multi-license with another permissive option (Unlicense, Zlib, 0BSD, BSD-2-Clause, BSD-3-Clause, ISC, BSL-1.0, CC0-1.0, MIT-0, LLVM-exception) | 18 | 2 |
 | Multi-license with a copyleft option (`self_cell`: `Apache-2.0 OR GPL-2.0-only`; we take Apache-2.0) | 1 | 0 |
-| Single BSD-3-Clause / ISC / CC0-1.0 / Zlib | 10 | 0 |
+| Single BSD-3-Clause / ISC / CC0-1.0 / Zlib | 10 | 1 |
 | Conjunctive, all terms apply: `ring` (Apache-2.0 AND ISC), `matchit` (MIT AND BSD-3-Clause), `unicode-ident` ((MIT OR Apache-2.0) AND Unicode-3.0) | 3 | 2 |
 | CDLA-Permissive-2.0 data: `webpki-roots` | 1 | 0 |
 | GPL-3.0, copyleft: `meshtastic` (Layer 6, table below) | 1 | 0 |
-| **Total** | **231** | **63** |
+| **Total** | **231** | **66** |
 
-233 distinct crate versions across both binaries. Full lock graphs (all platforms, dev and build; third-party entries of each `Cargo.lock`): bootstrap 317, identity 64, intelligence 108.
+234 distinct crate versions across both binaries. Full lock graphs (all platforms, dev and build; third-party entries of each `Cargo.lock`): bootstrap 317, identity 64, intelligence 110.
 *Re-counted 2026-11-12 (Layer 7 K4) from `1-bootstrap/Cargo.lock` as it stands with D5 (`cargo tree -e normal` for both musl targets, the method above; the table dated 2026-10-14 had not been re-counted when Layers 5 and 6 landed).* The `111-agent` column and the intelligence graph are unchanged: `3-intelligence/Cargo.lock` is byte-identical to the one the previous notices recorded, and its closure is read from `THIRD-PARTY-NOTICES.md`, because this box's cargo registry lacks 31 `agent111`-only crates and cannot resolve that workspace offline.
+*Re-counted 2026-12-25 for `111-agent` only (Layer 9 row A4, `diffy`), same method, both musl targets alike: 63 → 66 crates, its lock graph 108 → 110.*
 
 - **Copyleft:** one crate is linked: `meshtastic` (GPL-3.0, linked into `111` since Layer 6 task B3; section 7 records what that means for the
   binary). Two crates offer a copyleft licence only as an alternative, and we take the permissive option: `self_cell 1.3.0` (`Apache-2.0 OR
@@ -129,11 +130,12 @@ The count includes compile-time proc-macro crates. The full `Cargo.lock` graph, 
 
 **JavaScript** (`4-interface/ui`, `pnpm licenses list --json`). What reaches the dashboard bundle is the production tree:
 
-| Family | Production (bundled) | Full tree incl. dev tooling (146 versions) |
+| Family | Production (25 packages, read 2026-12-25) | Full tree incl. dev tooling (146 versions, scan of 2026-10-14, before `jsQR` and the map packages) |
 |---|---|---|
-| MIT | 5 (`react`, `react-dom` 19.3.0, `scheduler`, `use-sync-external-store`, `regexparam`) | 125 |
+| MIT | 14 (`react`, `react-dom` 19.3.0, `scheduler`, `use-sync-external-store`, `regexparam`; under the map libraries `color2k`, `fflate`, `rbush`, `protocol-buffers-schema`, `resolve-protobuf-schema` and four `@types/*`, which carry types only) | 125 |
 | Unlicense | 1 (`wouter` 3.13.0, per its `package.json`) | 1 |
-| ISC / BSD-3-Clause / Apache-2.0 | 0 | 9 / 1 / 5 |
+| BSD-2-Clause | 1 (`leaflet` 1.9.4) | not counted |
+| ISC / BSD-3-Clause / Apache-2.0 | 3 (`@mapbox/point-geometry`, `potpack`, `quickselect`) / 5 (`protomaps-leaflet` 5.1.0, `pmtiles` 3.2.1, `@protomaps/basemaps` 5.7.2, `@mapbox/vector-tile`, `pbf`) / 1 (`jsqr` 1.4.0) | 9 / 1 / 5 |
 | Not MIT/ISC/BSD/Apache, all dev-only | 0 | `lightningcss` + `lightningcss-linux-x64-gnu` (MPL-2.0, Tailwind's build tool), `argparse` (Python-2.0), `caniuse-lite` (CC-BY-4.0 data), `type-fest` (MIT OR CC0-1.0) |
 
 The dev-only tools are not shipped, so their terms do not attach to our output. The built `dist/` carries no license banners for React or the others (no `@license` comments),
@@ -193,6 +195,16 @@ None is copyleft and none is new, so the section 7 rule still holds for Layer 8'
 
 It is not copyleft and not new, so the section 7 rule still holds for Layer 9's direct edge.
 
+**Layer 9 additions in `111-agent` (linked; `9-evolution/README.md` §8.4, §1 rule 5; D35, D39).** One crate new to the tree, which brings `hashbrown` and `foldhash` into `111-agent` at the pins `111` already links. Both licence files of the pinned crate read on 2026-12-25 from the crates.io package (sha256 `3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49`, the checksum in the lock).
+
+| Component | Version in `3-intelligence/Cargo.lock` | License | Notes |
+|---|---|---|---|
+| `diffy` | 0.5.2 | `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`) | Parses a code draft's unified diff and applies it to an in-memory copy of the pinned source tree: the "applies cleanly" verdict. `default-features = false`; its `binary` (`zlib-rs`), `color` (`anstyle`) and `std` features stay off; no build script. Its `LICENSE-MIT` names no copyright holder, so the notices show the crate's author. Build-time weight only |
+| `hashbrown` (new to `111-agent`) | 0.17.1 | `MIT OR Apache-2.0` | `diffy`'s only dependency, feature `default-hasher` |
+| `foldhash` (new to `111-agent`) | 0.2.0 | Zlib | Through `hashbrown` |
+
+None is copyleft, so the section 7 rule still holds for `111-agent`.
+
 **Fonts** (`4-interface/FONTS.md`, self-hosted woff2, byte-for-byte copies; four files): Geist Mono and Geist Pixel Line (SIL OFL 1.1, Copyright 2023 Vercel with
 basement.studio) and Silkscreen 400 and 700 (SIL OFL 1.1, Copyright 2001 The Silkscreen Project Authors). OFL texts ship next to the files and in `dist/fonts/`.
 
@@ -251,7 +263,7 @@ derived in our code (sections 1 and 8); the helper `lxmf-sidecar` is a separate 
 
 ## 8. Obligations we actually have to meet
 
-- [ ] **Third-party notices in every release.** `THIRD-PARTY-NOTICES.md` now exists: 233 Rust crates, 6 JS packages (5 MIT plus `wouter`), the 4 font files,
+- [ ] **Third-party notices in every release.** `THIRD-PARTY-NOTICES.md` now exists: 233 Rust crates, 25 JS packages (section 5), the 4 font files,
   Monocypher, the Layer 5 additions (14 Go modules of `meshmud`, 16 Python packages of the presence venv, the Meshtastic web client bundle, GPL source offers naming the pinned tags), and the license texts including the CDLA agreement for `webpki-roots` and the GPL-3.0 text. Generated by `1-bootstrap/scripts/gen-notices.py` and gated by `check.sh`. Still to do: ship it in the release payload as a manifest item and link it from the
   dashboard (Settings, Essentials, "Licenses").
 - [ ] **Our own license (GPL-3.0-or-later):** ship `LICENSE.md` beside the third-party notices in every release. For every conveyed binary of our own code, publish the
@@ -275,6 +287,10 @@ derived in our code (sections 1 and 8); the helper `lxmf-sidecar` is a separate 
 - [ ] **User-installs notice rule (D26 #5; `6-transport/README.md` sections 2.1 and 15).** Every third-party program a component needs (the helper's `rns` and `lxmf` closure, Madmail, `deltachat-rpc-server`, SimpleX) is downloaded hash-locked from its public source at install time (`111 install`; a payload the manifest marks `prefetch = false` comes later with `sudo 111 install --components <id>`; never at enable time, nothing downloads at runtime) and is **never in a 111 payload**. Before any download or enable, 111 shows a notice naming the program, its licence and where to read it, and records the user's acknowledgement (in `state/bridge.json` for enable; without it nothing is installed or started, `409 consent_required`). `111 install` prints the same one-line notice when it pre-downloads a payload and records program, licence and URL in the install receipt beside the artifact hashes, so the acknowledgement exists before any download; the Layer 1 `rns` venv gets the same line. The user installs; 111 and its author are not the distributor. **To do until task C3 lands:** `gen-notices.py --check` will hash the helper's lock and every component pin and list a row per package of the lxmf closure, and the release checklist asserts that the helper's `rns` pin equals `rns-lock.txt`.
 - [ ] **AGPL components (Madmail, SimpleX).** Separate processes only. Read the licence file at the pinned release before the pin ships, name the pinned tag in the source offer (AGPL section 13 for network users), keep the licence text beside the downloaded binary, and do not reuse SimpleX branding. **MPL-2.0 (`deltachat-rpc-server`):** keep the licence text and point to the pinned tag.
 - [ ] **Linked GPL-3.0 (the `meshtastic` crate and protobuf snapshot, Layer 6).** Ship the GPL-3.0 text (already in the notices), name the crate version and the snapshot commit in the source offer, and state in the release notes that the `111` binary is conveyed under GPL-3.0 (section 7). Sign-off rows in `1-bootstrap/TASKS.md` (Dependency policy, Layer 6 additions).
+- [x] **Leaflet 1.9.4 (BSD-2-Clause), bundled into the dashboard (the Map tab; Layer 8 §10).** Copyright line and licence text ship in `THIRD-PARTY-NOTICES.md`, taken from the package's `LICENSE`.
+- [x] **protomaps-leaflet 5.1.0 (BSD-3-Clause), bundled.** As Leaflet; its dependency `@protomaps/basemaps` 5.7.2 (BSD-3-Clause, the map themes) publishes no licence file: its copyright line is copied from upstream `LICENSE.md` at commit `3ea8293a28131c3dc63f1bb20827bdb8a76df06f` (`github.com/protomaps/basemaps`) into `1-bootstrap/scripts/notices/js-licenses.txt`. That file also attaches an MIT notice to its **tile schema** (layers and tags adapted from Tilezen; `Copyright (c) 2015-2018 Mapzen`, `Copyright (c) 2019 Linux Foundation`), which the style code is written against: both lines ship beside the entry, under the MIT text. Its visual design is CC0 and the MIT icons it mentions (`tangrams/icons`) are not in the package: we ship no icon or sprite.
+- [x] **pmtiles 3.2.1 (BSD-3-Clause), bundled.** Publishes no licence file: its copyright line is copied from upstream `LICENSE` at commit `d7357088c5b971b6d756a43b798182bb6777043d` (`github.com/protomaps/PMTiles`) into the same list. The conditions and disclaimer of both upstream files are word for word the BSD-3-Clause text the notices reproduce. On a version change the row must be re-read by hand at the new `gitHead`: `gen-notices.py` refuses a row for the old version, but cannot tell whether an edited row was read again.
+- **No label font is bundled:** the Map tab draws labels with the browser's own fonts, so there is no font row for the map.
 - [ ] **MIT components we ship later** (`llama-server`, `opencode`): include their notices next to the binaries.
 - [ ] **Models:** when a GGUF is hosted by us, include the model license (and NOTICE if any) in the release.
 - [ ] **Termux debs:** collect each package's license file when the closure is final (spike V3).
@@ -287,7 +303,7 @@ derived in our code (sections 1 and 8); the helper `lxmf-sidecar` is a separate 
 2. **Legal read: RNode firmware redistribution.** Needed before any firmware image is pinned in the manifest (section 3). Includes confirming upstream's current license text (read 2026-10-19: GPL-3.0 `LICENSE`; the "or later" question is not answered by the files).
 3. **Latest-upstream rule (decided, 2026-10-14).** Each 111 release pins the *then-latest* upstream Reticulum release by hash, and the updater refreshes that pin on every 111 release.
    The hash protects integrity; it does not freeze the version. Nothing is vendored and nothing is patched, so `rns-lock.txt` stays a requirements file with hashes. Between 111 releases the
-   pinned version does not move. To do: make the release checklist resolve the latest `rns` at release time (the `rns==1.5.6` in `1-bootstrap/README.md` is a placeholder for that; PyPI had RNS 1.5.7 on 2026-10-19, and the KB entry now says so), and have the updater treat a changed pin as a normal manifest refresh.
+   pinned version does not move. To do: make the release checklist resolve the latest `rns` at release time (PyPI had RNS 1.5.7 on 2026-10-19, and the KB entry now says so), and have the updater treat a changed pin as a normal manifest refresh.
 4. **Legal read: the AI-training clause.** The clause says "directly or indirectly". The agent reads `rnsd` logs and config as inference-time context (`logs.read`) and does not train. Whether that is outside the clause is not settled by anything in the repo.
 5. **Reticulum License text.** Copy it into `0-knowledge/` or this file's references after reading upstream, and record the version of the text.
 6. **Unverified rows in section 3 and 6:** Termux package licenses, platform-tools terms, opencode's runtime packages, the GGUF producer, larger Qwen3 sizes. (MeshCore's license is MIT, read from the firmware `license.txt` on 2026-10-14; the KB entry records it.)

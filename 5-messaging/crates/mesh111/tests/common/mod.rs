@@ -10,10 +10,10 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -44,6 +44,7 @@ pub struct Ident {
     windows: Mutex<HashMap<NodeId, ReceiveWindow>>,
     announce_counter: Mutex<u64>,
     restore_pending: AtomicBool,
+    disk_full: AtomicBool,
     log: Mutex<Vec<(Key32, Vec<u8>)>>,
     forgotten: Mutex<Vec<Key32>>,
 }
@@ -70,6 +71,7 @@ impl Ident {
             windows: Mutex::new(HashMap::new()),
             announce_counter: Mutex::new(1),
             restore_pending: AtomicBool::new(false),
+            disk_full: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
             forgotten: Mutex::new(Vec::new()),
         })
@@ -90,6 +92,19 @@ impl Ident {
     /// Simulate the identity holder's `RestoreFloorRequired`.
     pub fn set_restore_pending(&self, v: bool) {
         self.restore_pending.store(v, Ordering::SeqCst);
+    }
+
+    /// The counters file takes no write, as past a due batch commit on a
+    /// full disk (L2 §6.5): nothing seals, no new counter is judged.
+    pub fn set_disk_full(&self, v: bool) {
+        self.disk_full.store(v, Ordering::SeqCst);
+    }
+
+    fn commit_counters(&self) -> Result<(), SealerError> {
+        if self.disk_full.load(Ordering::SeqCst) {
+            return Err(SealerError::Counters("disk full".into()));
+        }
+        Ok(())
     }
 
     /// Every packet this identity sealed to `recipient` (oldest first).
@@ -161,6 +176,7 @@ impl Sealer for Ident {
         let mut m = self.send.lock().unwrap();
         let c = m.entry(*peer).or_insert(0);
         *c += 1;
+        self.commit_counters()?;
         Ok(*c)
     }
 
@@ -168,9 +184,29 @@ impl Sealer for Ident {
         let mut m = self.windows.lock().unwrap();
         let w = m.entry(*peer).or_default();
         Ok(match w.offer(counter) {
-            Ok(()) => Freshness::Fresh,
+            Ok(()) => {
+                self.commit_counters()?;
+                Freshness::Fresh
+            }
             Err(_) => Freshness::Stale,
         })
+    }
+
+    fn observe_stranger(&self, peer: &NodeId, counter: u64) -> Result<Freshness, SealerError> {
+        match self.received_high(peer) {
+            Some(_) => self.observe_counter(peer, counter),
+            None => Ok(Freshness::Fresh),
+        }
+    }
+
+    fn next_stranger_counter(&self, peer: &NodeId) -> Result<u64, SealerError> {
+        self.next_send_counter(peer)
+    }
+
+    fn keep_counters(&self, _keep: HashSet<NodeId>) {}
+
+    fn received_high(&self, peer: &NodeId) -> Option<u64> {
+        self.windows.lock().unwrap().get(peer).map(|w| w.high())
     }
 
     fn next_announce_counter(&self) -> Result<u64, SealerError> {
@@ -258,15 +294,19 @@ pub async fn lossy_pair(
     cfg_a: LossyConfig,
     cfg_b: LossyConfig,
 ) -> (Arc<LossyEnd>, Arc<LossyEnd>) {
+    // Its own names: with an earlier pair's, "connected" can reach the fabric
+    // before the link does and count for the earlier one.
+    static PAIRS: AtomicUsize = AtomicUsize::new(0);
+    let nth = PAIRS.fetch_add(1, Ordering::SeqCst);
     let (ea, eb) = lossy::pair(
         EndSpec {
-            id: LinkId::new("lossy-a"),
+            id: LinkId::new(format!("lossy-a{nth}")),
             announce: a.1.announce_bytes(),
             events: a.0.link_events(),
             cfg: cfg_a,
         },
         EndSpec {
-            id: LinkId::new("lossy-b"),
+            id: LinkId::new(format!("lossy-b{nth}")),
             announce: b.1.announce_bytes(),
             events: b.0.link_events(),
             cfg: cfg_b,

@@ -1201,6 +1201,28 @@ pub fn seal_envelope(
     priority: Priority,
     inner: &Inner,
 ) -> Result<Vec<u8>, EnvelopeError> {
+    seal_counted(sealer, to, priority, inner, false)
+}
+
+/// [`seal_envelope`] to a node this one keeps nothing of (§7.3: the refusal
+/// of its `ENROLL`): it leaves no counter record
+/// ([`Sealer::next_stranger_counter`]).
+pub fn seal_to_stranger(
+    sealer: &dyn Sealer,
+    to: &PeerKeys,
+    priority: Priority,
+    inner: &Inner,
+) -> Result<Vec<u8>, EnvelopeError> {
+    seal_counted(sealer, to, priority, inner, true)
+}
+
+fn seal_counted(
+    sealer: &dyn Sealer,
+    to: &PeerKeys,
+    priority: Priority,
+    inner: &Inner,
+    stranger: bool,
+) -> Result<Vec<u8>, EnvelopeError> {
     let own = sealer.node_id();
     if inner.sender_ref != node_prefix(&own) {
         return Err(EnvelopeError::SenderRefMismatch);
@@ -1213,7 +1235,11 @@ pub fn seal_envelope(
         )
     });
     let key = Zeroizing::new(sealer.pair_key(&to.enc_pubkey, Direction::Outbound)?);
-    let counter = sealer.next_send_counter(&to.node_id)?;
+    let counter = if stranger {
+        sealer.next_stranger_counter(&to.node_id)?
+    } else {
+        sealer.next_send_counter(&to.node_id)?
+    };
     let header = OuterExtra::to(priority, &to.node_id).header(counter);
     let hb = header_bytes(&header)?;
     // The epk callback cannot return an error; a refused MAC key (unreachable

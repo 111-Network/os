@@ -105,12 +105,12 @@ Target-gated lockfile entries the crate adds (resolved by Cargo, **never compile
 - `probe::collect(env: &dyn Env) -> Facts` · `categorize::categorize(f: &Facts) -> (Category, bool /*gateway*/)` — pure, no I/O outside injected env.
 - `health::Components { identity: bool, kb: bool, transport: TransportHealth, updater_idle: bool }` · `health::evaluate(&Components) -> HealthStatus` (200 iff all green; transport green = `Alive | DeliberatelyAbsent`).
 - `daemon::supervise::spawn_child(spec: ChildSpec) -> ChildHandle` — restart-in-place, exp backoff (250ms→cap 60s, ×2, ±20% jitter), crash-loop detector (≥5 restarts/60s ⇒ `Degraded`).
-- `probation::{Journal { schema, pending, version, previous, deadline_epoch, health_confirmed }, read/write/verify}` — journal write precedes flip, always.
+- `probation::{Journal { schema, pending, version, previous, deadline_epoch, health_confirmed, since?, boots }, read/write/begin/start/over/decide, Signal::{send, says, stands, take}, Watch::look, Now}` — journal write precedes flip, always.
 - `manifest::{ChannelManifest::parse+verify(minisig, pubkey)+check_floor(&Floor)}`, `floor::Floor { schema, highest_release, highest_manifest_date, highest_keychain_generation }`.
 
 **On-disk schemas** (all JSON `{ "schema": 1, ... }`, additive-only):
-- `state/update-request.json`: `{schema, version, manifest_sha256, staged_path, requested_at}` · `state/revert-request.json`: `{schema, reason, requested_at}`
-- `state/update.json` (journal, root-written): `{schema, pending, version, previous, deadline_epoch, health_confirmed}`
+- `state/update-request.json`: `{schema, version, manifest_sha256, staged_path, requested_at}` · `state/revert-request.json`: `{schema, version, reason, at}` · `state/health-confirmed.json`: `{schema, version, at}` (`version` = the release that says it; without it, or with another, the helper drops the signal)
+- `state/update.json` (journal, root-written): `{schema, pending, version, previous, deadline_epoch, health_confirmed, since?: {boot_id, mono_s}, boots}` (`since`, `boots`: security.md S4; `boots` = 4294967295: the revert is decided; absent in an older helper's)
 - `state/floor.json` (root-written): `{schema, highest_release, highest_manifest_date, highest_keychain_generation}`
 - `state/facts.json`: `{schema, facts: <Facts serde>, category, gateway, probed_at}`
 - `state/offer.json`: `{schema, tier: "standard", state: "offered"|"accepted"|"dismissed", recorded_at}`
@@ -163,3 +163,17 @@ _built: all 17 tasks (T0–T16). One musl-static `111` binary (x86_64 + aarch64/
 _deferred (honest, per spec): phone + real-VM gates are external blockers with exact runbooks (`verify/README.md` matrix): V1/V2/V3/V8/V11 must run on hardware before the first signed release. E2 live-typing validated as unit/bounds only (V5 runbook). Phone multicast "joined" stays honestly scoped (D12; MulticastLock APK → v1.1/Layer 6). Deferred-by-design per spec: no deltas, no KB browsing, no LAN-join on phones, APK refresh = Layer 9. Dep additions signed off during build: unicode-normalization (NIP-49/BIP-39), tar + flate2-rust_backend (payload extraction). Deviations recorded: LoRa probe via sysfs not nusb (same data, Env-testable); netlink via raw libc socket not rtnetlink (no API drift); DEV verify key at keys/manifest-pub.key — release machinery substitutes before signing._
 
 _Layer 4 (2026-10-13) added `/api/v1`, pairing auth, `:80`/mDNS, `111 dashboard`, device registry, relay — tests in `tests/{dashboard_auth,api_v1_status_services,api_v1_relay,api_v1_devices}.rs`; the GET-only clause now scopes to `/health` + `/api/status`._
+
+_after the lab's first run (2026-12-24): eleven findings on real installed nodes, all fixed. No unit carries `StateDirectory=` (row T6's text is
+superseded): it re-owned the tree at every start, so `node111` could write what root then acted on. The installer owns `/var/lib/111` (root:node111,
+sticky), root acts only on what root alone can write, `KillMode=mixed` with `TimeoutStopSec=90`, an upgrade restarts the daemon, the floor is raised
+at every upgrade, a tight umask no longer locks the daemon out, the journal cap stands where systemd reads it, uninstall leaves nothing. `111
+install` puts a node with the old units right whatever the owners say. The boot guard's damaged-release check also runs after a node's first update.
+As-built notes: `README.md`; tests: `tests/{install_flow,helper_guard}.rs`; the lab's S1 is the proof on systemd._
+
+_after the security review (2026-12-26): the `.local` names are accepted as a `Host` only while LAN sharing is on, `http://111.localhost` leads to
+`127.0.0.1` with a 308, and a request with no `Host`, or two, gets no loopback trust (`/health` answers as before). README "As built" under the Host
+allowlist. The whole story, with what was tried against it: `plan/cross-layer/security.md` S2._
+
+_after the security review (2026-12-26, S7): `util::fs::lock_within` is the one bounded wait for a lock another user can hold; the update helper (1 s) and
+the presence environment's build (the installer 600 s, the daemon 5 s, its lock file 0600) use it, and the daemon's build holds a start window. Story and tests: `plan/cross-layer/security.md` S7._

@@ -29,6 +29,8 @@
 //! The `gateway` row's facts and the frame's binding are process statics (one daemon per
 //! process), so the tests here run one at a time (`SERIAL`).
 
+mod common;
+
 use axum::extract::connect_info::MockConnectInfo;
 use id111::keyset::NodeId;
 use mesh111::fabric::{FabricEvent, PairedHub};
@@ -503,6 +505,7 @@ async fn node_with(hub: bool, lan: bool, seed: impl FnOnce(&Path)) -> Node {
     let dash: SharedState = Arc::new(RwLock::new(DashboardState::new("2026.11.15")));
     dash.write().unwrap().node_id = Some(hex);
     let api = ApiState::new(dash, ApiConfig::new(layout.clone(), lan));
+    api.insert_ext(common::state_service(&layout.root));
     let token = auth::DaemonToken::mint().unwrap();
     api.insert_ext(token.clone());
     let fabric = fabric::start(test_config(&layout, hub), Some(identity), &api).await;
@@ -863,6 +866,76 @@ async fn the_carrier_consent_round_trip_keeps_the_secrets_write_only() {
         .patch(json!({"carrier": {"token": SECRET_TOKEN, "ntfy": {"token": SECRET_TOKEN}}}))
         .await;
     r.problem(400, "bad_request");
+}
+
+/// §14 rule 6: a session that can name a server cannot have the owner's stored token sent there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_server_never_gets_the_stored_token() {
+    let _one = SERIAL.lock().await;
+    let n = node(true).await;
+    // the whole consent round trip, as any session can run it
+    let set = |carrier: Value| {
+        let n = &n;
+        async move {
+            let mut body = json!({ "carrier": carrier });
+            let r = n.patch(body.clone()).await;
+            if r.status == 200 {
+                return r.json();
+            }
+            body["accept_warning"] = r.consent()["hash"].clone();
+            let r = n.patch(body).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.json()
+        }
+    };
+    let mine = json!({"kind": "ntfy", "server": SERVER, "token": SECRET_TOKEN});
+    let v = set(mine.clone()).await;
+    assert_eq!(v["carrier"]["token"]["set"], true);
+    let v = set(json!({"server": "http://192.168.1.66:8080"})).await;
+    assert_eq!(v["carrier"]["server"], "http://192.168.1.66:8080");
+    assert_eq!(v["carrier"]["token"]["set"], false);
+    let file = std::fs::read_to_string(n.relay_file()).unwrap();
+    assert!(!file.contains(SECRET_TOKEN), "forgotten on disk too");
+    // nor through no server at all
+    set(mine).await;
+    set(json!({"kind": "none", "server": null})).await;
+    let v = set(json!({"kind": "ntfy", "server": "https://other.example"})).await;
+    assert_eq!(v["carrier"]["token"]["set"], false);
+    // one write may name the server and its own token
+    let v = set(json!({"server": SERVER, "token": SECRET_TOKEN})).await;
+    assert_eq!(v["carrier"]["token"]["set"], true);
+    // another path of the same server keeps it
+    let v = set(json!({"server": format!("{SERVER}/sub")})).await;
+    assert_eq!(v["carrier"]["token"]["set"], true);
+}
+
+/// §14 rule 6: a token with no server to belong to is refused, not stored and then dropped
+/// without a word when the first server is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_needs_its_server_first() {
+    let _one = SERIAL.lock().await;
+    let n = node(true).await;
+    for carrier in [
+        json!({"token": SECRET_TOKEN}),
+        json!({"kind": "none", "server": null, "token": SECRET_TOKEN}),
+    ] {
+        let r = n.patch(json!({ "carrier": carrier })).await;
+        r.problem(400, "bad_request");
+        let detail = r.json()["detail"].as_str().unwrap().to_string();
+        assert!(detail.contains("carrier.server"), "{detail}");
+        assert!(!r.body.contains(SECRET_TOKEN));
+    }
+    assert!(!n.relay_file().exists(), "nothing written");
+    // clearing one needs no server, and a server without a carrier is enough to set one
+    let r = n.patch(json!({"carrier": {"token": null}})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = n
+        .patch(json!({"carrier": {"server": SERVER, "token": SECRET_TOKEN}}))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["carrier"]["token"]["set"], true);
+    let r = n.patch(json!({"carrier": {"token": SECRET_TOKEN}})).await;
+    assert_eq!(r.status, 200, "{}", r.body);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1512,10 +1585,7 @@ async fn relay_proposals_run_the_routes_paths() {
     assert_eq!(v["carrier"]["consent_hash"], c["hash"]);
     let f = frames.next(3000).await.expect("a relay frame");
     assert_eq!(f["gateway"]["enabled"], true);
-    let rec: Value = serde_json::from_str(
-        &std::fs::read_to_string(n.layout.root.join("agent/decisions/p-enable.json")).unwrap(),
-    )
-    .unwrap();
+    let rec = n.decision_of("p-enable").await;
     assert_eq!(rec["applied"], json!({"actions": ["gateway.enable"]}));
     // decided once
     n.decide("p-enable", None)
@@ -1529,10 +1599,7 @@ async fn relay_proposals_run_the_routes_paths() {
     let r = n.decide("p-flush", None).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(noop.flushes(), 1);
-    let rec: Value = serde_json::from_str(
-        &std::fs::read_to_string(n.layout.root.join("agent/decisions/p-flush.json")).unwrap(),
-    )
-    .unwrap();
+    let rec = n.decision_of("p-flush").await;
     assert_eq!(
         rec["applied"],
         json!({"actions": ["carrier.flush", "hub.pair"], "flush_started": false})

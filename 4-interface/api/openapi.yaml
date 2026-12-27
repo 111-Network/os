@@ -76,6 +76,7 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DeviceRecord" } } } }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `state/devices.json` could not be written (a full disk); nothing changed", $ref: "#/components/responses/Problem" }
     delete:
       operationId: forgetDevice
       description: Forget — drops alias and pairing record; detected hardware reappears when plugged in again; a companion loses its session.
@@ -83,6 +84,7 @@ paths:
       responses:
         "204": { description: Forgotten }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: a state file could not be written (a full disk). Hardware: nothing changed, or only its identify consent is withdrawn (`detail` says so). A companion: its session is revoked in this run, and the node saves it as soon as it can; until then a restart signs every browser out, or, when not even a note of it could be left, would accept the session again (`detail` says which)", $ref: "#/components/responses/Problem" }
   /api/v1/devices/{id}/flash:
     post:
       operationId: flashDevice
@@ -162,15 +164,15 @@ paths:
   /api/v1/proposals/{id}/decision:
     post:
       operationId: decideProposal
-      description: "Record the human's decision. A `kind: message` proposal is applied on acceptance (Layer 5 §17): its body must be `to: <64 hex>` + a blank line + the text, its node-id stamp must name this node and the recipient must be an accepted contact; then 111d queues the message itself and the decision is recorded (the agent never sends). A refused acceptance answers the problem below and leaves the proposal open; the agent's bearer never decides a message proposal (401). Layer 6: a `bridge_message` proposal runs the fan-out validation on acceptance, a `bridge_edge` proposal the edge-enable consent round-trip, a `device` proposal the apply, probe, revert loop (or the one-shot `identify` / `service.restart`). A consent gate answers 409 `consent_required` with `consent` {text, hash}; the client shows the text and repeats the decision with `accept_warning` = the hash. Layer 7: a `relay` proposal runs the same validation, consent and refusal paths as `PATCH /relay/settings`, `POST /relay/carrier/flush` and the pairing screen (`gateway.enable`, `carrier.flush`, `hub.pair`); `presence.interval` is refused `unsupported_action` in v1. A refusal leaves the proposal open. Layer 8: proposals are answered from the node-state store after a spool sweep (§2.4 rule 2); while that store is unavailable this route answers 503 `store_unavailable` and applies nothing; a `storage` proposal runs the routes' own validation, consent and refusal paths (§16.4), so a `quota.set` decided from a session that is not on loopback answers 403 `loopback_only` and leaves the proposal open. A `dataset.fetch` carries the same `dataset_fetch` consent (and `dataset_override` past a metered cap): the client repeats the decision with `accept_warning` = the hash. An action outside the Layer 8 vocabulary, or a node that does not apply `storage` proposals yet, answers 409 `unsupported_action` and the proposal stays open. Layer 9 (§7.4 step 2, a correction): an accept of any proposal, a `device` one included, answers 409 `busy` while another change holds the node-wide apply lock or the undo file exists in any phase (it waited on the lock before); `detail` carries that attempt's id (`att-…`), nothing is armed, and the proposal stays open."
+      description: "Record the human's decision. A `kind: message` proposal is applied on acceptance (Layer 5 §17): its body must be `to: <64 hex>` + a blank line + the text, its node-id stamp must name this node and the recipient must be an accepted contact; then 111d queues the message itself and the decision is recorded (the agent never sends). A refused acceptance answers the problem below and leaves the proposal open; the agent's bearer never decides a message proposal (401). Layer 6: a `bridge_message` proposal runs the fan-out validation on acceptance, a `bridge_edge` proposal the edge-enable consent round-trip, a `device` proposal the apply, probe, revert loop (or the one-shot `identify` / `service.restart`). A consent gate answers 409 `consent_required` with `consent` {text, hash}; the client shows the text and repeats the decision with `accept_warning` = the hash. Layer 7: a `relay` proposal runs the same validation, consent and refusal paths as `PATCH /relay/settings`, `POST /relay/carrier/flush` and the pairing screen (`gateway.enable`, `carrier.flush`, `hub.pair`); `presence.interval` is refused `unsupported_action` in v1. A refusal leaves the proposal open. Layer 8: proposals are answered from the node-state store after a spool sweep (§2.4 rule 2); while that store is unavailable this route answers 503 `store_unavailable` and applies nothing; a `storage` proposal runs the routes' own validation, consent and refusal paths (§16.4), so a `quota.set` decided from a session that is not on loopback answers 403 `loopback_only` and leaves the proposal open. A `dataset.fetch` carries the same `dataset_fetch` consent (and `dataset_override` past a metered cap): the client repeats the decision with `accept_warning` = the hash. An action outside the Layer 8 vocabulary, or a node that does not apply `storage` proposals yet, answers 409 `unsupported_action` and the proposal stays open. Layer 9 (§7.4 step 2, a correction): an accept of any proposal, a `device` one included, answers 409 `busy` while another change holds the node-wide apply lock or the undo file exists in any phase (it waited on the lock before); `detail` carries that attempt's id (`att-…`), nothing is armed, and the proposal stays open. Accepting a `repair` or `fix` proposal runs the engine's loop (§7.4), and `applied` then names its attempt. An accept of a proposal that holds an action on a loopback-only key (`fabric.listen_lan`, `fabric.hub_role`, `fabric.quota.<class>`) from a peer that is not on loopback answers 403 `loopback_only`, writes nothing and leaves the proposal open (§16 row 17). A `repair`, `fix` or `human_step` accept whose `heal/proposals` record is missing, or whose actions no longer hash to the recorded `action_hash`, answers 409 `refused` and applies nothing. An action that turns a capability off or evicts stored items answers 409 `consent_required` with `consent.action` = `heal_remove`."
       parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [decision], properties: { decision: { $ref: "#/components/schemas/Decision" }, accept_warning: { $ref: "#/components/schemas/Sha256Hex", description: "Layer 6/7/8: the hash of the consent text the user was shown (`bridge_edge`, a `bridge_message` behind a consent gate, a `relay` action behind `carrier_enable` / `gateway_bit` / `origin_serve`, or a `storage` `dataset.fetch` behind `dataset_fetch` / `dataset_override`); absent on the first call" } } } } } }
       responses:
         "200": { description: Recorded, content: { application/json: { schema: { $ref: "#/components/schemas/Proposal" } } } }
         "404": { $ref: "#/components/responses/Problem" }
         "502": { description: "upstream_error: the agent wrote a kind outside the enum, or (kind message) a body that does not follow the `to:` contract or a node-id stamp that does not name this node", $ref: "#/components/responses/Problem" }
-        "409": { description: "already_decided; for kind message also bad_request (the recipient is not a contact, or is a pending message request) and restore_pending (the identity holder reports a restore floor, so nothing is sealed yet); Layer 6 adds consent_required (`consent` carries text + hash), oversize and component_unavailable (bridge kinds), unsupported_action (a `device` action outside the four applied and two one-shot actions) and not_supervised (`service.restart` on a child 111d does not supervise); Layer 7 adds, for a `relay` proposal, consent_required (`carrier_enable`, `gateway_bit`), unsupported_action (`presence.interval` in v1, or an action outside the vocabulary), needs_hub, no_such_transport, licensed_board and metered_cap; Layer 8 adds, for a `storage` proposal, consent_required (`dataset_fetch`, `dataset_override`), insufficient_space, untrusted_publisher, job_running and unsupported_action (an action outside the vocabulary) — the proposal stays open; Layer 9 adds busy (an accept while another change holds the node-wide apply lock or the undo file exists; `detail` names that attempt's id, `att-…`) — the proposal stays open", $ref: "#/components/responses/Problem" }
-        "403": { description: "loopback_only: a Layer 8 `storage` proposal's `quota.set` decided from a session that is not on loopback; nothing is applied and the proposal stays open", $ref: "#/components/responses/Problem" }
+        "409": { description: "already_decided; for kind message also bad_request (the recipient is not a contact, or is a pending message request) and restore_pending (the identity holder reports a restore floor, so nothing is sealed yet); Layer 6 adds consent_required (`consent` carries text + hash), oversize and component_unavailable (bridge kinds), unsupported_action (a `device` action outside the closed vocabulary, which is the applied actions and the one-shots `identify` and `service.restart`) and not_supervised (`service.restart` on a child 111d does not supervise); Layer 7 adds, for a `relay` proposal, consent_required (`carrier_enable`, `gateway_bit`), unsupported_action (`presence.interval` in v1, or an action outside the vocabulary), needs_hub, no_such_transport, licensed_board and metered_cap; Layer 8 adds, for a `storage` proposal, consent_required (`dataset_fetch`, `dataset_override`), insufficient_space, untrusted_publisher, job_running and unsupported_action (an action outside the vocabulary) — the proposal stays open; Layer 9 adds busy (an accept while another change holds the node-wide apply lock or the undo file exists; `detail` names that attempt's id, `att-…`), refused (a `repair`, `fix` or `human_step` record that is missing or no longer matches) and consent_required (`heal_remove`), and oversize (a `patch` or `kb_draft` accept whose draft would render past 1,048,576 bytes; nothing is filed) — the proposal stays open", $ref: "#/components/responses/Problem" }
+        "403": { description: "loopback_only: a Layer 8 `storage` proposal's `quota.set`, or a Layer 9 action on a loopback-only key, decided from a session that is not on loopback; nothing is applied and the proposal stays open", $ref: "#/components/responses/Problem" }
         "503": { description: "store_unavailable (Layer 8): the node-state store is unavailable; nothing is applied", $ref: "#/components/responses/Problem" }
         "500": { description: "internal: for a `relay` proposal, the `gateway.enable` settings were saved but the role bits are not announced yet (the own announce could not be re-minted); the proposal stays open and deciding it again retries the announce", $ref: "#/components/responses/Problem" }
   /api/v1/settings:
@@ -186,6 +188,7 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Settings" } } } }
         "403": { $ref: "#/components/responses/Problem" }
         "409": { description: settings_locked, $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: a settings file could not be written (a full disk); nothing changed, unless `detail` names what holds", $ref: "#/components/responses/Problem" }
   /api/v1/node/restart:
     post:
       operationId: restartNode
@@ -222,7 +225,7 @@ paths:
       operationId: authPair
       requestBody: { required: true, content: { application/json: { schema: { type: object, required: [code], properties: { code: { type: string, description: "8 chars, dashes/spaces/case ignored" } } } } } }
       responses:
-        "200": { description: Session cookie set, content: { application/json: { schema: { $ref: "#/components/schemas/AuthSession" } } } }
+        "200": { description: "Session cookie set. When the sessions file cannot be written (a full disk) the session lasts until the node restarts; the browser then pairs again", content: { application/json: { schema: { $ref: "#/components/schemas/AuthSession" } } } }
         "401": { $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
   /api/v1/auth/logout:
@@ -230,6 +233,7 @@ paths:
       operationId: authLogout
       responses:
         "204": { description: Session revoked }
+        "500": { description: "internal: the session is revoked in this run and the cookie cleared, but the sessions file could not be written (a full disk); the node saves it as soon as it can, and until then a restart signs every browser out, or, when not even a note of it could be left, would accept the session again (`detail` says which)", $ref: "#/components/responses/Problem" }
   # ---- Layer 5: Messaging & Data (5-messaging/README.md §15; additive) ----
   /api/v1/messages/threads:
     get:
@@ -317,11 +321,13 @@ paths:
         "404": { $ref: "#/components/responses/Problem" }
     delete:
       operationId: forgetContact
-      description: "Forget the contact (and, for a pending request, discard it). Key material for that NodeId is dropped and its cached pair key zeroized; message history is kept until capacity pruning (§10.4)."
+      description: "Forget the contact (and, for a pending request, discard it). Key material for that NodeId is dropped and its cached pair key zeroized; message history is kept until capacity pruning (§10.4). For a hub paired with this one (or being paired) it ends the pairing, so it is then loopback-only like `DELETE /relay/paired/{node_id}` (403 `loopback_only` otherwise, nothing changed); the home hub is not."
       parameters: [ { $ref: "#/components/parameters/contactId" } ]
       responses:
-        "204": { description: Forgotten }
+        "204": { description: "Forgotten; the home hub or a paired hub is off the disk too" }
+        "403": { description: "loopback_only: a paired hub's contact, from a session that is not on loopback", $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the home hub or a paired hub is forgotten in this run, but `fabric/settings` could not be written (a full disk), so a restart would use it again: the same request again retries the write", $ref: "#/components/responses/Problem" }
   /api/v1/fabric:
     get:
       operationId: getFabric
@@ -338,6 +344,7 @@ paths:
         "400": { description: "bad_request: the body, or an address that names no peer (unspecified, multicast, broadcast; loopback where loopback is never a peer)", $ref: "#/components/responses/Problem" }
         "409": { description: "bad_request: this node already has a home hub", $ref: "#/components/responses/Problem" }
         "429": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: this node is enrolled in this run, but `fabric/settings` could not be written (a full disk), so a restart would forget the hub; the next settings change that is saved keeps it", $ref: "#/components/responses/Problem" }
         "502": { description: "upstream_error: the hub is unreachable, did not answer within the wait, or refused the code; or its host name did not resolve", $ref: "#/components/responses/Problem" }
   /api/v1/fabric/hub/offer:
     post:
@@ -362,6 +369,7 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/FabricSettings" } } } }
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `fabric/settings` could not be written (a full disk); no switch changed. `quotas` in the same body are saved all the same (`detail` says so)", $ref: "#/components/responses/Problem" }
   /api/v1/nearby:
     get:
       operationId: listNearby
@@ -514,6 +522,7 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "404": { $ref: "#/components/responses/Problem" }
         "409": { description: "consent_required (HAM confirmation or uplinked-channel send switch without a current `accept_warning`), component_unavailable", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `state/bridge.json`, or `interfaces.toml` and the rendered config for `order`, could not be written (a full disk); nothing changed, or `detail` names what of the request was saved and holds", $ref: "#/components/responses/Problem" }
   /api/v1/bridge/components:
     get:
       operationId: listBridgeComponents
@@ -538,6 +547,7 @@ paths:
       responses:
         "200": { description: "The component after disabling", content: { application/json: { schema: { $ref: "#/components/schemas/Component" } } } }
         "404": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the component is off in this run, but the switch could not be written to `state/bridge.json` (a full disk), so a restart would start it again; the node saves it as soon as it can", $ref: "#/components/responses/Problem" }
   /api/v1/bridge/components/{id}/remove-files:
     post:
       operationId: removeBridgeComponentFiles
@@ -564,6 +574,7 @@ paths:
         "200": { description: "The outcome and the transport facts after it", content: { application/json: { schema: { $ref: "#/components/schemas/TransportPostureResult" } } } }
         "400": { $ref: "#/components/responses/Problem" }
         "409": { description: "bad_request or settings_locked: the transport settings are read-only in this release (a spine from a newer release, or a locked setting); Layer 9 adds busy (§7.4 step 2): another change holds the node-wide apply lock, or the undo file exists in any phase; nothing is applied, nothing is armed and the call does not wait on the lock (a correction: it waited before; it was a 409 bad_request `another change is applying`). The problem's `detail` carries that attempt's id (`att-…`); only `code: busy` renders as the posture control's `busy`, any other 409 is not held by an attempt", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `interfaces.toml` or the rendered config could not be written (a full disk); nothing changed, or `detail` names what of the request was applied and holds", $ref: "#/components/responses/Problem" }
   /api/v1/transport/join:
     post:
       operationId: joinTransport
@@ -612,6 +623,7 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "409": { description: "consent_required (pair_plain), pair_role_mismatch, needs_hub, bad_request (already paired with that hub)", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `fabric/settings` could not be written (a full disk): nothing changed, or, when the hubs had enrolled already, they are paired in this run and a restart would forget it here (`detail` says which)", $ref: "#/components/responses/Problem" }
         "502": { description: "upstream_error: the far hub is unreachable or refused the code", $ref: "#/components/responses/Problem" }
   /api/v1/relay/paired/{node_id}:
     delete:
@@ -619,8 +631,9 @@ paths:
       description: "Unpair: forget the pair and its pinned link key. Forward rows held for it return to the other targets (§5.9). Idempotent: 204 whether or not the hub was paired. Loopback-only (403 `loopback_only` otherwise)."
       parameters: [ { name: node_id, in: path, required: true, schema: { $ref: "#/components/schemas/NodeId" } } ]
       responses:
-        "204": { description: Unpaired }
+        "204": { description: "Unpaired, on disk too" }
         "403": { $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the hub is unpaired in this run, but `fabric/settings` could not be written (a full disk), so a restart would pair it again: the same request again retries the write", $ref: "#/components/responses/Problem" }
   /api/v1/relay/carrier/check:
     post:
       operationId: checkRelayCarrier
@@ -673,6 +686,7 @@ paths:
       description: "Every figure is computed on request. The four budgeted classes (`fabric`, `agent`, `heal`, `logs`) come from what the housekeeping pass already holds; the others (`datasets`, `updates`, `components`, `bridge`, `kb`) come from the holdings index, the registry or one bounded walk each, kept for at most 60 s (§4.1), and a walk that stopped at its entry bound says `at_least: true`. The `agent` class carries `beside` (the spool, `agent/work/` and `agent/legacy-v0/`, measured on request, never budgeted). No secret and no consent hash is in it: the agent's bearer reads it (`storage.read`). A change §16.3 lists publishes the SSE `storage` frame."
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/StorageStatus" } } } }
+        "503": { description: "store_unavailable: the node is starting, its stores are not open yet", $ref: "#/components/responses/Problem" }
   /api/v1/storage/settings:
     patch:
       operationId: patchStorageSettings
@@ -683,6 +697,8 @@ paths:
         "400": { $ref: "#/components/responses/Problem" }
         "403": { $ref: "#/components/responses/Problem" }
         "409": { description: "consent_required (`datasets_serve`, `components_serve`; `consent` carries the text and its hash), needs_hub, lan_off", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: `state/storage.json` could not be written (a full disk); nothing changed", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable: the node is starting, its stores are not open yet", $ref: "#/components/responses/Problem" }
   /api/v1/storage/export-offer:
     post:
       operationId: answerStorageExportOffer
@@ -691,7 +707,8 @@ paths:
       responses:
         "204": { description: Recorded }
         "400": { $ref: "#/components/responses/Problem" }
-        "503": { description: "store_unavailable: the node-state store is unavailable (`agent`, `heal`)", $ref: "#/components/responses/Problem" }
+        "500": { description: "internal: the answer could not be saved (a full disk); the offer stands", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable: the store that class lives in is not open (`fabric`: the message store; `agent`, `heal`: the node-state store), or the node is starting", $ref: "#/components/responses/Problem" }
   /api/v1/storage/update-without-copy:
     post:
       operationId: acceptUpdateWithoutCopy
@@ -914,14 +931,194 @@ paths:
   /api/v1/repairs/audit:
     get:
       operationId: listRepairAudit
+      x-bearer: refused
       summary: "The audit trail of what Layer 9 proposed, applied, kept and reverted (§4, §18.1)"
-      description: "`{schema, entries, next_after_seq}`, oldest `seq` first, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent). An entry is one record of the `heal/audit` stream and carries no free text, no log line and no secret. Read by a paired session or loopback only (`111 heal audit`): this is the one Layer 9 GET the agent's bearer does not read (401 unauthenticated for it)."
+      description: "`{schema, entries, next_after_seq}`, oldest `seq` first, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent). An entry is one record of the `heal/audit` stream and carries no free text, no log line and no secret. Read by a paired session or loopback only (`111 heal audit`): this is a Layer 9 GET the agent's bearer does not read (401 unauthenticated for it), as it does not read `GET /repairs/settings`."
       parameters:
         - { $ref: "#/components/parameters/afterSeq" }
         - { $ref: "#/components/parameters/pageLimit" }
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RepairAudit" } } } }
         "400": { $ref: "#/components/responses/Problem" }
+  # ---- Layer 9, part 2: the incident task and the playbooks (§15 item 5) ----
+  /api/v1/repairs/incidents/{id}/task:
+    post:
+      operationId: startRepairIncidentTask
+      summary: "Ask about one incident: diagnose again, explain it, draft a KB note or a patch (a human; §5.1, §18.1)"
+      description: "202 with the id of the task `111d` submitted. Where no agent runs, `diagnose` runs the deterministic checks (T0) again, clears the ledger block, re-sends the delegation and answers 204. A mode this node cannot run answers 409 `needs_hub` or `component_unavailable`. 409 `busy` while a task runs for that incident; 409 `heal_full` while the `heal` storage class is full (§4.1); 503 `store_unavailable` with the store closed. The agent's bearer is refused (401)."
+      parameters: [ { $ref: "#/components/parameters/incidentId" } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/IncidentTask" } } } }
+      responses:
+        "202": { description: "A task runs; its result folds into the incident (`diagnose`, `explain`) or arrives as a proposal (`kb_draft`, `patch`)", content: { application/json: { schema: { $ref: "#/components/schemas/IncidentTaskAccepted" } } } }
+        "204": { description: "`diagnose` where no agent runs: done without a model" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "busy, needs_hub, component_unavailable or heal_full; nothing is started", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/playbooks:
+    get:
+      operationId: listRepairPlaybooks
+      summary: "The release's playbooks and whether this node loaded each (§6.3, §18.1)"
+      description: "Read from the release payload, not the store: no cursor. A `refused` playbook never runs, not even in part; its `reason` says why (`unsupported grammar N, needs release X`). The agent's bearer reads it (a session or loopback too)."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PlaybookList" } } } }
+  # ---- Layer 9, part 3: the engine (§15 item 6) ----
+  /api/v1/repairs/changes:
+    get:
+      operationId: listRepairChanges
+      summary: "The kept changes and whether each can be undone, oldest `kept_seq` first (§7.7, §18.1, Paging)"
+      description: "`{schema, changes, next_after_seq}`, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent; a row's `seq` is its `kept_seq`). The agent's bearer reads it (a session or loopback too)."
+      parameters:
+        - { $ref: "#/components/parameters/afterSeq" }
+        - { $ref: "#/components/parameters/pageLimit" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/ChangeList" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/changes/{id}/undo:
+    post:
+      operationId: undoRepairChange
+      summary: "Undo a kept change; `id` is its `attempt_id` (a human; §7.7)"
+      description: "202: the Undo runs the loop of an apply (§7.4) with its own undo armed, and its probe asserts that the restored state is in effect. It runs only while the target still hashes to what the change left. 409 `changed_since`: the target changed since the keep; 409 `nothing_to_undo`: the change has no snapshot (reclaimed) or cannot be undone (a restart); 409 `busy`: another change holds the node-wide apply lock or the undo file exists (`detail` carries that attempt's id). 404 `not_found` for an id the node holds no kept change for. A human (a loopback or paired session); the agent's bearer is refused (401). The body is empty."
+      parameters: [ { $ref: "#/components/parameters/attemptId" } ]
+      responses:
+        "202": { description: "The Undo runs; its attempt shows on the incident and on the `incident` frame" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "busy, nothing_to_undo or changed_since; nothing is applied", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/attempts/{id}/confirm:
+    post:
+      operationId: confirmRepairAttempt
+      summary: "Confirm a change that waits for it: \"I looked again, keep it\" (§7.6)"
+      description: "204: an `awaiting_confirm` attempt is kept. Only the session that accepted confirms or, where loopback is trusted and the accept carried no session, the same peer address (the attempt's `confirm_by` says which). A confirm from anyone else is 409 `refused` and the window keeps running. 409 `confirm_window_closed`: the window closed and the change reverts, or the attempt is not waiting for a confirm. 404 `not_found` for an id the node does not hold. A human; the agent's bearer is refused (401). The body is empty."
+      parameters: [ { $ref: "#/components/parameters/attemptId" } ]
+      responses:
+        "204": { description: Kept }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "confirm_window_closed or refused", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/attempts/{id}/restore:
+    post:
+      operationId: restoreRepairAttempt
+      summary: "Restore the snapshot of a `revert_blocked` attempt (a human; §7.4 step 6)"
+      description: "202: the restore runs through the apply loop. The revert was blocked because a consent is not current, so the first call answers 409 `consent_required` with `consent` {text, hash} and the repeat carries `accept_warning` = the hash. 409 `busy` while another change holds the node-wide apply lock. 404 `not_found` for an id the node holds no `revert_blocked` attempt for. A session or loopback; never the agent's bearer (401)."
+      parameters: [ { $ref: "#/components/parameters/attemptId" } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/RestoreRequest" } } } }
+      responses:
+        "202": { description: "The restore runs" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "consent_required (`consent` carries text and hash) or busy; nothing is restored", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/attempts/{id}/dismiss:
+    post:
+      operationId: dismissRepairAttempt
+      summary: "Leave a `revert_blocked` or `revert_failed` attempt as it is (a human; §7.4 step 6)"
+      description: "204: the attempt is recorded `dismissed`; a blocked attempt's undo file is removed, so changes can be accepted again. 404 `not_found` for an id the node holds no `revert_blocked` or `revert_failed` attempt for. A session or loopback; never the agent's bearer (401). The body is empty."
+      parameters: [ { $ref: "#/components/parameters/attemptId" } ]
+      responses:
+        "204": { description: Left as is }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+  # ---- Layer 9, part 4: the settings and the fixes (§15 item 7) ----
+  /api/v1/repairs/settings:
+    get:
+      operationId: getRepairsSettings
+      x-bearer: refused
+      summary: "Every Layer 9 setting as the node reads it (§17.1, §18.4)"
+      description: "`RepairsSettings`: each §17.1 key under its dotted name. A consent-gated switch (`heal.ask_hub`, `heal.serve_members`, `heal.code_drafts`) reads `true` only while its consent holds for the text owed now, so the answer is the node's, never an optimistic one; no consent hash is in it. Read by a paired session or loopback only (`111 heal settings`): the agent's bearer does not read it (401), as it does not read the audit."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RepairsSettings" } } } }
+        "401": { $ref: "#/components/responses/Problem" }
+    patch:
+      operationId: patchRepairsSettings
+      summary: "Change Layer 9 settings, on loopback only (a human; §17.1, §17.2)"
+      description: "Partial merge of `RepairsSettings`' keys; returns the settings as they then read. Loopback-only (403 `loopback_only` otherwise, which `111 heal settings` satisfies); the agent's bearer is refused (401). A value outside §17.1's values is 400 `bad_request`. A switch that widens what leaves the node asks its consent: 409 `consent_required` with `consent` {text, hash} (`heal_delegate` for `heal.ask_hub`, `heal_serve` for `heal.serve_members`), repeated with `accept_warning` = the hash; a text that changed since asks again. 409 `needs_hub` off a hub (`heal.serve_members`, `heal.code_drafts`, `heal.fixes.receive: paired_hubs`), and for `heal.ask_hub: true` with no enrolled home hub (no hub to name in the consent); 409 `component_unavailable` for `heal.code_drafts` without the `opencode` component enabled. A refused patch writes nothing."
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/RepairsSettingsPatch" } } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/RepairsSettings" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { description: "consent_required (`consent` carries text and hash), needs_hub or component_unavailable; nothing is written", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/fixes:
+    get:
+      operationId: listRepairFixes
+      summary: "The fixes received and sent, oldest `seq` first (§11, §18.1, Paging)"
+      description: "`{schema, fixes, next_after_seq}`, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent; a row's `seq` is the store's `seq` of its newest write). Every string that came from a peer is untrusted: text only, preformatted, never Markdown. The agent's bearer reads it (a session or loopback too), yet the agent has no tool over the fixes routes and none is added (§11.4: the receiving agent never reads or summarises foreign fix text)."
+      parameters:
+        - { $ref: "#/components/parameters/afterSeq" }
+        - { $ref: "#/components/parameters/pageLimit" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/FixList" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/fixes/{id}:
+    get:
+      operationId: getRepairFix
+      summary: "One fix (§18.4)"
+      description: "`id` is the 64-hex `fix_id`. 404 `not_found` for an id the node does not hold. The agent's bearer reads it (a session or loopback too)."
+      parameters: [ { $ref: "#/components/parameters/fixId" } ]
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Fix" } } } }
+        "404": { $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/fixes/{id}/send:
+    post:
+      operationId: sendRepairFix
+      summary: "Send the fix of a kept change to one recipient; `id` is the change's `attempt_id` (a human; §11.3)"
+      description: "202: `111d` builds the body from the incident, the attempt and the verify log, signs it and sends it sealed to `to`; it then lists as a `sent` fix. Every send asks its own consent: the call without `accept_warning` answers 409 `consent_required` with `consent` (`action` `fix_send`, the recipient's short id its subject, a text that lists the fields that leave, shows the exact bytes and the sealed size, and says when it is too large for a carrier), and the repeat carries `accept_warning` = its hash. `to` is the home hub under `heal.fixes.send` `home_hub`, or under `contacts` the home hub or a contact the person picks. With `heal.fixes.send` `off`, or a `to` outside the set it names, 409 `refused` and nothing leaves. With the store closed 503 `store_unavailable`, and while the `heal` storage class is full 409 `heal_full` (§4.1: no fix is sent). 404 `not_found` for an id the node holds no kept change for. A session or loopback; the agent's bearer is refused (401)."
+      parameters: [ { $ref: "#/components/parameters/attemptId" } ]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/FixSend" } } } }
+      responses:
+        "202": { description: "The send is accepted" }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "409": { description: "consent_required (`consent` carries text and hash), refused or heal_full; nothing leaves", $ref: "#/components/responses/Problem" }
+        "503": { description: "store_unavailable; nothing leaves", $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/drafts:
+    get:
+      operationId: listRepairDrafts
+      summary: "The code and KB drafts, oldest `seq` first (§9, §18.1, Paging)"
+      description: "`{schema, drafts, next_after_seq}`, paged as the incidents are (`?after_seq&limit`, `limit` at most 1,000 and 1,000 when absent; a row's `seq` is the store's `seq` of its newest write, so an export moves it and a row can come again on a later page: keep the newest copy by `id`), filtered by `state`. Drafts are held only in the store, so with it closed this answers 503 `store_unavailable`, never an empty page. A draft's `title` was written by a model: untrusted, text only, never Markdown. The agent's bearer reads it (a session or loopback too)."
+      parameters:
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/DraftState" } }
+        - { $ref: "#/components/parameters/afterSeq" }
+        - { $ref: "#/components/parameters/pageLimit" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/DraftList" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/drafts/{id}/mbox:
+    get:
+      operationId: getRepairDraftMbox
+      x-bearer: refused
+      summary: "Download `fix-<id>.mbox`, a `git am` mbox; marks the draft `exported` (a session only; §9)"
+      description: "`text/plain; charset=utf-8`, served as an attachment named `fix-<id>.mbox`, never as HTML. A session only (§18.1, which does not say `session or loopback` for this route): the agent's bearer is refused (401) although the call is a GET. The file holds text a model or a peer wrote (§9 item 4): a client shows it preformatted, never as Markdown or HTML, never runs it or follows a link in it, and the person reads it before sending it anywhere. At most 1,048,576 bytes: the node serves nothing larger. It names the author node by its short label (the alias); the full NodeId is in it only with `include_node_id=true`, the person's tick, because publishing it links the owner's account to the node's identity. The first fetch moves the draft from `open` to `exported` (§4.2): no preview leaves it `open`, so a client says so before it fetches, then shows and saves the same text without a second fetch. An `exported` draft can be fetched again until the store reclaims it (§4.2). Because this GET writes, it answers 403 `bad_request` and changes nothing when `Origin` is present and its host is not `Host`, or `Sec-Fetch-Site` is `cross-site` or `same-site`. Every draft the node holds renders within the size bound: an accept that would file a larger one answers 409 `oversize`, files nothing and leaves the proposal open. Nothing is sent or applied by the node. 404 `not_found` for an id the node does not hold; 503 `store_unavailable` with the store closed."
+      parameters:
+        - { $ref: "#/components/parameters/draftId" }
+        - { $ref: "#/components/parameters/includeNodeId" }
+      responses:
+        "200": { description: "The mbox", content: { text/plain: { schema: { type: string, maxLength: 1048576, description: "untrusted text" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { description: "cross-origin request refused; nothing changes", $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
+  /api/v1/repairs/drafts/{id}/pr:
+    get:
+      operationId: getRepairDraftPr
+      x-bearer: refused
+      summary: "Download `PR.md`, the pull request text of a draft (a session only; §9)"
+      description: "`text/plain; charset=utf-8` (not `text/markdown`), served as an attachment named `PR.md`. A session only: the agent's bearer is refused (401) although the call is a GET. The file quotes text a model or a peer wrote in fenced blocks (§9 item 4): a client shows it preformatted, never renders it as Markdown or HTML, and never follows a link in it. At most 1,048,576 bytes. The full NodeId is in it only with `include_node_id=true`. It changes nothing: the draft's state moves on the mbox download. 404 `not_found`; 503 `store_unavailable` with the store closed."
+      parameters:
+        - { $ref: "#/components/parameters/draftId" }
+        - { $ref: "#/components/parameters/includeNodeId" }
+      responses:
+        "200": { description: "PR.md", content: { text/plain: { schema: { type: string, maxLength: 1048576, description: "untrusted text" } } } }
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+        "503": { $ref: "#/components/responses/Problem" }
 components:
   parameters:
     serviceId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/ServiceId" } }
@@ -938,7 +1135,11 @@ components:
     foreignConvId: { name: conv, in: path, required: true, schema: { $ref: "#/components/schemas/ForeignConversationId" } }
     edgeId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/BridgeEdgeId" } }
     componentId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/ComponentId" } }
+    attemptId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/AttemptId" } }
     incidentId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/IncidentId" } }
+    fixId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/FixId" } }
+    draftId: { name: id, in: path, required: true, schema: { $ref: "#/components/schemas/DraftId" } }
+    includeNodeId: { name: include_node_id, in: query, description: "the person's tick \"include the node id\" (§9 item 1): `true` writes the full NodeId into the file", schema: { type: boolean, default: false } }
     afterSeq: { name: after_seq, in: query, description: "the store's `seq` of the last row the caller read; rows after it are returned (Layer 9 paging, §18.1)", schema: { type: integer, minimum: 0 } }
     pageLimit: { name: limit, in: query, description: "at most 1,000 rows (Layer 8's J9 bound); an absent `limit` reads 1,000", schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 } }
   responses:
@@ -954,7 +1155,7 @@ components:
         detail: { type: string }
         code:
           type: string
-          enum: [unauthenticated, loopback_only, lan_read_only, agent_unavailable, model_unavailable, bad_request, not_found, rate_limited, already_decided, not_supervised, settings_locked, offer_stale, needs_hub, upstream_error, internal, port_busy, panel_ticket_expired, restore_pending, consent_required, oversize, component_unavailable, unsupported_action, no_such_transport, licensed_board, metered_cap, lan_off, pair_role_mismatch, insufficient_space, untrusted_publisher, job_running, store_unavailable, range_not_satisfiable, busy]
+          enum: [unauthenticated, loopback_only, lan_read_only, agent_unavailable, model_unavailable, bad_request, not_found, rate_limited, already_decided, not_supervised, settings_locked, offer_stale, needs_hub, upstream_error, internal, port_busy, panel_ticket_expired, restore_pending, consent_required, oversize, component_unavailable, unsupported_action, no_such_transport, licensed_board, metered_cap, lan_off, pair_role_mismatch, insufficient_space, untrusted_publisher, job_running, store_unavailable, range_not_satisfiable, busy, heal_full, nothing_to_undo, changed_since, confirm_window_closed, refused]
         errors: { type: array, items: { type: object, required: [message], properties: { pointer: { type: string }, message: { type: string } } } }
         consent: { $ref: "#/components/schemas/ConsentRequired", description: "Layer 6 extension member (RFC 9457): present on `consent_required`; the exact text and its hash to echo back" }
         targets: { type: array, items: { $ref: "#/components/schemas/TargetRefusal" }, description: "Layer 6 extension member: the per-target report of a refused fan-out (409 `oversize` or `consent_required`); nothing was queued" }
@@ -970,7 +1171,7 @@ components:
         kind: { type: string, enum: [child, detected, builtin] }
         state: { $ref: "#/components/schemas/ServiceState" }
         since: { type: string, format: date-time }
-        reason_code: { type: string, description: "stable snake_case, display-only for clients. Emitted set (111d): healthy, health_pending, spawn_pending, child_degraded, child_stopped, child_backoff, health_error, health_503, health_unreachable, binary_absent, no_model, no_python, venv_unavailable, transport_degraded, joined, isolated, no_radio, radio_unbound, radio_bound_rnode, radio_bound_meshtastic, stack_waiting, stack_down, verify_failed, kb_absent, not_hub, opencode_found, opencode_absent. Layer 5 adds: store_full (fabric), port_busy (meshtastic); fabric and meshtastic rows add their own snake_case codes, additively. Layer 7 (§3.5) retires wan_ok, wan_unknown and wan_offline and emits, for the `gateway` row, gateway_none (state unset: no gateway configured), carrier_ok (live), carrier_pending (unset: the last check failed or items wait) and gateway_off (unset: off by choice)." }
+        reason_code: { type: string, description: "stable snake_case, display-only for clients. Emitted set (111d): healthy, health_pending, spawn_pending, child_degraded, child_stopped, child_backoff, health_error, health_503, health_unreachable, binary_absent, no_model, no_python, venv_unavailable, transport_degraded, joined, isolated, no_radio, radio_unbound, radio_bound_rnode, radio_bound_meshtastic, stack_waiting, stack_down, verify_failed, kb_absent, not_hub, opencode_found, opencode_absent. Layer 5 adds: store_full (fabric), port_busy (meshtastic); fabric and meshtastic rows add their own snake_case codes, additively. Layer 9 adds, for the `agent` row in state `error`, prompts_invalid (the release's prompts and schema under `share/agent/` are missing or do not match the payload manifest; the agent is not started, §13 item 1). Layer 7 (§3.5) retires wan_ok, wan_unknown and wan_offline and emits, for the `gateway` row, gateway_none (state unset: no gateway configured), carrier_ok (live), carrier_pending (unset: the last check failed or items wait) and gateway_off (unset: off by choice)." }
         reason: { type: string, description: "one plain sentence" }
         can_run_here: { type: boolean }
         requires: { type: string }
@@ -1101,6 +1302,56 @@ components:
         kind: { type: string, enum: [diagnose, propose, patch] }
         refs: { type: array, items: { type: string } }
         note: { type: [string, "null"] }
+        incident: { oneOf: [ { $ref: "#/components/schemas/TaskIncident" }, { type: "null" } ], description: "Layer 9 (§5.2): the incident a `diagnose` task is about; with any other kind it is 400. The four Layer 9 members are those of the task `111d` submits to the agent; `111d`'s relay on `POST /agent/task` forwards only `kind`, `refs` and `note`" }
+        causes: { type: [array, "null"], maxItems: 17, items: { $ref: "#/components/schemas/TaskCause" }, description: "Layer 9 (§5.1): the causes the diagnosis chooses among, ids distinct; only with `incident`, and required with it unless `narrative`" }
+        narrative: { type: boolean, description: "Layer 9 (§5.2): explain the incident in prose instead of choosing a cause; only with `incident`; absent reads false" }
+        kb_draft: { type: boolean, description: "Layer 9 (§13 item 4): a `propose` task's KB draft; absent reads false" }
+    TaskIncident:
+      type: object
+      required: [id, fingerprint, severity, count, evidence, checks, ruled_out]
+      description: "Layer 9 (§5.2): §3.5's record without `attempts` and `explanation`, as a task takes it. The required members are the ones the agent reads; the rest are never rendered. It is narrower than `Incident`, which takes other printable ASCII in evidence ids and check ids and states no array bounds: `111d` must submit nothing outside these bounds (a playbook's check ids and the `ev<n>` evidence ids it mints are inside them). Every text is untrusted and reaches the model only inside a labelled untrusted block. Lengths are checked in bytes."
+      properties:
+        schema: { type: integer, enum: [1] }
+        id: { $ref: "#/components/schemas/IncidentId" }
+        fingerprint: { $ref: "#/components/schemas/IncidentFingerprint" }
+        severity: { $ref: "#/components/schemas/IncidentSeverity" }
+        count: { type: integer, minimum: 0 }
+        state: { $ref: "#/components/schemas/IncidentState" }
+        opened: { $ref: "#/components/schemas/IncidentMark" }
+        last: { $ref: "#/components/schemas/IncidentMark" }
+        closed: { oneOf: [ { $ref: "#/components/schemas/IncidentMark" }, { type: "null" } ] }
+        evidence: { type: array, maxItems: 8, items: { $ref: "#/components/schemas/TaskEvidence" }, description: "ids distinct" }
+        checks: { type: array, maxItems: 16, items: { $ref: "#/components/schemas/TaskCheck" }, description: "check ids distinct" }
+        ruled_out: { type: array, maxItems: 16, items: { type: string, minLength: 1, maxLength: 24, pattern: "^[A-Za-z0-9_.-]+$" } }
+        diagnosis:
+          oneOf:
+            - type: object
+              required: [cause_id]
+              properties:
+                cause_id: { type: string, minLength: 1, maxLength: 24, pattern: "^[A-Za-z0-9_.-]+$" }
+            - { type: "null" }
+        dismissed: { oneOf: [ { $ref: "#/components/schemas/IncidentDismissed" }, { type: "null" } ] }
+        outcome: { $ref: "#/components/schemas/IncidentOutcome" }
+    TaskEvidence:
+      type: object
+      required: [id, kind, ref, excerpt]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 32, pattern: "^[A-Za-z0-9_.-]+$" }
+        kind: { $ref: "#/components/schemas/IncidentEvidenceKind" }
+        ref: { type: string, maxLength: 128 }
+        excerpt: { type: string, maxLength: 512 }
+    TaskCheck:
+      type: object
+      required: [check_id, result]
+      properties:
+        check_id: { type: string, minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9_.-]+$" }
+        result: { type: string, minLength: 1, maxLength: 64 }
+    TaskCause:
+      type: object
+      required: [id, text]
+      properties:
+        id: { type: string, minLength: 1, maxLength: 24, pattern: "^[A-Za-z0-9_.-]+$" }
+        text: { type: string, maxLength: 512, description: "the playbook's own words" }
     Decision: { type: string, enum: [accepted, dismissed] }
     Proposal:
       type: object
@@ -1110,11 +1361,54 @@ components:
         id: { type: string }
         node_id: { type: [string, "null"] }
         task_id: { type: [string, "null"] }
-        kind: { type: string, enum: [diagnose, propose, patch, chat, message, bridge_message, bridge_edge, device, relay, storage], description: "Layer 8 adds `storage` (§16.4; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `quota.set {class, bytes or null}` (class: `keep`, `agent`, `heal` or a Layer 5 refusable class), `dataset.remove {publisher?, id, version}`, `dataset.fetch {publisher?, id, version}` (`publisher` defaults to the home hub); accepting it runs the routes' own validation, consent and refusal paths, a consent gate answering 409 `consent_required` and the human repeating the decision with `accept_warning`; a `quota.set` applies through `PATCH /storage/settings` or `PATCH /fabric/settings` with that route's own `loopback_only` check, so a decision from a session that is not on loopback answers 403 `loopback_only`, applies nothing and leaves the proposal open; any other action is `unsupported_action`; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 7 adds `relay` (§13.2; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `gateway.enable {carrier, mode}`, `hub.pair {}`, `presence.interval {transport, minutes}`, `carrier.flush {}`; accepting it runs the same validation, consent and refusal paths as the routes (a consent gate answers 409 `consent_required` and the human repeats the decision with `accept_warning`); `presence.interval` is refused `unsupported_action` in v1; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 6 adds `bridge_message` (body: `to: <fc-id>` lines, a blank line, then the text verbatim; accepting runs the fan-out validation and, if a consent gate applies, the 409 `consent_required` round-trip), `bridge_edge` (body: a `from: <fc-id>` line and a `to: <fc-id>` line, then the agent's reason; accepting runs the edge-enable consent round-trip) and `device` (body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `rns.interface.upsert {device_id, type, params}`, `rns.interface.remove {name}`, `rns.posture.set {share_instance, enable_transport}`, `radio.region.set {region}`, plus the one-shots `identify {device_id}` and `service.restart {service_id}`; 111d validates, applies, probes and reverts; the other vocabulary entries are refused `unsupported_action`; a body that is not that shape is 502 `upstream_error`). RENDERING RULE: the text part of a `bridge_message` or `bridge_edge` body quotes foreign, untrusted text and is rendered as a preformatted text block, never as Markdown (no links, no emphasis); `device` bodies render as a card from the parsed JSON. Layer 5 adds `message` (§17 `messages.send`): the body is exactly `to: <64 lowercase hex>` + a blank line + the text verbatim; accepting it (POST /proposals/{id}/decision) makes 111d send it — only to an accepted contact and only when the proposal's `node_id` names this node — and the decision is recorded after the store committed the message" }
+        kind: { type: string, enum: [diagnose, propose, patch, chat, message, bridge_message, bridge_edge, device, relay, storage, repair, fix, human_step, kb_draft], description: "Layer 9 adds `repair`, `fix` and `human_step`, which only 111d writes, and `kb_draft`, which the agent writes (§7.3, §13 item 4). The body of `repair`, `fix` and `human_step` is one JSON object `{\"why\": string, \"incident\": string, \"playbook\": string, \"cause\": string, \"actions\": [Action]}` (at most 8 actions and 16 KiB; `advise {text}` and `human_step {steps}` run nothing); that of `kb_draft` is `{\"target\": string, \"body\": string, \"not_verified\": …, \"incidents\": […]}`. All four render as a card from the parsed JSON, never as Markdown. Layer 8 adds `storage` (§16.4; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `quota.set {class, bytes or null}` (class: `keep`, `agent`, `heal` or a Layer 5 refusable class), `dataset.remove {publisher?, id, version}`, `dataset.fetch {publisher?, id, version}` (`publisher` defaults to the home hub); accepting it runs the routes' own validation, consent and refusal paths, a consent gate answering 409 `consent_required` and the human repeating the decision with `accept_warning`; a `quota.set` applies through `PATCH /storage/settings` or `PATCH /fabric/settings` with that route's own `loopback_only` check, so a decision from a session that is not on loopback answers 403 `loopback_only`, applies nothing and leaves the proposal open; any other action is `unsupported_action`; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 7 adds `relay` (§13.2; body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `gateway.enable {carrier, mode}`, `hub.pair {}`, `presence.interval {transport, minutes}`, `carrier.flush {}`; accepting it runs the same validation, consent and refusal paths as the routes (a consent gate answers 409 `consent_required` and the human repeats the decision with `accept_warning`); `presence.interval` is refused `unsupported_action` in v1; a body that is not that shape is 502 `upstream_error`; it renders as a card from the parsed JSON, never as Markdown). Layer 6 adds `bridge_message` (body: `to: <fc-id>` lines, a blank line, then the text verbatim; accepting runs the fan-out validation and, if a consent gate applies, the 409 `consent_required` round-trip), `bridge_edge` (body: a `from: <fc-id>` line and a `to: <fc-id>` line, then the agent's reason; accepting runs the edge-enable consent round-trip) and `device` (body: one JSON object `{\"why\": string, \"actions\": [Action]}` where an Action is `{\"action\": name, …args}` from the closed vocabulary `rns.interface.upsert {device_id, type, params}`, `rns.interface.remove {name}`, `rns.posture.set {share_instance, enable_transport}`, `radio.region.set {region}`, plus the one-shots `identify {device_id}` and `service.restart {service_id}`, and from Layer 9 `bridge.edge.pause {edge_id}`, `bridge.edge.set {edge_id, oversize?, honour_ok_to_mqtt?}` and `bridge.order.set {order}`; 111d validates, applies, probes and reverts; the other vocabulary entries are refused `unsupported_action`; a body that is not that shape is 502 `upstream_error`). RENDERING RULE: the text part of a `bridge_message` or `bridge_edge` body quotes foreign, untrusted text and is rendered as a preformatted text block, never as Markdown (no links, no emphasis); `device` bodies render as a card from the parsed JSON. Layer 5 adds `message` (§17 `messages.send`): the body is exactly `to: <64 lowercase hex>` + a blank line + the text verbatim; accepting it (POST /proposals/{id}/decision) makes 111d send it — only to an accepted contact and only when the proposal's `node_id` names this node — and the decision is recorded after the store committed the message" }
         title: { type: string }
         body: { type: string, description: markdown }
         created_at: { type: string, format: date-time }
-        decision: { type: [object, "null"], properties: { decision: { $ref: "#/components/schemas/Decision" }, at: { type: string, format: date-time }, applied: { type: object, additionalProperties: true, properties: { pending: { type: boolean } }, description: "Layer 8 (§2.4 rule 5), optional: the record's `applied` as the node-state store holds it, `{pending: true}` while an apply runs and then the result, so a half-applied decision is readable through `GET /proposals/{id}`. Absent for a decision with nothing to apply and from older nodes." } } }
+        decision: { type: [object, "null"], properties: { decision: { $ref: "#/components/schemas/Decision" }, at: { type: string, format: date-time }, applied: { $ref: "#/components/schemas/DecisionApplied" } } }
+    DecisionApplied:
+      type: object
+      description: "Layer 8 (§2.4 rule 5), optional: the record's `applied` as the node-state store holds it, `{pending: true}` while an apply runs and then the result, so a half-applied decision is readable through `GET /proposals/{id}`. Absent for a decision with nothing to apply and from older nodes. Layer 9 (§18.4) names the results."
+      properties: { pending: { type: boolean } }
+      oneOf:
+        - { $ref: "#/components/schemas/AppliedPending" }
+        - { $ref: "#/components/schemas/AppliedMessage" }
+        - { $ref: "#/components/schemas/AppliedGroup" }
+        - { $ref: "#/components/schemas/AppliedEdge" }
+        - { $ref: "#/components/schemas/AppliedRelay" }
+        - { $ref: "#/components/schemas/ApplyReport" }
+        - { $ref: "#/components/schemas/AppliedAttempt" }
+        - { $ref: "#/components/schemas/AppliedWithdrawn" }
+        - { $ref: "#/components/schemas/AppliedOther" }
+    AppliedOther: { type: object, additionalProperties: true, properties: { pending: { type: "null" }, message_id: { type: "null" }, group_id: { type: "null" }, edge_id: { type: "null" }, applied: { type: "null" }, actions: { type: "null" }, attempt_id: { type: "null" }, withdrawn: { type: "null" } }, description: "a result none of the members above names (a `storage` proposal's, or a newer node's): the record's `applied` stays open, as before Layer 9. Their marker keys are barred here by type, not by `not`, so that a validator of the schema subset still finds exactly one member" }
+    AppliedPending: { type: object, additionalProperties: false, required: [pending], properties: { pending: { type: boolean, enum: [true] }, actions: { type: array, items: {}, description: "a `device` record's actions" } } }
+    AppliedMessage: { type: object, additionalProperties: false, required: [message_id], properties: { message_id: { type: string } }, description: "a `message` proposal" }
+    AppliedGroup: { type: object, additionalProperties: false, required: [group_id, items], properties: { group_id: { type: string }, items: { type: array, items: { type: object, additionalProperties: true } } }, description: "a `bridge_message` proposal" }
+    AppliedEdge: { type: object, additionalProperties: false, required: [edge_id], properties: { edge_id: { type: string } }, description: "a `bridge_edge` proposal" }
+    AppliedRelay: { type: object, additionalProperties: false, required: [actions], properties: { pending: { type: "null" }, applied: { type: "null" }, actions: { type: array, items: { type: string } }, flush_started: { type: boolean } }, description: "a `relay` proposal" }
+    ApplyReport:
+      type: object
+      additionalProperties: false
+      required: [applied, reverted, reason, actions]
+      description: "a `device` proposal: what became of each action"
+      properties:
+        applied: { type: boolean }
+        reverted: { type: boolean }
+        reason: { type: [string, "null"] }
+        actions:
+          type: array
+          items:
+            type: object
+            required: [action, applied, reverted, skipped, reason]
+            properties:
+              action: { type: string }
+              applied: { type: boolean }
+              reverted: { type: boolean }
+              skipped: { type: boolean }
+              reason: { type: [string, "null"] }
+              result: {}
+    AppliedAttempt: { type: object, additionalProperties: false, required: [attempt_id, state], properties: { attempt_id: { $ref: "#/components/schemas/AttemptId" }, state: { $ref: "#/components/schemas/AttemptState" } }, description: "a `repair` or `fix` proposal" }
+    AppliedWithdrawn: { type: object, additionalProperties: false, required: [withdrawn], properties: { withdrawn: { type: boolean, enum: [true] } }, description: "a `repair`, `fix` or `human_step` proposal 111d withdrew when its incident closed" }
     Settings:
       type: object
       required: [schema, alias, lan_enabled, lan_locked, offer]
@@ -1244,7 +1538,7 @@ components:
     MessageState:
       type: string
       enum: [queued, sent, relayed, delivered]
-      description: "Delivery evidence (§9), own messages only. queued: no path, key missing, or the peer's hub is not yours (see `reason_code`). sent: a frame was written to a link, or a custody reject kept it here (see `reason_code`). relayed: an authenticated CUSTODY_ACK from a mailbox node for a known member — saved and held for them, not yet at them. Layer 7 widens it: also a hub's CUSTODY_ACK for a recipient whose home-hub hint names ANOTHER hub, with `reason_code` `forwarding` — held, and passed on to that hub; never 'the recipient's hub was found'. delivered: the recipient's own ACK. Only that ACK releases the sender's copy."
+      description: "Delivery evidence (§9), own messages only. queued: no path, key missing, or the peer's hub is not yours (see `reason_code`). sent: a frame was written to a link, or a custody reject kept it here (see `reason_code`). relayed: an authenticated CUSTODY_ACK from a mailbox node for a known member — saved and held for them, not yet at them. Layer 7 widens it: also a hub's CUSTODY_ACK for a recipient whose home-hub hint names ANOTHER hub, with `reason_code` `forwarding` — held, and passed on to that hub; never 'the recipient's hub was found'. Plain `relayed` (no `reason_code`) also covers an item a hub holds only to offer to its paired hubs, when the sender knows no hub hinted for the recipient: a pair may refuse it, and the sender is not told. delivered: the recipient's own ACK. Only that ACK releases the sender's copy."
     ContactTrust:
       type: string
       enum: [oob, tofu, enrolled]
@@ -1380,7 +1674,7 @@ components:
     FabricCustody:
       type: object
       required: [count, bytes]
-      description: "Sealed items this node holds for its members (hub role). It cannot read them."
+      description: "Sealed items this node holds (hub role): its members' mail and items passing through to its paired hubs, counted together. It cannot read them."
       properties: { count: { type: integer, minimum: 0 }, bytes: { type: integer, minimum: 0 } }
     FabricStore:
       type: object
@@ -1460,6 +1754,15 @@ components:
         schema: { type: integer }
         code: { type: string, description: "8 characters, single use, attempt lockout after 5 failures; shown once" }
         address: { type: [string, "null"], description: "host:port of this hub's tcp-lan listener (the LAN IP); null while no LAN address is known" }
+        addresses:
+          type: array
+          description: "Additive: every address a member can use, `address` (the one in `bundle`) first; empty while it is null. A link without a carrier and a point-to-point one (a tunnel) are left out while there is another. A member on another network than the first enrolls with the address of its own"
+          items:
+            type: object
+            required: [address, interface]
+            properties:
+              address: { type: string, description: "host:port" }
+              interface: { type: [string, "null"], description: "the network interface it is on; null when the listener is bound to that address" }
         card: { $ref: "#/components/schemas/Card", description: "this hub's own card" }
         bundle: { $ref: "#/components/schemas/Card", description: "what the member scans or pastes: the hub's card, address and code in one text and QR" }
         gateway: { oneOf: [ { $ref: "#/components/schemas/GatewayOffer" }, { type: "null" } ], description: "Layer 7 (§7.5): present while this hub is a gateway; the member learns it once, here. Absent or null otherwise" }
@@ -1771,7 +2074,7 @@ components:
       required: [action, subject, warning_text, hash, addons]
       description: "The 409 consent round-trip (§2.1, §8): the daemon states the exact text, the client shows it and echoes `hash` back (`accept_warning` or `accept_notice_hash`). A text that changed since (a live fact moved) has a new hash, so a stale echo is refused again. Never a bare PATCH."
       properties:
-        action: { type: string, enum: [edge_enable, edge_resume, component_enable, ham_confirm, uplink_send, carrier_enable, pair_plain, gateway_bit, origin_serve, dataset_fetch, dataset_override, datasets_serve, components_serve, update_without_copy, store_start_empty], description: "which confirmation this is. Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)" }
+        action: { type: string, enum: [edge_enable, edge_resume, component_enable, ham_confirm, uplink_send, carrier_enable, pair_plain, gateway_bit, origin_serve, dataset_fetch, dataset_override, datasets_serve, components_serve, update_without_copy, store_start_empty, heal_remove, fix_send, heal_delegate, heal_serve], description: "which confirmation this is. Layer 9 appends `heal_remove` (subject the proposal id: a repair that turns a capability off or evicts stored items, §7.3 rule 3), `fix_send` (subject the recipient's NodeId, short: one send of one fix, §11.3), `heal_delegate` (subject the home hub's short id) and `heal_serve` (subject this hub's short id). Layer 8 appends `dataset_fetch` (subject `<publisher short>:<id>@<version>`), `dataset_override` (the same subject: a fetch past a metered cap), `datasets_serve` and `components_serve` (subject the hub's NodeId, short; `components_serve` carries the addon `termux` for the Termux install files), `update_without_copy` (subject `<release>:<store>`, §13.6 (5)) and `store_start_empty` (subject the store, §13.7). Layer 7 appends `carrier_enable` (ntfy on, or its metered cap set or raised; subject `<kind>:<server>`), `pair_plain` (pairing over an unencrypted non-private link; subject the far hub's NodeId), `gateway_bit` (the public gateway role bit) and `origin_serve` (serving update files to the LAN)" }
         subject: { type: string, description: "what it is about: the edge id or `src>dst` pair, the component id, the account, or the channel's `fc-…` id" }
         warning_text: { type: string, description: "the exact text the user is confirming; may quote untrusted channel names: text only" }
         hash: { $ref: "#/components/schemas/Sha256Hex" }
@@ -2143,6 +2446,13 @@ components:
         reachable: { type: boolean }
         pending: { type: integer, minimum: 0, description: "forward rows waiting for this pair" }
         reposts: { type: integer, minimum: 0, description: "carrier re-posts of §5.9 (C6)" }
+        topics:
+          type: [object, "null"]
+          required: [out, in]
+          description: "Additive: the pair's two topic names on the carrier's server, for its access list (§6.2). Only in `GET /relay` answered to a person's session, for a `carrier` pair while the carrier is on; null for the agent's bearer, in the `relay` frame and in every other answer"
+          properties:
+            out: { type: string, description: "this hub posts there, the paired hub reads" }
+            in: { type: string, description: "the paired hub posts there, this hub reads" }
     RelayHeartbeat:
       type: object
       required: [transport, interval_min, owner]
@@ -2215,9 +2525,9 @@ components:
           type: object
           properties:
             kind: { type: string, enum: [none, ntfy] }
-            server: { type: [string, "null"], maxLength: 512 }
+            server: { type: [string, "null"], maxLength: 512, description: "another scheme, host or port, or null, also clears the stored `token`: it is sent only to the server it was typed for" }
             mode: { type: string, enum: ["5A", "5B"] }
-            token: { type: [string, "null"], maxLength: 512, description: "write-only" }
+            token: { type: [string, "null"], maxLength: 512, description: "write-only; with `server` in one patch, the new server's; refused (400) while no server is set" }
             topic_secret: { type: [string, "null"], maxLength: 64, description: "write-only; 32 B base32" }
         presence:
           type: object
@@ -2851,6 +3161,181 @@ components:
       properties:
         schema: { type: integer, enum: [1] }
         entries: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/AuditEntry" } }
+        next_after_seq: { type: [integer, "null"], minimum: 0 }
+    # ---- Layer 9, part 2 (§5.1, §6.3, §18.4): the incident task and the playbooks ----
+    IncidentTaskMode: { type: string, enum: [diagnose, explain, kb_draft, patch], description: "`diagnose`: ask again (§7.7); `explain`: the model's words about the incident (§5.1); `kb_draft`: a KB note (§13 item 4); `patch`: a code draft on a hub that opted in (§8.3)" }
+    IncidentTask:
+      type: object
+      required: [mode]
+      properties:
+        mode: { $ref: "#/components/schemas/IncidentTaskMode" }
+    IncidentTaskAccepted:
+      type: object
+      required: [schema, task_id]
+      properties:
+        schema: { type: integer, enum: [1] }
+        task_id: { type: string, minLength: 1, maxLength: 64 }
+    PlaybookState: { type: string, enum: [loaded, refused] }
+    Playbook:
+      type: object
+      required: [slug, schema, state, reason]
+      properties:
+        slug: { type: string, minLength: 1, maxLength: 255, description: "the file's name without `.md`; text only" }
+        schema: { type: [integer, "null"], description: "the block's grammar number; null when the file has none that reads as an integer" }
+        state: { $ref: "#/components/schemas/PlaybookState" }
+        reason: { type: [string, "null"], maxLength: 512, description: "why it is `refused`, in 111's words; null when it is `loaded`" }
+    PlaybookList:
+      type: object
+      required: [schema, playbooks]
+      properties:
+        schema: { type: integer, enum: [1] }
+        playbooks: { type: array, maxItems: 256, items: { $ref: "#/components/schemas/Playbook" } }
+    # ---- Layer 9, part 3 (§7.7, §18.4): the kept changes and the restore ----
+    ChangeUndoReason: { type: string, enum: [changed_since, not_kept, one_shot], description: "why a change cannot be undone: the target changed since the keep; its snapshot was reclaimed; it was a restart" }
+    Change:
+      type: object
+      required: [attempt_id, incident_id, action, target, kept_seq, undo_available, undo_reason, issue_url]
+      properties:
+        attempt_id: { $ref: "#/components/schemas/AttemptId" }
+        incident_id: { oneOf: [ { $ref: "#/components/schemas/IncidentId" }, { type: "null" } ] }
+        action: { type: string, minLength: 1, maxLength: 64, description: "a name of the closed vocabulary (§7.3)" }
+        target: { type: string, maxLength: 256, description: "as `Attempt.target`; text only" }
+        kept_seq: { type: integer, minimum: 0, description: "the store's `seq` of the keep; the paging cursor" }
+        undo_available: { type: boolean }
+        undo_reason: { oneOf: [ { $ref: "#/components/schemas/ChangeUndoReason" }, { type: "null" } ], description: "null while `undo_available`" }
+        issue_url: { type: [string, "null"], maxLength: 8192, description: "a phone's prefilled issue URL for a kept typed change (§9 item 3): typed fields only; the person opens it" }
+    ChangeList:
+      type: object
+      required: [schema, changes, next_after_seq]
+      properties:
+        schema: { type: integer, enum: [1] }
+        changes: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/Change" } }
+        next_after_seq: { type: [integer, "null"], minimum: 0 }
+    RestoreRequest:
+      type: object
+      properties:
+        accept_warning: { $ref: "#/components/schemas/Sha256Hex", description: "the `ConsentRequired.hash` the user was shown; absent on the first call" }
+    # ---- Layer 9, part 4 (§11, §17.1, §18.4): the settings and the fixes ----
+    RepairsAutonomy: { type: string, enum: [observe, diagnose, propose], description: "§2.1's three rungs; v1 has no `auto`" }
+    FixesReceive: { type: string, enum: ["off", home_hub, paired_hubs, named_contacts], description: "whose fixes this node takes (§11.4 step 3); `paired_hubs` on a hub only" }
+    FixesSend: { type: string, enum: ["off", home_hub, contacts], description: "to whom a person may send a fix, each send under its own `fix_send` (§11.3)" }
+    RepairsNotify: { type: string, enum: [transitions, "off"], description: "one phone notification when something starts to need the person; it does nothing on Linux or without the `termux-api` helper (§14.4)" }
+    RepairsSettings:
+      type: object
+      required: [schema, heal.autonomy, heal.fixes.receive, heal.fixes.senders, heal.fixes.send, heal.ask_hub, heal.serve_members, heal.code_drafts, heal.notify]
+      description: "Every key of §17.1 under its dotted name, as the node reads it. No consent hash is here."
+      properties:
+        schema: { type: integer, enum: [1] }
+        heal.autonomy: { $ref: "#/components/schemas/RepairsAutonomy" }
+        heal.fixes.receive: { $ref: "#/components/schemas/FixesReceive" }
+        heal.fixes.senders: { type: array, maxItems: 8, items: { $ref: "#/components/schemas/NodeId" }, description: "read only under `named_contacts`" }
+        heal.fixes.send: { $ref: "#/components/schemas/FixesSend" }
+        heal.ask_hub: { type: boolean }
+        heal.serve_members: { type: boolean }
+        heal.code_drafts: { type: boolean }
+        heal.notify: { $ref: "#/components/schemas/RepairsNotify" }
+    RepairsSettingsPatch:
+      type: object
+      description: "Any subset of `RepairsSettings`' keys. `accept_warning` is the hash of the `heal_delegate` or `heal_serve` text the person was shown; absent on the first call."
+      properties:
+        heal.autonomy: { $ref: "#/components/schemas/RepairsAutonomy" }
+        heal.fixes.receive: { $ref: "#/components/schemas/FixesReceive" }
+        heal.fixes.senders: { type: array, maxItems: 8, items: { $ref: "#/components/schemas/NodeId" }, description: "replaces the list" }
+        heal.fixes.send: { $ref: "#/components/schemas/FixesSend" }
+        heal.ask_hub: { type: boolean }
+        heal.serve_members: { type: boolean }
+        heal.code_drafts: { type: boolean }
+        heal.notify: { $ref: "#/components/schemas/RepairsNotify" }
+        accept_warning: { $ref: "#/components/schemas/Sha256Hex" }
+    FixDirection: { type: string, enum: [received, sent] }
+    FixState: { type: string, enum: [undecided, parked, refused, decided, sent], description: "§4.2's fix states" }
+    FixShown: { type: string, enum: [proposal, does_not_apply_yet, does_not_apply, needs_later_release, sent], description: "what the page says of it (§11.4)" }
+    FixShownAs: { type: string, enum: [action, their_words], description: "`action`: a step this node will run if accepted; `their_words`: the sender's, not checked, shown preformatted with no button (§11.4 step 6)" }
+    FixAction:
+      type: object
+      required: [action, shown_as]
+      properties:
+        action:
+          type: object
+          required: [action]
+          description: "the action as the node shows it, `{action: name, …args}`; under `their_words` it is the sender's and untrusted: text only"
+          properties: { action: { type: string, minLength: 1, maxLength: 4096 } }
+          additionalProperties: true
+        shown_as: { $ref: "#/components/schemas/FixShownAs" }
+    FixAppliesTo:
+      type: object
+      required: [category, layers_run, release, components]
+      description: "§11.1's `applies_to`; the sender's claim, so untrusted text. A record that does not apply here is still served (§11.4 step 5), so these are bounded by the 4,096 B body alone, not by this release's vocabulary."
+      properties:
+        category: { type: string, maxLength: 4096 }
+        layers_run: { type: array, maxItems: 2048, items: { type: integer, minimum: 0 } }
+        release: { type: string, maxLength: 4096 }
+        components: { type: array, maxItems: 1365, items: { type: string, maxLength: 4096 } }
+    FixFingerprint:
+      type: object
+      required: [layer, subject, reason_code]
+      description: "A fix's `incident.fingerprint` (§11.1): the sender's claim, matched against this node's incidents (§11.4 step 7), bounded by the body alone."
+      properties:
+        layer: { type: integer, minimum: 0 }
+        subject: { type: string, maxLength: 4096 }
+        reason_code: { type: string, maxLength: 4096 }
+    FixVouches:
+      type: object
+      required: [accepted, reverted]
+      description: "Other parties' signed vouches for a fix this node sent (§11.5); 0 and 0 on a received one"
+      properties:
+        accepted: { type: integer, minimum: 0 }
+        reverted: { type: integer, minimum: 0 }
+    Fix:
+      type: object
+      required: [id, direction, author, state, shown, fingerprint, cause_id, actions, applies_to, proposal_id, sealed_size, fits_carrier, vouches]
+      description: "One fix (§11, §18.4). `fingerprint`, `cause_id` and `applies_to` are null, and `actions` empty, for a body of a later schema, which this release does not read."
+      properties:
+        id: { $ref: "#/components/schemas/FixId" }
+        direction: { $ref: "#/components/schemas/FixDirection" }
+        author: { $ref: "#/components/schemas/NodeId" }
+        state: { $ref: "#/components/schemas/FixState" }
+        shown: { $ref: "#/components/schemas/FixShown" }
+        fingerprint: { oneOf: [ { $ref: "#/components/schemas/FixFingerprint" }, { type: "null" } ] }
+        cause_id: { type: [string, "null"], maxLength: 24 }
+        actions: { type: array, maxItems: 8, items: { $ref: "#/components/schemas/FixAction" } }
+        applies_to: { oneOf: [ { $ref: "#/components/schemas/FixAppliesTo" }, { type: "null" } ] }
+        proposal_id: { type: [string, "null"], maxLength: 128, description: "the `fix` proposal filed for it, when there is one" }
+        sealed_size: { type: integer, minimum: 0, description: "bytes, sealed" }
+        fits_carrier: { type: boolean, description: "`sealed_size` is at most 2,937 B (§11.2)" }
+        vouches: { $ref: "#/components/schemas/FixVouches" }
+    FixList:
+      type: object
+      required: [schema, fixes, next_after_seq]
+      properties:
+        schema: { type: integer, enum: [1] }
+        fixes: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/Fix" } }
+        next_after_seq: { type: [integer, "null"], minimum: 0 }
+    FixSend:
+      type: object
+      required: [to]
+      properties:
+        to: { $ref: "#/components/schemas/NodeId" }
+        accept_warning: { $ref: "#/components/schemas/Sha256Hex", description: "the `ConsentRequired.hash` of the `fix_send` text the person was shown; absent on the first call" }
+    DraftClass: { type: string, enum: [code, kb], description: "a code diff (§8) or a knowledge-base note (§13 item 4)" }
+    DraftState: { type: string, enum: [open, exported], description: "§4.2: `open` until the person downloads its mbox" }
+    Draft:
+      type: object
+      required: [id, class, state, incident_id, title, issue_url]
+      description: "One draft (§18.4). Nothing is applied anywhere: the person downloads it and sends it themselves (§9)."
+      properties:
+        id: { $ref: "#/components/schemas/DraftId" }
+        class: { $ref: "#/components/schemas/DraftClass" }
+        state: { $ref: "#/components/schemas/DraftState" }
+        incident_id: { oneOf: [ { $ref: "#/components/schemas/IncidentId" }, { type: "null" } ] }
+        title: { type: string, maxLength: 256, description: "written by a model: untrusted, text only, never Markdown; the mbox's subject is cut to 72 bytes (§9 item 4)" }
+        issue_url: { type: [string, "null"], maxLength: 8192, description: "for a `kb` draft, a phone's prefilled issue URL (§9 item 3): typed fields only, percent-encoded; the person opens it. null for a `code` draft" }
+    DraftList:
+      type: object
+      required: [schema, drafts, next_after_seq]
+      properties:
+        schema: { type: integer, enum: [1] }
+        drafts: { type: array, maxItems: 1000, items: { $ref: "#/components/schemas/Draft" } }
         next_after_seq: { type: [integer, "null"], minimum: 0 }
 x-sse-events:
   events:

@@ -80,7 +80,7 @@ use super::{
     DeviceFirmware, DeviceKind, DeviceMatch, DeviceRecord, DeviceState, FirmwareFamily,
     FirmwareSource, Stack, Transport, MAX_ALIAS, MAX_FACT, MAX_PATH_FACT, MAX_USER_AGENT,
 };
-use crate::daemon::dashboard::api_v1::auth::SessionRec;
+use crate::daemon::dashboard::api_v1::auth::{RevocationNotSaved, SessionRec};
 use crate::daemon::dashboard::ApiState;
 use crate::daemon::meshtastic::meshmud::Uplink;
 use crate::daemon::ports::{port_key, PortTable};
@@ -248,6 +248,25 @@ const MAX_GUARD_FDS: usize = 4096;
 /// Error for the mutation API (`404` at the route).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotFound;
+
+/// Why [`DeviceRegistry::set_alias`] or [`DeviceRegistry::forget`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeError {
+    NotFound,
+    /// The state file could not be written (a full disk): nothing changed.
+    NotSaved(String),
+    /// As [`Self::NotSaved`], but the device's identify consent is withdrawn:
+    /// it went first, and the full disk did not take it back.
+    ConsentGone(String),
+    /// A companion is forgotten and its browser signed out, in this run only.
+    SignOut(RevocationNotSaved),
+}
+
+impl From<NotFound> for ChangeError {
+    fn from(_: NotFound) -> Self {
+        ChangeError::NotFound
+    }
+}
 
 /// Outcome of the meshtasticd probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,14 +440,16 @@ fn load_consent(path: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-fn save_consent(path: &Path, ids: &BTreeSet<String>) {
+/// A failure is logged, and returned for a caller that answers a route on it.
+fn save_consent(path: &Path, ids: &BTreeSet<String>) -> Result<(), String> {
     let body = json!({"schema": 1, "devices": ids});
-    if let Err(e) = crate::util::fs::atomic_write(path, format!("{body}\n").as_bytes(), 0o600) {
+    crate::util::fs::atomic_write(path, format!("{body}\n").as_bytes(), 0o600).map_err(|e| {
         eprintln!(
             "111 daemon: devices: cannot persist {}: {e:#}",
             path.display()
         );
-    }
+        format!("{e:#}")
+    })
 }
 
 /// The tty a `/dev/…` port names, following symlinks inside `roots.dev`
@@ -963,7 +984,7 @@ impl DeviceRegistry {
             return false;
         }
         inner.consent.insert(id.to_string());
-        save_consent(&self.cfg.consent_path, &inner.consent);
+        let _ = save_consent(&self.cfg.consent_path, &inner.consent); // lost: asked again
         true
     }
 
@@ -1790,7 +1811,7 @@ impl DeviceRegistry {
             }
         }
         inner.store.gc(&|id| present.contains(id));
-        inner.store.flush(false);
+        let _ = inner.store.flush(false); // logged; the next tick writes it
         sort_records(&mut records);
 
         // ---- debounce + publish
@@ -1869,14 +1890,15 @@ impl DeviceRegistry {
 
     // ------------------------------------------------------------ mutations
 
-    /// Set (or clear with `None`) a device's alias; persists + publishes.
+    /// Set (or clear with `None`) a device's alias; persists + publishes
+    /// (the old alias stays when it could not be persisted).
     /// `alias` must already be validated (trimmed, ≤ [`MAX_ALIAS`] chars).
     pub fn set_alias(
         &self,
         api: &ApiState,
         id: &str,
         alias: Option<String>,
-    ) -> Result<DeviceRecord, NotFound> {
+    ) -> Result<DeviceRecord, ChangeError> {
         debug_assert!(alias
             .as_ref()
             .is_none_or(|a| a.chars().count() <= MAX_ALIAS));
@@ -1885,11 +1907,16 @@ impl DeviceRegistry {
         let published = inner.published.as_mut().ok_or(NotFound)?;
         let rec = published.iter_mut().find(|r| r.id == id).ok_or(NotFound)?;
         let entry = inner.store.devices.get_mut(id).ok_or(NotFound)?;
-        entry.alias = alias.clone();
+        let old = std::mem::replace(&mut entry.alias, alias.clone());
+        inner.store.mark_dirty();
+        if let Err(e) = inner.store.flush(true) {
+            if let Some(entry) = inner.store.devices.get_mut(id) {
+                entry.alias = old;
+            }
+            return Err(ChangeError::NotSaved(e));
+        }
         rec.alias = alias;
         let out = rec.clone();
-        inner.store.mark_dirty();
-        inner.store.flush(true);
         sort_records(published);
         inner.published_fp = fingerprint(published);
         Self::emit(api, inner);
@@ -1898,17 +1925,31 @@ impl DeviceRegistry {
 
     /// Forget a device (see module docs of `devices`): hides it, drops its
     /// alias; a companion's session is revoked — including the session making
-    /// the request (that browser's next call gets `401`). Persists + publishes.
-    pub fn forget(&self, api: &ApiState, id: &str) -> Result<(), NotFound> {
+    /// the request (that browser's next call gets `401`). Persists + publishes:
+    /// hardware that could not be persisted stays as it was (its consent may be
+    /// gone), a companion's session stays revoked ([`ChangeError`]).
+    pub fn forget(&self, api: &ApiState, id: &str) -> Result<(), ChangeError> {
         let mut unbind = false;
+        let mut signed_out = Ok(false);
         let mut guard = self.inner.lock().unwrap();
         let inner = &mut *guard;
         let published = inner.published.as_mut().ok_or(NotFound)?;
         let idx = published.iter().position(|r| r.id == id).ok_or(NotFound)?;
-        let rec = published.remove(idx);
-        if rec.kind == DeviceKind::Companion {
+        // a forgotten device's consent goes with it (a new identify asks again),
+        // and goes first: no failure leaves a consent the user withdrew
+        let consented = inner.consent.remove(id);
+        if consented {
+            if let Err(e) = save_consent(&self.cfg.consent_path, &inner.consent) {
+                inner.consent.insert(id.to_string());
+                return Err(ChangeError::NotSaved(e));
+            }
+        }
+        let rec = &published[idx];
+        let companion = rec.kind == DeviceKind::Companion;
+        let before = inner.store.devices.get(id).cloned();
+        if companion {
             if let Some(hash) = inner.sessions.remove(id) {
-                api.auth.revoke_hash(&hash);
+                signed_out = api.auth.revoke_hash(&hash);
             }
             inner.store.devices.remove(id);
         } else if rec.state == DeviceState::Disconnected {
@@ -1921,13 +1962,23 @@ impl DeviceRegistry {
             // meshmud on its next tick)
             unbind = e.meshtastic.take().is_some();
         }
-        // a forgotten device's consent goes with it (a new identify asks again)
-        if inner.consent.remove(id) {
-            save_consent(&self.cfg.consent_path, &inner.consent);
-        }
-        inner.absent_ticks.remove(id);
         inner.store.mark_dirty();
-        inner.store.flush(true);
+        // a companion's entry follows its session: a later flush writes it
+        if let (Err(e), false) = (inner.store.flush(true), companion) {
+            if let Some(b) = before {
+                inner.store.devices.insert(id.to_string(), b);
+            }
+            if consented {
+                inner.consent.insert(id.to_string());
+                if save_consent(&self.cfg.consent_path, &inner.consent).is_err() {
+                    inner.consent.remove(id);
+                    return Err(ChangeError::ConsentGone(e));
+                }
+            }
+            return Err(ChangeError::NotSaved(e));
+        }
+        published.remove(idx);
+        inner.absent_ticks.remove(id);
         inner.published_fp = fingerprint(published);
         Self::emit(api, inner);
         drop(guard);
@@ -1958,7 +2009,7 @@ impl DeviceRegistry {
                 ),
             }
         }
-        Ok(())
+        signed_out.map(|_| ()).map_err(ChangeError::SignOut)
     }
 
     // ------------------------------------------------------------ Layer 5 §14
@@ -2142,7 +2193,7 @@ impl DeviceRegistry {
         }
         let entry = entry.clone();
         inner.store.mark_dirty();
-        inner.store.flush(true);
+        let _ = inner.store.flush(true); // logged; the next tick writes it
         let port = inner.identify_ports.get(id).cloned();
         let guard_holder = inner.guards.get(id).cloned();
         // the identify that just ended released (or handed over) its claim:
@@ -2543,7 +2594,7 @@ mod tests {
         let p = dir.path().join(CONSENT_FILE);
         assert!(load_consent(&p).is_empty());
         let ids: BTreeSet<String> = ["abcd1234abcd1234".to_string()].into();
-        save_consent(&p, &ids);
+        save_consent(&p, &ids).unwrap();
         assert_eq!(load_consent(&p), ids);
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);

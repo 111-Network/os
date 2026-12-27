@@ -608,20 +608,7 @@ pub fn run_with(
             let v = a
                 .json()
                 .ok_or_else(|| anyhow::anyhow!("unreadable offer"))?;
-            let code = v["code"].as_str().unwrap_or("?");
-            let bundle = v["bundle"]["text"].as_str().unwrap_or("");
-            writeln!(out, "Enrollment code: {code}   (single use; shown once)")?;
-            match v["address"].as_str() {
-                Some(addr) => writeln!(out, "Hub address:     {addr}")?,
-                None => writeln!(
-                    out,
-                    "Hub address:     none on the LAN yet — turn on the LAN listener (Settings → Messaging & Data)"
-                )?,
-            }
-            writeln!(out, "On the member: 111 fabric enroll '{bundle}'")?;
-            if let Ok(qr) = crate::cli::render_qr(bundle) {
-                writeln!(out, "\nOr scan:\n{qr}")?;
-            }
+            write_offer(&v, out)?;
         }
         FabricCmd::Enroll {
             bundle,
@@ -671,6 +658,54 @@ fn hub_state(hub: &Value) -> &'static str {
     } else {
         "not connected"
     }
+}
+
+/// A `HubOffer` on the terminal: the line to type on the member, one for each
+/// network the hub is on (the bundle text is the same but for its address).
+fn write_offer(v: &Value, out: &mut dyn Write) -> std::io::Result<()> {
+    let code = v["code"].as_str().unwrap_or("?");
+    let bundle = v["bundle"]["text"].as_str().unwrap_or("");
+    writeln!(out, "Enrollment code: {code}   (single use; shown once)")?;
+    let more: Vec<(&str, &str)> = v["addresses"]
+        .as_array()
+        .filter(|a| a.len() > 1)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| Some((a["address"].as_str()?, a["interface"].as_str()?)))
+        .collect();
+    let mut scan = String::new();
+    match (HubBundle::parse(bundle), more.first()) {
+        (Some(b), Some((_, first))) => {
+            writeln!(
+                out,
+                "This hub is on {} networks: type the line of the one the member is on.",
+                more.len()
+            )?;
+            for (address, interface) in &more {
+                let b = HubBundle {
+                    address: address.to_string(),
+                    ..b.clone()
+                };
+                writeln!(out, "Hub address:     {address} ({interface})")?;
+                writeln!(out, "On the member: 111 fabric enroll '{}'", b.text())?;
+            }
+            scan = format!(" ({first})");
+        }
+        _ => {
+            match v["address"].as_str() {
+                Some(addr) => writeln!(out, "Hub address:     {addr}")?,
+                None => writeln!(
+                    out,
+                    "Hub address:     none on the LAN yet — turn on the LAN listener (Settings → Messaging & Data)"
+                )?,
+            }
+            writeln!(out, "On the member: 111 fabric enroll '{bundle}'")?;
+        }
+    }
+    if let Ok(qr) = crate::cli::render_qr(bundle) {
+        writeln!(out, "\nOr scan{scan}:\n{qr}")?;
+    }
+    Ok(())
 }
 
 fn write_status(v: &Value, out: &mut dyn Write) -> std::io::Result<()> {
@@ -828,6 +863,46 @@ mod tests {
             (false, false, "not connected"),
         ] {
             assert_eq!(hub_state(&status_with_hub(c, r)["hub"]), want);
+        }
+    }
+
+    /// Lab S3, finding 5: a hub on two networks prints a line for each, the
+    /// bundle's own first; on one network, the one line it always printed.
+    #[test]
+    fn an_offer_prints_a_line_for_each_network() {
+        let shown = |addresses: Value| {
+            let v = serde_json::json!({
+                "schema": 1, "code": "ABCD-EFGH", "address": "192.168.1.4:11183",
+                "addresses": addresses, "card": {}, "bundle": { "text": BUNDLE },
+            });
+            let mut out = Vec::new();
+            write_offer(&v, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let lines = |t: &str| -> Vec<String> {
+            t.lines()
+                .filter_map(|l| l.strip_prefix("On the member: 111 fabric enroll '"))
+                .map(|l| l.strip_suffix('\'').unwrap().to_string())
+                .collect()
+        };
+        let one = serde_json::json!({ "address": "192.168.1.4:11183", "interface": "eth0" });
+        let two = serde_json::json!({ "address": "10.111.2.11:11183", "interface": "eth1" });
+        for v in [Value::Null, serde_json::json!([]), serde_json::json!([one])] {
+            let t = shown(v);
+            assert_eq!(lines(&t), [BUNDLE]);
+            assert!(t.contains("Hub address:     192.168.1.4:11183\n"), "{t}");
+            assert!(!t.contains("networks") && t.contains("\nOr scan:\n"), "{t}");
+        }
+        let t = shown(serde_json::json!([one, two]));
+        let other = "111HUB:CARDTEXT:ABCDEFGH:10.111.2.11:11183";
+        assert_eq!(lines(&t), [BUNDLE, other]);
+        for says in [
+            "on 2 networks",
+            "192.168.1.4:11183 (eth0)\n",
+            "10.111.2.11:11183 (eth1)\n",
+            "\nOr scan (eth0):\n",
+        ] {
+            assert!(t.contains(says), "{says}: {t}");
         }
     }
 

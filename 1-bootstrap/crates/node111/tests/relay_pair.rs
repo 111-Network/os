@@ -37,7 +37,7 @@ use node111::daemon::fabric::{self, FabricConfig, FabricHandle};
 use node111::daemon::housekeeping::{self, Housekeeping};
 use node111::daemon::relay::linkkey::{self, LinkKey};
 use node111::daemon::relay::pair::{
-    pair_plain_hash, pair_plain_hash_hex, PairBundle, PAIR_PLAIN_WARNING,
+    pair_plain_hash, pair_plain_hash_hex, PairBundle, PAIR_FIRST_WAIT, PAIR_PLAIN_WARNING,
 };
 use node111::daemon::relay::tls::{self, Outbound, RpkWrap};
 use node111::daemon::DaemonLayout;
@@ -447,6 +447,11 @@ fn test_config(layout: &DaemonLayout, hub: bool) -> FabricConfig {
 }
 
 async fn node(hub: bool) -> Node {
+    node_with(hub, |_| {}).await
+}
+
+/// [`node`] with a last edit of its fabric's configuration.
+async fn node_with(hub: bool, edit: impl FnOnce(&mut FabricConfig)) -> Node {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("state")).unwrap();
     let layout = DaemonLayout {
@@ -459,7 +464,9 @@ async fn node(hub: bool) -> Node {
     let dash: SharedState = Arc::new(RwLock::new(DashboardState::new("2026.11.11")));
     dash.write().unwrap().node_id = Some(hex);
     let api = ApiState::new(dash, ApiConfig::new(layout.clone(), false));
-    let fabric = fabric::start(test_config(&layout, hub), Some(identity), &api).await;
+    let mut cfg = test_config(&layout, hub);
+    edit(&mut cfg);
+    let fabric = fabric::start(cfg, Some(identity), &api).await;
     assert!(fabric.running(), "{:?}", fabric.down_reason());
     api.insert_ext(Arc::clone(&fabric));
     // the daemon's one housekeeping interval, spawned where `daemon/mod.rs` spawns it
@@ -851,6 +858,54 @@ async fn the_warning_round_trip_keeps_its_hash_with_the_pair() {
     assert!(a.records().await.is_empty());
 }
 
+/// Integrated review (V10), carrier 3: a bundle with neither a link key nor an address says
+/// nothing about where the far hub is. This hub's own private address does not show it to be on
+/// the LAN (a port forward brings its link in from anywhere), so the warning is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_with_no_key_and_no_address_asks_the_warning() {
+    let a = node_with(true, |c| {
+        c.listen = "0.0.0.0:0".parse().unwrap();
+        c.offer_host = Some("192.168.1.10".parse().unwrap());
+    })
+    .await;
+    let b = node(true).await;
+    let own = a.fabric.offer_address().await.expect("a listens");
+    assert!(
+        tls::is_private(own.ip()),
+        "a shows a private address: {own}"
+    );
+    let bundle = PairBundle {
+        address: None,
+        link_spki: None,
+        ..PairBundle::parse(&b.offer("peer", "tcp")).unwrap()
+    }
+    .text();
+    let body = json!({"bundle": bundle, "role": "peer", "via": "tcp"});
+    let r = a.pair(body.clone());
+    r.problem(409, "consent_required");
+    assert_eq!(r.json()["consent"]["action"], "pair_plain");
+    assert!(a.table().is_empty() && a.records().await.is_empty());
+    assert!(!a.has_link_key());
+    // accepted: the text's hash goes with the pair
+    let mut yes = body.clone();
+    yes["accept_warning"] = json!(pair_plain_hash_hex());
+    let r = a.pair(yes);
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(
+        a.link(&b.id).expect("the half").warning_hash,
+        Some(pair_plain_hash())
+    );
+    assert_eq!(a.unpair(&b.id).status, 204);
+    // the owner's `lan` mark is the other way: plain by choice, no warning
+    let mut lan = body;
+    lan["lan"] = json!(true);
+    let r = a.pair(lan);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let l = a.link(&b.id).expect("the half");
+    assert!(l.lan && l.warning_hash.is_none());
+    assert_eq!(a.unpair(&b.id).status, 204);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lan_pair_on_a_test_net_address_runs_plain_with_no_consent() {
     let a = node(true).await;
@@ -896,6 +951,169 @@ async fn a_lan_pair_on_a_test_net_address_runs_plain_with_no_consent() {
         Outbound::Tls(pin)
     );
     assert_eq!(a.unpair(&b.id).status, 204);
+}
+
+/// Review V10: `204` says the pairing is off the disk; a settings write that fails (a full disk;
+/// the test runs as root on some boxes, so a directory stands in the file's place) is `500
+/// internal`, and the same request again writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpairing_that_is_not_written_answers_500() {
+    let a = node(true).await;
+    let far = NodeId::from([0xb7; 32]);
+    let file = node111::daemon::fabric::settings::path(&a.layout.root.join("fabric"));
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir(&file).unwrap();
+    let r = a.unpair(&far);
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(r.json()["code"], "internal");
+    std::fs::remove_dir(&file).unwrap();
+    assert_eq!(a.unpair(&far).status, 204);
+    assert!(file.is_file());
+}
+
+/// A pairing recorded in this run only (the settings cannot be written) is a `500`, not the `202`
+/// of a pair that a restart keeps; the next settings change that is saved writes its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pairing_that_is_not_written_answers_500() {
+    let a = node(true).await;
+    let b = node(true).await;
+    let bundle_a = a.offer("leaf", "tcp");
+    let bundle_b = b.offer("gateway", "tcp");
+    // b pins a first, so a's own attempt is answered at once
+    let r = b.pair(json!({"bundle": bundle_a, "role": "gateway", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+    let dir = a.layout.root.join("fabric");
+    let file = node111::daemon::fabric::settings::path(&dir);
+    let _ = std::fs::remove_file(&file);
+    std::fs::create_dir(&file).unwrap();
+    let asked = std::time::Instant::now();
+    let r = a.pair(json!({"bundle": bundle_b, "role": "leaf", "via": "tcp"}));
+    if r.status == 202 {
+        // a loaded box: the route's own wait ran out before the attempt did
+        let wait = PAIR_FIRST_WAIT.min(a.fabric.enroll_timeout());
+        assert!(asked.elapsed() >= wait, "{}", r.body);
+    } else {
+        r.problem(500, "internal");
+        // which of its two writes failed depends on whether b's half was on a's record by then:
+        // the first leaves all as it was, after the second the hubs are paired in this run
+        let ours = a
+            .records()
+            .await
+            .iter()
+            .any(|p| p.node_id == b.id && p.ours);
+        assert_eq!(ours, !r.body.contains("Nothing changed"), "{}", r.body);
+    }
+    std::fs::remove_dir(&file).unwrap();
+    // once there is room the pairing is in the file, an attempt still in flight included
+    let by = asked + Duration::from_secs(30);
+    loop {
+        a.fabric.sync_settings().await.unwrap();
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        if on_disk.contains(&hex(&b.id)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < by, "{on_disk}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Review V10: the same for the other route that removes one. The home hub forgotten while the
+/// settings cannot be written is a `500`, and the same request again, its contact gone by then,
+/// writes; only after that is the hub unknown here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forgotten_hub_that_is_not_written_answers_500() {
+    let h = node(true).await;
+    let m = node(false).await;
+    let at = h.fabric.listen_addr().await.unwrap();
+    let offer = h.fabric.fabric().unwrap().offer(Some(at)).await.unwrap();
+    let f = m.fabric.fabric().unwrap();
+    f.enroll(at, &offer.code, Some(&offer.card)).await.unwrap();
+    m.fabric.sync_settings().await.unwrap();
+    let forget = || {
+        let r = m.delete(&format!("/api/v1/contacts/{}", hex(&h.id)));
+        check_op("forgetContact", &r);
+        r
+    };
+    let dir = m.layout.root.join("fabric");
+    let file = node111::daemon::fabric::settings::path(&dir);
+    let aside = dir.join("aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let r = forget();
+    assert_eq!(r.status, 500, "{}", r.body);
+    assert_eq!(r.json()["code"], "internal");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    let names = || {
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains(&hex(&h.id))
+    };
+    assert!(names(), "what a restart would bring back");
+    assert_eq!(forget().status, 204);
+    assert!(!names());
+    assert_eq!(forget().status, 404);
+}
+
+/// I15 on the other route that ends a pairing: a paired LAN session cannot forget a hub that is
+/// paired (or being paired) here, and nothing of the pair changes; any other contact and the home
+/// hub follow the usual rule, and the node itself still ends the pairing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_hubs_contact_is_forgotten_on_the_node_only() {
+    let a = node(true).await;
+    let b = node(true).await;
+    let c = node(true).await;
+    let cookie = a.session();
+    let forget = |port: u16, id: &NodeId, headers: &[(&str, &str)]| {
+        let path = format!("/api/v1/contacts/{}", hex(id));
+        let r = http(port, "DELETE", &path, headers, None);
+        check_op("forgetContact", &r);
+        r
+    };
+    let lan = [("Cookie", cookie.as_str())];
+    let bundle_a = a.offer("leaf", "tcp");
+    let r = b.pair(json!({"bundle": bundle_a, "role": "gateway", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+    let bundle_b = b.offer("gateway", "tcp");
+    let r = a.pair(json!({"bundle": bundle_b, "role": "leaf", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+    until(30, "the pair recorded", || async {
+        let recs = a.records().await;
+        recs.iter().any(|p| p.node_id == b.id).then_some(())
+    })
+    .await;
+    // an attempt in flight: its half only, no record yet
+    let bundle_c = rewritten(&c.offer("peer", "tcp"), "192.0.2.7:11183", true);
+    let r = a.pair(json!({"bundle": bundle_c, "role": "peer", "via": "tcp"}));
+    assert_eq!(r.status, 202, "{}", r.body);
+
+    forget(a.lan, &c.id, &lan).problem(403, "loopback_only");
+    forget(a.lan, &b.id, &lan).problem(403, "loopback_only");
+    // no session at all: nothing about the hub is said
+    forget(a.lan, &b.id, &[]).problem(401, "unauthenticated");
+    assert!(a.records().await.iter().any(|p| p.node_id == b.id));
+    assert!(a.link(&b.id).is_some());
+    let f = a.fabric.fabric().unwrap();
+    assert!(f.contact(b.id).await.is_ok(), "the contact stays");
+
+    // a contact that is no pair goes for the session, as before
+    let other = NodeId::from([0x5c; 32]);
+    f.add_contact_node_id(&hex(&other)).await.unwrap();
+    assert_eq!(forget(a.lan, &other, &lan).status, 204);
+    forget(a.lan, &other, &lan).problem(404, "not_found");
+    assert_eq!(forget(a.port, &b.id, &[]).status, 204);
+    assert!(a.records().await.iter().all(|p| p.node_id != b.id));
+
+    // the home hub is left from a session, as the enroll route's 409 tells it to
+    let m = node(false).await;
+    let at = b.fabric.listen_addr().await.unwrap();
+    let offer = b.fabric.fabric().unwrap().offer(Some(at)).await.unwrap();
+    let f = m.fabric.fabric().unwrap();
+    f.enroll(at, &offer.code, Some(&offer.card)).await.unwrap();
+    m.fabric.sync_settings().await.unwrap();
+    let cookie = m.session();
+    let r = forget(m.lan, &b.id, &[("Cookie", &cookie)]);
+    assert_eq!(r.status, 204, "{}", r.body);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

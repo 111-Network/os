@@ -43,6 +43,9 @@
 //! - `PATCH /fabric/settings` → `FabricSettings` — loopback-only; unknown
 //!   keys, unknown quota classes and wrong types are `400`. The listener is
 //!   reconciled before the answer (`listen_lan` takes effect immediately).
+//!   `500 internal` when `fabric/settings` could not be written: no switch
+//!   changed then, in this run either; quotas in the same body are saved
+//!   (they are the store's).
 //!
 //! The agent's bearer reads `GET /fabric` (§17 `fabric.read`) and nothing
 //! else here: enroll, offer, dismiss and settings are `401` for it.
@@ -50,7 +53,9 @@
 use super::auth::LoopbackOnly;
 use super::messages::{bad_request, handle};
 use super::{ApiRouter, ApiState, Problem};
-use crate::daemon::fabric::{self, json, settings::dial_refusal, FabricHandle, GatewayOffer};
+use crate::daemon::fabric::{
+    self, json, settings::dial_refusal, FabricHandle, GatewayOffer, SyncError,
+};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -73,7 +78,7 @@ pub fn router() -> ApiRouter {
 
 async fn status(State(api): State<Arc<ApiState>>) -> Response {
     let Some(h) = api.ext::<Arc<FabricHandle>>() else {
-        return fabric::not_running().into_response();
+        return fabric::starting().into_response();
     };
     match h.status_json().await {
         Ok(v) => Json(v).into_response(),
@@ -264,8 +269,21 @@ async fn enroll(State(api): State<Arc<ApiState>>, body: Bytes) -> Response {
         Ok(Ok(())) => {
             // home_hub on disk before the member says it is enrolled (the
             // Settings event is the second writer)
-            if let Err(e) = h.sync_settings().await {
-                eprintln!("111 fabric: settings after enrollment: {e}");
+            match h.sync_settings().await {
+                Ok(_) => {}
+                Err(SyncError::NotSaved(e)) => {
+                    h.refresh_facts().await;
+                    return not_saved(
+                        "The enrollment could not be saved.",
+                        format!(
+                            "This node is enrolled with the hub in this run, but a restart would \
+                             forget it. Free disk space; the next settings change that is saved \
+                             keeps it. ({e})"
+                        ),
+                    )
+                    .into_response();
+                }
+                Err(e) => eprintln!("111 fabric: settings after enrollment: {e}"),
             }
             match f.status().await {
                 Ok(st) => {
@@ -309,7 +327,8 @@ async fn offer(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>) -> Response 
         .detail("Nothing is announced until the identity restore completes (§4).")
         .into_response();
     }
-    let address = h.offer_address().await;
+    let addresses = h.offer_addresses().await;
+    let address = addresses.first().map(|a| a.address);
     let mut view = match f.offer(address).await {
         Ok(v) => v,
         Err(FabricError::Invalid(_)) => return Problem::new(
@@ -327,6 +346,7 @@ async fn offer(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>) -> Response 
     with_current_card(&mut view, &h.own_announce());
     match json::offer(&view) {
         Ok(mut v) => {
+            v["addresses"] = json::offer_addresses(&addresses);
             with_gateway(&mut v, h.gateway_offer());
             let mut resp = Json(v).into_response();
             resp.headers_mut()
@@ -397,6 +417,11 @@ async fn dismiss(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>) -> Respons
     }
 }
 
+/// `500 internal`: `fabric/settings` was not written.
+fn not_saved(title: &str, detail: String) -> Problem {
+    Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", title).detail(detail)
+}
+
 /// `FabricSettingsPatch` from the body.
 fn parse_settings(body: &[u8]) -> Result<SettingsPatch, Problem> {
     let obj = match serde_json::from_slice::<Value>(body) {
@@ -443,23 +468,90 @@ async fn settings(_lo: LoopbackOnly, State(api): State<Arc<ApiState>>, body: Byt
         Ok(p) => p,
         Err(p) => return p.into_response(),
     };
+    let quotas = !patch.quotas.is_empty();
     let h = match handle(&api) {
         Ok(h) => h,
         Err(p) => return p.into_response(),
     };
-    match h.patch_settings(patch).await {
-        Ok(s) => {
+    // the write and the carrier's follow-up run to their end in a task of their own (as
+    // `PATCH /relay/settings`): a request dropped part-way never leaves the role changed and the
+    // carrier on the old one
+    let task = {
+        let (api, h) = (Arc::clone(&api), Arc::clone(&h));
+        tokio::spawn(async move {
+            let s = h.patch_settings(patch).await?;
+            // Layer 7 §5.11: the carrier follows the hub role (a no-op when nothing it reads moved)
+            let relay = super::relay7::cell(&api);
+            let _write = relay.write_lock().await;
+            crate::daemon::relay::carrier_hook(&api).reconfigure(&relay.settings());
+            Ok::<_, SyncError>(s)
+        })
+    };
+    match task.await {
+        Ok(Ok(s)) => {
             let q = h.quotas().await;
             h.refresh_facts().await;
             Json(json::settings(&s, &q)).into_response()
         }
-        Err(e) => fabric::problem(&e).into_response(),
+        Ok(Err(SyncError::Fabric(e))) => fabric::problem(&e).into_response(),
+        Ok(Err(SyncError::NotSaved(e))) => not_saved(
+            "The settings could not be saved.",
+            format!(
+                "{} Free disk space, then try again. ({e})",
+                match quotas {
+                    true => "The quotas are saved, but no switch changed.",
+                    false => "Nothing changed.",
+                }
+            ),
+        )
+        .into_response(),
+        Err(e) => not_saved(
+            "The settings could not be saved.",
+            format!("the settings task failed: {e}"),
+        )
+        .into_response(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dashboard answers before the daemon has started the fabric: the
+    /// routes say so, and keep "did not open" for a fabric that is down.
+    #[tokio::test]
+    async fn a_fabric_not_started_yet_is_starting_not_failed() {
+        use crate::daemon::dashboard::api_v1::ApiConfig;
+        use crate::daemon::dashboard::DashboardState;
+        use crate::daemon::fabric::FabricConfig;
+        use crate::daemon::DaemonLayout;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        let layout = DaemonLayout {
+            root: dir.path().to_path_buf(),
+            etc: dir.path().join("etc"),
+        };
+        let mut cfg = ApiConfig::new(layout.clone(), false);
+        cfg.persist_auth = false;
+        let dash = std::sync::RwLock::new(DashboardState::new("t"));
+        let api = ApiState::new(Arc::new(dash), cfg);
+
+        let p = handle(&api).unwrap_err();
+        assert_eq!(p.status, 503);
+        assert_eq!(p.title, "Messaging is starting; try again in a moment.");
+        assert_eq!(p.detail, None);
+        let r = status(State(api.clone())).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Messaging is starting"));
+
+        // Started without an identity: there, and down.
+        let down = fabric::start(FabricConfig::production(&layout, None), None, &api).await;
+        api.insert_ext(down);
+        let p = handle(&api).unwrap_err();
+        assert_eq!(p.title, "Messaging is not running on this node.");
+        assert!(p.detail.unwrap().contains("did not open"));
+    }
 
     #[test]
     fn settings_body() {

@@ -71,7 +71,7 @@ L7_G10_WAN_BR=l7g10wan
 # or link-local IP literal (N/carrier/ntfy.rs check_server, §6.3), and the stub speaks no TLS; the carrier pair itself
 # is a `carrier` pair (talks only through the stub), its one-off enrolment runs plain at a private address (§4.1)
 L7_G10_WAN_NET=10.111.71.0/24
-L7_G10_NODES="G GP LG LGP NTFY"
+L7_G10_NODES="G GP LG LGP NTFY LH M"
 L7_G10_IP_NTFY=10.111.71.1
 L7_G10_IP_G=10.111.71.11
 L7_G10_IP_GP=10.111.71.12 # G' (G prime)
@@ -86,6 +86,15 @@ L7_G10_VETH_GP=l7g10gp
 L7_G10_VETH_LG=l7g10lg
 L7_G10_VETH_LGP=l7g10lgp
 L7_G10_VETH_NTFY=l7g10n
+# added by V4 (the leaf-hub phase, §5.1 rows 2 and 3): LH a hub paired `leaf` to G on a second LAN of G, M a member of LH
+L7_G10_LAN_IP_G2=10.111.74.1 # G's address on the LH LAN (LH's pair address)
+L7_G10_LAN_G2=10.111.74.0/24
+L7_G10_IP_LH=10.111.74.11
+L7_G10_LAN_IP_LH=10.111.75.1 # LH's address on its member LAN
+L7_G10_LAN_LH=10.111.75.0/24
+L7_G10_IP_M=10.111.75.11
+L7_G10_VETH_LH=l7g10lh # the G-LH veth (LH's end; G's end is ${..}x)
+L7_G10_VETH_M=l7g10m # the LH-M veth (M's end; LH's end is ${..}x)
 
 # ---- G11 TLS-RPK (§15 G11): two hubs on TEST-NET-3 (X, Y); Z and Q are row V5's additions: Z a plain member of X
 # (§4.1 rule 3), Q a third hub whose key X never pinned (the wrong-key, mismatched-announce and plain-pair items)

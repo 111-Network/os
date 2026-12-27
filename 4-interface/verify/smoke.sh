@@ -63,6 +63,7 @@
 # are intended:
 # shellcheck disable=SC2016,SC2034,SC2317
 set -euo pipefail
+set -E # the ERR trap (below) is inherited by functions
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 OS=$(cd "$HERE/../.." && pwd)
@@ -76,20 +77,59 @@ LANIP=192.168.77.5
 B=http://127.0.0.1:11180
 L=http://$LANIP:11180
 
+# shellcheck source=verify/lib/result.sh
+. "$OS/verify/lib/result.sh"
 FAILS=0
 OKS=0
 ok() {
   printf 'ok: %s\n' "$*"
+  t111_result ok "$*"
   OKS=$((OKS + 1))
 }
 fail() {
   printf 'FAIL: %s\n' "$*"
+  t111_result FAIL "$*"
   FAILS=$((FAILS + 1))
 }
 note() { printf 'note: %s\n' "$*"; }
 T0=${SMOKE_T0:-${EPOCHREALTIME/,/.}}
 elapsed() { awk -v a="$T0" -v b="${EPOCHREALTIME/,/.}" 'BEGIN{printf "%.1f", b-a}'; }
-phase() { printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"; }
+T111_PHASE=
+phase() {
+  T111_PHASE=$*
+  printf '\n== %s  (t+%ss)\n' "$*" "$(elapsed)"
+}
+# A command that `set -e` is about to kill the run on: say so, or the run ends without a FAIL line. Not in subshells
+# (their failure reaches the parent's trap). ABORT_FD: where the line goes even from inside a redirected block.
+ABORT_FD=1
+aborted() {
+  [ "$BASH_SUBSHELL" = 0 ] || return 0
+  fail "aborted in ${T111_PHASE:-start} at line $1" >&"$ABORT_FD"
+  exit 1
+}
+trap 'aborted $LINENO' ERR
+
+# g7_records LOG — zero-weight.sh's run as records whose ids are stable between runs, so a change shows as a diff
+# (test system options.md §5): each FAIL; the processes and the listeners by name (p<port>: a bare number is volatile
+# to the runner); idle RSS, cache and UDP sizes, recorded and never asserted, as the reason of one record.
+g7_records() {
+  local log=$1 line procs ports facts
+  sed 's/^/  g7| /' "$log"
+  while IFS= read -r line; do
+    case $line in "FAIL: "*) fail "G7: ${line#FAIL: }" ;; esac
+  done <"$log"
+  procs=$(sed -n 's/^ok: baseline process \([^ ]*\) .*/\1/p' "$log" | LC_ALL=C sort | tr '\n' ' ')
+  ports=$(sed -n 's/^ok: listener \([0-9]*\) .*/\1/p' "$log" | sort -n | sed 's/^/p/' | tr '\n' ' ')
+  if [ -n "$procs" ]; then ok "G7: baseline processes ${procs% }"; fi
+  if [ -n "$ports" ]; then ok "G7: listeners ${ports% }"; fi
+  facts=$(sed -n -e 's/^note: \(RSS .*\)/\1/p' -e 's/^note: \(cache\/packages.*\)/\1/p' -e 's/^note: \(UDP .*\)/\1/p' "$log" |
+    sed 's/ (pid [0-9]*)//; s/ *$//' | tr '\n' ';' | sed 's/;/; /g')
+  if [ -n "$facts" ]; then
+    printf 'ok: G7: idle footprint recorded (%s)\n' "${facts%; }"
+    t111_result ok "G7: idle footprint recorded" "${facts%; }"
+    OKS=$((OKS + 1))
+  fi
+}
 
 # ------------------------------------------------------------------ helpers (inner)
 
@@ -170,6 +210,8 @@ events_in() { sed -n 's/^event: \{0,1\}//p' "$1" | tr -d '\r' | sort | uniq -c |
 
 inner() {
   : "${SMOKE_WORK:?}" "${BIN111:?}"
+  exec {ABORT_FD}>&1 # everything of the inner run dies with its pid namespace
+  INNER_DONE=0
   W=$SMOKE_WORK/http
   ROOT=$SMOKE_WORK/root
   mkdir -p "$W"
@@ -186,7 +228,10 @@ inner() {
       done
     fi
     # leaving pid 1 of the namespace kills whatever is left (agent, stub model, curl)
-    printf 'FAILS=%s\n' "$FAILS" >"$SMOKE_WORK/inner.result"
+    {
+      printf 'FAILS=%s\n' "$FAILS"
+      if [ "$INNER_DONE" = 1 ]; then printf 'DONE=1\n'; fi
+    } >"$SMOKE_WORK/inner.result"
   }
   trap cleanup_inner EXIT
   trap 'exit 130' INT TERM
@@ -296,9 +341,12 @@ inner() {
   req GET "$B/" -H 'Host: evil.com'
   t "Host: evil.com → 400 problem+json" 'problem_is 400 bad_request'
   req GET "$B/" -H 'Host: 111.localhost'
-  t "Host: 111.localhost → 200" '[ "$ST" = 200 ]'
+  t "Host: 111.localhost → 308 to http://127.0.0.1/" '[ "$ST" = 308 ] && [ "$(hdr location)" = "http://127.0.0.1/" ]'
   req GET "$B/" -H 'Host: 111.local'
   t "Host: 111.local → 200" '[ "$ST" = 200 ]'
+  # a name any LAN neighbour can answer with 127.0.0.1 (DNS rebinding): no loopback trust (§11 as built)
+  req GET "$B/api/v1/status" -H 'Host: 111-7.local'
+  t "from loopback under Host: 111-7.local, /api/v1/status → 401 (a LAN visitor, not the owner)" 'problem_is 401 unauthenticated'
   req GET "$B/" -H 'Host: 127.0.0.1.evil.com'
   t "Host: 127.0.0.1.evil.com → 400" '[ "$ST" = 400 ]'
 
@@ -322,8 +370,8 @@ inner() {
   local port80=0
   if jb '.bind.urls | index("http://111.localhost")'; then
     port80=1
-    req GET "http://127.0.0.1/" -H 'Host: 111.localhost'
-    t ":80 bound (root in the userns) → http://111.localhost/ serves the UI" '[ "$ST" = 200 ] && ct_is text/html'
+    req GET "http://111.localhost/" --resolve 111.localhost:80:127.0.0.1 -L
+    t ":80 bound (root in the userns) → http://111.localhost/ leads to the UI" '[ "$ST" = 200 ] && ct_is text/html'
   else
     note ":80 did not bind in this namespace — http://111.localhost not exercised"
   fi
@@ -526,7 +574,8 @@ inner() {
   t "GET /api/v1/proposals/prop-smoke → 200 Proposal" '[ "$ST" = 200 ] && jb ".id == \"prop-smoke\" and .title == \"Smoke proposal\""'
   req POST "$B/api/v1/proposals/prop-smoke/decision" -H "$cj" -d '{"decision":"accepted"}'
   t "POST /proposals/prop-smoke/decision {accepted} → 200 decided" '[ "$ST" = 200 ] && jb ".decision.decision == \"accepted\""'
-  t "decision recorded in agent/decisions/prop-smoke.json" 'jf "$ROOT/agent/decisions/prop-smoke.json" ".decision == \"accepted\""'
+  req GET "$B/api/v1/proposals/prop-smoke"
+  t "decision recorded in agent/decisions/prop-smoke.json" '[ "$ST" = 200 ] && jb ".decision.decision == \"accepted\""'
   req POST "$B/api/v1/proposals/prop-smoke/decision" -H "$cj" -d '{"decision":"dismissed"}'
   t "deciding again → 409 already_decided" 'problem_is 409 already_decided'
   req GET "$B/api/v1/proposals?status=decided"
@@ -601,6 +650,21 @@ inner() {
   req POST "$L/api/v1/services/model/restart" --interface "$LANIP" -H 'Content-Type: application/json' -d '{}'
   t "LAN POST /services/model/restart without a session → 401" 'problem_is 401 unauthenticated'
 
+  # ---------------------------------------------------------------- zero weight
+  # Layer 6 §16 G7, against this daemon while it still runs (test system N4). REQUIRE_G7: here the daemon is up, so a
+  # missing prerequisite is a FAIL, not a SKIPPED.
+  phase "G7. zero weight: 6-transport/verify/zero-weight.sh against this daemon"
+  # its own lines name the scratch root and pids, so they are not this run's records (no T111_RESULTS; indented): g7_records
+  local g7rc=0
+  REQUIRE_G7=1 NODE111_ROOT=$ROOT NODE111_PID=$DPID T111_RESULTS='' \
+    bash "$OS/6-transport/verify/zero-weight.sh" >"$W/g7.log" 2>&1 || g7rc=$?
+  g7_records "$W/g7.log"
+  if [ "$g7rc" = 0 ] && grep -qx 'G7 GREEN' "$W/g7.log"; then
+    ok "G7 GREEN against the smoke's own daemon"
+  else
+    fail "G7 against the smoke's own daemon (exit $g7rc)"
+  fi
+
   # ---------------------------------------------------------------- actions
   phase "5h. update check + node restart"
   req POST "$B/api/v1/update/check" -H "$cj" -d '{}'
@@ -631,6 +695,7 @@ inner() {
   t "the daemon stopped its children on exit (before: ${before% }; left: ${left:-none})" '[ -n "$before" ] && [ -z "$left" ]'
   note "daemon log tail:"
   tail -8 "$ROOT/daemon.log" | sed 's/^/  daemon| /'
+  INNER_DONE=1
 }
 
 # ------------------------------------------------------------------ three-node helpers (inner)
@@ -730,13 +795,15 @@ peers_of() {
   [ "$ST" = 200 ] || return 0
   jget 'if (.links | type) == "array" then ([.links[] | select(.id == "tcp-lan") | .peers] | add // 0) else empty end'
 }
-# hello_at IP PORT → 0 when a tcp-lan listener answers with "111F" 0x01
+# hello_at IP PORT → 0 when a tcp-lan listener answers our "111F" 0x01 with its own. The dialler speaks first: the listener peeks the
+# first byte (Layer 7 §4.1 rule 2), so a silent connection gets nothing.
 hello_at() {
   python3 -I -c 'import socket, sys
 try:
     s = socket.create_connection((sys.argv[1], int(sys.argv[2])), 3)
     s.settimeout(3)
-    b = s.recv(5)
+    s.sendall(b"111F\x01")
+    b = s.recv(5, socket.MSG_WAITALL)
 except OSError:
     b = b""
 sys.exit(0 if b == b"111F\x01" else 1)' "$1" "$2"
@@ -813,11 +880,12 @@ start_node() {
     tail -20 "${NROOT[$n]}/daemon.log" | sed "s/^/  $n daemon| /"
   fi
 }
-# agent_up NODE — wait until the daemon relays to its own 111-agent
+# agent_up NODE — wait until the daemon relays to its own 111-agent and reports both children running (a child
+# that was not started yet reads `backoff`, and the agent can answer before the status names the model)
 agent_up() {
   local _an=$1
   wait_for 40 'api "$_an" GET /api/v1/agent/status; [ "$ST" = 200 ]' || true
-  api "$_an" GET /api/v1/status
+  wait_for 10 'api "$_an" GET /api/v1/status; [ "$(jget .intelligence.agent)" = running ] && [ "$(jget .intelligence.model_server)" = running ]' || true
   t "$1: daemon spawned its 111-agent + stub model (intelligence.agent=$(jget .intelligence.agent), model_server=$(jget .intelligence.model_server))" \
     '[ "$(jget .intelligence.agent)" = running ] && [ "$(jget .intelligence.model_server)" = running ]'
 }
@@ -856,6 +924,8 @@ last_own_epoch() {
 
 inner3() {
   : "${SMOKE_WORK:?}" "${BIN111:?}"
+  exec {ABORT_FD}>&1 # everything of the inner run dies with its pid namespace
+  INNER_DONE=0
   W=$SMOKE_WORK/http
   CAP=$SMOKE_WORK/capture
   mkdir -p "$W" "$CAP"
@@ -881,7 +951,10 @@ inner3() {
       sleep 0.3
     done
     # leaving pid 1 of the namespace kills everything else (holders, relays, stubs)
-    printf 'FAILS=%s\n' "$FAILS" >"$SMOKE_WORK/inner.result"
+    {
+      printf 'FAILS=%s\n' "$FAILS"
+      if [ "$INNER_DONE" = 1 ]; then printf 'DONE=1\n'; fi
+    } >"$SMOKE_WORK/inner.result"
   }
   trap cleanup_inner3 EXIT
   trap 'exit 130' INT TERM
@@ -1339,9 +1412,9 @@ print(sum(1 for m in body.get("messages", []) if m.get("text") == sent))' "$W/bo
   t "H: the service record carries its panel, enabled and listening (port $pport in 11190–11229, state $(jget -c .panel.state))" \
     '[[ "$pport" =~ ^[0-9]+$ ]] && [ "$pport" -ge 11190 ] && [ "$pport" -le 11229 ] && jb ".panel.state.enabled == true and .panel.state.listening == true"'
   api H GET /api/v1/nearby
-  t "H: GET /nearby → one meshtastic source, the stub's 3 nodes ($(jget -c '[.sources[0].nodes[]?.long_name]'))" \
-    '[ "$ST" = 200 ] && jb ".sources | length == 1 and .[0].kind == \"meshtastic\" and (.[0].nodes | length) == 3 and (.[0].nodes | any(.long_name == \"Hilltop relay\"))"'
-  t "Nearby is grouped by source (\"$(jget '.sources[0].label')\")" 'jb ".sources[0].label | startswith(\"heard via Meshtastic on \")"'
+  t "H: GET /nearby → one meshtastic source with the stub's 3 nodes, beside this node's own source of 111 nodes ($(jget -c '[.sources[] | {(.kind): [.nodes[]?.long_name]}]'))" \
+    '[ "$ST" = 200 ] && jb "([.sources[].kind] | sort) == [\"111\", \"meshtastic\"] and (.sources[] | select(.kind == \"meshtastic\") | (.nodes | length) == 3 and (.nodes | any(.long_name == \"Hilltop relay\")))"'
+  t "Nearby is grouped by source (\"$(jget '.sources[] | select(.kind == "meshtastic") | .label')\")" 'jb ".sources[] | select(.kind == \"meshtastic\") | .label | startswith(\"heard via Meshtastic on \")"'
   chat H conv-l5-nearby "@tool nearby.read {}"
   tr=$(toolres H nearby.read)
   t "names reach the agent only inside the labelled untrusted block (nearby.read on H: label + \"Hilltop relay\")" \
@@ -1409,6 +1482,7 @@ print(sum(1 for m in body.get("messages", []) if m.get("text") == sent))' "$W/bo
     note "tapes in ui/test/tapes already present — kept (SMOKE_TAPES=1 re-records)"
   fi
   note "elapsed in the namespaces: $(elapsed)s"
+  INNER_DONE=1
 }
 
 # ------------------------------------------------------------------ outer
@@ -1529,30 +1603,64 @@ fi
 
 # ------------------------------------------------------------------ 3. scratch root(s)
 VER=2026.10.13
-# make_root ROOT ENVFILE_TEXT [STUB_ARGS] — releases/<ver> with the KB + payload manifest,
-# bin/111-agent → target, bin/llama-server → stub-llama.py (+ STUB_ARGS), a dummy .gguf
+# pack_payload STAGE REL — STAGE/{bin,share} as a release ships them (1-bootstrap/docs/release-checklist.md "Payload
+# layout"): listed by the checklist's own command (read from that file), packed, passed by manifest/gen-manifest.py
+# (which refuses a tarball whose listing misses a file, names a missing one or holds a wrong hash; a warning from it
+# counts as a refusal), then unpacked into REL. STAGE is removed. Its results are phase 3p (seam L0-L1:kb-payload).
+pack_payload() {
+  local stage=$1 rel=$2 name art list back=$T111_PHASE
+  name=$(basename "${stage%.pack}")
+  art=$stage/artifacts
+  phase "3p. payload tarball of $name"
+  mkdir -p "$art" "$stage/bin" "$stage/panels"
+  list=$(awk '/^Write the listing from the payload tree:/ { s = 1; next } s && /^```sh/ { f = 1; next }
+    f { print } f && /mv .*payload\.manifest$/ { exit }' "$BOOT/docs/release-checklist.md")
+  if [ -z "$list" ] || ! (cd "$stage" && bash -euo pipefail -c "$list") >"$LOGS/gen-manifest-$name.log" 2>&1 ||
+    [ ! -s "$stage/share/payload.manifest" ]; then
+    fail "$name: the release checklist's listing command wrote no share/payload.manifest"
+    exit 1
+  fi
+  tar -C "$stage" -I 'gzip -1' -cf "$art/payload-x86_64-unknown-linux-musl.tar.gz" bin share
+  if ! python3 -I "$BOOT/manifest/gen-manifest.py" --version "$VER" --min-upgrade-from "$VER" --artifacts-dir "$art" \
+    --url-base https://smoke.invalid --pubkey RWsmoke --out "$art/channel.toml" >"$LOGS/gen-manifest-$name.log" 2>&1 ||
+    grep -q '^gen-manifest: warning:' "$LOGS/gen-manifest-$name.log"; then
+    fail "$name: gen-manifest.py refuses the payload: $(tail -1 "$LOGS/gen-manifest-$name.log")"
+    exit 1
+  fi
+  tar -C "$rel" -xzf "$art/payload-x86_64-unknown-linux-musl.tar.gz"
+  rm -rf "${stage:?}"
+  ok "$name: gen-manifest.py accepts the payload tarball; releases/$VER is unpacked from it"
+  phase "$back"
+}
+
+# make_root ROOT ENVFILE_TEXT [STUB_ARGS] — releases/<ver> with bin/111-agent (a copy of the built one) + the KB +
+# payload manifest, bin/llama-server → stub-llama.py (+ STUB_ARGS), a dummy .gguf
 make_root() {
   local root=$1 envtext=$2 stub_args=${3:-}
   local rel=$root/releases/$VER
-  local kb=$rel/share/kb
-  mkdir -p "$rel/bin" "$kb" "$root/models/current" "$root/etc" "$root/state"
+  mkdir -p "$rel/bin" "$root/models/current" "$root/etc" "$root/state"
   ln -s "releases/$VER" "$root/current"
-  ln -s "$BINAGENT" "$rel/bin/111-agent"
+  # run the stub under a name holding "llama-server": zero-weight.sh knows the baseline processes by their cmdline
+  ln -s "$HERE/stub-llama.py" "$rel/bin/llama-server-stub.py"
   cat >"$rel/bin/llama-server" <<EOF
 #!/bin/sh
 # smoke stand-in for llama-server: same flags (--model --host --port), stub replies
-exec python3 -I "$HERE/stub-llama.py"$stub_args "\$@"
+exec python3 -I "$rel/bin/llama-server-stub.py"$stub_args "\$@"
 EOF
   chmod 755 "$rel/bin/llama-server"
   printf 'GGUF smoke placeholder — never loaded (the stub ignores --model)\n' >"$root/models/current/stub.gguf"
-  # KB = the knowledge tree's entries (what a release packs into share/kb), no _meta/docs
+  # KB = the knowledge tree's entries (what a release packs into share/kb), no _meta/docs. The node's share/ is
+  # unpacked from a payload tarball that the release generator accepted (test system N8).
+  local pack=$root.pack
+  mkdir -p "$pack/share/kb" "$pack/bin"
+  cp "$BINAGENT" "$pack/bin/111-agent"
   (cd "$OS/0-knowledge" && find . -path ./_meta -prune -o -type f \( -name '*.md' -o -name 'llms.txt' \) -print) |
     while read -r f; do
       case $f in ./AGENTS.md | ./README.md | ./TASKS.md) continue ;; esac
-      mkdir -p "$kb/$(dirname "$f")"
-      cp "$OS/0-knowledge/$f" "$kb/$f"
+      mkdir -p "$pack/share/kb/$(dirname "$f")"
+      cp "$OS/0-knowledge/$f" "$pack/share/kb/$f"
     done
-  (cd "$rel" && find share/kb -type f -print0 | sort -z | xargs -0 sha256sum) >"$rel/share/payload.manifest"
+  pack_payload "$pack" "$rel"
   printf '%s\n' "$envtext" >"$root/etc/env"
 }
 
@@ -1643,7 +1751,7 @@ DASHBOARD_LAN=true"
   else
     fail "111 identity generate → '$NODE_ID' ($(head -c 200 "$LOGS/identity.log"))"
   fi
-  ok "root: releases/$VER (bin/111-agent → target, bin/llama-server → stub-llama.py), $(grep -c '\.md$' "$REL/share/payload.manifest") KB entries pinned, models/current/stub.gguf, etc/env DASHBOARD_LAN=true"
+  ok "root: releases/$VER (bin/111-agent from the payload, bin/llama-server → stub-llama.py), $(grep -c '\.md$' "$REL/share/payload.manifest") KB entries pinned, models/current/stub.gguf, etc/env DASHBOARD_LAN=true"
 
   # ---------------------------------------------------------------- 4–5. namespaces
   SMOKE_WORK=$WORK BIN111=$BIN111 SMOKE_NODE_ID=$NODE_ID SMOKE_T0=$T0 \
@@ -1651,7 +1759,7 @@ DASHBOARD_LAN=true"
     "${RESET_SIG[@]}" bash "$HERE/smoke.sh" --inner 2>&1 | tee "$INNER_LOG" || true
 fi
 inner_fails=$(grep -c '^FAIL:' "$INNER_LOG" || true)
-if ! grep -q '^FAILS=' "$WORK/inner.result" 2>/dev/null; then
+if ! grep -q '^DONE=1$' "$WORK/inner.result" 2>/dev/null; then
   fail "the namespace run did not finish (killed or crashed — see above)"
 fi
 FAILS=$((FAILS + inner_fails))

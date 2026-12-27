@@ -16,8 +16,8 @@
 //!   one §4.6 allows (`carrier` ⇒ `peer`; `leaf`, `gateway` ⇒ `tcp`), else
 //!   `409 pair_role_mismatch` and nothing is recorded ([`pick_refusal`], [`role_via_refusal`]).
 //! - **The warning** (§4.6 step 6, D30 Q21; §4.1 rule 4): when TLS-RPK cannot be negotiated (the
-//!   far bundle carries no link key), the pair is not marked `lan`, and the address the two hubs
-//!   meet at is not private, the scan answers `409 consent_required` with `consent.action =
+//!   far bundle carries no link key), the pair is not marked `lan`, and the far bundle shows no
+//!   private address ([`needs_pair_plain`]), the scan answers `409 consent_required` with `consent.action =
 //!   pair_plain`, the subject the far NodeId and [`PAIR_PLAIN_WARNING`] verbatim; the repeat with
 //!   `accept_warning` = its SHA-256 records the hash with the pair ([`PairLink::warning_hash`]);
 //!   refusing pairs nothing. A `lan = true` pair runs plain with no consent (§4.1 rule 1). The
@@ -73,7 +73,9 @@
 //! - **Unpair** ([`unpair`], §13.1 `DELETE /relay/paired/{node_id}`): the attempt in flight for
 //!   the hub is dropped, `Fabric::unpair` drops the record and returns the forward rows held for it
 //!   to the other targets (M4's `drop_pair` → `fwd.orphan`), and the half and its pinned key go
-//!   ([`FabricHandle::forget_pair_link`]), so the next handshake from that hub is refused.
+//!   ([`FabricHandle::sync_settings`], [`FabricHandle::forget_pair_link`]), so the next handshake
+//!   from that hub is refused. It is answered only once `fabric/settings` holds no row for the
+//!   hub (a restart would bring a lost removal back); a write that failed is `500 internal`.
 //!
 //! **Never adds** (row D6): a dial, a record, a key or a task on a node without the hub role:
 //! both routes answer `409 needs_hub` before anything is minted, pinned or started. On a hub the
@@ -83,7 +85,7 @@
 
 use crate::daemon::dashboard::api_v1::Problem;
 use crate::daemon::fabric::settings::{dial_refusal, LinkSpki, PairLink, PairTable};
-use crate::daemon::fabric::{self, json, FabricHandle};
+use crate::daemon::fabric::{self, json, FabricHandle, SyncError};
 use crate::daemon::relay;
 use crate::daemon::relay::consent::{self, ConsentRequired, ProblemWith};
 use crate::daemon::relay::linkkey::LinkKey;
@@ -349,10 +351,11 @@ pub fn pair_plain_hash_hex() -> String {
 
 /// §4.6 step 6, §4.1 rule 4: the pair would run plain over a non-private address. TLS cannot be
 /// negotiated when the far bundle carries no link key; `lan` is the owner's mark (plain by
-/// choice, no warning); `meet` is the address the two hubs meet at (the far bundle's, else the
-/// one this hub shows), and an unknown one is not shown to be private.
-pub fn needs_pair_plain(far_spki: Option<LinkSpki>, lan: bool, meet: Option<SocketAddr>) -> bool {
-    far_spki.is_none() && !lan && !meet.is_some_and(|a| is_private(a.ip()))
+/// choice, no warning); `far` is the address the far bundle carries, and an absent one is not
+/// shown to be private: this hub's own private address says nothing of where the far hub is (a
+/// port forward brings its link in from anywhere).
+pub fn needs_pair_plain(far_spki: Option<LinkSpki>, lan: bool, far: Option<SocketAddr>) -> bool {
+    far_spki.is_none() && !lan && !far.is_some_and(|a| is_private(a.ip()))
 }
 
 /// The `consent` member of the `pair_plain` round trip (contract `ConsentRequired`):
@@ -443,6 +446,8 @@ pub fn paired_hub_json(
         "reachable": view.is_some_and(|v| v.reachable),
         "pending": view.map_or(0, |v| v.pending),
         "reposts": view.map_or(0, |v| v.reposts),
+        // a person's `GET /relay` fills it in (`relay7::get_relay`)
+        "topics": null,
     })
 }
 
@@ -704,7 +709,7 @@ pub async fn pair_within(
     }
     let own = h.offer_address().await;
     let meet = bundle.address.or(own);
-    let warning_hash = if needs_pair_plain(bundle.link_spki, pick.lan, meet) {
+    let warning_hash = if needs_pair_plain(bundle.link_spki, pick.lan, bundle.address) {
         match pick.accept_warning.as_deref() {
             Some(x) if x == pair_plain_hash_hex() => Some(pair_plain_hash()),
             _ => return Err(PairRefusal::Consent(pair_plain_problem(&far))),
@@ -750,8 +755,12 @@ pub async fn pair_within(
         // half as they were) before the old attempt is dropped; its end_attempt then finds
         // another id and leaves the new half alone.
         h.set_pair_link(link.clone()).await.map_err(|e| match e {
-            FabricError::Invalid("pairing needs the hub role") => needs_hub(),
-            e => fabric::problem(&e),
+            SyncError::Fabric(FabricError::Invalid("pairing needs the hub role")) => needs_hub(),
+            SyncError::Fabric(e) => fabric::problem(&e),
+            SyncError::NotSaved(e) => not_saved(
+                "The pairing could not be saved.",
+                format!("Nothing changed. Free disk space, then try again. ({e})"),
+            ),
         })?;
         // §13.1 (row D6d): a half emits no fabric event; the frame shows it (a record's `tls`
         // and `lan` read the half)
@@ -801,7 +810,8 @@ pub async fn pair_within(
 
 /// `DELETE /relay/paired/{node_id}`: drop the attempt in flight for the hub, the fabric's
 /// record (`Fabric::unpair`: the forward rows held for it return to the other targets) and this
-/// hub's half with its pinned key. Idempotent.
+/// hub's half with its pinned key, off the disk before it returns. Idempotent: after a write
+/// that failed the same call writes again.
 pub async fn unpair(
     h: &Arc<FabricHandle>,
     attempts: &Arc<PairAttempts>,
@@ -819,9 +829,29 @@ pub async fn unpair(
         forget_unless_recorded(h, far).await;
         return Err(fabric::problem(&e));
     }
+    // the record and its half leave `fabric/settings` in one write, which the pump's own (of the
+    // same `Settings` event) would otherwise make at some time after the answer
+    let saved = h.sync_settings().await;
+    // a half with no record (an abandoned attempt)
     h.forget_pair_link(&far).await;
     drop(inflight);
-    Ok(())
+    match saved {
+        Ok(_) => Ok(()),
+        Err(SyncError::Fabric(e)) => Err(fabric::problem(&e)),
+        Err(SyncError::NotSaved(e)) => Err(not_saved(
+            "The unpairing could not be saved.",
+            format!(
+                "The hub is unpaired in this run, but its row is still in the settings file, so a \
+                 restart would pair it again. Free disk space and send the same request again; any \
+                 settings change that is saved removes the row too. ({e})"
+            ),
+        )),
+    }
+}
+
+/// `500 internal`: `fabric/settings` was not written.
+fn not_saved(title: &str, detail: String) -> Problem {
+    Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", title).detail(detail)
 }
 
 /// Row D6b: why a half pinning `spki` for `far` would be refused: another hub's half in the pair
@@ -945,7 +975,17 @@ async fn attempt(
                     "the pair forwards once that hub has enrolled here too"
                 }
             );
-            First::Done(rec)
+            // the record's own `Settings` event writes it too, at some time after the answer
+            match h.sync_settings().await {
+                Err(SyncError::NotSaved(e)) => First::Refused(not_saved(
+                    "The pairing could not be saved.",
+                    format!(
+                        "The hubs are paired in this run, but a restart would forget it here. Free \
+                         disk space; the next settings change that is saved keeps it. ({e})"
+                    ),
+                )),
+                Ok(_) | Err(SyncError::Fabric(_)) => First::Done(rec),
+            }
         }
         Err(e) => {
             end_attempt(h, attempts, id, a.far, false).await;
@@ -1224,7 +1264,7 @@ mod tests {
         let cgnat: SocketAddr = "100.64.0.9:11183".parse().unwrap();
         // no link key, not marked, public: the warning
         assert!(needs_pair_plain(None, false, Some(public)));
-        // an unknown meeting address is not shown to be private
+        // a bundle with no address does not show the far hub to be private
         assert!(needs_pair_plain(None, false, None));
         // TLS can run, the owner marked it a LAN or tunnel, or the address is private
         assert!(!needs_pair_plain(Some(spki(3)), false, Some(public)));

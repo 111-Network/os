@@ -118,7 +118,7 @@ export function evidenceName(m: Pick<Message, "dir" | "state" | "reason_code">):
       return "frame written to a link";
     case "relayed":
       if (m.reason_code === "forwarding") return "CUSTODY_ACK ACCEPTED from your hub, which holds it for the hub their address hint names; nothing yet says that hub took it";
-      return "CUSTODY_ACK ACCEPTED from a mailbox-role node for a known member";
+      return "CUSTODY_ACK ACCEPTED from your hub (held for a member, or to offer to its paired hubs)";
     case "delivered":
       return "ACK from the recipient";
     default:

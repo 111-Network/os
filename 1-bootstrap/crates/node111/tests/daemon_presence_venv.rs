@@ -10,8 +10,11 @@ mod fake_python;
 
 use node111::daemon::transport::venv::presence::{self, Mode, Outcome, PresenceVenvError};
 use node111::daemon::DaemonLayout;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const LOCK_A: &[u8] = b"meshtastic==2.7.11 --hash=sha256:aaaa\n";
 const LOCK_B: &[u8] = b"meshtastic==2.7.12 --hash=sha256:bbbb\n";
@@ -136,4 +139,60 @@ async fn daemon_start_rebuilds_the_presence_venv_only_for_a_changed_lock() {
     let reason = presence::unavailable_reason(&root).unwrap();
     assert!(reason.contains("runs on the one built earlier"), "{reason}");
     assert!(reason.contains("offline cache"), "{reason}");
+}
+
+/// The build lock is the node user's, and `111 install` waits for it as root in the middle of its work
+/// (security.md S7): a process that holds it for good costs the reader's environment, not the install.
+#[test]
+fn a_build_lock_held_for_good_is_not_waited_for_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DaemonLayout {
+        root: dir.path().join("var/lib/111"),
+        etc: dir.path().join("etc/111"),
+    };
+    let root = layout.root.clone();
+    let py = fake_python::FakePython::new();
+    let lock = presence::lockfile(&release(&layout, "2026.10.12", Some(LOCK_A)));
+    let cache = presence::cache_dir(&root);
+    std::fs::create_dir_all(root.join("venvs")).unwrap();
+    let held = std::fs::File::create(root.join("venvs/.presence.lock")).unwrap();
+    held.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    // SAFETY: `held` owns a valid open descriptor for the whole call.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let ensure = |wait| presence::ensure_within(&root, &py, &lock, &cache, Mode::Install, wait);
+
+    let began = Instant::now();
+    match ensure(Duration::from_millis(200)) {
+        Outcome::Unavailable { error, .. } => {
+            assert!(error.to_string().ends_with("it is in use"), "{error}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(began.elapsed() < Duration::from_secs(20));
+    assert!(!presence::status(&root).unwrap().ok, "the service says so");
+
+    // The lock is opened as root too: one with a second name can be anybody's file, linked here by the
+    // node's user, and its mode stays.
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let path = root.join("venvs/.presence.lock");
+    assert_eq!(mode(&path), 0o600, "it was 0644");
+    let other = root.join("somebody's");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::hard_link(&path, &other).unwrap();
+    assert!(matches!(
+        ensure(Duration::ZERO),
+        Outcome::Unavailable { .. }
+    ));
+    assert_eq!(mode(&other), 0o644);
+    std::fs::remove_file(&other).unwrap();
+
+    // One that lets go while this one waits is waited for.
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    assert_eq!(ensure(Duration::from_secs(20)), Outcome::Built);
+    other.join().unwrap();
+    assert!(presence::status(&root).unwrap().ok);
 }

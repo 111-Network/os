@@ -25,7 +25,7 @@ this list is in `LICENSING.md`.
   so a changed per-target payload pin or lock line makes `--check` stale. Their programs are separate and downloaded by the user (`LICENSING.md`);
   they are not covered by this file.
 - **Fonts, vendored code, embedded data:** see their sections.
-- **Copyright lines** are taken from each component's license files (Rust: the unpacked crate in the cargo registry; JS: the installed package). Where
+- **Copyright lines** are taken from each component's license files (Rust: the unpacked crate in the cargo registry; JS: the installed package, or for a package without one the upstream file named beside it). Where
   a component's license files have no copyright line, its `authors` metadata is shown instead.
 - **Choice of license.** Where a component offers a choice (`OR`), the text of any one offered license suffices. This file reproduces the MIT or Apache-2.0
   option wherever one is offered.
@@ -36,14 +36,15 @@ Inputs at generation time (SHA-256):
 
 ```
 ecc041b2f735a1b5c824b1b6df1ecccda8b8b0da707ed9ad81b36d05803a8127  1-bootstrap/Cargo.lock
-9f779bdf23242c905a0106412a0cc6aa7b1b90ad985547d18674f6639e0b1d47  3-intelligence/Cargo.lock
-08c2709c1e59a5a9274d4ac88ff32ccfaa019b3e0042ea50c7f609e35d4fb225  4-interface/ui/pnpm-lock.yaml
+03e97226a2d7160f662fd72777b999c4d328134d11a89e300e44aa540c540ca6  3-intelligence/Cargo.lock
+f95c9ce03d5f37906809b66ec6e9c3508b53e36d17593cd8816c68f2f82d64d1  4-interface/ui/pnpm-lock.yaml
 cf48326b784772c17f4528dc6739cf2678503e094f1b3aff09e4cbf91530eaaa  1-bootstrap/scripts/meshmud-build.sh#pins
 400cb0b51eeea71a1a14af6103fe79a87fc4aa0783a917aa28a694bb614e5c82  1-bootstrap/scripts/meshtastic-web-build.sh#pins
 b077e56d26a629af7093ffeb32862f9d31381c672030a7d66e1dcdea1fcdc4a1  1-bootstrap/scripts/notices/meshmud-v1.0.0.go.mod
 04da60cb82ff98f912b9efc2db6d65639f0f3be1086f4f201a93d050df68f083  1-bootstrap/scripts/notices/meshmud-v1.0.0.go.sum
 75faf944fe67ae2df2b3d8fe3e5fc31ee730b1e580680dc2745e926e4b973133  1-bootstrap/scripts/notices/go-licenses.txt
 66486fd5c7055d2abdf0f6f896c101d4f723fa50a88d059b0373392810dca8ad  1-bootstrap/scripts/notices/python-licenses.txt
+0a513cf7ec63a48fd2a4ae54a1a6eb184eddc21a76fa524803c15f7666907e21  1-bootstrap/scripts/notices/js-licenses.txt
 6606833e36e9b3e9fd13b1a98ee210fd482008cfa3ed85c12f8f589a070d2ca3  5-messaging/sidecars/meshtastic-presence/meshtastic-presence-lock.txt
 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  5-messaging/sidecars/meshtastic-presence/LICENSE
 d94c702b8fe1510baa927f092408367d50b043c423a413238c50a1733c9eb73a  1-bootstrap/crates/node111/assets/components/deltachat.toml
@@ -60,8 +61,8 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 | Group | Components |
 |---|---|
-| Rust crates | 233 |
-| JavaScript packages | 7 |
+| Rust crates | 234 |
+| JavaScript packages | 25 |
 | Go modules (meshmud closure, CI-built binary) | 14 + meshmud + the Go standard library |
 | Python packages (presence venv) | 16 |
 | Web client bundle | 1 (Meshtastic web client, GPL-3.0-only, served unmodified) |
@@ -71,7 +72,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 ## Rust crates
 
-233 crates, grouped by the license expression in their `Cargo.toml`. The last field says which binary links the crate:
+234 crates, grouped by the license expression in their `Cargo.toml`. The last field says which binary links the crate:
 `111`, `111-agent` or `both`.
 
 
@@ -128,7 +129,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 - `rustls` 0.23.45 — https://github.com/rustls/rustls — Copyright (c) 2016, Joseph Birr-Pixton; Copyright (c) 2016 Joseph Birr-Pixton — 111
 
-### Apache-2.0 OR MIT (146)
+### Apache-2.0 OR MIT (147)
 
 - `aead` 0.6.1 — https://github.com/RustCrypto/traits — Copyright (c) 2019-2026 The RustCrypto Project Developers; Copyright (c) 2019 MobileCoin, LLC — 111
 - `anyhow` 1.0.104 — https://github.com/dtolnay/anyhow — authors: David Tolnay — both
@@ -158,6 +159,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 - `ctutils` 0.4.3 — https://github.com/RustCrypto/utils — Copyright (c) 2025-2026 The RustCrypto Project Developers — 111
 - `curve25519-dalek-derive` 0.1.1 — https://github.com/dalek-cryptography/curve25519-dalek — no copyright line in package; see repository — 111
 - `deranged` 0.5.8 — https://github.com/jhpratt/deranged — Copyright 2024 Jacob Pratt et al; Copyright (c) 2024 Jacob Pratt et al — both
+- `diffy` 0.5.2 — https://github.com/bmwill/diffy — authors: Brandon Williams — 111-agent
 - `digest` 0.10.7 — https://github.com/RustCrypto/traits — Copyright (c) 2017 Artyom Pavlov — 111
 - `digest` 0.11.3 — https://github.com/RustCrypto/traits — Copyright (c) 2017-2025 RustCrypto Developers; Copyright (c) 2017 Artyom Pavlov — 111
 - `ed25519` 2.2.3 — https://github.com/RustCrypto/signatures/tree/master/ed25519 — Copyright 2018-2022 RustCrypto Developers; Copyright (c) 2018-2023 RustCrypto Developers — 111
@@ -187,7 +189,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 - `getrandom` 0.3.4 — https://github.com/rust-random/getrandom — Copyright (c) 2018-2025 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers — 111
 - `getrandom` 0.4.3 — https://github.com/rust-random/getrandom — Copyright (c) 2018-2026 The rust-random Project Developers; Copyright (c) 2014 The Rust Project Developers — 111
 - `half` 2.7.1 — https://github.com/VoidStarKat/half-rs — authors: Kathryn Long — 111
-- `hashbrown` 0.17.1 — https://github.com/rust-lang/hashbrown — Copyright (c) 2016 Amanieu d'Antras — 111
+- `hashbrown` 0.17.1 — https://github.com/rust-lang/hashbrown — Copyright (c) 2016 Amanieu d'Antras — both
 - `hashlink` 0.12.2 — https://github.com/djc/hashlink — no copyright line in package; see repository — 111
 - `hmac` 0.13.0 — https://github.com/RustCrypto/MACs — Copyright (c) 2017 Artyom Pavlov — 111
 - `http` 1.5.0 — https://github.com/hyperium/http — Copyright 2017 http-rs authors; Copyright (c) 2017 http-rs authors — both
@@ -375,7 +377,7 @@ The output is sorted and contains no timestamps, so identical inputs give identi
 
 ### Zlib (1)
 
-- `foldhash` 0.2.0 — https://github.com/orlp/foldhash — Copyright (c) 2024 Orson Peters — 111
+- `foldhash` 0.2.0 — https://github.com/orlp/foldhash — Copyright (c) 2024 Orson Peters — both
 
 Notes:
 
@@ -391,17 +393,36 @@ Notes:
 
 ## JavaScript packages (dashboard bundle)
 
-7 production packages from `4-interface/ui`.
+25 production packages from `4-interface/ui`.
 
 - `jsqr` 1.4.0 — Apache-2.0 — https://github.com/cozmo/jsQR — no copyright line found
+- `leaflet` 1.9.4 — BSD-2-Clause — git://github.com/Leaflet/Leaflet.git — Copyright (c) 2010-2023, Volodymyr Agafonkin; Copyright (c) 2010-2011, CloudMade
+- `@mapbox/vector-tile` 2.0.5 — BSD-3-Clause — https://github.com/mapbox/vector-tile-js.git — Copyright (c) 2024, Mapbox
+- `@protomaps/basemaps` 5.7.2 — BSD-3-Clause — https://github.com/protomaps/basemaps.git — Copyright 2019-2023 Protomaps LLC, Kelso Cartography (no license file in the package; line from https://github.com/protomaps/basemaps/blob/3ea8293a28131c3dc63f1bb20827bdb8a76df06f/LICENSE.md). Also for its tile schema, adapted from Tilezen (MIT, text below): Copyright (c) 2015-2018 Mapzen; Copyright (c) 2019 Linux Foundation
+- `pbf` 4.0.2 — BSD-3-Clause — ssh://git@github.com/mapbox/pbf.git — Copyright (c) 2024, Mapbox
+- `pmtiles` 3.2.1 — BSD-3-Clause — https://github.com/protomaps/pmtiles — Copyright 2021 Protomaps LLC (no license file in the package; line from https://github.com/protomaps/PMTiles/blob/d7357088c5b971b6d756a43b798182bb6777043d/LICENSE)
+- `protomaps-leaflet` 5.1.0 — BSD-3-Clause — git://github.com/protomaps/protomaps-leaflet.git — Copyright 2021-2024 Protomaps LLC
+- `@mapbox/point-geometry` 1.1.0 — ISC — git@github.com:mapbox/point-geometry.git — Copyright (c) 2024, Mapbox
+- `potpack` 1.0.2 — ISC — https://github.com/mapbox/potpack.git — Copyright (c) 2018, Mapbox
+- `quickselect` 2.0.0 — ISC — https://www.npmjs.com/package/quickselect — Copyright (c) 2018, Vladimir Agafonkin
+- `@types/css-font-loading-module` 0.0.7 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `@types/geojson` 7946.0.16 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `@types/leaflet` 1.9.23 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `@types/rbush` 3.0.4 — MIT — https://github.com/DefinitelyTyped/DefinitelyTyped.git — Copyright (c) Microsoft Corporation
+- `color2k` 2.2.0 — MIT — https://github.com/ricokahler/color2k.git — Copyright (c) 2020 Rico Kahler
+- `fflate` 0.8.4 — MIT — https://github.com/101arrowz/fflate — Copyright (c) 2026 Arjun Barrett
+- `protocol-buffers-schema` 3.6.1 — MIT — https://github.com/mafintosh/protocol-buffers-schema — Copyright (c) 2014 Mathias Buus
+- `rbush` 3.0.1 — MIT — git://github.com/mourner/rbush.git — Copyright (c) 2016 Vladimir Agafonkin
 - `react` 19.3.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `react-dom` 19.3.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `regexparam` 3.0.0 — MIT — https://github.com/lukeed/regexparam — Copyright (c) Luke Edwards (lukeed.com)
+- `resolve-protobuf-schema` 2.1.0 — MIT — https://github.com/mafintosh/resolve-protobuf-schema.git — Copyright (c) 2014 Mathias Buus
 - `scheduler` 0.28.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `use-sync-external-store` 1.7.0 — MIT — https://github.com/react/react.git — Copyright (c) Meta Platforms, Inc. and affiliates
 - `wouter` 3.13.0 — Unlicense — https://github.com/molefrog/wouter.git — none in package; license from package.json
 
-`wouter` publishes no license file in its package; its license is the `Unlicense` declared in `package.json`. Dev-only tooling is not shipped and is not listed.
+A package that publishes no license file has its license from `package.json`; where that license asks for a copyright line, the line is taken from the
+upstream license file named beside it (`1-bootstrap/scripts/notices/js-licenses.txt`). Dev-only tooling is not shipped and is not listed.
 
 ## Go modules (meshmud, CI-built)
 

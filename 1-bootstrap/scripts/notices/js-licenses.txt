@@ -1,0 +1,13 @@
+# js-licenses.txt: the copyright line of each dashboard package (4-interface/ui) whose published files carry none.
+# Read by gen-notices.py, which fails when such a package under an attribution license has no row at its installed
+# version, or a row names a package that is gone or now ships its own line.
+#
+# One row per line:  name | version | SPDX | copyright | source | also
+# `source` is the upstream license file at the commit the version was published from (the registry's `gitHead`);
+# the copyright line is copied from that file (read 2026-12-25). Its BSD-3-Clause conditions and disclaimer are word
+# for word the text THIRD-PARTY-NOTICES.md reproduces. `also` is a further notice that file attaches to what the
+# package carries, or "-". For @protomaps/basemaps it is the "Tile Schema" MIT block (the Tilezen layers and tags the
+# style code is written against). The same file's Visual Design section (CC0; MIT icons from tangrams/icons) asks
+# nothing of us: the package holds no icon.
+pmtiles | 3.2.1 | BSD-3-Clause | Copyright 2021 Protomaps LLC | https://github.com/protomaps/PMTiles/blob/d7357088c5b971b6d756a43b798182bb6777043d/LICENSE | -
+@protomaps/basemaps | 5.7.2 | BSD-3-Clause | Copyright 2019-2023 Protomaps LLC, Kelso Cartography | https://github.com/protomaps/basemaps/blob/3ea8293a28131c3dc63f1bb20827bdb8a76df06f/LICENSE.md | for its tile schema, adapted from Tilezen (MIT, text below): Copyright (c) 2015-2018 Mapzen; Copyright (c) 2019 Linux Foundation

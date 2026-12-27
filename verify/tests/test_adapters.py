@@ -134,6 +134,8 @@ CASES: dict[str, tuple[str, int]] = {
     "pytest/presence-sidecar-green": ("fx.py", 0),
     "pytest/pytest-red-rs": ("fx.py", 1),
     "pytest/pytest-green": ("fx.py", 0),
+    "pytest/pytest9-subtests-green": ("fx.py", 0),
+    "pytest/pytest9-subtests-red": ("fx.py", 1),
     "pytest/crashed-no-summary": ("fx.py", 1),
     "pytest/empty-exit0": ("fx.py", 0),
     # okfail
