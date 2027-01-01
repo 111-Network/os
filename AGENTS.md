@@ -40,12 +40,15 @@ This repo (`os/`) is the operating layer of the 111network mesh OS: an offline-f
   locked). `plan/layers/` uses the same names, all ten exist. Specs in `<N-slug>/README.md`, boards in
   `<N-slug>/TASKS.md`.
 - Commit in this repo after every verified task. NEVER add Claude co-author or attribution lines.
+- **This round runs in parallel (owner, 2027-01-01):** separate items may be built side by side in lanes of their own, each reviewed before it lands and
+  landed by the lead one commit at a time. The next round asks the owner again; without their word the rule below holds.
 - **One thing at a time (owner rule, 2026-12-25; it overrides "parallel" everywhere above and in `plan/EXECUTION.md`):** take the first
   open item of the handoff's "Left, in order", finish it (code, review, checks, commit, push), then start the next. No parallel lanes, no
   workflow that starts several agents; at most one subagent at a time, for the independent review of a Rust or security change or a piece of
   work that would fill the lead's context. More only when the owner asks for it again. Commit and push at every finished step, so a usage
   limit never costs work.
-- **Usage quota (owner rule, 2026-12-25): at most 50 % of the weekly quota, then stop.** A session cannot read the weekly percentage, so it is
+- **Usage quota: the stop at 50 % of the weekly quota is lifted (owner, 2027-01-01).** The rule of 2026-12-25 as it was, for when the owner sets it
+  again: at most 50 % of the weekly quota, then stop. A session cannot read the weekly percentage, so it is
   never guessed: ask the owner for the figure on their usage page at the start of a session and after at most three landed items; at 50 %
   or more, stop at a clean point (everything pushed, the handoff current) and say so.
 - **CI runs locally, not on GitHub (owner rule, 2026-12-26, until the owner says otherwise):** every commit message ends with the line
