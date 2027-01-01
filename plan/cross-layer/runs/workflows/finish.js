@@ -5,6 +5,8 @@ export const meta = {
 }
 // args: { items: [{ key, lane, kind: 'row'|'fix', layer, ids, brief, report, findings, model, rounds }], facts, sp, repo }
 // start: 'review' skips the author's pass (an earlier session's author finished or was cut at its end; said: what is known of it).
+// start: 'fix' begins at a fix pass that answers `known`, findings the lead already has (said: the last report or what is known).
+// start: 'closing' begins at the closing review below. Every item ends with a review that saw its last code: a fix pass that answered only low findings gets a closing review of that pass alone.
 // report, findings: paths (relative to the repo) of what an earlier pass left. rounds: the most review rounds (default 3).
 const a = args || {}
 const SP = a.sp, REPO = a.repo || '/home/user/os'
@@ -69,18 +71,19 @@ Your tree may be in the middle of a merge (git status): then resolve the conflic
 
 ${RET}`, { label: i.key, phase: 'Build', model: i.model || 'opus' })
 
-const review = (i, report, n, prior) => agent(`You are a read-only adversarial reviewer. The tree is ${W(i)} (a git worktree of the 111network mesh OS). Do NOT build, test, edit, start or commit anything. The item: ${i.key}.
+const review = (i, report, n, prior, closing) => agent(`You are a read-only adversarial reviewer. The tree is ${W(i)} (a git worktree of the 111network mesh OS). Do NOT build, test, edit, start or commit anything. The item: ${i.key}.
 ${isRow(i) ? `It is row ${i.ids.join(', ')} of ${L[i.layer].slug}/TASKS.md: read it whole (python3 -I ${SP}/bin/row.py ${i.layer} ${i.ids.join(' ')}) and the sections it names in ${L[i.layer].slug}/${L[i.layer].spec} (locked).` : ''}
 The brief it was built from: ${i.brief}
 The change is everything the lane adds to the branch: git -C ${W(i)} diff $(git -C ${W(i)} merge-base origin/claude/ecstatic-mendel-5vvp5d HEAD) HEAD. The contract is 4-interface/api/openapi.yaml.
 The author's report (what it declares as a deviation is not a finding unless it is unsafe):
 <<<${clip(report, 9000)}>>>
 ${n > 1 ? `This is review round ${n}. The round before found: ${clip(JSON.stringify(prior), 12000)}\nFirst check that each of those is really closed (another path to the same defect counts as open) and what its fix broke; then look at the whole change once more with fresh eyes.` : ''}
-Hunt for: correctness bugs a real path reaches (file:line in this tree); data loss or a double effect on a crash between any two steps; security (the agent's bearer on a write, a secret logged, foreign bytes trusted, a size
+${closing ? `THIS IS THE CLOSING REVIEW: the round before found nothing above low, and its fix pass has not been read by anybody. Review that pass: the commits titled "wip ${i.key}:" made after the tree the round before read (git -C ${W(i)} log
+--no-merges -8 --format='%h %cd %s', then git diff of that range) in the context of the whole files they touch: what they changed beyond the findings, what they broke, whether each new test fails without its fix.\n` : ''}Hunt for: correctness bugs a real path reaches (file:line in this tree); data loss or a double effect on a crash between any two steps; security (the agent's bearer on a write, a secret logged, foreign bytes trusted, a size
 unchecked, a consent or human step skipped, a path or symlink that escapes its root, an unbounded allocation or loop driven by input); a deadlock or a wait without an end; a criterion unmet, or met only by a test helper;
 a resident task, timer, poll, listener, write or dependency on an idle node (the Raspberry Pi floor); a locked layer changed beyond the row's mark; a contract mismatch; a test that passes without its fix.
 CONFIRMED when traced end to end, PLAUSIBLE otherwise. Only what survives your own attempt to refute it, most severe first; list what you checked and found sound.`,
-  { label: `${i.key} review ${n}`, phase: 'Review', schema: FINDINGS, model: 'fable' })
+  { label: `${i.key} ${closing ? 'closing review' : 'review'} ${n}`, phase: 'Review', schema: FINDINGS, model: 'fable' })
 
 const fix = (i, report, findings, n) => agent(`${ctx(i)}
 
@@ -92,24 +95,29 @@ Verify each finding against the code; fix the real ones, each with a test that f
 RETURN under 800 words: per finding FIXED (test, file:line) or REBUTTED (evidence); the gates with their result lines; files changed since the last report; the whole item's as-built note in one or two lines; open questions with your default; the last commit's hash.`,
   { label: `${i.key} fix ${n}`, phase: 'Fix', model: i.model || 'opus' })
 
+const over = (fs) => fs.some((f) => f.severity !== 'low')
 const one = async (i) => {
   const reports = [], reviews = []
-  let report = i.start === 'review' ? (i.said || '(its author was cut by a usage limit before the report: judge the code alone; its last gates may not have run)') : await build(i)
+  let report = i.start ? (i.said || '(its author was cut by a usage limit before the report: judge the code alone; its last gates may not have run)') : await build(i)
   if (!report) return { key: i.key, error: 'the author died' }
+  let prior = [], n = 0, closing = i.start === 'closing'
+  if (i.start === 'fix') {
+    report = await fix(i, report, i.known, 0)
+    if (!report) return { key: i.key, error: 'fix pass 0 died' }
+    prior = i.known
+  }
   reports.push(report)
-  let prior = []
-  for (let n = 1; n <= (i.rounds || 3); n++) {
-    const rv = await review(i, reports.join('\n\n---- later pass ----\n').slice(-9000), n, prior)
+  while (++n <= (i.rounds || 4)) {
+    const rv = await review(i, reports.join('\n\n---- later pass ----\n').slice(-9000), n, prior, closing)
     if (!rv) return { key: i.key, reports, reviews, error: `review ${n} died` }
     reviews.push(rv)
-    log(`${i.key}: review ${n}: ${rv.findings.map((f) => f.severity).join(', ') || 'no finding'}`)
-    if (!rv.findings.length) break
+    log(`${i.key}: ${closing ? 'closing ' : ''}review ${n}: ${rv.findings.map((f) => f.severity).join(', ') || 'no finding'}`)
+    // settled: nothing above low in what the last pass wrote; its low findings are the lead's to weigh
+    if (!rv.findings.length || (closing && !over(rv.findings))) return { key: i.key, reports, reviews, settled: true }
     const r = await fix(i, report, rv.findings, n)
     if (!r) return { key: i.key, reports, reviews, error: `fix pass ${n} died` }
-    report = r; reports.push(r); prior = rv.findings
-    if (!rv.findings.some((f) => f.severity !== 'low')) break
+    report = r; reports.push(r); prior = rv.findings; closing = !over(rv.findings)
   }
-  const last = reviews[reviews.length - 1]
-  return { key: i.key, reports, reviews, settled: !last.findings.some((f) => f.severity !== 'low') }
+  return { key: i.key, reports, reviews, settled: false }
 }
 return { items: (await parallel((a.items || []).map((i) => () => one(i)))).map((r, k) => r || { key: a.items[k].key, error: 'threw' }) }
