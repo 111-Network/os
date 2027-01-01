@@ -5815,6 +5815,8 @@ export interface operations {
                     "application/json": components["schemas"]["PanelSession"];
                 };
             };
+            /** @description loopback_only: a panel whose manifest says `loopback-only` (Layer 5 §13), asked for from a dashboard address that is not the node's own loopback; no ticket is minted */
+            403: components["responses"]["Problem"];
             /** @description not_found (unknown panel, or its service is not set up) */
             404: components["responses"]["Problem"];
         };

@@ -1192,6 +1192,20 @@ async fn loopback_only_panels_bind_loopback() {
     let s111 = format!("s111={}", pair(fx.dash, &fx.api));
     fx.mint_on(fx.dash, &lan_host, &[("Cookie", &s111)])
         .problem(403, "loopback_only");
+    // an answer the contract states for this operation
+    let yaml = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../4-interface/api/openapi.yaml"
+    );
+    let yaml = std::fs::read_to_string(yaml).expect("openapi.yaml");
+    let (_, op) = yaml
+        .split_once("operationId: openPanelSession\n")
+        .expect("the operation");
+    let op = op.split("operationId: ").next().unwrap();
+    assert!(
+        op.contains("\"403\": { description: \"loopback_only"),
+        "{op}"
+    );
     // and the panel list says where it is
     let r = send(
         fx.dash,

@@ -321,7 +321,7 @@ a = { layer = 1, files = [
 b = { layer = 4, files = ["4-interface/api/openapi.yaml"] }
 read_first = "a"
 symptom = "the daemon answers a code or enum the UI or agent does not know: an assert_schema panic in a node111 test"
-gap = "No check compares the daemon's routes with the yaml (dashboard_auth UNROUTED lists 9 contract-only operations); five Rust test files each carry their own validator port (N1)."
+gap = "The route set is held both ways (dashboard_auth, N1), the statuses and shapes only where a test asks: seven node111 test files and fabric/json.rs each carry their own validator port."
 
 [[seam]]
 id = "L1-L4:pairing-auth"

@@ -110,7 +110,7 @@ Harness shorthand: S1/S2 = smoke.sh phases (`5e`, scenario `(8)` …); `n111:<fi
 | seam | evidence today | str | when it breaks |
 |---|---|---|---|
 | L4-L4:openapi-ts | `ui:gen` (`gen-sse.mjs --check`; the `types.gen.ts` compare **returns silently** without the binary); CI `gen:types` + `git diff` of `src/lib/api` | C | A (`stale: <file>`) |
-| L1-L4:openapi-rust | five node111 files validate against `ui/test/contract.gen.ts` (each with its own validator port); `dashboard_auth` walks every operation (`UNROUTED` 9); no route-set diff | I | B (`assert_schema` panic); a stale digest is read as truth on a Rust-only run: D |
+| L1-L4:openapi-rust | seven node111 files and `fabric/json.rs` validate against `ui/test/contract.gen.ts` (each with its own validator port); `dashboard_auth` holds the route set both ways (N1; `UNROUTED` 39, `OUTSIDE_THE_CONTRACT` 9) and the digest to the yaml | I | A for a route (`the id: in the contract and not served`), B for a shape (`assert_schema` panic) |
 | L3-L4:tool-count-pin | `a111:daemon_tools`, `chat_loop` pin 17; the API README pin list is prose | C | B |
 | L4-L1:tapes | `ui:tapes` replays 11 recorded tapes; re-record only with `SMOKE_TAPES=1` in a namespace run | R | A (tape + frame); stale tapes stay green: D for drift |
 | L4-L4:budget | `check-budget.mjs` in `pnpm check` | C | A (names the chunk, not the module) |
@@ -159,7 +159,7 @@ Harness shorthand: S1/S2 = smoke.sh phases (`5e`, scenario `(8)` …); `n111:<fi
 | L6-L7:hops | none (planned) | N | D |
 | L1-L7:origin | client side: `updater_stage`, `helper_guard` (L2, L3 landed); server `origin/mod.rs` 11-line stub; G12 stub | I | B client; D server |
 | L1-L7:relay-state | `relay/settings.rs` unit (19, D1 landed); `/relay` routes 404 until D10 | I | B |
-| L4-L7:relay-api | `ui:layer7-contract` (37, hand fixtures "not daemon output"); 8 L7 ops in `dashboard_auth` `UNROUTED` | C | B |
+| L4-L7:relay-api | `ui:layer7-contract` (37, hand fixtures "not daemon output"); every L7 operation has its route (`dashboard_auth`) | C | B |
 | L1-L7:carrier-ntfy | `n111:carrier_ntfy` (11) vs `stub-ntfy.py`; `carrier.sh --smoke` (G10-smoke); the stub is unverified against a real server | F | A |
 | L1-L7:registry-dnssd | none (S) | N | D |
 | L1-X:pi-floor | G7 `zero-weight.sh` (needs a live daemon; no harness calls it; SKIPPED otherwise); S1 no child left after restart; G3 hygiene; UI budget | R | D by default (`G7 SKIPPED`); A when hand-run |

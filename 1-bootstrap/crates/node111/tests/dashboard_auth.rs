@@ -3,6 +3,8 @@
 //! loopback bypass, Host guard matrix, CSRF (content-type + Origin/Host),
 //! static UI serving (fixture dist + embedded/notice), the `/v1` legacy page,
 //! and `/api/v1/events` (reset, Last-Event-ID replay, live, keep-alive).
+//! Then the contract's routes in both directions (`plan/cross-layer/test-system/options.md` §4 N1):
+//! every operation of `openapi.yaml` reaches a handler, every served route is in it.
 //!
 //! Peer simulation: a server is either served with real `ConnectInfo`
 //! (loopback socket ⇒ loopback peer) or with axum's `MockConnectInfo(addr)`
@@ -12,11 +14,16 @@
 mod common;
 
 use axum::extract::connect_info::MockConnectInfo;
+use axum::extract::{MatchedPath, Request};
+use axum::http::HeaderValue;
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use node111::daemon::dashboard::api_v1::auth;
 use node111::daemon::dashboard::{
     routes, serve_listener, ApiConfig, ApiState, DashboardState, SharedState,
 };
 use node111::daemon::DaemonLayout;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::{Arc, RwLock};
@@ -71,15 +78,15 @@ fn dechunk(raw: &str) -> String {
     out
 }
 
-/// One HTTP/1.1 request. `host: None` omits the Host header (sent as HTTP/1.0).
-fn request(
+/// Send one HTTP/1.1 request. `host: None` omits the Host header (sent as HTTP/1.0).
+fn send(
     port: u16,
     method: &str,
     path: &str,
     host: Option<&str>,
     headers: &[(&str, &str)],
     body: Option<&str>,
-) -> Resp {
+) -> TcpStream {
     let mut conn = TcpStream::connect(("127.0.0.1", port)).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -98,9 +105,56 @@ fn request(
         req.push_str(b);
     }
     conn.write_all(req.as_bytes()).unwrap();
+    conn
+}
+
+/// One request, answered whole ([`send`]).
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Resp {
     let mut raw = Vec::new();
-    conn.read_to_end(&mut raw).unwrap();
-    let raw = String::from_utf8_lossy(&raw).into_owned();
+    send(port, method, path, host, headers, body)
+        .read_to_end(&mut raw)
+        .unwrap();
+    parse_resp(&raw)
+}
+
+/// One request, its answer read no further than the length it states: `/api/v1/events` never ends.
+fn request_head(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Resp {
+    let mut conn = send(port, method, path, Some(host), headers, body);
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+    let whole = |raw: &[u8]| {
+        let Some(head) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let stated = parse_resp(raw)
+            .header("content-length")
+            .map_or(0, |n| n.parse::<usize>().unwrap());
+        raw.len() >= head + 4 + stated
+    };
+    while !whole(&raw) {
+        match conn.read(&mut buf).unwrap() {
+            0 => break,
+            n => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    parse_resp(&raw)
+}
+
+fn parse_resp(raw: &[u8]) -> Resp {
+    let raw = String::from_utf8_lossy(raw).into_owned();
     let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
     let mut lines = head.lines();
     let status = lines
@@ -223,11 +277,14 @@ fn node() -> Node {
 /// Serve `api`; `peer: None` = real ConnectInfo (loopback socket), else every
 /// request appears to come from `peer`.
 async fn serve(api: &Arc<ApiState>, peer: Option<&str>) -> u16 {
+    serve_app(routes::app(Arc::clone(api)), peer).await
+}
+
+async fn serve_app(app: axum::Router, peer: Option<&str>) -> u16 {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app = routes::app(Arc::clone(api));
     match peer {
         None => {
             tokio::spawn(serve_listener(listener, app));
@@ -1410,13 +1467,15 @@ fn contract_ops() -> Vec<(String, String, String, bool)> {
         .collect()
 }
 
-/// A contract path with plausible values for its parameters (route matching is by shape).
+/// A contract path with plausible values for its parameters (route matching is by shape); a
+/// parameter not named here stands as its own name.
 fn concrete(path: &str) -> String {
     path.replace("{peer}", &"ab".repeat(32))
         .replace("{net}", "meshtastic")
         .replace("{conv}", "fc-1")
         .replace("{id}", "abcd1234")
         .replace("{node_id}", &"cd".repeat(32))
+        .replace(['{', '*', '}'], "")
 }
 
 /// The GETs the contract marks `x-bearer: refused`: the one exception to "the bearer
@@ -1433,7 +1492,26 @@ fn bearer_refused_gets() -> Vec<(String, String)> {
 /// bearer reaches nothing there either). The Layer 7 writes are in the contract ahead of
 /// their routes (`7-relay/TASKS.md` C1 before the D-rows; Layer 8's, `8-storage/TASKS.md` C1, likewise): the row that routes one removes
 /// it from here, so the walk then holds it to the rule like every other write.
+///
+/// The list can only shrink ([`every_contract_operation_reaches_a_handler_of_its_own`]): an id that
+/// is served, or that the contract does not have, fails there. That walk holds every method, so the
+/// reads ahead of their routes are listed too (the first block).
 const UNROUTED: &[&str] = &[
+    // the reads of Layer 8 (D29, D43, D44) and Layer 9 (D22, D24, D33, D40) ahead of their routes
+    "listDatasets",
+    "listDatasetDrafts",
+    "searchDatasets",
+    "listTiles",
+    "getTile",
+    "headTile",
+    "getRepairs",
+    "listRepairIncidents",
+    "getRepairIncident",
+    "listRepairPlaybooks",
+    "listRepairChanges",
+    "listRepairFixes",
+    "getRepairFix",
+    // reserved: its own entry says 404 until flashing lands
     "flashDevice",
     // Layer 8 (`8-storage/TASKS.md` C1 before the D-rows): the row that routes one removes it
     "acceptUpdateWithoutCopy",
@@ -1449,16 +1527,16 @@ const UNROUTED: &[&str] = &[
     "publishDatasets",
     "adoptDatasets",
     "stopBridgeComponent",
-    // Layer 9 (`9-evolution/TASKS.md` C1 before D22): the incident dismissal; the row that routes it removes it. The reads need no entry: the walk holds writes only.
+    // Layer 9 (`9-evolution/TASKS.md` C1 before D22): the incident dismissal; the row that routes it removes it
     "dismissRepairIncident",
-    // Layer 9, part 2 (C2 before D24): the incident task; the playbooks read needs no entry
+    // Layer 9, part 2 (C2 before D24): the incident task
     "startRepairIncidentTask",
-    // Layer 9, part 3 (C3 before D25 and D26): the Undo and the attempt's confirm, restore and dismissal; the changes list needs no entry
+    // Layer 9, part 3 (C3 before D25 and D26): the Undo and the attempt's confirm, restore and dismissal
     "undoRepairChange",
     "confirmRepairAttempt",
     "restoreRepairAttempt",
     "dismissRepairAttempt",
-    // Layer 9, part 4 (C4 before D35 and D36): the settings write and the send of a fix; the settings and fixes reads need no entry
+    // Layer 9, part 4 (C4 before D35 and D36): the settings write and the send of a fix
     "patchRepairsSettings",
     "sendRepairFix",
     // Layer 9, part 5 (C5 before D47): the drafts routes, D47 removes them; the two downloads are GETs the bearer is refused
@@ -1517,7 +1595,9 @@ async fn the_agent_bearer_is_refused_on_every_write_of_the_contract() {
             request(port, method, &path, Some("127.0.0.1"), &h, Some("{}"))
         };
         if UNROUTED.contains(&id.as_str()) {
-            assert_eq!(with(lo, &[("Authorization", &good)]).status, 404, "{id}");
+            // no route, or a path that serves another method only: the gate answers there
+            let r = with(lo, &[("Authorization", &good)]);
+            assert!(matches!(r.status, 401 | 404), "{id}: {}", r.status);
             continue;
         }
         // the daemon's own token from loopback: refused on every write
@@ -1741,4 +1821,442 @@ async fn a_rebound_111_localhost_gets_no_loopback_trust() {
     };
     assert!(!on_node("111.localhost") && !on_node("111.localhost:11180"));
     assert!(on_node("127.0.0.1:11180") && on_node("[::1]") && on_node("localhost"));
+}
+
+// ---------------------------------------------------------------- the contract's routes, both directions (N1)
+
+/// One operation as `4-interface/api/openapi.yaml` writes it; `text` is its whole entry.
+struct YamlOp {
+    id: String,
+    method: String,
+    path: String,
+    text: String,
+}
+
+/// Every operation of the contract itself, HEAD included (the digest leaves HEAD out). Read by the
+/// file's own layout: paths at two spaces, methods at four, `operationId` at six; a key this reader
+/// does not know panics, so a change of layout is never read as fewer operations.
+fn yaml_ops() -> Vec<YamlOp> {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../4-interface/api/openapi.yaml"
+    );
+    let text = std::fs::read_to_string(file).expect("openapi.yaml");
+    let (mut ops, mut path) = (Vec::<YamlOp>::new(), "");
+    for line in text.lines().skip_while(|l| *l != "paths:").skip(1) {
+        let key = line.trim_start();
+        match line.len() - key.len() {
+            _ if key.is_empty() || key.starts_with('#') => {}
+            0 => break,
+            2 => path = key.strip_suffix(':').expect("a path key"),
+            4 => {
+                let method = key.strip_suffix(':').expect("a method key");
+                assert!(
+                    ["get", "head", "post", "put", "patch", "delete"].contains(&method),
+                    "{path}: {key}"
+                );
+                ops.push(YamlOp {
+                    id: String::new(),
+                    method: method.to_uppercase(),
+                    path: path.to_string(),
+                    text: String::new(),
+                });
+            }
+            _ => {
+                let op = ops.last_mut().expect("an operation");
+                if let Some(id) = line.strip_prefix("      operationId: ") {
+                    op.id = id.trim().to_string();
+                }
+                op.text.push_str(key);
+                op.text.push('\n');
+            }
+        }
+    }
+    assert!(ops.iter().all(|o| !o.id.is_empty()), "an operationId each");
+    ops
+}
+
+/// A path with its parameters unnamed: the router and the contract may name one differently.
+fn shape(path: &str) -> String {
+    let seg = |s: &str| if s.starts_with('{') { "{}" } else { s }.to_string();
+    path.split('/').map(seg).collect::<Vec<_>>().join("/")
+}
+
+/// The header [`traced`] answers with.
+const MATCHED: &str = "x-matched-route";
+
+/// An app under a layer of this test: each answer names the pattern axum's router matched
+/// (`MatchedPath`, set by the router itself before any handler or gate runs). A handler's own `404`
+/// thus carries its route, and an unknown API path carries the catch-all's, `/api/{*rest}`.
+fn traced(app: axum::Router) -> axum::Router {
+    async fn name_route(req: Request, next: Next) -> Response {
+        let route = req.extensions().get::<MatchedPath>().cloned();
+        let mut r = next.run(req).await;
+        if let Some(v) = route.and_then(|m| HeaderValue::from_str(m.as_str()).ok()) {
+            r.headers_mut().insert(MATCHED, v);
+        }
+        r
+    }
+    app.layer(middleware::from_fn(name_route))
+}
+
+/// The pattern whose handler has the request, `None` where the router's own fallback answered: no
+/// pattern, or a pattern without that method. axum writes `Allow` on the second one's answer only
+/// (`MethodRouter`), and no handler under `/api` writes it, so a handler's own `405` has none. A
+/// method that only a route's own `.fallback(handler)` serves is thus not served here: an operation
+/// needs its method on the route ([`served`] shows that fallback as `ANY`).
+fn handled_by(r: &Resp) -> Option<&str> {
+    r.header(MATCHED).filter(|_| r.header("allow").is_none())
+}
+
+/// A request to `path` with the headers and the body a write needs.
+fn probe(port: u16, method: &str, path: &str, host: &str, headers: &[(&str, &str)]) -> Resp {
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return request_head(port, method, path, host, headers, None);
+    }
+    let mut h = headers.to_vec();
+    if !h.iter().any(|(k, _)| *k == "Content-Type") {
+        h.push(("Content-Type", "application/json"));
+    }
+    request_head(port, method, path, host, &h, Some("{}"))
+}
+
+/// Every `(pattern, method)` the app serves. The patterns are the router's own listing (axum's
+/// `Debug` of it: `paths: {RouteId(1): "/", …}`), so a route merged from any module under any
+/// spelling is here; the methods are the `Allow` the router answers an `OPTIONS` with (no route
+/// serves that method). `ANY` is a route for every method, or a handler that has every method the
+/// route does not name (`.fallback(handler)` on the route or on the router): `Allow` is silent on
+/// that one, the listing is not. HEAD is left out where GET is served: axum answers it with the GET
+/// handler.
+///
+/// What this cannot see: what one handler tells apart behind a wildcard (the UI's `/{*path}`), and
+/// the listeners that are not this app (each panel's own).
+async fn served(app: axum::Router) -> BTreeSet<(String, String)> {
+    let app = traced(app);
+    let listing = format!("{app:?}");
+    // the ids of the router's fallback are its own: they start at 1 again
+    let (routes, rest) = listing
+        .split_once(", fallback_router: ")
+        .expect("axum's listing of a Router");
+    let entries = || routes.split("RouteId(").filter_map(|s| s.split_once("): "));
+    let patterns: Vec<(&str, &str)> = entries()
+        .filter_map(|(id, e)| Some((id, e.strip_prefix('"')?.split_once('"')?.0)))
+        .filter(|(_, p)| !p.contains("__private__axum"))
+        .collect();
+    let mut out: BTreeSet<(String, String)> = entries()
+        .filter(|(_, e)| e.contains("fallback: ") && !e.contains("fallback: Default("))
+        .filter_map(|(id, _)| patterns.iter().find(|(of, _)| *of == id))
+        .map(|(_, pattern)| (pattern.to_string(), "ANY".to_string()))
+        .collect();
+    if !rest.contains("default_fallback: true") {
+        out.insert(("the router's fallback".to_string(), "ANY".to_string()));
+    }
+    let port = serve_app(app, None).await;
+    for (_, pattern) in patterns {
+        let r = probe(port, "OPTIONS", &concrete(pattern), "127.0.0.1", &[]);
+        assert_eq!(r.header(MATCHED), Some(pattern), "a path of its own");
+        let allow = r.header("allow").unwrap_or("ANY").to_string();
+        let methods: Vec<&str> = allow.split(',').collect();
+        for m in &methods {
+            if *m != "HEAD" || !methods.contains(&"GET") {
+                out.insert((pattern.to_string(), m.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// `r` is the gate's own refusal, by its words: a handler can answer the same status itself (`Json`'s
+/// `415`, a `400` to `{}`) and would pass for the gate it is not behind.
+fn gate_said(r: &Resp, status: u16, words: &str) -> bool {
+    r.status == status && r.body.contains(words)
+}
+
+/// The checks every route has (`api/README.md` "Auth") that did not refuse here: a foreign Host and,
+/// on a write, a body that is not JSON and a foreign Origin.
+fn missing_gates(port: u16, method: &str, path: &str) -> Vec<String> {
+    let own = "127.0.0.1";
+    let mut asks = vec![(
+        "a foreign Host",
+        "evil.example",
+        vec![],
+        400,
+        "refused Host header",
+    )];
+    if method != "GET" {
+        asks.extend([
+            (
+                "a body that is not JSON",
+                own,
+                vec![("Content-Type", "text/plain")],
+                415,
+                "mutating requests must be application/json",
+            ),
+            (
+                "a foreign Origin",
+                own,
+                vec![("Origin", "http://evil.example")],
+                403,
+                "cross-origin request refused",
+            ),
+        ]);
+    }
+    asks.into_iter()
+        .filter_map(|(what, host, headers, status, words)| {
+            let r = probe(port, method, path, host, &headers);
+            (!gate_said(&r, status, words)).then(|| format!("{what}: {}", r.status))
+        })
+        .collect()
+}
+
+/// What 111d serves outside the contract, whose scope is `/api/v1`: `(pattern, method, open,
+/// reason)`, `open` a route that answers without a session (`api/README.md` "Not gated").
+const OUTSIDE_THE_CONTRACT: &[(&str, &str, bool, &str)] = &[
+    (
+        "/",
+        "GET",
+        true,
+        "the UI: a visitor needs it to reach /pair",
+    ),
+    ("/{*path}", "GET", true, "the UI's other files"),
+    ("/health", "GET", true, "Layer 1's liveness, booleans only"),
+    ("/v1", "GET", false, "Layer 1's minimal page"),
+    ("/api/status", "GET", false, "Layer 1's status seam"),
+    ("/api/{*rest}", "ANY", true, "the 404 of an unknown route"),
+    (
+        "/origin/v1/channel-111-stable.toml",
+        "GET",
+        true,
+        "Layer 7 §9.1: the hub's update files, 404 unless it serves them",
+    ),
+    (
+        "/origin/v1/channel-111-stable.toml.minisig",
+        "GET",
+        true,
+        "as above",
+    ),
+    ("/origin/v1/blob/{sha256}", "GET", true, "as above"),
+];
+
+/// The contract's own open routes (`api/README.md` "Not gated"): how a visitor pairs.
+const OPEN_OPS: &[&str] = &["authSession", "authPair", "authLogout"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_contract_operation_reaches_a_handler_of_its_own() {
+    let ops = yaml_ops();
+    let mut wrong = Vec::new();
+    // the digest the other walks read is this contract's (it holds no HEAD)
+    let digest: BTreeSet<_> = contract_ops()
+        .into_iter()
+        .map(|(id, method, path, _)| (id, method, path))
+        .collect();
+    let yaml: BTreeSet<_> = ops
+        .iter()
+        .filter(|o| o.method != "HEAD")
+        .map(|o| (o.id.clone(), o.method.clone(), o.path.clone()))
+        .collect();
+    for (id, ..) in digest.symmetric_difference(&yaml) {
+        wrong.push(format!(
+            "{id}: contract.gen.ts is not openapi.yaml's digest (run `pnpm gen:types`)"
+        ));
+    }
+
+    let n = node();
+    n.api.insert_ext(common::state_service(&n.api.layout.root));
+    let port = serve_app(traced(routes::app(Arc::clone(&n.api))), None).await;
+    for o in &ops {
+        let r = probe(port, &o.method, &concrete(&o.path), "127.0.0.1", &[]);
+        let handled = handled_by(&r).is_some_and(|p| shape(p) == shape(&o.path));
+        let seen = format!(
+            "{} {} {}: {} from {}",
+            o.id,
+            o.method,
+            o.path,
+            r.status,
+            handled_by(&r).unwrap_or("the router's fallback")
+        );
+        match (UNROUTED.contains(&o.id.as_str()), handled) {
+            (true, true) => wrong.push(format!("{seen}: served now, take it out of UNROUTED")),
+            (false, false) => wrong.push(format!("{seen}: in the contract and not served")),
+            // the gates pass trusted loopback, and `not_built`'s 501 is no handler of its own
+            (false, true) if matches!(r.status, 401 | 415 | 501) => {
+                wrong.push(format!("{seen}: refused before a handler"))
+            }
+            _ => {}
+        }
+    }
+    for (i, id) in UNROUTED.iter().enumerate() {
+        if !ops.iter().any(|o| o.id == *id) || UNROUTED[..i].contains(id) {
+            wrong.push(format!(
+                "UNROUTED {id}: not in the contract, or listed twice"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_served_route_is_in_the_contract() {
+    let n = node();
+    let served = served(routes::app(Arc::clone(&n.api))).await;
+    let ops = yaml_ops();
+    let mut wrong = Vec::new();
+    for (pattern, method) in &served {
+        let documented = ops
+            .iter()
+            .any(|o| o.method == *method && shape(&o.path) == shape(pattern));
+        let named = OUTSIDE_THE_CONTRACT
+            .iter()
+            .any(|(p, m, ..)| p == pattern && m == method);
+        if documented == named {
+            wrong.push(format!(
+                "{method} {pattern}: served, and in neither or both of the contract and OUTSIDE_THE_CONTRACT"
+            ));
+        }
+    }
+    for (pattern, method, _, reason) in OUTSIDE_THE_CONTRACT {
+        if !served.contains(&(pattern.to_string(), method.to_string())) {
+            wrong.push(format!(
+                "OUTSIDE_THE_CONTRACT {method} {pattern} ({reason}): not served"
+            ));
+        }
+    }
+    // the listing is not blind: it holds every operation the other direction reached
+    for o in ops.iter().filter(|o| o.method != "HEAD") {
+        if !UNROUTED.contains(&o.id.as_str())
+            && !served
+                .iter()
+                .any(|(p, m)| *m == o.method && shape(p) == shape(&o.path))
+        {
+            wrong.push(format!(
+                "{} {} {}: not in the router's listing",
+                o.id, o.method, o.path
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_served_route_keeps_the_checks_the_contract_states() {
+    // held over what is served, not over a list: a route added later is held to it
+    let n = node();
+    n.api.insert_ext(common::state_service(&n.api.layout.root));
+    let lo = serve(&n.api, None).await;
+    let lan = serve(&n.api, Some("192.168.1.50:40000")).await;
+    // Termux policy: a loopback peer pairs like a LAN peer
+    let phone = node_with(false, |c| c.trust_loopback = false);
+    let untrusted = serve(&phone.api, None).await;
+    let ops = yaml_ops();
+    let op_of = |pattern: &str, method: &str| {
+        ops.iter()
+            .find(|o| o.method == method && shape(&o.path) == shape(pattern))
+    };
+    let host = "127.0.0.1";
+    let mut wrong = Vec::new();
+    for (pattern, method) in &served(routes::app(Arc::clone(&n.api))).await {
+        let path = concrete(pattern);
+        // no contract entry is an `ANY`: a person named it in OUTSIDE_THE_CONTRACT, and it is asked as a GET
+        let any = if method == "ANY" { "GET" } else { method };
+        let open = match op_of(pattern, method) {
+            Some(o) => OPEN_OPS.contains(&o.id.as_str()),
+            None => OUTSIDE_THE_CONTRACT
+                .iter()
+                .any(|(p, m, open, _)| p == pattern && m == method && *open),
+        };
+        for (who, port) in [
+            ("a LAN peer", lan),
+            ("an untrusted loopback peer", untrusted),
+        ] {
+            let r = probe(port, any, &path, host, &[]);
+            if gate_said(&r, 401, "Run `111 dashboard` on the node") == open {
+                let what = format!("{who} without a session: {}", r.status);
+                wrong.push(format!("{method} {pattern}: {what}"));
+            }
+        }
+        for what in missing_gates(lo, any, &path) {
+            wrong.push(format!("{method} {pattern}: {what}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+
+    // a whole route the contract keeps to loopback refuses a paired browser on the LAN, and no other
+    // does. Whole routes only: a refusal that hangs on the body or on what the node holds (the
+    // settings' `lan_enabled`, a loopback-only panel's ticket) is its own module's test
+    let code = pair_code(&n.api);
+    let paired = post_json(
+        lan,
+        "/api/v1/auth/pair",
+        &format!(r#"{{"code":"{code}"}}"#),
+        &[],
+    );
+    let cookie = format!("s111={}", cookie_of(&paired));
+    let states: BTreeSet<&str> = ops
+        .iter()
+        .filter(|o| !UNROUTED.contains(&o.id.as_str()))
+        .filter(|o| o.text.contains("Loopback-only") || o.text.contains("Loopback only"))
+        .map(|o| o.id.as_str())
+        .collect();
+    assert!(states.contains("patchStorageSettings") && states.contains("pairRelayHub"));
+    let writes = ops
+        .iter()
+        .filter(|o| !matches!(o.method.as_str(), "GET" | "HEAD") && o.id != "authLogout")
+        .filter(|o| !UNROUTED.contains(&o.id.as_str()));
+    let mut refuses = BTreeSet::new();
+    for o in writes {
+        let r = request(
+            lan,
+            &o.method,
+            &concrete(&o.path),
+            Some(host),
+            &[("Content-Type", "application/json"), ("Cookie", &cookie)],
+            Some("{}"),
+        );
+        if r.status == 403 && r.json()["code"] == "loopback_only" {
+            refuses.insert(o.id.as_str());
+        }
+    }
+    assert_eq!(
+        refuses, states,
+        "left: what refuses a paired LAN browser; right: what the contract calls Loopback-only"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_walks_are_not_taken_in_by_a_handlers_own_answers() {
+    // no gate at all, and a handler whose own answers have the gates' statuses
+    async fn write(_: axum::Json<serde_json::Value>) -> axum::http::StatusCode {
+        axum::http::StatusCode::BAD_REQUEST
+    }
+    let app = || {
+        axum::Router::new()
+            .route("/api/v1/open", axum::routing::post(write))
+            .route(
+                "/api/v1/hidden",
+                axum::routing::get(|| async {}).fallback(write),
+            )
+    };
+    let port = serve_app(app(), None).await;
+    assert_eq!(
+        missing_gates(port, "POST", "/api/v1/open"),
+        [
+            "a foreign Host: 400",
+            "a body that is not JSON: 415",
+            "a foreign Origin: 400"
+        ]
+    );
+    // a write behind a fallback is listed: the route's own, and the router's
+    let listed = |of: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+        of.iter()
+            .map(|(p, m)| (p.to_string(), m.to_string()))
+            .collect()
+    };
+    let mut own = vec![
+        ("/api/v1/hidden", "ANY"),
+        ("/api/v1/hidden", "GET"),
+        ("/api/v1/open", "POST"),
+    ];
+    assert_eq!(served(app()).await, listed(&own));
+    own.push(("the router's fallback", "ANY"));
+    assert_eq!(served(app().fallback(write)).await, listed(&own));
 }

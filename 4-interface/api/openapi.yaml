@@ -389,6 +389,7 @@ paths:
       parameters: [ { $ref: "#/components/parameters/panelId" } ]
       responses:
         "200": { description: Ticket minted, content: { application/json: { schema: { $ref: "#/components/schemas/PanelSession" } } } }
+        "403": { description: "loopback_only: a panel whose manifest says `loopback-only` (Layer 5 §13), asked for from a dashboard address that is not the node's own loopback; no ticket is minted", $ref: "#/components/responses/Problem" }
         "404": { description: "not_found (unknown panel, or its service is not set up)", $ref: "#/components/responses/Problem" }
   # ---- Layer 6: Transport & Bridge (6-transport/README.md §10; D27; additive) ----
   # Every write below refuses the agent's bearer (401 unauthenticated): the global gate in `require_session`, no allowlist (§13).

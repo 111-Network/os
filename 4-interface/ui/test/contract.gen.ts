@@ -5082,7 +5082,7 @@ export const operations: Record<string, ContractOperation> = {
     "requestSchema": null,
     "query": [],
     "pathParams": ["id"],
-    "errors": [404]
+    "errors": [403,404]
   },
   "listNetworks": {
     "method": "GET",
