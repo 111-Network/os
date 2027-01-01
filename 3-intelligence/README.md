@@ -174,6 +174,8 @@ writes nothing. `service.restart` writes the single action `service.restart` and
 route is never requested, and 111d answers `not_supervised` on accept for an unsupervised child.
 
 Count pins: `tests/daemon_tools.rs` (schema count 17, new names in order) and `tests/chat_loop.rs` (17 tools offered). Since Layer 7 both pins read 20: the appendix below.
+As built since 2027-01-01 (test row N11) no test counts the tools: `tests/fixtures/tools.json` is held to `tools::schemas()`, and `UPDATE_TOOLS_JSON=1` on
+`chat_loop` rewrites it. The stub daemons of the tool tests answer `tests/fixtures/daemon/`, whose files the UI's suite holds to `openapi.yaml` (N2).
 New tests: `tests/layer6_tools.rs` (a stub 111d serving the new GET routes). No dependency, resident process or timer is
 added: the tools are plain functions that run only inside a chat turn.
 

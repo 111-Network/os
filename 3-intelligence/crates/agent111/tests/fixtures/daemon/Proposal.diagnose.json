@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "id": "prop-18ab000000000008-0001",
+ "node_id": "1111111111111111111111111111111111111111111111111111111111111111",
+ "task_id": "task-18ab000000000001-0000",
+ "kind": "diagnose",
+ "title": "Summary",
+ "body": "## Summary\nThe daemon reports ok.\n\n## Evidence\nhealth ok\n\n## Suggested action\nNone.",
+ "created_at": "2026-10-14T10:00:00.123456789Z"
+}

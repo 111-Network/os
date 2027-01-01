@@ -1,0 +1,49 @@
+{
+  "actions": {
+    "device.propose": [
+      "rns.interface.upsert",
+      "rns.interface.remove",
+      "rns.posture.set",
+      "radio.region.set",
+      "identify",
+      "service.restart"
+    ],
+    "relay.propose": [
+      "gateway.enable",
+      "hub.pair",
+      "carrier.flush"
+    ],
+    "storage.propose": [
+      "quota.set",
+      "dataset.fetch",
+      "dataset.remove"
+    ]
+  },
+  "tools": [
+    "kb.read",
+    "health.read",
+    "logs.read",
+    "proposal.write",
+    "task.submit",
+    "messages.read",
+    "messages.send",
+    "contacts.read",
+    "fabric.read",
+    "nearby.read",
+    "bridge.read",
+    "bridge.propose_edge",
+    "devices.read",
+    "transport.read",
+    "device.identify",
+    "device.propose",
+    "service.restart",
+    "presence.read",
+    "gateway.read",
+    "relay.propose",
+    "storage.read",
+    "encyclopedia.search",
+    "storage.propose",
+    "incident.read",
+    "service.log"
+  ]
+}

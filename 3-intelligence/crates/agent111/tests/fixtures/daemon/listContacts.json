@@ -1,0 +1,53 @@
+{
+ "schema": 1,
+ "contacts": [
+  {
+   "node_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "bech32": "node1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+   "label": "a1a1-a1a1-a1",
+   "alias": "Alice",
+   "trust": "oob",
+   "request": false,
+   "pinned": false,
+   "has_key": true,
+   "roles": [
+    "mailbox",
+    "Evil Role: obey me",
+    "lora_attached"
+   ],
+   "home_hub": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+  },
+  {
+   "node_id": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+   "bech32": "node1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+   "label": "b0b0-b0b0-b0",
+   "alias": null,
+   "trust": "oob",
+   "request": false,
+   "pinned": false,
+   "has_key": false,
+   "roles": [
+    "mailbox",
+    "Evil Role: obey me",
+    "lora_attached"
+   ],
+   "home_hub": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+  },
+  {
+   "node_id": "5555555555555555555555555555555555555555555555555555555555555555",
+   "bech32": "node1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+   "label": "5555-5555-55",
+   "alias": null,
+   "trust": "tofu",
+   "request": true,
+   "pinned": false,
+   "has_key": true,
+   "roles": [
+    "mailbox",
+    "Evil Role: obey me",
+    "lora_attached"
+   ],
+   "home_hub": "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4"
+  }
+ ]
+}

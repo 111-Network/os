@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "id": "prop-18ab00000000000e-0001",
+ "node_id": "1111111111111111111111111111111111111111111111111111111111111111",
+ "task_id": null,
+ "kind": "bridge_message",
+ "title": "Send a message to 2 conversations (meshtastic, lxmf)",
+ "body": "to: fc-11\nto: fc-21\n\nMeet at six.\n\n  *not bold* <b>\tTabbed",
+ "created_at": "2026-10-14T10:00:00.123456789Z"
+}

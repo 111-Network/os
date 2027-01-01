@@ -1970,7 +1970,7 @@ kind = "unit"
 cmd = ["cargo", "test", "--manifest-path", "3-intelligence/Cargo.toml", "-p", "agent111", "--test", "chat_loop"]
 tier = "slow"
 layers = [3, 4]
-seams = ["L3-L4:tool-count-pin"]
+seams = ["L3-L4:tool-count-pin", "L3-L4:prompts-tools"]
 adapter = "libtest"
 cargo = true
 timeout_s = 1800
@@ -2061,10 +2061,10 @@ strength = "F"
 needs = ["cargo"]
 
 # Row A1 (landed): the three Layer 7 agent tools (presence.read, gateway.read, relay.propose; nearby.read's 111 source)
-# against a stub 111d serving the contract's GET routes (hand-typed answers, with secret bait and injection text in
+# against a stub 111d serving the contract's GET routes (the files of tests/fixtures/daemon, with secret bait put into
 # RelayStatus): untrusted-block labelling, no secret reaches the model, relay.propose writes a `relay` proposal and calls
 # nothing, the closed action vocabulary (presence.interval refused). The stub is the fake of side b, so the record reads the
-# agent's tools.rs. The routes it reads are not built in the daemon yet (D2, D10): the seam stays stub.
+# agent's tools.rs. The daemon routes both reads by now (D2, D10), and no test drives those from the agent.
 [[check]]
 id = "l3.agent111.layer7_tools"
 kind = "unit"
@@ -2863,7 +2863,8 @@ strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
-# Pins the UI's hand-written prompts on the mock only; it gives the prompts seam no evidence the tools exist.
+# Pins the UI's hand-written prompts on the mock, and holds every tool that they, the agent's own prompts and the playbooks
+# name to the agent's tests/fixtures/tools.json, which l3.agent111.chat_loop keeps equal to tools::schemas().
 [[check]]
 id = "l4.ui.prompts"
 kind = "unit"
@@ -2886,7 +2887,7 @@ timeout_s = 1800
 rerun = "pnpm --dir 4-interface/ui exec vitest run test/prompts.test.ts"
 rerun_cost = "slow, ~10 s"
 covered_by = "l4.ui"
-strength = "N"
+strength = "C"
 needs = ["pnpm"]
 
 [[check]]
@@ -2969,6 +2970,34 @@ rerun = "pnpm --dir 4-interface/ui exec vitest run test/tapes.test.ts"
 rerun_cost = "slow, ~10 s"
 covered_by = "l4.ui"
 strength = "R"
+needs = ["pnpm"]
+requires = ["l4.contract.fresh"]
+
+# Holds the bodies the agent's stub daemons answer (3-intelligence/crates/agent111/tests/fixtures/daemon and tests/common/l8)
+# and the proposals those tests see the agent write to openapi.yaml, undeclared keys included; it runs neither side.
+[[check]]
+id = "l4.ui.agent-fixtures"
+kind = "unit"
+cmd = [
+  "pnpm",
+  "exec",
+  "vitest",
+  "run",
+  "test/agent-fixtures.test.ts",
+  "--reporter=default",
+  "--reporter=json",
+  "--outputFile={scratch}/vitest.json",
+]
+cwd = "4-interface/ui"
+tier = "slow"
+layers = [3, 4, 5, 6, 7]
+seams = ["L3-L5:daemon-tools", "L3-L6:l6-tools", "L3-L7:l7-tools", "L3-L4:proposals-fs"]
+adapter = "vitest"
+timeout_s = 1800
+rerun = "pnpm --dir 4-interface/ui exec vitest run test/agent-fixtures.test.ts"
+rerun_cost = "slow, ~10 s"
+covered_by = "l4.ui"
+strength = "C"
 needs = ["pnpm"]
 requires = ["l4.contract.fresh"]
 
@@ -3661,13 +3690,13 @@ mirrors = "b"
 seam = "L3-L4:agent-events"
 parity = "none"
 
-# stub 111d serving the contract's GET routes with hand-typed answers (GET /nearby with a meshtastic, a reticulum and a 111
-# source, GET /relay salted with secret bait and injection text); never validated against the contract (N2).
+# stub 111d serving GET /nearby (a meshtastic, a reticulum and a 111 source) and GET /relay from the files of
+# tests/fixtures/daemon, the second salted with secret bait by the test
 [[fake]]
 path = "3-intelligence/crates/agent111/tests/layer7_tools.rs"
 mirrors = "b"
 seam = "L3-L7:l7-tools"
-parity = "none"
+parity = "l4.ui.agent-fixtures"
 
 # LogServer (:711): a hand-written hub that serves an origin directory under /origin/v1/ and counts every request; it stands
 # in for the hub's origin (side b) under the daemon's updater. Declared first on the seam: the record reads the updater.
@@ -3693,26 +3722,26 @@ mirrors = "a"
 seam = "L5-L7:pair-gate"
 parity = "none"
 
-# stub_daemon() (:110): hand-typed JSON for the daemon's GET /api/v1/* answers, never validated against the contract (N2)
+# stub_daemon(): the daemon's GET /api/v1/* answers, from the files of tests/fixtures/daemon
 [[fake]]
 path = "3-intelligence/crates/agent111/tests/daemon_tools.rs"
 mirrors = "b"
 seam = "L3-L5:daemon-tools"
-parity = "none"
+parity = "l4.ui.agent-fixtures"
 
-# stub_daemon() (:169): a second near-copy of the stub daemon, hand-typed Layer 6 answers (N2)
+# stub_daemon(): a second stub daemon, the Layer 6 answers, from the same files
 [[fake]]
 path = "3-intelligence/crates/agent111/tests/layer6_tools.rs"
 mirrors = "b"
 seam = "L3-L6:l6-tools"
-parity = "none"
+parity = "l4.ui.agent-fixtures"
 
-# daemon_server() (:72): a third stub daemon copy for the task engine (N2)
+# daemon_server(): a third stub daemon, GET /health for the task engine, from the same files
 [[fake]]
 path = "3-intelligence/crates/agent111/tests/task_engine.rs"
 mirrors = "b"
 seam = "L3-L4:task-route"
-parity = "none"
+parity = "l4.ui.agent-fixtures"
 
 # sh-script stand-ins for 111-agent and llama-server under the real supervisor
 [[fake]]

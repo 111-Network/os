@@ -1,0 +1,19 @@
+{
+ "schema": 1,
+ "network": "lxmf",
+ "conversations": [
+  {
+   "id": "fc-21",
+   "network": "lxmf",
+   "account": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+   "kind": "group",
+   "native_id": "list:1",
+   "title": "Recipients",
+   "last_seq": 5,
+   "unread": 1,
+   "pinned": false,
+   "uplink": null,
+   "send_enabled": false
+  }
+ ]
+}

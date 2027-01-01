@@ -1,8 +1,11 @@
 //! Task engine tests: hermetic (tempfile state dir, std-TcpListener mock
 //! model + daemon, fixture KB, fake-opencode script). Ephemeral loopback
-//! ports only; no real network, no real opencode.
+//! ports only; no real network, no real opencode. The daemon's body and the
+//! proposals are the files of `fixtures/daemon/`.
 
 mod common;
+#[path = "fixtures/daemon/mod.rs"]
+mod fixtures;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
@@ -16,9 +19,10 @@ use agent111::model::Client;
 use agent111::store::Store;
 use agent111::tasks::{SubmitError, TaskEngine, TaskKind};
 use common::{begin_sse, respond, MockServer};
+use fixtures::{answer, assert_proposal, body, set};
 use serde_json::{json, Value};
 
-const NODE_ID: &str = "abc123def4567890abc123def4567890";
+const NODE_ID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const LONG: Duration = Duration::from_secs(60);
 
 fn fixture(rel: &str) -> PathBuf {
@@ -72,13 +76,7 @@ fn failing_model_server() -> MockServer {
 fn daemon_server() -> MockServer {
     MockServer::start(|req, sink| {
         assert_eq!(req.path, "/health");
-        respond(
-            sink,
-            200,
-            "OK",
-            "application/json",
-            r#"{"schema":1,"status":"ok","marker":"DAEMON-HEALTH-MARKER"}"#,
-        );
+        answer(sink, &body("health"));
     })
 }
 
@@ -223,7 +221,7 @@ fn diagnose_builds_context_and_lands_a_proposal() {
     let user = req["messages"][1]["content"].as_str().unwrap();
     assert!(user.contains("why is the mesh slow"));
     let ctx: Value = serde_json::from_str(user.split("Context (JSON):\n").nth(1).unwrap()).unwrap();
-    assert_eq!(ctx["daemon_health"]["marker"], "DAEMON-HEALTH-MARKER");
+    assert_eq!(ctx["daemon_health"], body("health"));
     assert_eq!(ctx["node_id"], NODE_ID);
     assert_eq!(ctx["refs"][0]["resolved"], true);
     assert!(ctx["refs"][0]["content"]
@@ -252,6 +250,7 @@ fn diagnose_builds_context_and_lands_a_proposal() {
     assert_eq!(p["kind"], "diagnose");
     assert_eq!(p["title"], "Summary");
     assert!(p["body"].as_str().unwrap().contains("Suggested action"));
+    assert_proposal(p, "Proposal.diagnose");
 
     let task = h.task_json(&id);
     assert_eq!(task["state"], "done");
@@ -259,6 +258,25 @@ fn diagnose_builds_context_and_lands_a_proposal() {
     assert!(task["finished_at"].is_string());
     assert_eq!(done.detail["proposal_id"], p["id"]);
     assert!(h.kinds().contains(&"task.submitted".to_string()));
+}
+
+// (1b) propose: what the model drafted lands as a proposal of that kind.
+#[test]
+fn propose_lands_a_proposal() {
+    let model = model_server(
+        "# Rotate the logs\n\nThey fill the disk.",
+        Duration::ZERO,
+        Seen::default(),
+    );
+    let h = harness(|c| c.model_base = model.url());
+    let engine = h.engine(LONG);
+
+    let id = engine.submit(TaskKind::Propose, vec![], None).unwrap();
+    wait_event(&h, "task.done", &id);
+    let proposals = h.json_files("proposals");
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["task_id"], id.as_str());
+    assert_proposal(&proposals[0], "Proposal.propose");
 }
 
 // (2) model failure: task failed, error in the journal, no proposal.
@@ -314,6 +332,13 @@ fn patch_delegates_to_opencode_with_scrubbed_env() {
     assert!(!body.contains("session.start"), "only text fields: {body}");
     let work = h.state.join("work").join(&id);
     assert!(body.contains(&work.display().to_string()), "{body}");
+    let mut p = p.clone();
+    set(
+        &mut p,
+        "/body",
+        body.replace(&work.display().to_string(), "/WORK"),
+    );
+    assert_proposal(&p, "Proposal.patch");
     assert_eq!(h.task_json(&id)["state"], "done");
     assert_eq!(done.detail["proposal_id"], p["id"]);
 

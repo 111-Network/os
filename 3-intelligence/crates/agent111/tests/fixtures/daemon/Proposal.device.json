@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "id": "prop-18ab000000000006-0001",
+ "node_id": "1111111111111111111111111111111111111111111111111111111111111111",
+ "task_id": null,
+ "kind": "device",
+ "title": "Device change: rns.interface.upsert, rns.posture.set",
+ "body": "{\"why\":\"Bring the RNode up as a transport interface.\",\"actions\":[{\"action\":\"rns.interface.upsert\",\"device_id\":\"dev-0002\",\"type\":\"RNodeInterface\",\"params\":{\"enabled\":true,\"frequency\":868000000,\"port\":\"/dev/ttyACM0\"}},{\"action\":\"rns.posture.set\",\"share_instance\":false,\"enable_transport\":true}]}",
+ "created_at": "2026-10-14T10:00:00.123456789Z"
+}

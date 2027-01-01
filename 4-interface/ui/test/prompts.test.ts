@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { boundJson, boundLog, buildPrompt, goalSentence, questionPrompt, sanitizeLine, serviceGoal, stagePrompt, takePrompt, truncateUtf8, type PromptGoal, type StorageLike } from "../src/lib/prompts";
 import type { DeviceRecord, ServiceRecord, Status } from "../src/lib/api/sse.gen";
@@ -276,5 +279,92 @@ describe("text a peer or a radio could have written never reaches a goal sentenc
   it("a peer-named node never changes the goal: the same four sentences for any service name text", () => {
     const named = { ...hostileService, plain_name: "Meshtastic" } as ServiceRecord;
     for (const g of goals) expect(goalSentence(g, { kind: "service", service: named }), g).not.toContain(HOSTILE);
+  });
+});
+
+// The agent's tool set is 3-intelligence/crates/agent111/tests/fixtures/tools.json, which that crate's tests/chat_loop.rs writes from
+// tools::schemas() and checks (row N11): a prompt that names a tool the agent does not have ends in "I cannot".
+describe("every tool a prompt names is one the agent has", () => {
+  const REPO = resolve(__dirname, "../../..");
+  const read = (...rel: string[]): string => readFileSync(join(REPO, ...rel), "utf8");
+  const AGENT = "3-intelligence/crates/agent111";
+  const PLAYBOOKS = "0-knowledge/playbooks";
+  const { tools, actions } = JSON.parse(read(AGENT, "tests/fixtures/tools.json")) as { tools: string[]; actions: Record<string, string[]> };
+  const known = new Set([...tools, ...Object.values(actions).flat()]);
+
+  /** The dotted names of a text, a family of them (`bridge.edge.*`) too; a file name is none, nor is a part of a path, a host or a version. */
+  const dotted = (text: string): string[] =>
+    [...text.matchAll(/(?<![\w./@-])[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\.[a-z][a-z0-9_]*|\.\*)(?![\w/-])/g)]
+      .map((m) => m[0])
+      .filter((n) => tools.includes(n) || !/\.(cpp|json|md|toml|txt)$|^e\.g$/.test(n));
+  const isKnown = (n: string): boolean => (n.endsWith(".*") ? [...known].some((k) => k.startsWith(n.slice(0, -1))) : known.has(n));
+  const unknown = (text: string): string[] => [...new Set(dotted(text))].filter((n) => !isKnown(n));
+
+  /** The prose among a source's strings: a string without a space is an id, a key or a file, not a sentence that names a tool. */
+  const prose = (strings: string[]): string => strings.filter((t) => /\s/.test(t)).join("\n");
+  function ofTs(rel: string): string {
+    const out: string[] = [];
+    const walk = (n: ts.Node): void => {
+      if (ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddleOrTemplateTail(n) || ts.isJsxText(n)) out.push(n.text);
+      ts.forEachChild(n, walk);
+    };
+    walk(ts.createSourceFile(rel, read(rel), ts.ScriptTarget.Latest, false, rel.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS));
+    return prose(out);
+  }
+  function ofRust(rel: string): string {
+    const code = read(AGENT, rel).split("#[cfg(test)]\nmod ")[0]!;
+    // Comments and character literals first, so that a quote in one opens no string; then raw strings, then the others.
+    const token = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^'\\\n]|\\.)'|\br(#*)"([\s\S]*?)"\1|"((?:[^"\\]|\\[\s\S])*)"/g;
+    return prose([...code.matchAll(token)].map((m) => m[2] ?? (m[3] ?? "").replace(/\\\n\s*/g, "")));
+  }
+
+  const views = readdirSync(join(REPO, "4-interface/ui/src"), { recursive: true, encoding: "utf8" })
+    .filter((f) => /\.tsx?$/.test(f) && !f.startsWith("lib/api/mock/"))
+    .map((f) => `4-interface/ui/src/${f}`)
+    .filter((f) => /\b(buildPrompt|questionPrompt|stagePrompt)\(/.test(read(f)));
+
+  it("in lib/prompts.ts and in every view that puts a prompt together", () => {
+    expect(views).toContain("4-interface/ui/src/lib/prompts.ts");
+    expect(ofTs("4-interface/ui/src/lib/prompts.ts")).toContain("Set up messaging on this node and test it.");
+    for (const f of views) expect(unknown(ofTs(f)), f).toEqual([]);
+  });
+
+  it("in every goal sentence as it is built", () => {
+    const goals: Record<PromptGoal, true> = {
+      setup: true, fix: true, connect: true, check: true, "messaging.setup": true, "messaging.fix": true,
+      "meshtastic.setup": true, "panel.explain": true, "bridge.setup": true, "transport.fix": true,
+    };
+    for (const g of Object.keys(goals) as PromptGoal[]) expect(unknown(goalSentence(g, { kind: "service", service })), g).toEqual([]);
+  });
+
+  it("in the agent's own prompts, tool descriptions and refusals", () => {
+    expect(dotted(ofRust("src/chat.rs"))).toEqual(expect.arrayContaining(tools)); // "Your tools are exactly …"
+    expect(dotted(ofRust("src/tools.rs"))).toEqual(expect.arrayContaining(actions["device.propose"]!.slice(0, 1)));
+    const sources = readdirSync(join(REPO, AGENT, "src"), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".rs"));
+    for (const f of sources) {
+      // tasks.rs also refuses 111d's incident by the field ("incident.id is not …"): no model reads those.
+      const text = f === "tasks.rs" ? ofRust(`src/${f}`).replace(/^incident\..*$/gm, "") : ofRust(`src/${f}`);
+      expect(unknown(text), f).toEqual([]);
+    }
+  });
+
+  it("in the knowledge base's index, its guide and the playbooks", () => {
+    const books = readdirSync(join(REPO, PLAYBOOKS)).filter((f) => f.endsWith(".md")).sort().map((f) => `${PLAYBOOKS}/${f}`);
+    // The tables of a playbook's TOML are no names.
+    const text = (f: string) => read(f).replace(/^\[+[\w.]+\]+$/gm, "");
+    expect(books.flatMap((f) => dotted(text(f)))).toContain("service.restart");
+    const named = [...books, "0-knowledge/llms.txt", "0-knowledge/AGENTS.md"].flatMap((f) => unknown(text(f)).map((n) => `${f}: ${n}`));
+    // These two name it to say that there is no such action, and why.
+    expect(named).toEqual([
+      `${PLAYBOOKS}/repair-updater-release-reverted-at-start.md: update.rollback`,
+      `${PLAYBOOKS}/repair-updater-update-reverted.md: update.rollback`,
+    ]);
+  });
+
+  it("and a name that is no tool is caught", () => {
+    expect(tools).toContain("storage.read");
+    expect(unknown("Look with storage.read, then call mesh.scan; `storage.list` names the sets.")).toEqual(["mesh.scan", "storage.list"]);
+    expect(unknown("Propose rns.interface.upsert, or read projects/llama.cpp.md and node.toml.")).toEqual([]);
+    expect(unknown("rns.interface.*: a name; storage.*, mesh.* and storage.list.* are families.")).toEqual(["mesh.*", "storage.list.*"]);
   });
 });

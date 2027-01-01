@@ -111,7 +111,7 @@ Harness shorthand: S1/S2 = smoke.sh phases (`5e`, scenario `(8)` …); `n111:<fi
 |---|---|---|---|
 | L4-L4:openapi-ts | `ui:gen` (`gen-sse.mjs --check`; the `types.gen.ts` compare **returns silently** without the binary); CI `gen:types` + `git diff` of `src/lib/api` | C | A (`stale: <file>`) |
 | L1-L4:openapi-rust | seven node111 files and `fabric/json.rs` validate against `ui/test/contract.gen.ts` (each with its own validator port); `dashboard_auth` holds the route set both ways (N1; `UNROUTED` 39, `OUTSIDE_THE_CONTRACT` 9) and the digest to the yaml | I | A for a route (`the id: in the contract and not served`), B for a shape (`assert_schema` panic) |
-| L3-L4:tool-count-pin | `a111:daemon_tools`, `chat_loop` pin 17; the API README pin list is prose | C | B |
+| L3-L4:tool-count-pin | `chat_loop` holds `tests/fixtures/tools.json` to `tools::schemas()` (N11); no test counts the tools; the API README pin list is prose | C | A (the name) |
 | L4-L1:tapes | `ui:tapes` replays 11 recorded tapes; re-record only with `SMOKE_TAPES=1` in a namespace run | R | A (tape + frame); stale tapes stay green: D for drift |
 | L4-L4:budget | `check-budget.mjs` in `pnpm check` | C | A (names the chunk, not the module) |
 

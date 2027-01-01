@@ -14,8 +14,9 @@ from unittest import mock
 from t111 import changed
 from t111.changed import GitError, analyse, changed_paths, seams_for_path
 from t111.schema import load_map
+from t111.select import Selection, select
 
-from .helpers import RUN_PY
+from .helpers import RUN_PY, VERIFY
 from .test_lint import compose_map, make_tree
 
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
@@ -127,6 +128,26 @@ class Mapping(Repo):
                         ["verify/seams.toml"])
         self.assertEqual(found["unmapped"], [])
         self.assertEqual(len(found["map_touched"]), 3)
+
+
+class RealMap(unittest.TestCase):
+    """The repo's own map: an edited fixture selects the checks that read it."""
+
+    def test_an_agent_fixture_and_the_contract_select_what_holds_the_fixtures(self) -> None:
+        seam_map = load_map(VERIFY)
+        tests = "3-intelligence/crates/agent111/tests"
+        for path, want in (
+            (f"{tests}/fixtures/daemon/listNetworks.json", {"l4.ui.agent-fixtures", "l3.agent111.daemon_tools",
+                                                            "l3.agent111.layer6_tools", "l3.agent111.layer7_tools"}),
+            (f"{tests}/common/l8/storage.json", {"l4.ui.agent-fixtures", "l3.agent111.daemon_tools"}),
+            (f"{tests}/fixtures/tools.json", {"l4.ui.prompts", "l3.agent111.chat_loop"}),
+            ("4-interface/api/openapi.yaml", {"l4.ui.agent-fixtures"}),
+        ):
+            self.assertTrue((VERIFY.parent / path).is_file(), path)
+            found = analyse(seam_map, VERIFY.parent, [path], [])
+            self.assertEqual(found["unmapped"], [])
+            plan = select(seam_map, Selection(seams=tuple(found["seams"]), checks=tuple(found["checks"])))
+            self.assertLessEqual(want, {c.id for c in plan.checks}, path)
 
 
 class Git(Repo):

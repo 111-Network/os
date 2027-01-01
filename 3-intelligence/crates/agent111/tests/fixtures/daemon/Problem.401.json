@@ -1,0 +1,7 @@
+{
+ "type": "about:blank",
+ "title": "bearer token refused",
+ "status": 401,
+ "detail": "Bearer tokens are accepted only from the node itself, and only the daemon's own.",
+ "code": "unauthenticated"
+}

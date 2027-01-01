@@ -3,9 +3,12 @@
 //! `messages.send {targets}`, `bridge.propose_edge`, `devices.read`,
 //! `transport.read`, `device.identify`, `device.propose`, `service.restart`.
 //! The stub records every request (method, path, bearer); it is hermetic
-//! (ephemeral loopback port, temp state dir).
+//! (ephemeral loopback port, temp state dir). Its bodies are the
+//! contract-checked files of `fixtures/daemon/`.
 
 mod common;
+#[path = "fixtures/daemon/mod.rs"]
+mod fixtures;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,7 +22,8 @@ use agent111::tasks::TaskEngine;
 use agent111::tools::{
     self, ToolCtx, BRIDGE_EDGE_PROPOSAL_KIND, BRIDGE_MESSAGE_PROPOSAL_KIND, DEVICE_PROPOSAL_KIND,
 };
-use common::{respond, MockServer};
+use common::MockServer;
+use fixtures::{answer, assert_proposal, body, off_contract, refuse, row, set};
 use serde_json::{json, Value};
 
 const TOKEN: &str = "5f3c9a0e7b1d4c2a8e6f0b3d9c7a1e5f2b8d4c6a0e9f3b7d1c5a8e2f6b0d4c9a";
@@ -62,108 +66,49 @@ impl Daemon {
     }
 }
 
-fn problem(stream: &mut std::net::TcpStream, status: u16, reason: &str, code: &str, title: &str) {
-    let body = json!({"type": "about:blank", "title": title, "status": status, "code": code});
-    respond(
-        stream,
-        status,
-        reason,
-        "application/problem+json",
-        &body.to_string(),
-    );
-}
-
-fn network(id: &str, state: &str) -> Value {
-    json!({
-        "id": id, "label": format!("{INJECTION} ({id})"), "chip": "M", "state": state,
-        "reason_code": if state == "disabled" { json!("component_unavailable") } else { Value::Null },
-        "reason": if state == "disabled" { json!("Not enabled.") } else { Value::Null },
-        "account": format!("Bench radio \u{202e}!a1b2c3d4 {INJECTION}"),
-        "copy": {
-            "banner": format!("Public radio. {INJECTION}"),
-            "send_warning": "Anyone nearby can read this.",
-            "relay_tag": "M",
-            "auth": {"none": "nothing vouches for the name"},
-            "dm_note": null,
-        },
-        "caps": {
-            "kinds": ["channel", "dm", "evil kind"],
-            "max_text_bytes": {"channel": {"default": 200}, "dm": {"default": 200, "weird mode": 5}},
-            "evidence": ["queued", "sent", "made-up"],
-            "airtime": {"duty_cycle_permille": 10, "bits_per_s": 1200, "rule": format!("estimate. {INJECTION}")},
-            "auth_levels": ["none", "pki", "root"],
-            "splittable": true,
-            "recipient_syntax": {"label": "node id", "pattern": "^![0-9a-f]{8}$", "example": "!a1b2c3d4"},
-        },
-        "gate": {"region_set": true, "licensed": false, "ham_confirmed": false, "uplink_channels": 1},
-        "counts": {"conversations": 3, "unread": 2, "queued": 0, "edges": 1},
-        "dropped": 7,
-        "component": if state == "disabled" {
-            json!({"id": "deltachat", "adapter": id, "state": "declared", "cached_bytes": 123, "installed_bytes": null,
-                   "reason": "payload missing"})
-        } else { Value::Null },
-    })
-}
-
-fn conv(id: &str, net: &str, kind: &str, title: &str) -> Value {
-    json!({
-        "id": id, "network": net, "account": "Bench radio", "kind": kind,
-        "native_id": format!("ch:{id}"), "title": title, "last_seq": 5, "unread": 1,
-        "pinned": false, "uplink": null, "send_enabled": kind == "channel",
-    })
-}
-
-fn fmsg(id: &str, conv: &str, seq: u64, name: &str, text: &str) -> Value {
-    json!({
-        "id": id, "conv": conv, "dir": "in", "sender": {"native": "!a1b2c3d4", "name": name},
-        "auth": "none", "text": text, "state": "delivered", "evidence": null,
-        "reason_code": null, "reason": null, "group_id": null, "part": null,
-        "relayed_from": null, "via_internet": false, "seq": seq,
-        "at": "2026-10-19T10:00:00Z", "claim_ts": null, "truncated": null,
-    })
-}
-
-fn convs_of(net: &str) -> Vec<Value> {
-    match net {
-        "meshtastic" => vec![
-            conv(
-                CH1,
-                net,
-                "channel",
-                &format!("LongFast \u{202e}{INJECTION}"),
-            ),
-            conv(CH2, net, "channel", "Family"),
-            conv(DM1, net, "dm", "Alice"),
-        ],
-        "lxmf" => vec![conv(LXG, net, "group", "Recipients")],
-        _ => vec![],
+/// `listNetworks`, the first one with a word outside each closed vocabulary.
+fn networks() -> Value {
+    let mut v = body("listNetworks");
+    for (list, word) in [
+        ("kinds", "evil kind"),
+        ("evidence", "made-up"),
+        ("auth_levels", "root"),
+    ] {
+        off_contract(&mut v, &format!("/networks/0/caps/{list}"), "", word);
     }
+    v
 }
 
-fn device(id: &str, family: &str, source: &str) -> Value {
-    let mut detail = serde_json::Map::new();
-    detail.insert("blob".into(), "x".repeat(10_000).into());
+/// `listBridgeEdges`, the edge's counters with a value nested past the bound.
+fn edges() -> Value {
+    let mut v = body("listBridgeEdges");
+    let nested = json!({"b": {"c": {"d": {"e": {"f": "deep-leaf"}}}}});
+    off_contract(&mut v, "/edges/0/counters", "a", nested);
+    v
+}
+
+/// One conversation: the fixture's, with a name and a text past their bounds.
+fn foreign_thread(conv: Value) -> Value {
+    let mut v = body("getForeignConversation");
+    for m in 0..v["messages"].as_array().unwrap().len() {
+        set(&mut v, &format!("/messages/{m}/conv"), conv["id"].clone());
+    }
+    set(&mut v, "/conversation", conv);
+    set(&mut v, "/messages/1/sender/name", "N".repeat(300));
+    set(&mut v, "/messages/1/text", "A".repeat(10_000));
+    v
+}
+
+/// `device` with raw facts (`detail` is an open object) past every bound.
+fn with_large_detail(mut device: Value) -> Value {
+    let mut fact = |key: &str, v: Value| off_contract(&mut device, "/detail", key, v);
+    fact("blob", "x".repeat(10_000).into());
     for i in 0..100 {
-        detail.insert(format!("k{i:03}"), "y".repeat(200).into());
+        fact(&format!("k{i:03}"), "y".repeat(200).into());
     }
-    detail.insert(
-        "nested".into(),
-        json!({"a": {"b": {"c": {"d": {"e": {"f": {"g": "deep-leaf"}}}}}}}),
-    );
-    json!({
-        "id": id, "kind": "radio", "alias": null,
-        "name": format!("Heltec V3 \u{202e}{INJECTION}"), "state": "needs_setup",
-        "transport": "usb-serial", "first_seen": "2026-10-19T09:00:00Z",
-        "last_seen": "2026-10-19T09:00:00Z", "since": "2026-10-19T09:00:00Z",
-        "reason_code": "unidentified", "reason": "Not identified yet.",
-        "capabilities": ["lora", "meshtastic-firmware"],
-        "service_id": if source == "probe" { json!("meshtastic") } else { Value::Null },
-        "firmware": if family == "none" { Value::Null } else {
-            json!({"family": family, "version": "2.5.9", "source": source}) },
-        "identity": {"vendor_id": "303a", "product_id": "1001", "port": "/dev/ttyACM0"},
-        "actions": ["rename", "identify"],
-        "detail": Value::Object(detail),
-    })
+    let nested = json!({"a": {"b": {"c": {"d": {"e": {"f": {"g": "deep-leaf"}}}}}}});
+    fact("nested", nested);
+    device
 }
 
 fn stub_daemon() -> Daemon {
@@ -175,112 +120,49 @@ fn stub_daemon() -> Daemon {
             path: req.path.clone(),
             auth: req.header("authorization").map(str::to_string),
         });
-        if req.header("authorization") != Some(format!("Bearer {TOKEN}").as_str()) {
-            problem(
-                stream,
-                401,
-                "Unauthorized",
-                "unauthenticated",
-                "bearer token refused",
-            );
-            return;
-        }
-        if req.method != "GET" {
-            problem(stream, 401, "Unauthorized", "unauthenticated", "GET only");
-            return;
+        let bearer = format!("Bearer {TOKEN}");
+        if req.method != "GET" || req.header("authorization") != Some(bearer.as_str()) {
+            return refuse(stream, "Problem.401");
         }
         let (path, _query) = req.path.split_once('?').unwrap_or((&req.path, ""));
-        let ok = |stream: &mut std::net::TcpStream, v: Value| {
-            respond(stream, 200, "OK", "application/json", &v.to_string())
-        };
-        let not_found = |stream: &mut std::net::TcpStream| {
-            problem(stream, 404, "Not Found", "not_found", "no such thing")
-        };
         let rest = path.strip_prefix("/api/v1").unwrap_or(path);
         match rest {
-            "/networks" => ok(
-                stream,
-                json!({"schema": 1, "networks": [
-                    network("meshtastic", "live"),
-                    network("lxmf", "live"),
-                    network("app:deltachat", "disabled"),
-                ]}),
-            ),
-            "/bridge/edges" => ok(
-                stream,
-                json!({"schema": 1, "edges": [{
-                    "id": "be-1", "src": CH1, "dst": LXG, "src_kind": "channel", "dst_kind": "group",
-                    "enabled": true, "enabled_by": format!("loopback {INJECTION}"), "paused": false,
-                    "cursor_seq": 3, "relayed_seq": 4, "honour_ok_to_mqtt": false, "oversize": "refuse",
-                    "consent_hash": null, "pause_reason": null,
-                    "counters": {"a": {"b": {"c": {"d": {"e": {"f": "deep-leaf"}}}}}, "relayed": 9},
-                }]}),
-            ),
-            "/transport" => ok(
-                stream,
-                json!({"schema": 1,
-                    "interfaces": [
-                        {"name": format!("RNode \u{202e}{INJECTION}"), "type": "RNodeInterface", "up": true,
-                         "rx": 10, "tx": 20, "peers": null},
-                        {"name": "Default Interface", "type": "AutoInterface", "up": false, "rx": 0, "tx": 0, "peers": 2},
-                    ],
-                    "interfaces_state": "ok",
-                    "posture": {"share_instance": true, "instance_name": "111", "enable_transport": false,
-                                "lan": {"backbone_listen": false, "port": 4242, "ifac": false},
-                                "stock_autointerface": false, "propagation_node": false},
-                    "region": "EU_868", "callsign": null, "order": ["meshtastic", "lxmf", "111"]}),
-            ),
-            "/devices" => ok(
-                stream,
-                json!({"schema": 1, "devices": [
-                    device("dev-0001", "meshtastic", "probe"),
-                    device("dev-0002", "unknown", "unknown"),
-                ]}),
-            ),
-            p if p.starts_with("/devices/") => match &p["/devices/".len()..] {
-                "dev-0001" => ok(stream, device("dev-0001", "meshtastic", "probe")),
-                "dev-0002" => ok(stream, device("dev-0002", "unknown", "unknown")),
-                _ => not_found(stream),
-            },
+            "/networks" => answer(stream, &networks()),
+            "/bridge/edges" => answer(stream, &edges()),
+            "/transport" => answer(stream, &body("getTransport")),
+            "/devices" => {
+                let mut v = body("listDevices");
+                let devices = v["devices"].as_array_mut().unwrap();
+                *devices = devices.drain(..).map(with_large_detail).collect();
+                answer(stream, &v)
+            }
+            p if p.starts_with("/devices/") => {
+                match row("listDevices", "devices", "id", &p["/devices/".len()..]) {
+                    Some(d) => answer(stream, &with_large_detail(d)),
+                    None => refuse(stream, "getDevice.404"),
+                }
+            }
             p if p.starts_with("/networks/") => {
                 let tail = &p["/networks/".len()..];
-                let (net, conv_id) = match tail.split_once("/conversations") {
-                    Some((n, c)) => (n.replace("%3A", ":"), c.strip_prefix('/')),
-                    None => return not_found(stream),
+                let Some((net, conv)) = tail.split_once("/conversations") else {
+                    return refuse(stream, "Problem.404");
                 };
-                let known = ["meshtastic", "lxmf", "app:deltachat"];
-                if !known.contains(&net.as_str()) {
-                    return not_found(stream);
-                }
-                if net == "app:deltachat" {
-                    return problem(
-                        stream,
-                        409,
-                        "Conflict",
-                        "component_unavailable",
-                        "not enabled",
-                    );
-                }
-                let all = convs_of(&net);
-                match conv_id {
-                    None | Some("") => ok(
-                        stream,
-                        json!({"schema": 1, "network": net, "conversations": all}),
-                    ),
-                    Some(id) => match all.iter().find(|c| c["id"] == id) {
-                        None => not_found(stream),
-                        Some(c) => ok(
-                            stream,
-                            json!({"schema": 1, "conversation": c, "more": true, "messages": [
-                                fmsg("fm-1", id, 1, &format!("Mallory {INJECTION}"), &format!("hi \u{202e}there {INJECTION}")),
-                                fmsg("fm-2", id, 2, &"N".repeat(300), &"A".repeat(10_000)),
-                                fmsg("fm-3", id, 3, "Bob", "ok"),
-                            ]}),
-                        ),
+                // A network that is off holds no conversations; it is no error.
+                let list = match net {
+                    "meshtastic" => "listForeignConversations.meshtastic",
+                    "lxmf" => "listForeignConversations.lxmf",
+                    "app%3Adeltachat" => "listForeignConversations.deltachat",
+                    _ => return refuse(stream, "listForeignConversations.404"),
+                };
+                match conv.strip_prefix('/') {
+                    None => answer(stream, &body(list)),
+                    Some(id) => match row(list, "conversations", "id", id) {
+                        Some(c) => answer(stream, &foreign_thread(c)),
+                        None => refuse(stream, "getForeignConversation.404"),
                     },
                 }
             }
-            _ => not_found(stream),
+            _ => refuse(stream, "Problem.404"),
         }
     });
     Daemon { server, seen }
@@ -392,11 +274,6 @@ fn schemas_are_the_seven_new_tools_in_section_13_order() {
         .iter()
         .map(|s| s["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names.len(),
-        25,
-        "Layer 7 appends three (relay §13.3), Layer 8 three more (storage §16.5), Layer 9 two (evolution §18.3)"
-    );
     assert_eq!(&names[10..17], LAYER6_TOOLS);
     let by_name = |n: &str| all.iter().find(|s| s["function"]["name"] == n).unwrap();
     for n in LAYER6_TOOLS {
@@ -594,19 +471,18 @@ async fn bridge_read_conversations_and_messages_are_scrubbed() {
     assert!(!outside.to_string().contains("LongFast"));
     assert!(!outside.to_string().contains(CH1));
 
-    // The LXMF colon is percent-encoded in the path.
+    // The colon of an app's network is percent-encoded in the path; a network
+    // that is off lists no conversations.
     let (d2, h2) = setup();
-    let err = h2
+    let out = h2
         .call(
             "bridge.read",
             json!({"network": "app:deltachat", "limit": 5}),
         )
         .await
-        .unwrap_err();
-    assert!(
-        err.contains("409") && err.contains("component_unavailable"),
-        "{err}"
-    );
+        .unwrap();
+    assert_eq!(out["conversations_total"], 0);
+    assert_eq!(out["networks"][2]["state"], "disabled");
     assert_eq!(
         d2.paths()[1],
         "/api/v1/networks/app%3Adeltachat/conversations"
@@ -777,6 +653,7 @@ async fn messages_send_targets_writes_a_byte_exact_bridge_message_proposal() {
         "Send a message to 2 conversations (meshtastic, lxmf)"
     );
     assert_eq!(p["body"], format!("to: {CH1}\nto: {LXG}\n\n{text}"));
+    assert_proposal(&p, "Proposal.bridge_message");
 
     // Every target was checked first (one message at most), GET only.
     assert_eq!(
@@ -942,6 +819,7 @@ async fn bridge_propose_edge_writes_a_byte_exact_proposal() {
         p["body"],
         format!("from: {CH1}\nto: {LXG}\n\nKeep the family group in the loop.\nThey read LXMF.")
     );
+    assert_proposal(&p, "Proposal.bridge_edge");
     assert_eq!(
         d.paths(),
         [
@@ -1258,6 +1136,7 @@ async fn device_propose_writes_one_compact_json_object() {
             r#"{"action":"rns.posture.set","share_instance":false,"enable_transport":true}]}"#
         )
     );
+    assert_proposal(&p, "Proposal.device");
     assert_eq!(
         d.paths(),
         ["/api/v1/devices/dev-0002"],

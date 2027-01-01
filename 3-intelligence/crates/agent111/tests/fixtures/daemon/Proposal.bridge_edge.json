@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "id": "prop-18ab00000000000b-0001",
+ "node_id": "1111111111111111111111111111111111111111111111111111111111111111",
+ "task_id": null,
+ "kind": "bridge_edge",
+ "title": "Relay messages from fc-11 to fc-21",
+ "body": "from: fc-11\nto: fc-21\n\nKeep the family group in the loop.\nThey read LXMF.",
+ "created_at": "2026-10-14T10:00:00.123456789Z"
+}

@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "id": "prop-18ab000000000005-0001",
+ "node_id": "1111111111111111111111111111111111111111111111111111111111111111",
+ "task_id": "task-18ab000000000003-0000",
+ "kind": "patch",
+ "title": "patch: fix heartbeat",
+ "body": "FAKE-OPENCODE-PATCH: retry the heartbeat loop with backoff\n\nplain stdout line, not JSON\n\n---\nopencode work dir: /WORK\n",
+ "created_at": "2026-10-14T10:00:00.123456789Z"
+}

@@ -769,24 +769,28 @@ gap = ""
 id = "L3-L4:prompts-tools"
 status = "built"
 spec = ["4-interface/README.md §8"]
-a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs"] }
+a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs", "3-intelligence/crates/agent111/tests/fixtures/tools.json"] }
 b = { layer = 4, files = ["4-interface/ui/src/lib/prompts.ts"] }
 read_first = "b"
 symptom = "a hand-off prompt names a tool the agent lacks; the agent answers 'I cannot'"
-gap = "ui:prompts runs on the mock; nothing checks that a prompt's tool exists in tools.rs (N11)."
+gap = "Names only: every tool and action a prompt names is held to the agent's list (tests/fixtures/tools.json); no check has a model follow a hand-off prompt."
 
 [[seam]]
 id = "L3-L4:proposals-fs"
 status = "built"
 spec = ["4-interface/README.md §10", "3-intelligence/README.md Contracts"]
-a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tasks.rs", "3-intelligence/crates/agent111/src/store.rs"] }
+a = { layer = 3, files = [
+  "3-intelligence/crates/agent111/src/tasks.rs",
+  "3-intelligence/crates/agent111/src/store.rs",
+  "3-intelligence/crates/agent111/tests/fixtures/daemon/",
+] }
 b = { layer = 4, files = [
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/proposals.rs",
   "4-interface/ui/src/views/agent/proposal-body.tsx",
 ] }
 read_first = "a"
 symptom = "proposals vanish or mis-render: 502 upstream_error, a kind skipped in the list"
-gap = "The agent's proposal kinds, the daemon's KINDS[9] and the yaml enum are pinned by hand on each side (N2 adds the kind pin)."
+gap = "l4.ui.agent-fixtures holds the kinds the agent writes to the daemon's KINDS and the yaml enum, and one file of each kind to the contract; from a real agent the daemon takes only a diagnose (S1 5f), a message (the three-node S1, phase 12) and a bridge_edge (G1 13b)."
 
 [[seam]]
 id = "L3-L4:task-route"
@@ -802,18 +806,27 @@ gap = ""
 id = "L3-L4:tool-count-pin"
 status = "built"
 spec = ["4-interface/api/README.md"]
-a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs", "3-intelligence/crates/agent111/tests/chat_loop.rs"] }
+a = { layer = 3, files = [
+  "3-intelligence/crates/agent111/src/tools.rs",
+  "3-intelligence/crates/agent111/tests/chat_loop.rs",
+  "3-intelligence/crates/agent111/tests/fixtures/tools.json",
+] }
 b = { layer = 4, files = ["4-interface/api/README.md"] }
 read_first = "a"
 symptom = "a test goes red after a tool is added"
-gap = "The pin in chat_loop (17 tools) is static and the API README pin list is prose; the count lives in three places."
+gap = "Static: chat_loop holds tests/fixtures/tools.json to tools::schemas(), and no test counts the tools; the API README's pin list is prose that nothing reads."
 
 [[seam]]
 id = "L3-L5:daemon-tools"
 status = "built"
 spec = ["3-intelligence/README.md Layer 5 amendments", "5-messaging/README.md §17"]
-a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs"] }
+a = { layer = 3, files = [
+  "3-intelligence/crates/agent111/src/tools.rs",
+  "3-intelligence/crates/agent111/tests/fixtures/daemon/",
+  "3-intelligence/crates/agent111/tests/common/l8/",
+] }
 b = { layer = 5, files = [
+  "4-interface/api/openapi.yaml",
   "1-bootstrap/crates/node111/src/daemon/fabric/proposal.rs",
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/messages.rs",
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/contacts.rs",
@@ -821,14 +834,18 @@ b = { layer = 5, files = [
   "1-bootstrap/crates/node111/src/daemon/dashboard/api_v1/nearby.rs",
 ] }
 read_first = "b"
-symptom = "the agent cannot read mesh state or sends on its own; the count pin of 5 tools in daemon_tools.rs"
-gap = "agent111's stub daemon is hand-typed JSON never validated against the contract: a renamed contract field leaves the agent side green (N2)."
+symptom = "the agent cannot read mesh state or sends on its own; a body in tests/fixtures/daemon/ has left the contract"
+gap = "The real agent calls Layer 5's five tools on a healthy mesh (the three-node S1, phase 12); every refusal, bound and hostile text is proved on the stub daemon alone, whose files l4.ui.agent-fixtures holds to the contract."
 
 [[seam]]
 id = "L3-L6:l6-tools"
 status = "built"
 spec = ["3-intelligence/README.md Layer 6 tools", "6-transport/README.md §13"]
-a = { layer = 3, files = ["3-intelligence/crates/agent111/tests/layer6_tools.rs", "3-intelligence/crates/agent111/src/tools.rs"] }
+a = { layer = 3, files = [
+  "3-intelligence/crates/agent111/tests/layer6_tools.rs",
+  "3-intelligence/crates/agent111/src/tools.rs",
+  "3-intelligence/crates/agent111/tests/fixtures/daemon/",
+] }
 b = { layer = 6, files = [
   "1-bootstrap/crates/node111/src/daemon/fabric/proposal.rs",
   "1-bootstrap/crates/node111/src/daemon/bridge/core.rs",
@@ -842,11 +859,11 @@ gap = "G1 13b: the real agent calls bridge.read and bridge.propose_edge; device.
 id = "L3-L7:l7-tools"
 status = "built"
 spec = ["3-intelligence/README.md Layer 7 tools", "7-relay/README.md §13.3"]
-a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs"] }
+a = { layer = 3, files = ["3-intelligence/crates/agent111/src/tools.rs", "3-intelligence/crates/agent111/tests/fixtures/daemon/"] }
 b = { layer = 7, files = ["1-bootstrap/crates/node111/src/daemon/relay/mod.rs"] }
 read_first = "a"
-symptom = "the tool-count pin moves: the agent offers 25 tools (17, then presence.read, gateway.read, relay.propose of Layer 7, then storage.read, encyclopedia.search, storage.propose of Layer 8, then incident.read, service.log of Layer 9)"
-gap = "Rows A1, D2 and D10 landed: the agent's three Layer 7 tools (A/src/tools.rs) read GET /nearby's 111 source and GET /relay, both routed by the daemon now; layer7_tools still runs them against a hand-typed stub daemon (F), and no test drives the real daemon's routes from the agent."
+symptom = "presence.read or gateway.read answers 'unusable body'; a 111 node or a paired hub is missing from what the agent says; a relay proposal is refused on accept"
+gap = "The agent's three Layer 7 tools (A/src/tools.rs) read GET /nearby's 111 source and GET /relay; layer7_tools runs them against a stub daemon that answers contract-checked files (F), and no test drives the real daemon's routes from the agent."
 
 [[seam]]
 id = "L3-L7:offload"

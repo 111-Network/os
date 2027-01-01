@@ -19,7 +19,6 @@ keep what is right, finish it. An item that lands deletes its files here in the 
 | `L9-D23` | Tier-1 diagnosis | `e234aa7` | built; review not done |
 | `L9-D16` | Folding the witness files of a dead process | `e234aa7` | author's pass cut |
 | `L9-A8` | Three bridge actions in `device.propose` | `06384ad` | finished (2027-01-01), reviewed without a finding; lands with or after Layer 9 D30 |
-| `LX-N2-N11` | Agent fixtures held to the contract; prompts name real tools | `a8397f3` | author's pass cut near the end |
 
 No security finding is here: this repository is public, and a finding appears with its landed fix (`plan/cross-layer/security.md`). None is open
 (2026-12-26).

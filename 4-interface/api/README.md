@@ -142,6 +142,8 @@ the `x-sse-events` map) into `ui/src/lib/api/types.gen.ts` — never hand-edited
        (`ui/src/views/agent`, preformatted rendering for the two bridge kinds), and the agent's proposal writer.
     2. Agent tool count 10 → 17: `3-intelligence/crates/agent111/tests/daemon_tools.rs` and `tests/chat_loop.rs` (`names.len()`
        at `:306` and the request's `tools` length at `:308`, plus the `DAEMON_TOOLS` list), plus `src/tools.rs` schemas and dispatch.
+       *(as built since 2027-01-01, test row N11: no test counts the tools; `tests/fixtures/tools.json` is held to `tools::schemas()`, and
+       `UPDATE_TOOLS_JSON=1` on `chat_loop` rewrites it when a tool or an action is added.)*
     3. `pnpm gen:types` (regenerates `types.gen.ts`, `sse.gen.ts` and `test/contract.gen.ts` in one step), then
        `node scripts/gen-sse.mjs --check` (fails when any generated file is stale). New enum tuples and aliases are listed in
        `scripts/gen-sse.mjs` (`ALIASES`, `ENUMS`).

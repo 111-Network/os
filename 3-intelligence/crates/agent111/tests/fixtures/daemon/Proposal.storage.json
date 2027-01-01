@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "id": "prop-18ab000000000007-0001",
+ "node_id": "1111111111111111111111111111111111111111111111111111111111111111",
+ "task_id": null,
+ "kind": "storage",
+ "title": "Storage change: quota.set",
+ "body": "{\"why\":\"The agent's state is full.\",\"actions\":[{\"action\":\"quota.set\",\"class\":\"keep\",\"bytes\":3000000000}]}",
+ "created_at": "2026-10-14T10:00:00.123456789Z"
+}

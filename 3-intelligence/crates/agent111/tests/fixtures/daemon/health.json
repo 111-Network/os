@@ -1,0 +1,10 @@
+{
+ "schema": 1,
+ "status": "ok",
+ "components": {
+  "identity": true,
+  "kb": true,
+  "transport": "alive",
+  "updater_idle": true
+ }
+}

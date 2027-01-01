@@ -1,0 +1,77 @@
+{
+ "schema": 1,
+ "links": [
+  {
+   "id": "tcp-lan",
+   "kind": "tcp-lan",
+   "state": "up",
+   "peers": 2,
+   "detail": null,
+   "profile": {
+    "mtu_bytes": 65535,
+    "framing": "stream",
+    "reliable": true,
+    "broadcast": false,
+    "cost_class": "bulk",
+    "airtime": null
+   }
+  }
+ ],
+ "hub": {
+  "enrolled": true,
+  "connected": true,
+  "reachable": true,
+  "cursor": 42,
+  "node_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "address": "192.168.1.20:11190",
+  "members": 0,
+  "offer_active": false
+ },
+ "custody": {
+  "count": 0,
+  "bytes": 0
+ },
+ "store": {
+  "open": true,
+  "used": 81920,
+  "watermark": 1073741824,
+  "store_full": false,
+  "restore_pending": false
+ },
+ "settings": {
+  "hub_role": false,
+  "listen_lan": true,
+  "custody_opt_in": false,
+  "quotas": {
+   "kb": null,
+   "update": null,
+   "patch": null,
+   "sync": null,
+   "object": null,
+   "custody": 104857600,
+   "foreign": null,
+   "transit": null
+  }
+ },
+ "counters": {
+  "dropped": 0,
+  "stale": 0,
+  "refused_requests": 0,
+  "retransmits": 0,
+  "inferred_lost": 0,
+  "max_outstanding": 0,
+  "regressed": 0,
+  "piggybacked": 0,
+  "items_pushed": 0,
+  "items_received": 0,
+  "conflicts": 0,
+  "errors": 0
+ },
+ "unconsumed": {
+  "agent_op": 0,
+  "kb": 0,
+  "update": 0,
+  "patch": 0,
+  "sync": 0
+ }
+}
