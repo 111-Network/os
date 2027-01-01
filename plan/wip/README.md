@@ -13,13 +13,12 @@ keep what is right, finish it. An item that lands deletes its files here in the 
 | `fix-oldcopy` | An update after a second `111 install` can put weeks-old stores back | none | not started, no patch: the finding with its direction is `fix-oldcopy.findings.json` |
 | `lab-S3` | Lab scenarios S3, S4, S6, S7 and their library | `0e098c8` | S6 and S2 green; S3 can run again (`fix-carrier` landed on 2026-12-26), S7 waits for `fix-floor` |
 | `L8-D18` | The integrity check after an unclean stop | `e234aa7` | built, reviewed (5 low, in the findings file); fix pass not started |
-| `L8-L9` | The installer asks the home hub first | `939cc61` | built, reviewed (findings file); fix pass not started |
 | `L8-D33` | The first copy of a dataset from its upstream | `e234aa7` | built, reviewed (4 low); fix pass begun in the last commit |
 | `L8-D40` | The on-demand components runtime | `e234aa7` | built, reviewed (1 low); fix pass begun |
 | `L9-D20` | The write-ahead journal of a repair | `e234aa7` | built, reviewed (findings file); fix pass not started |
 | `L9-D23` | Tier-1 diagnosis | `e234aa7` | built; review not done |
 | `L9-D16` | Folding the witness files of a dead process | `e234aa7` | author's pass cut |
-| `L9-A8` | Three bridge actions in `device.propose` | `e234aa7` | author's pass cut |
+| `L9-A8` | Three bridge actions in `device.propose` | `06384ad` | finished (2027-01-01), reviewed without a finding; lands with or after Layer 9 D30 |
 | `LX-N1` | Contract routes, both directions | `7827b73` | author's pass cut early |
 | `LX-N2-N11` | Agent fixtures held to the contract; prompts name real tools | `a8397f3` | author's pass cut near the end |
 

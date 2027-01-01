@@ -60,3 +60,5 @@ Kept by the lead; a line goes when the row it names has taken it. `$SP` is a scr
 - D25 owner question: §5.5's tuple (st_dev, st_ino) on USB FAT/exFAT: untouched 90 GB file may 404 and be re-read after a replug.
 - opschats → L9 D36/D42: `Fabric::cancel` accepts an op and sends an empty body: define withdrawal. `since_seq` with > 4096 newer messages starts at the oldest of the newest 4,096, not as the contract says (own row?).
 - U4/U3: Send panel reads heal.fixes.send only when it opens; `Draft.issue_url` shown nowhere.
+- L8 L9 → after `fix-oldcopy`: the updater's request to the home hub still goes through a proxy the environment names (`util/http.rs` `Fetcher::for_lan` is the way); a second `111 install` writes a fresh receipt, so the notices and sources of `--components` payloads that are still cached are lost: carry them over.
+- L9 A8 (finished, reviewed without a finding, `L9-A8.patch`) lands with or after L9 D30: until then `111d` refuses the three actions, and a proposal nobody can accept would be filed. D30 also updates the UI's mock (`4-interface/ui/src/lib/api/mock/index.ts`), K7 the "Daemon reads" cell of `device.propose`.

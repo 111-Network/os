@@ -586,6 +586,13 @@ pub fn saved_names(fabric_dir: &Path, id: &NodeId) -> Option<bool> {
     Some(hub || salvage_pairs(&text).contains(id))
 }
 
+/// The home hub that `text`, a settings file, names, judged as [`load`] judges the whole file for a
+/// daemon in production. For the root installer, which runs without the daemon (Layer 8 §11.3):
+/// nothing is moved aside or salvaged. The error may repeat what the file holds.
+pub fn home_hub_in(text: &str) -> Result<Option<HomeHub>, String> {
+    Ok(decode(text, true)?.fabric.home_hub)
+}
+
 /// Load `fabric/settings` (see the module doc for defaults and failures).
 pub fn load(fabric_dir: &Path, hub_default: bool, refuse_loopback: bool) -> Loaded {
     let p = path(fabric_dir);

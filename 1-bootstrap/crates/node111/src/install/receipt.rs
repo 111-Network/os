@@ -53,6 +53,22 @@ pub struct InstallNotice {
     /// Lowercase hex SHA-256 of the notice text (the same hash `enable`
     /// asks the user to acknowledge for a component).
     pub hash: String,
+    /// Where the payload came from (Layer 8 §11.3), written once its bytes are
+    /// in the cache; not written at all without one. `default`: receipts
+    /// written before Layer 8 name none and must still parse, and a release
+    /// before it reads past the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PayloadSource>,
+}
+
+/// The origin of a payload, with the bytes that is said of: another pin of the
+/// same program may come from somewhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadSource {
+    /// The home hub's origin or the pinned upstream URL, as the notice names it.
+    pub origin: String,
+    /// Lowercase hex SHA-256 of the payload.
+    pub sha256: String,
 }
 
 impl Receipt {
@@ -137,11 +153,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("receipt.json");
         let mut r = Receipt::new("2026.10.19");
-        r.notices.push(InstallNotice {
+        let rns = InstallNotice {
             program: "Reticulum (rns)".into(),
             license: "LicenseRef-Reticulum".into(),
             url: "https://example.org/LICENSE".into(),
             hash: "a".repeat(64),
+            source: None,
+        };
+        r.notices.push(rns.clone());
+        r.write(&p).unwrap();
+        assert_eq!(Receipt::read(&p).unwrap().unwrap().notices, r.notices);
+        // with no source to name the file is the one a release before Layer 8 wrote
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("source"));
+
+        r.notices.push(InstallNotice {
+            source: Some(PayloadSource {
+                origin: "https://example.org/dl/x".into(),
+                sha256: "b".repeat(64),
+            }),
+            ..rns
         });
         r.write(&p).unwrap();
         assert_eq!(Receipt::read(&p).unwrap().unwrap().notices, r.notices);

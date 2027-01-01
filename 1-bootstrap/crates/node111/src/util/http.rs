@@ -265,12 +265,28 @@ impl Fetcher {
     /// (a larger body is a hard error, not a truncation). No [`HttpException`]:
     /// `http://` passes only to a loopback IP literal.
     pub fn new(timeout: Duration, max_bytes: u64) -> anyhow::Result<Self> {
+        Self::built(timeout, timeout, ureq::Proxy::try_from_env(), max_bytes)
+    }
+
+    /// [`Fetcher::new`] for a host on the LAN: it is asked straight, past any proxy the
+    /// environment names, and has `connect` of the `timeout` to take the connection.
+    pub fn for_lan(connect: Duration, timeout: Duration, max_bytes: u64) -> anyhow::Result<Self> {
+        Self::built(connect, timeout, None, max_bytes)
+    }
+
+    fn built(
+        connect: Duration,
+        timeout: Duration,
+        proxy: Option<ureq::Proxy>,
+        max_bytes: u64,
+    ) -> anyhow::Result<Self> {
         let tls = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::WebPki)
             .build();
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
-            .timeout_connect(Some(timeout))
+            .proxy(proxy)
+            .timeout_connect(Some(connect))
             .timeout_global(Some(timeout))
             .build();
         Ok(Fetcher {

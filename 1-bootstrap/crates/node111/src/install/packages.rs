@@ -29,11 +29,32 @@
 //! install here (`Payload::Unavailable`: no build for this machine, or not in
 //! this release, e.g. SimpleX) is skipped quietly, notice included: nothing is
 //! downloaded for it.
+//!
+//! **Where a binary comes from (Layer 8 §11.3).** The origins of a pin are, in
+//! order, the home hub's origin and the pinned upstream URL
+//! ([`PayloadFetcher::fetch_pin`]), each asked at most once. No daemon has to
+//! run: the hub is the one `fabric/settings` names ([`home_hub_origin`]), and a
+//! node with no home hub asks the upstream alone. What a hub sends counts only
+//! by the size and SHA-256 this signed binary pins, so it can delay an install,
+//! for a bounded time ([`hub_bound`]), and never change one. The notice names
+//! the origins before the download; its record in the receipt names the one the
+//! bytes came from, once they are in the cache, and which bytes those were
+//! ([`InstallNotice::source`]); after a download that failed it names none.
+//! [`fetch_components`] writes the receipt as it goes, so a run cut short loses
+//! neither. Enabling a component stays offline: there is no runtime fetch.
 
 use super::context::InstallContext;
-use super::receipt::{InstallNotice, Receipt};
+use super::receipt::{InstallNotice, PayloadSource, Receipt};
 use crate::daemon::components::manifest::{url_file_name, Component, Payload};
+use crate::daemon::fabric::{settings, FABRIC_DIR};
+use crate::daemon::updater::fetch::Origin;
+use crate::util::fs::{fd_path, open_dir_nofollow, read_regular};
+use crate::util::http::{Fetcher, HttpException};
+use anyhow::Context;
+use std::cell::Cell;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -250,16 +271,173 @@ pub fn record_cache_hashes(cache_root: &Path, receipt: &mut Receipt) -> anyhow::
 
 /// Where the installer gets a pinned binary payload (the HTTPS [`Fetcher`];
 /// tests pass a fake).
-///
-/// [`Fetcher`]: crate::util::http::Fetcher
 pub trait PayloadFetcher {
     fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>>;
+
+    /// One file of the home hub's origin, at most `size` bytes of it, within
+    /// [`hub_bound`].
+    fn fetch_hub(&self, url: &str, size: u64) -> anyhow::Result<Vec<u8>> {
+        // a hub that is away costs HUB_CONNECT, not the bound of a whole body
+        Fetcher::for_lan(HUB_CONNECT, hub_bound(size), size)?
+            .allowing_http(HttpException::HomeHubOrigin)
+            .get(url)
+    }
+
+    /// The bytes a pin names, size and SHA-256 proven, from the first of its
+    /// origins that has them (Layer 8 §11.3): here the upstream URL alone, the
+    /// home hub's before it in the list [`cache_components`] and
+    /// [`fetch_components`] ask through.
+    fn fetch_pin(&self, sha256: &str, size: u64, upstream_url: &str) -> anyhow::Result<Fetched> {
+        let bytes = self.fetch(upstream_url)?;
+        Ok(Fetched {
+            bytes: pinned(bytes, sha256, size).with_context(|| upstream_url.to_string())?,
+            source: upstream_url.to_string(),
+            passed_over: None,
+        })
+    }
 }
 
-impl PayloadFetcher for crate::util::http::Fetcher {
+impl PayloadFetcher for Fetcher {
     fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
         self.get(url)
     }
+}
+
+/// The bytes of a pin and where they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub bytes: Vec<u8>,
+    /// The origin, as the notice and the receipt name it.
+    pub source: String,
+    /// Why the home hub, asked first, is not that origin.
+    pub passed_over: Option<String>,
+}
+
+/// `bytes` if they are the ones a pin names.
+fn pinned(bytes: Vec<u8>, sha256: &str, size: u64) -> anyhow::Result<Vec<u8>> {
+    let len = bytes.len();
+    anyhow::ensure!(len as u64 == size, "{len} bytes, the pin says {size}");
+    anyhow::ensure!(
+        crate::util::hash::sha256_bytes(&bytes) == sha256,
+        "sha256 does not match its pin"
+    );
+    Ok(bytes)
+}
+
+/// The longest wait for the home hub to take a connection.
+const HUB_CONNECT: Duration = Duration::from_secs(3);
+
+/// What a request to the home hub may take whatever the payload's size.
+const HUB_ANSWER: Duration = Duration::from_secs(10);
+
+/// The slowest home hub worth waiting for, bytes per second.
+const HUB_FLOOR_RATE: u64 = 512 * 1024;
+
+/// The longest one request for `size` bytes may hold up the upstream URL: 61 s
+/// for the 26.8 MB Delta Chat core.
+pub fn hub_bound(size: u64) -> Duration {
+    HUB_ANSWER + Duration::from_secs(size / HUB_FLOOR_RATE)
+}
+
+/// The home hub's `origin_base` (Layer 7 §9.1 S4), `http://<hub
+/// host>:11180/origin/v1/`, as `fabric/settings` under the node root names it;
+/// `None` with no home hub, or one without an address.
+///
+/// The installer is root and that file is node111's to write: it is read
+/// bounded, through no link, and all that is taken from it is the IP address
+/// the daemon itself would dial as its hub, if it takes the file at all
+/// ([`settings::home_hub_in`]). An error repeats nothing of the text.
+pub fn home_hub_origin(root: &Path) -> anyhow::Result<Option<String>> {
+    let dir = match open_dir_nofollow(&root.join(FABRIC_DIR)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        dir => dir.context("fabric/settings cannot be read")?,
+    };
+    let inside = fd_path(&dir);
+    // without /proc nothing is found in there, which does not mean there is no such file
+    let reached = inside.metadata();
+    reached.context("fabric/settings cannot be read (is /proc mounted?)")?;
+    let read = read_regular(&inside.join(settings::SETTINGS_FILE), settings::MAX_FILE);
+    let bytes = match read {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        read => read.context("fabric/settings cannot be read")?.0,
+    };
+    let text = std::str::from_utf8(&bytes).ok();
+    let hub = text.and_then(|t| settings::home_hub_in(t).ok());
+    let hub = hub.context("fabric/settings is not a file the daemon would take")?;
+    let address = hub.and_then(|h| h.address);
+    let origin = address.and_then(|a| Origin::home_hub(&a.ip().to_string()));
+    Ok(origin.map(|o| o.label()))
+}
+
+/// The origins of a pin, in order (Layer 8 §11.3): the home hub's, then the
+/// pinned upstream URL. Each is asked once per pin, and a hub that gave no
+/// answer in its time is not asked again in this run.
+struct OriginList<'a> {
+    hub: Option<String>,
+    hub_away: Cell<bool>,
+    upstream: &'a dyn PayloadFetcher,
+}
+
+impl OriginList<'_> {
+    fn hub_source(base: &str) -> String {
+        format!("your home hub ({base})")
+    }
+
+    /// What a download will ask, as its notice says before it starts.
+    fn plan(&self, upstream_url: &str) -> String {
+        match &self.hub {
+            Some(base) => format!("{}, or else {upstream_url}", Self::hub_source(base)),
+            None => upstream_url.to_string(),
+        }
+    }
+}
+
+impl PayloadFetcher for OriginList<'_> {
+    fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        self.upstream.fetch(url)
+    }
+
+    fn fetch_pin(&self, sha256: &str, size: u64, upstream_url: &str) -> anyhow::Result<Fetched> {
+        let Some(base) = &self.hub else {
+            return self.upstream.fetch_pin(sha256, size, upstream_url);
+        };
+        let missed = if self.hub_away.get() {
+            "your home hub gave no answer before".to_string()
+        } else {
+            let got = self
+                .upstream
+                .fetch_hub(&format!("{base}blob/{sha256}"), size);
+            match got.and_then(|b| pinned(b, sha256, size)) {
+                Ok(bytes) => {
+                    return Ok(Fetched {
+                        bytes,
+                        source: Self::hub_source(base),
+                        passed_over: None,
+                    })
+                }
+                Err(e) => {
+                    self.hub_away.set(no_answer(&e));
+                    format!("your home hub did not serve it: {e:#}")
+                }
+            }
+        };
+        match self.upstream.fetch_pin(sha256, size, upstream_url) {
+            Ok(f) => Ok(Fetched {
+                passed_over: Some(missed),
+                ..f
+            }),
+            Err(e) => Err(e.context(missed)),
+        }
+    }
+}
+
+/// Whether `err` (from [`PayloadFetcher::fetch_hub`]) says the hub was not
+/// there or not in time, rather than that it answered with something else than
+/// the payload.
+fn no_answer(err: &anyhow::Error) -> bool {
+    use ureq::Error::{BodyExceedsLimit, StatusCode};
+    let of_the_request = err.chain().find_map(|e| e.downcast_ref::<ureq::Error>());
+    of_the_request.is_some_and(|e| !matches!(e, StatusCode(_) | BodyExceedsLimit(_)))
 }
 
 /// One third-party notice line: the program, its licence, where to read it,
@@ -270,34 +448,60 @@ pub struct Notice {
     pub license: String,
     pub url: String,
     pub text: String,
+    /// The origins the payload is asked from, when this run downloads one: not
+    /// part of the text a human acknowledges at enable, nor of its hash.
+    pub origins: Option<String>,
+    /// The SHA-256 a pinned binary must have: a record's source counts for
+    /// these bytes alone.
+    pub payload: Option<String>,
 }
 
 impl Notice {
     /// The notice a component's declaration carries.
     pub fn of(c: &Component) -> Self {
+        let payload = match &c.payload {
+            Payload::Binary { sha256, .. } => Some(sha256.clone()),
+            _ => None,
+        };
         Notice {
             program: c.title.clone(),
             license: c.license.spdx.clone(),
             url: c.license.read_at.clone(),
             text: c.license.notice.clone(),
+            origins: None,
+            payload,
         }
     }
 
     /// The one line the installer prints.
     pub fn line(&self) -> String {
+        let from = self.origins.as_ref();
+        let from = from.map_or(String::new(), |o| format!(" This download comes from {o}"));
         format!(
-            "111 install: notice: {} ({}; read it at {}): {}",
+            "111 install: notice: {} ({}; read it at {}): {}{from}",
             self.program, self.license, self.url, self.text
         )
     }
 
+    /// The receipt's record of it, before any download: no source yet.
     pub fn record(&self) -> InstallNotice {
         InstallNotice {
             program: self.program.clone(),
             license: self.license.clone(),
             url: self.url.clone(),
             hash: crate::util::hash::sha256_bytes(self.text.as_bytes()),
+            source: None,
         }
+    }
+
+    /// Whether `r` records this notice, with no source or one of these bytes.
+    fn recorded_by(&self, r: &InstallNotice) -> bool {
+        let of_these = |s: &PayloadSource| self.payload.as_ref() == Some(&s.sha256);
+        let same = InstallNotice {
+            source: None,
+            ..r.clone()
+        };
+        r.source.as_ref().is_none_or(of_these) && self.record() == same
     }
 }
 
@@ -313,18 +517,32 @@ pub fn rns_notice() -> Notice {
                from PyPI, unmodified, and runs as its own program. You install it: 111 is not \
                affiliated with the Reticulum project and is not its distributor."
             .into(),
+        origins: None,
+        payload: None,
     }
 }
 
 /// Print `n`'s one line to `out` and record it in the receipt — before the
-/// download it announces. A notice already recorded is not repeated.
+/// download it announces. A notice already recorded is not repeated, unless it
+/// names the origins of a download: the line says them each time. The record
+/// takes the place of any the program has: an older one may name the source of
+/// other bytes, or this download may fail.
 pub fn announce(n: &Notice, receipt: &mut Receipt, out: &mut dyn std::io::Write) {
-    let rec = n.record();
-    if receipt.notices.contains(&rec) {
+    if n.origins.is_none() && receipt.notices.iter().any(|r| n.recorded_by(r)) {
         return;
     }
     let _ = writeln!(out, "{}", n.line());
-    receipt.notices.push(rec);
+    receipt.notices.retain(|r| r.program != n.program);
+    receipt.notices.push(n.record());
+}
+
+/// Record that the download `n` announced is in the cache and came from
+/// `origin`.
+fn settle(n: &Notice, origin: String, receipt: &mut Receipt) {
+    let sha256 = n.payload.clone();
+    if let Some(r) = receipt.notices.iter_mut().find(|r| n.recorded_by(r)) {
+        r.source = sha256.map(|sha256| PayloadSource { origin, sha256 });
+    }
 }
 
 /// The throwaway venv whose pip downloads component closures
@@ -367,7 +585,8 @@ pub fn cache_components(
         let _ = writeln!(out, "{}", deferred_line(&deferred));
     }
     let now: Vec<Component> = now.into_iter().cloned().collect();
-    cache_now(ctx, &now, fetcher, receipt, out);
+    // step 9 writes the receipt: one on disk means that 111 is installed
+    let _ = cache_now(ctx, &now, fetcher, receipt, out, &|_| Ok(()));
 }
 
 /// The one line [`cache_components`] prints for the payloads it leaves to
@@ -397,15 +616,18 @@ pub fn deferred_line(deferred: &[&Component]) -> String {
 /// components, whatever their `prefetch`: notice first (printed and
 /// recorded), then the payload, size and SHA-256 checked against the pin in
 /// this signed binary's declaration. A failed download is a degrade branch
-/// the caller reports.
+/// the caller reports. `save` puts the receipt on disk before the first
+/// download and after each binary that came: a run may be cut short at the
+/// next. An error is one of `save`'s, and nothing is downloaded after it.
 pub fn fetch_components(
     ctx: &InstallContext,
     components: &[Component],
     fetcher: &dyn PayloadFetcher,
     receipt: &mut Receipt,
     out: &mut dyn std::io::Write,
-) {
-    cache_now(ctx, components, fetcher, receipt, out);
+    save: &dyn Fn(&Receipt) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    cache_now(ctx, components, fetcher, receipt, out, save)
 }
 
 fn cache_now(
@@ -414,13 +636,34 @@ fn cache_now(
     fetcher: &dyn PayloadFetcher,
     receipt: &mut Receipt,
     out: &mut dyn std::io::Write,
-) {
+    save: &dyn Fn(&Receipt) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let binaries: Vec<Binary> = components
+        .iter()
+        .filter_map(|c| Binary::to_fetch(ctx, c))
+        .collect();
+    let origins = OriginList {
+        // asked for only when there is something to download
+        hub: if binaries.is_empty() {
+            None
+        } else {
+            home_hub_origin(&ctx.layout.root).unwrap_or_else(|e| {
+                let _ = writeln!(out, "111 install: your home hub is not asked: {e:#}");
+                None
+            })
+        },
+        hub_away: Cell::new(false),
+        upstream: fetcher,
+    };
     for c in components {
         if matches!(c.payload, Payload::Unavailable { .. }) {
             continue;
         }
-        announce(&Notice::of(c), receipt, out);
+        let binary = binaries.iter().find(|b| b.component.id == c.id);
+        let notice = binary.map_or_else(|| Notice::of(c), |b| b.notice(&origins));
+        announce(&notice, receipt, out);
     }
+    save(receipt)?;
     let pip: Vec<(&Component, &[u8])> = components
         .iter()
         .filter_map(|c| match &c.payload {
@@ -434,16 +677,28 @@ fn cache_now(
     if !pip.is_empty() {
         cache_pip_closures(ctx, &pip, receipt);
     }
-    for c in components {
-        if let Payload::Binary { url, sha256, size } = &c.payload {
-            if let Err(e) = cache_binary(ctx, c, fetcher, url, sha256, *size) {
-                receipt.degrade_branches.push(format!(
-                    "component {}: payload not cached ({e:#}); enabling it needs the file in cache/packages/{}/",
-                    c.id, c.id
-                ));
+    for b in &binaries {
+        let id = &b.component.id;
+        match b.fetch(&origins) {
+            Ok(got) => {
+                let notice = b.notice(&origins);
+                if origins.hub.is_some() {
+                    let why = got.passed_over.map_or(String::new(), |w| format!(" ({w})"));
+                    let _ = writeln!(
+                        out,
+                        "111 install: {}: downloaded from {}{why}",
+                        notice.program, got.source
+                    );
+                }
+                settle(&notice, got.source, receipt);
+                save(receipt)?;
             }
+            Err(e) => receipt.degrade_branches.push(format!(
+                "component {id}: payload not cached ({e:#}); enabling it needs the file in cache/packages/{id}/"
+            )),
         }
     }
+    Ok(())
 }
 
 fn cache_pip_closures(ctx: &InstallContext, pip: &[(&Component, &[u8])], receipt: &mut Receipt) {
@@ -492,37 +747,56 @@ fn cache_pip_closures(ctx: &InstallContext, pip: &[(&Component, &[u8])], receipt
     }
 }
 
-/// Fetch one pinned file into `cache/packages/<id>/<name>`: the size and the
-/// SHA-256 must match before it lands (atomic write); an already cached
-/// matching file is kept without a download.
-fn cache_binary(
-    ctx: &InstallContext,
-    c: &Component,
-    fetcher: &dyn PayloadFetcher,
-    url: &str,
-    sha256: &str,
+/// A pinned file that `cache/packages/<id>/<name>` does not hold yet.
+struct Binary<'a> {
+    component: &'a Component,
+    url: &'a str,
+    sha256: &'a str,
     size: u64,
-) -> anyhow::Result<()> {
-    let name = url_file_name(url).ok_or_else(|| anyhow::anyhow!("no file name in {url}"))?;
-    let dest_dir = ctx.layout.root.join("cache/packages").join(&c.id);
-    let dest = dest_dir.join(&name);
-    if std::fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == size)
-        && crate::util::hash::sha256_file(&dest).ok().as_deref() == Some(sha256)
-    {
-        return Ok(());
+    dir: PathBuf,
+}
+
+impl<'a> Binary<'a> {
+    /// `c`'s payload, if it is a binary and not cached: a matching file is kept
+    /// without a download.
+    fn to_fetch(ctx: &InstallContext, c: &'a Component) -> Option<Self> {
+        let Payload::Binary { url, sha256, size } = &c.payload else {
+            return None;
+        };
+        let dir = ctx.layout.root.join("cache/packages").join(&c.id);
+        let cached = url_file_name(url).is_some_and(|name| {
+            let file = dir.join(name);
+            std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() == *size)
+                && crate::util::hash::sha256_file(&file).ok().as_ref() == Some(sha256)
+        });
+        (!cached).then_some(Binary {
+            component: c,
+            url,
+            sha256,
+            size: *size,
+            dir,
+        })
     }
-    let bytes = fetcher.fetch(url)?;
-    anyhow::ensure!(
-        bytes.len() as u64 == size,
-        "{name}: {} bytes, the pin says {size}",
-        bytes.len()
-    );
-    anyhow::ensure!(
-        crate::util::hash::sha256_bytes(&bytes) == sha256,
-        "{name}: sha256 does not match its pin"
-    );
-    std::fs::create_dir_all(&dest_dir)?;
-    crate::util::fs::atomic_write(&dest, &bytes, 0o644)
+
+    /// The component's notice, naming the origins this download asks.
+    fn notice(&self, origins: &OriginList) -> Notice {
+        Notice {
+            origins: Some(origins.plan(self.url)),
+            ..Notice::of(self.component)
+        }
+    }
+
+    /// Fetch it into its place: the size and the SHA-256 match before it lands
+    /// (atomic write). What is returned holds no bytes any more.
+    fn fetch(&self, origins: &OriginList) -> anyhow::Result<Fetched> {
+        let name = url_file_name(self.url);
+        let name = name.with_context(|| format!("no file name in {}", self.url))?;
+        let mut got = origins.fetch_pin(self.sha256, self.size, self.url)?;
+        std::fs::create_dir_all(&self.dir)?;
+        let bytes = std::mem::take(&mut got.bytes);
+        crate::util::fs::atomic_write(&self.dir.join(name), &bytes, 0o644)?;
+        Ok(got)
+    }
 }
 
 #[cfg(test)]
@@ -695,15 +969,18 @@ notice = "Notice of {id}. You install it."
             "{text}"
         );
 
-        // `111 install --components big` later: notice, then the pinned download
+        // `111 install --components big` later: with no record on disk nothing is downloaded
+        let before = fetcher.log.borrow().len();
+        let mut fetch_big = |out: &mut Vec<u8>, save: &dyn Fn(&Receipt) -> anyhow::Result<()>| {
+            let big = std::slice::from_ref(&big);
+            fetch_components(&ctx, big, &fetcher, &mut receipt, out, save)
+        };
+        let full = fetch_big(&mut Vec::new(), &|_| anyhow::bail!("disk full"));
+        assert_eq!(full.unwrap_err().to_string(), "disk full");
+        assert_eq!(fetcher.log.borrow().len(), before);
+        // notice, then the pinned download
         let mut out2 = Vec::new();
-        fetch_components(
-            &ctx,
-            std::slice::from_ref(&big),
-            &fetcher,
-            &mut receipt,
-            &mut out2,
-        );
+        fetch_big(&mut out2, &|_| Ok(())).unwrap();
         let text2 = String::from_utf8(out2).unwrap();
         assert!(text2.contains("111 install: notice: Title big"), "{text2}");
         assert_eq!(
@@ -816,11 +1093,14 @@ notice = "Notice of {id}. You install it."
 
     #[test]
     fn a_component_notice_hash_is_the_enable_hash() {
-        let c = crate::daemon::components::manifest::load_embedded()
-            .into_iter()
-            .find(|c| c.id == "lxmf")
-            .unwrap();
-        assert_eq!(Notice::of(&c).record().hash, c.notice_hash());
+        let all = crate::daemon::components::manifest::load_embedded();
+        let c = all.iter().find(|c| c.id == "lxmf").unwrap();
+        assert_eq!(Notice::of(c).record().hash, c.notice_hash());
+        // the receipt keeps one record per program, so no two may share a name
+        let mut names: Vec<String> = all.iter().map(|c| c.title.clone()).collect();
+        names.push(rns_notice().program);
+        names.sort();
+        assert!(names.windows(2).all(|w| w[0] != w[1]), "{names:?}");
     }
 
     #[test]

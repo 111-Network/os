@@ -288,6 +288,12 @@ process, listener, timer or open file (`6-transport/verify/zero-weight.sh`, G7).
   root, never with `--phone`, refuses an undeclared id or a component with no build for this machine before any download, and
   installs, enables or starts nothing.
 
+> **As built (2027-01-01, Layer 8 §11.3), where a binary payload comes from:** the home hub's origin first, then the pinned upstream URL, each asked once per
+> pin; a 404, a wrong size or a wrong hash falls through. The hub is the one the daemon itself would take from `fabric/settings`, read without a daemon, through
+> no link and bounded; it is asked straight (past any proxy) and has 3 s to connect, then 10 s plus the size at 512 KiB/s for the whole request, so it can delay
+> an install and never change one. The notice names the origins before the download. The receipt is on disk before the first request, and its record of a
+> program gains an optional `source` (the origin and the SHA-256 of the bytes that came from it) once the payload is in the cache; an older release reads past it.
+
 ## Seams for later layers
 
 Layer 2: identity seam contract delivered — `os/2-identity/README.md` v2 (§Identity above) · Layer 3: offer hook (`state/offer.json` + dashboard element + `/api/status` field) + hub-offload endpoint · Layer 4: delivered — dashboard surface/port/auth + `/api/v1` (see `os/4-interface/README.md`) · Layer 5/6: rnsd child → real transport management (`/var/lib/111/rns`, config schema-version, netlink trigger, `transport_state` enum), radio table · Layer 7: gateway re-evaluation, KB git-sync, manifest gossip *[Layer 7 (D30-D32): delivered as the amendments above and Layer 7 §3, §9: the gateway state comes from §3.2's event-driven carrier checks (a Termux hub with a failed netlink bind polls, §3.4); the WAN probe is removed (§3.5); the KB rides the release payload; the hub origin and `111 update --from` take the place of manifest gossip]* · Layer 9: supervision-tree handles, `/health` contract, exit(0)-restart, watchdog heartbeat, per-OEM phone watchdog channel. *[Layer 5 (D20): delivered as the amendments above — ports, `fabric/` state, `111 fabric` verbs, dependencies, manifest entries, token, updater intake.]*

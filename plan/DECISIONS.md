@@ -685,7 +685,9 @@ may pin later); a CD workflow now (needs the musl toolchains on the runner, a re
 - **Layer 8 owner questions (built as described until answered):** (1) with the node-state store unavailable, `GET /api/v1/proposals` answers an
   empty list and `GET /api/v1/proposals/{id}` a 404 that names the store, because the locked contract declares no 503 for them: declare
   `503 store_unavailable` on both (additive; the lead recommends it, since an empty list reads as "nothing to decide")? (2) `logs.max_file_bytes`
-  takes any value from 1 byte: a floor of 64 KiB?
+  takes any value from 1 byte: a floor of 64 KiB? (3) the Delta Chat and Madmail notices say "downloaded unmodified from its GitHub release", which is not exact
+  when your home hub served the file (row L9): rewording it changes the hash a person acknowledged, so everybody is asked again; left as it is, the origins are
+  named in a line of their own. (4) the receipt is readable by every user of the machine and now names the home hub's LAN address: accepted?
 - **"On the node" is the peer and the name (2026-12-26; the lead's pick for a security finding rated high, built until the owner flips it):** three
   locked sentences of Layer 4 §11 and Layer 1 change. `http://111.localhost` stays the address to type and answers with a 308 to `127.0.0.1` (some
   browsers ask the network for that name, so it can carry no trust); `111.local` is accepted only while LAN sharing is on; a paired hub's contact is

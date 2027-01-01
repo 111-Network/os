@@ -210,7 +210,8 @@ pub fn run_with_components(
 /// installed node, print each named component's licence notice and record it,
 /// then download its pinned payload into `cache/packages/<id>/` (size and
 /// SHA-256 against the declaration in this signed binary), and rewrite the
-/// receipt with the new notices and cache hashes. Nothing is installed or
+/// receipt with the new notices and cache hashes (the notices before the first
+/// download, each payload's source as it lands). Nothing is installed or
 /// started. Refuses before any download: a node without a receipt (run
 /// `111 install` first), an id that is not declared, or one with nothing to
 /// download on this machine. A failed download (or a file failing its pin)
@@ -253,9 +254,14 @@ pub fn fetch_components_with(
     }
     crate::util::fs::daemon_readable_umask();
     layout::claim_cache(&ctx.layout)?;
-    let before = receipt.degrade_branches.len();
-    packages::fetch_components(ctx, &chosen, fetcher, &mut receipt, out);
     // a failed fetch is this command's error, not an install degrade branch
+    let before = receipt.degrade_branches.len();
+    let save = |r: &Receipt| {
+        let mut r = r.clone();
+        r.degrade_branches.truncate(before);
+        r.write(&receipt_path)
+    };
+    packages::fetch_components(ctx, &chosen, fetcher, &mut receipt, out, &save)?;
     let failed: Vec<String> = receipt.degrade_branches.split_off(before);
     packages::record_cache_hashes(&ctx.layout.root.join("cache"), &mut receipt)?;
     receipt.write(&receipt_path)?;

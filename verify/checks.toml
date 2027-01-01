@@ -1061,6 +1061,27 @@ covered_by = "l1.gate"
 strength = "F"
 needs = ["cargo"]
 
+# Layer 8 row L9, the installer's origin list (8-storage/README.md §11.3; G18's install half): a member with no internet
+# route installs a component from its home hub (the real dashboard app serving the origin, in process); a 404, a wrong size, a
+# wrong hash and every other answer fall through to the pinned upstream URL, one request per pin and origin; no home hub, the
+# upstream alone; the notice and the receipt name the source; fabric/settings read as hostile text. The hubs that misbehave
+# are hand-written, so the record reads the installer: strength F.
+[[check]]
+id = "l1.node111.install_origin"
+kind = "unit"
+cmd = ["cargo", "test", "--manifest-path", "1-bootstrap/Cargo.toml", "-p", "node111", "--test", "install_origin"]
+tier = "slow"
+layers = [1, 7, 8]
+seams = ["L1-L8:updates-backup", "L1-L7:origin"]
+adapter = "libtest"
+cargo = true
+timeout_s = 1800
+rerun = "cargo test --manifest-path 1-bootstrap/Cargo.toml -p node111 --test install_origin -- --exact {test}"
+rerun_cost = "slow, ~20 s warm"
+covered_by = "l1.gate"
+strength = "F"
+needs = ["cargo"]
+
 # Row D6 (landed ffc1419; its review, row D6b, is open): pairing through the real dashboard app and the CLI, two hubs with
 # the real identity handle and fabric on loopback: the bundle round trip, the complement matrix (409 pair_role_mismatch),
 # needs_hub, loopback only, the pair_plain warning, a lan pair running plain, two hubs paired end to end inside TLS 1.3,
