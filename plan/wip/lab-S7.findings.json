@@ -1,0 +1,87 @@
+{
+ "findings": [
+  {
+   "severity": "high",
+   "where": "3-intelligence/crates/agent111/src/http.rs:102-107 (called at :96 in health_handler :88-100); 1-bootstrap/crates/node111/src/daemon/services/probe.rs:45, :162-164, :520-540",
+   "defect": "PRODUCT: real. state_dir_writable() does fs::write(\".health-probe\", b\"ok\") then remove_file on every GET /health, and 111d's services registry calls health(AGENT_PORT) -> GET /health on every 2 s tick (TICK = 2 s) while the agent runs. The same handler also calls model.reachable() (model.rs:173-179) every 2 s, a connect to the absent llama-server. The size is not shown, though: the author's \"0.4 MB of disk writes a minute, 0.35-0.7 GB a day\" is /proc/<pid>/io write_bytes, which counts pages dirtied. The 2-byte file is unlinked at once, so its data page is cancelled (cancelled_write_bytes, which the meter does not read) and what reaches the disk is the filesystem's journal for the create and unlink. A periodic write that no spec names is proven; the bytes on the device are not.",
+   "fix": "Product: answer without writing (access(W_OK) plus statvfs, or remember the last real store write), and do not probe a model server that is not installed. Report: state the figure as pages dirtied, not bytes on disk, until a device or cgroup counter gives the real number."
+  },
+  {
+   "severity": "high",
+   "where": "verify/lab/scenarios/s7_floor.py:94-111 (figures, quiet), OURS at :32-33",
+   "defect": "The process list is neither printed nor checked. quiet() only asks that the four names in OURS exist and that the set of pids is the same at both ends of the window (came_and_went). A resident process that no spec names (a sidecar, a helper, a second child of 111d) is there at both ends and passes every check. contract.baseline() already parses the `proc` lines of 6-transport/verify/baseline-listeners.txt, but the scenario uses only its listeners. systemd timers are not listed either: one is seen only if it fires inside a 60 s window. The brief's rule \"a process or timer that no spec names is a defect\" is therefore untested, and the author's notes do not say so. The namespaced journald is put into OURS without a spec line beside it (1-bootstrap/README.md:157 names LogNamespace) and is absent from the baseline's `proc` lines.",
+   "fix": "Print m.processes(). Fail on any process in 111node.service's cgroup, or owned by node111, that is not 111d or a `proc` line of the baseline (plus the namespaced journald, with its spec line). List `systemctl list-timers --all` and `list-units 111*` and fail on a 111 unit that 1-bootstrap does not name."
+  },
+  {
+   "severity": "medium",
+   "where": "verify/lab/lab111/meter.py:62 and :98-100 (Look.written, Span.written); verify/lab/scenarios/s7_floor.py:113-116, :200-203",
+   "defect": "\"Bytes written to disk\" is only write_bytes of four chosen pids. (1) cancelled_write_bytes is not subtracted, so a file written and deleted counts in full. (2) The block device's or the cgroup's io counters, which the brief asked for, are not read, and the notes do not say they were left out. A write by any other process of the machine (pid 1, a unit systemd starts, a kernel flush for a 111 file) is invisible. (3) The 0-write check covers 111d and 111-agent in the two windows and rnsd once at the end. journald@111node wrote 4096 B in the last idle window and that is only a note: a program of 111 that logs periodically while idle passes.",
+   "fix": "Read write_bytes minus cancelled_write_bytes. Add the machine cgroup's io.stat (enable +io in fresh_cgroup) or the device's /sys/block/*/stat delta over the window, print it beside the per-process sum, and include journald@111node in the 0-write check, or say in a SKIPPED line why not."
+  },
+  {
+   "severity": "medium",
+   "where": "verify/lab/scenarios/s7_floor.py:118-121",
+   "defect": "The \"nothing leaves the machine\" check drops every kind that contains \":11183\" and every kind that starts with \"arp \" before judging. \"WAN tcp 203.0.113.5:11183\" or \"udp x:11183\" passes, so \"nothing at all towards the WAN\" has a hole. In the first idle window the node has no hub, yet traffic to 11183 is already excused. An ARP sweep of the LAN (a periodic neighbour scan that no spec names) passes. `tcp router:443` is accepted any number of times, so an update check every few seconds passes as \"when one is due\". The control at :147 proves the capture sees a WAN ping, not that these exclusions are narrow.",
+   "fix": "Allow exactly f\"tcp {hub.ip}:11183\", and only in the windows after enrolment. Allow ARP only for the router and the hub. Fail on any kind with the \"WAN \" prefix before any exclusion. Bound the count of :443 connections per window (one check)."
+  },
+  {
+   "severity": "medium",
+   "where": "1-bootstrap/crates/node111/src/daemon: services/probe.rs:45 and :520 (2 s), mod.rs:934 (2 s), mod.rs:159 and :901 (5 s), devices/mod.rs:410, housekeeping.rs:174, dashboard/api_v1/status.rs:460; 7-relay/README.md:240 and :1268; 7-relay/verify/baseline-wakeups.txt",
+   "defect": "PRODUCT: real as a measurement, partly traced. The separate tokio intervals exist at the lines named; I confirmed 2 s at probe.rs:45 and mod.rs:934 and 5 s at mod.rs:159 and :901, while the other three take their period from a parameter I did not resolve. The 2 s agent probe also wakes 111-agent and makes it try the model port. The \"≈ 114\" of §16 is an estimate \"after the trim; measured at build\" and the baseline file holds no number, so SKIPPED is the right verdict and \"five times the budget\" compares against an estimate for a trim that row V9 has not landed. The +35-41 a minute after enrolment against \"≈ +4.8\" is not traced to a line, by the author's own account; it stays an observation.",
+   "fix": "As V9: one daemon tick for the 2 s and 5 s jobs, no model probe while no model is installed, then record the measured figure in baseline-wakeups.txt so the scenario's line becomes a check. Trace the enrolment delta per thread (the meter already has per-tid counts) before calling it a defect."
+  },
+  {
+   "severity": "medium",
+   "where": "verify/lab/scenarios/s7_floor.py:159-161, :186-198; verify/lab/lab111/meter.py:61",
+   "defect": "\"The figures come back\" is checked only for RSS, the path-named open files and the thread count of 111d. Listeners are read once, in the first idle phase, and never after the dashboard, the messages and the enrolment. Look.files keeps only links that start with \"/\", so a leaked socket (an SSE connection never closed, a second hub line) is not in the comparison at :188, and the descriptor count is printed but never compared. Wakeups and CPU after use are notes. The ok line \"the daemon's files and threads are as before\" would pass with a leaked connection per dashboard visit. Listening Unix sockets are never looked at (ss -tuln only).",
+   "fix": "Read the listeners again in \"idle again\" and compare with the first set. Compare 111d's descriptor count with the first window plus the one hub connection, by kind (socket peers via /proc/<pid>/net or ss -p). Bound wakeups and CPU against the first window with a stated tolerance, or print them as SKIPPED with the reason."
+  },
+  {
+   "severity": "low",
+   "where": "1-bootstrap/crates/node111/src/daemon/devices/store.rs:353-360 (flush), :243 (last_persist: None), module text :19-22; called from devices/registry.rs:1793",
+   "defect": "PRODUCT: real. `due` is true when last_persist is None or 600 s have passed, and flush writes when force || dirty || due, without asking whether any last_seen moved. So every start and every 10 minutes after it atomic_write rewrites an unchanged devices.json (tmp, fsync, rename), against the doc comment at :351-352 and the module's own \"SD-card wear\" promise. The scenario shows only the write at start (a new inode after the cut); the 600 s write rests on the author's separate strace, not on the scenario.",
+   "fix": "A `seen_moved` flag set where last_seen changes; write when force || dirty || (seen_moved && due). The scenario could show the periodic write on the first machine by an inode comparison across the 330 s story only if it lasted 600 s: say that in a SKIPPED line."
+  },
+  {
+   "severity": "low",
+   "where": "Reticulum as installed in venvs/rns: RNS/Transport.py:260 (known_destinations_interval = 5*60), :1170-1176; RNS/Identity.py:349 and :177-179",
+   "defect": "PRODUCT: real, upstream. Read in the installed package: the transport job runs Identity.clean_known_destinations every 300 s, and it ends in an unconditional save_known_destinations when the process owns the shared instance, whatever was removed. No line of 111's code causes it and no 111 setting is involved. The Pi-floor accounting (\"writes, idle: 0\") does not name it although rnsd is in the base install.",
+   "fix": "Name it in 6-transport / 9-evolution §21 as an accepted periodic write with its size, or carry a fix upstream (save only when removed > 0). Until then keep the scenario's line red or turn it into a SKIPPED with the decision's reference; do not drop it silently."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/scenarios/s7_floor.py:74-84, :227",
+   "defect": "The 256 KB check passes on nothing. open_page finds files only by the pattern (src|href)=\"./…\". If the built index.html names its files any other way, no .js or .css is fetched, gzipped is 0, and \"its script and style are 0 KB gzipped, within 256\" is an ok. `wrong` looks only at the status, so an SPA fallback that answers 200 with index.html for a missing file passes too. Chunks loaded on demand are never counted, and the \"first page\" time leaves them and the fonts out without saying so.",
+   "fix": "Need at least one .js and one .css with a script or style content type and a body larger than a floor before judging. Say in the note that only the files index.html names are timed and sized."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/lab111/meter.py:168-173 (one_cpu); verify/lab/scenarios/s7_floor.py:211-218, :276-278",
+   "defect": "One CPU is weaker than claimed for the second machine. os.sched_setaffinity(pid) pins one thread, and programs() lists only thread-group leaders. After plug.on() the boot is already running when one_cpu is called, so threads of anything multi-threaded started in that gap stay on every CPU, and the \"N s after power on\" figure is measured on a machine not yet pinned. The control at :277 looks at the main thread of pi's daemon only, before any cut; pi2 has no control at all. Both small machines are pinned to the same CPU (max of the runner's set) and run their stories side by side, so pi's idle figures share a core with pi2's boot and ballast.",
+   "fix": "Pin every tid under /proc/<pid>/task, or give the machine a cpuset (docker --cpuset-cpus, kept across start). Repeat the control on pi2 after the cut over all threads of 111d. Give the two machines different CPUs."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/scenarios/s7_floor.py:109, :115; the Debian image's timers (evidence pi.log:19-25: apt-daily, apt-daily-upgrade, dpkg-db-backup, e2scrub_all, systemd-tmpfiles-clean)",
+   "defect": "Flaky by the clock. The image boots with the distro's timers armed. If one fires inside a 60 s window (tmpfiles-clean 15 minutes after boot on a slow box, dpkg-db-backup at midnight, apt-daily at a random time), pid 1 has started and reaped a program and the scenario prints \"FAIL: no program was started and ended in between\" against 111. The kept run booted at 00:04:18, four minutes after one of them.",
+   "fix": "Attribute before failing: fail only when the starter is 111d, 111-agent or a 111 unit, and print others as a note with the unit's name (doing() already gives the execve), or mask the distro timers for this scenario and say so."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/lab111/meter.py:116-128 (span)",
+   "defect": "A leak on a failure. The LAN capture is opened first; if entering the machine's namespace or programs() raises (the machine died, a LabError), or lan.stop() raises for dropped frames, the other capture is never stopped. Its thread keeps appending every frame of the bridge to a list, with a 64 MB receive buffer, until the runner exits. Checks.tell turns the exception into a FAIL and the other story runs on, so the leak lives for the rest of the run.",
+   "fix": "try/finally (or an ExitStack) around both captures in span(), and stop the second even when the first stop raises."
+  }
+ ],
+ "sound": [
+  "All four product defects trace to code: the agent's probe file (http.rs:102-107 driven by probe.rs's 2 s tick), devices.json rewritten when only `due` (store.rs:353-360), Reticulum's 5-minute save (Transport.py:1170, Identity.py:349) and the separate 2 s and 5 s intervals in the daemon.",
+  "The window has a real positive control (s7_floor.py:140-151): a WAN ping, a name lookup, started programs and 3 MB written must all be seen or the scenario stops. /proc/<pid>/io does include reaped children, so the 3 MB written by dd is counted on its parent.",
+  "Checks.until and Checks.stays turn an exception in a probe into a FAIL, not a pass. A dead daemon in the files-and-threads poll or in the 45 s under pressure is red.",
+  "The memory squeeze is honest: the limit is the machine cgroup's memory.max, the ballast is sized from limit minus use, the OOM counter has its own control (a second 200 MB program must be killed and counted), and the daemon's and children's pids are compared before and after.",
+  "/proc/meminfo is read by the product only at install (install/probe.rs:184), and meter.small runs before install_all, so staging it after the power cut costs nothing.",
+  "Wakeups and 111d's memory ceiling are SKIPPED with the row that owes the baseline, and CPU time, disk size and first-page time are notes, as the brief asked for figures without a written budget.",
+  "The listener check is strict: an equality over TCP and UDP against the baseline's always, optional and agent lines, read from the host's view of the namespace.",
+  "I found no isolation rule of plan/cross-layer/lab/design.md broken by the commit: nothing is published, no new mount or capability, the meter reads the host's /proc and sockets inside the machine's own namespace, and MEMORY 1.75 GB covers three 512 MB machines and the channel.",
+  "The promiscuous=False change in wire.Capture leaves the default as it was for every other caller."
+ ]
+}

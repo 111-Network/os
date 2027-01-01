@@ -39,7 +39,7 @@ Kept by the lead; a line goes when the row it names has taken it. `$SP` is a scr
 - Owner question (S3 review): in 5A ("off between events") a hub with the WAN up and no event of its own never fetches what waits on the server: by design (5B is the live mode), but the UI should say so where the mode is picked. In DECISIONS Pending since the carrier landed (2026-12-26).
 - N7 review: api_v1_meshtastic.rs embeds a third fake meshtastic-presence not held to presence.schema.json (follow-up row).
 - D39 → D40: `Status` serialises `adapter` null and `start`; directory state/<id>/; registry.rs:598 calls manifest's `is_archive`; Paths itself changes so budget.rs logs_there follows; question: `Run.listen` → `Health::Listen`? (lead: yes if manifest.rs stays small); `start = "on_demand"` with an adapter: refuse at the parser (lead's ruling: refuse, no adapter is on demand in v1). K8 writes the parser rules.
-- L4 finding 1 → findings/oldcopy.json: fix group after L5 lands (lane v).
+- L4 finding 1 → `fix-oldcopy.findings.json` (here): L5 has landed, so it can start.
 - D13: §6.2 root = "run" undefined: loader + build.py refuse it (lead's default, owner to confirm in Pending); §21 "threads, an incident opens: 0" is now one short-lived thread per T0 run (record as measured deviation); D16 extends the start list in `T0::of`; D23 must attach `child_log_tail` evidence; D18 may show "T0 off until restart" when a disk read never returns.
 - C3: proposals.tsx: a `fix` row has no accept button (link to its review screen), `acceptRunsConsent` gains repair (+fix): BEFORE L9 D25 or any row that files a fix. U5/U3. Lazy budget 251.4 of 256 KB after C3.
 - D14: `Budget::reclaims()` exact idle check (small); export_offer_needed; openapi 503/500 (done at landing).

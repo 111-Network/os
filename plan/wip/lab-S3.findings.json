@@ -1,0 +1,100 @@
+{
+ "findings": [
+  {
+   "severity": "high",
+   "where": "1-bootstrap/crates/node111/src/daemon/carrier/ntfy.rs:398-409; carrier/mod.rs:1128-1157; 5-messaging/crates/mesh111/src/fabric.rs:7391-7396 and 2778-2793",
+   "defect": "PRODUCT: real (claimed defect 1, revoked token in 5B). status_outcome maps 401 and 403 to Outcome::Rejected, which becomes ForwardDone::Rejected. Built::post only counts Taken and never calls gateway::record_check, so the badge keeps its last good check. Fabric::forward_done then calls fwd.refused(seq, turn), which clears the turn and marks the target refused; with the carrier pair the only target the row is refused for good. A 5A flush drains first (mod.rs:756-766) and returns on the 401 before posting, which is why 5A behaves. This follows the letter of 7-relay/README.md:585, so it is a spec defect as much as a code defect.",
+   "fix": "As the author proposes: on a post, treat 401/403 as a verdict on the carrier (the row stays, record_check(Err(\"The carrier refused the token.\")), stop posting until settings change or Check/Flush), keep Rejected for 413, and amend README.md:585. Needs the owner's word because the spec line changes."
+  },
+  {
+   "severity": "high",
+   "where": "5-messaging/crates/mesh111/src/fabric.rs:7380-7390; 1-bootstrap/crates/node111/src/daemon/carrier/mod.rs:1394-1398 and 1448-1454",
+   "defect": "PRODUCT: real as behaviour, and it is the spec as written (claimed defect 2). ForwardDone::Retry sets the row Idle and raises no event, by its own comment. held_step's HoldEvent::Opened only records a check; Request::Post follows only when got > 0. drive() has no timer. So after a 429 or a connect failure the hub's own netlink does not see, the row waits for an unrelated event. 7-relay/README.md:585 says \"stays for the next flush\"; line 1225 says \"Retry with back-off\"; 7-relay/verify/carrier.sh:1327 asserts no retry. The only back-offs in the spec are the tcp-lan redial (line 537) and the 5B stream reconnect (line 640). The scenario's BACK_OFF docstring (s3_island.py:25-26) cites a 60 s back-off in sections 5.9/6.2 for posts that does not exist. The committed scenario never makes the stream reopen (keepalive 45 s, read timeout 135 s, outage 25 s), so the Opened half of the claim rests on exploration and code reading only.",
+   "fix": "Owner decision on section 5.9 (a single-shot wake while rows are owed, plus Post on Opened). In the scenario, correct the BACK_OFF docstring to say the wait is a bound the lab chose, and add a phase where the server is away longer than 135 s or is restarted, so the Opened path is measured in the committed run."
+  },
+  {
+   "severity": "high",
+   "where": "verify/lab/scenarios/s3_island.py:193-200 (calm), 136, 385",
+   "defect": "SCENARIO: \"messages both ways while the WAN is up\" passes only because 'Check now' is pressed on both hubs every 3 s for up to 60 s (c.until with press inside the probe). In 5A a hub that has no event of its own never fetches what waits for it on the server, so with the WAN up and nothing else happening a message stays undelivered indefinitely. That is the same gap against the README promise as defect 2, but the scenario prints it as a note followed by an ok. The loop also hides how many presses are needed, so a product needing ten rounds passes like one needing two.",
+   "fix": "Add a c.stays/until without any press as its own verdict (FAIL or an explicit design-fact line the owner must rule on), then press a counted number of times and assert the count (for example at most two rounds), instead of pressing inside the polled probe."
+  },
+  {
+   "severity": "medium",
+   "where": "verify/lab/scenarios/s3_island.py:232-246 (windows)",
+   "defect": "SCENARIO: nothing is written between or during the three 15 s windows, and nothing is asserted per window; only a note is printed. If everything goes through in the first window, the other two test nothing, so a product that flushes only on the first reconnect after an outage, or loses the queue on a second cut, passes. Conversely, by reading flush_5a (drain, post, drain once: carrier/mod.rs:754-779), a put and its ack can need up to three hub events depending on which hub's flush runs first, and the scenario gives exactly three windows and then 5 s with the WAN down: no slack, timing-dependent.",
+   "fix": "Write new messages on both sides before each window, assert after each window that owed went down and that nothing delivered earlier changed, and give a fourth window (or assert the number of windows needed as a measured fact) so the verdict does not depend on which hub's flush ran first."
+  },
+  {
+   "severity": "medium",
+   "where": "verify/lab/scenarios/s3_island.py:265-272, 199, 136; 7-relay/carriers/ntfy/server.yml (burst 60, one per 5 s)",
+   "defect": "SCENARIO: the server's request bucket is shared by every phase and never measured. Every 'Check now' and 'Flush now' press and every post draws from the 60-request burst per hub. In the reported run the 429 arrived after about ten messages each way, so the bucket was almost empty when the phase began. On a slower box, more presses in calm() or in a by_itself fallback move the first 429 into \"live\", \"the server is back\" or the windows, and those FAIL lines would then be attributed to the wrong cause. Nothing asserts that no 429 was seen before the 429 phase. The last three writes at line 270 may or may not be answered 429, so \"after the 429\" sometimes measures one late request (the author saw 0 and 1).",
+   "fix": "Before each by_itself and at the start of the 429 phase, assert answers(0)['429'] == 0 (need or a stated note with the count of requests so far). In the 429 phase, check that the last post of each hub was the one answered 429 before waiting."
+  },
+  {
+   "severity": "medium",
+   "where": "1-bootstrap/crates/node111/src/daemon/carrier/mod.rs:865-895 and 1311-1343",
+   "defect": "PRODUCT: real (claimed defect 3). reconfigure with the same build key only does rehold.notify_one(); with a new key (topic secret) it builds a new carrier and tears the old one down. Neither path calls request(). drive() begins with start_hold only, and a reopened stream yields Opened, which posts nothing. Rows owed after a corrected secret or a lifted cap therefore wait for the next Forward or Net event or a button. The scenario's construction at s3_island.py:303-305 (a third party's post alone in its second so since=<id> repeats nothing) is legitimate and explained, but it is what turns this check from green in three runs to red: the verdict depends on ntfy's same-second repeat, which should be stated in the check's text.",
+   "fix": "As proposed: request a round at the end of reconfigure when a carrier is built or a refusal has gone, with the re-post when the topic key changed."
+  },
+  {
+   "severity": "medium",
+   "where": "1-bootstrap/crates/node111/src/daemon/fabric/mod.rs:1143-1154; dashboard/bind.rs:353-367; verify/lab/scenarios/s3_island.py:42, 153-156",
+   "defect": "PRODUCT: real (claimed defect 5). offer_address takes cfg.offer_host (None at every construction site: fabric/mod.rs:263, housekeeping.rs:321) or else the first of lan_ipv4s(), which is sorted numerically and ignores link state. In the scenario the trigger is lab-made: hub-b is attached to lan-a only so the hubs can be paired. But an ordinary gateway hub on a WAN and a LAN has the same exposure (hub-a passes only because its LAN subnet sorts below the WAN's). Side effect for the scenario: this FAIL keeps S3 red for a reason unrelated to the island.",
+   "fix": "Product fix as proposed. In the scenario, cut hub-b's lan-a cable before the enrolment and plug it only for the pairing, so the enrolment check measures the ordinary two-homed hub case, and keep the three-homed case as a separate, named check."
+  },
+  {
+   "severity": "medium",
+   "where": "verify/lab/scenarios/s3_island.py:215-223",
+   "defect": "SCENARIO: the hub power cut covers only one case: hub-b, more than 35 s after its last write, holding four rows that were never posted. The cases where a power cut can lose or duplicate something on the carrier path are not exercised and not said: rows posted but not yet acknowledged (the posted mark is in memory, re-post trigger 4 of README section 5.9), a cut during a window while a flush is in flight, the drain cursor saved in relay.json (a frame read but not yet taken), and hub-a. reposts is only printed (line 365).",
+   "fix": "Cut a hub's power inside a window right after its post is seen on the wire, and once more right after a drain, then assert exactly-once delivery and that reposts rose by at most one per row. Otherwise print a SKIPPED line naming what is not covered."
+  },
+  {
+   "severity": "low",
+   "where": "1-bootstrap/crates/node111/src/daemon/relay/gateway.rs:560 against 573; carrier/mod.rs:683-690 and 737-739",
+   "defect": "PRODUCT: real (claimed defect 4). facts() shows i.carrier.pending, a copy written only by set_pending at the end of a completed round. A refused round returns at mod.rs:689 before it, so the badge can read pending 0 and carrier_ok while paired_hubs[].pending is 2. Not traced: the claim that a rebuild starts the copy at 0.",
+   "fix": "As proposed: derive the number from the pairs' own counts for via = carrier."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/scenarios/s3_island.py:178, 319-349",
+   "defect": "SCENARIO: the onlooker's capture starts in carrier(), after all four installs, the enrolments and the pairing, while both hubs were already on the WAN bridge and not yet partitioned. The only reboot during the capture (hub-b's power cut) happens with its WAN cable out. So anything a hub puts on the WAN at install or boot (announces, discovery) is never in the searched capture, and the ok line \"all the hubs put on the WAN\" claims more than was watched. The topic check also cannot see a topic that is an unkeyed hash of public ids: the needles are the ids themselves, not anything derived from them.",
+   "fix": "Open the capture before install_all, or reboot a hub with its WAN cable in during the capture, and word the ok line with the period watched. For topics, recompute the unkeyed candidates (BLAKE2b-160 of NodeId_X and NodeId_Y, base32) from the public ids and assert no topic equals one."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/scenarios/s3_island.py:196, 210, 261",
+   "defect": "SCENARIO: \"held, not delivered\" is asserted strictly once (line 211, 5 s, for the first four messages each way) and for the two written while hub-b was off (3 s). The other outage phases accept 'delivered' as a holding state (i.all(\"relayed\", \"delivered\") at 261 while the server is unreachable). Nothing watches the senders' states across the windows, the wrong-secret wait or the cap for a message called delivered before the far member holds it.",
+   "fix": "In each outage phase, assert with c.stays that the new ids are exactly 'relayed', and in exactly() compare the set of ids the sender calls delivered with what the far member holds."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/scenarios/s3_island.py:352-364",
+   "defect": "SCENARIO: the quiet minute is measured only after both hubs are switched back to 5A and with every row acknowledged. \"Nothing re-sent for ever\" is therefore not measured for 5B (where the stream's keepalives make a packet count useless) nor for a row that stays unacknowledged; a re-post loop in 5B would pass. The check itself is sound and has a control ('Check now' seen afterwards).",
+   "fix": "Before switching to 5A, count the hubs' POST requests over a quiet minute in 5B (asked(since) filtered on POST) and assert zero; say in the ok line which mode was measured."
+  },
+  {
+   "severity": "low",
+   "where": "verify/lab/scenarios/s3_island.py:177-189, 388-402; verify/lab/lab111/ntfy.py:46-47",
+   "defect": "SCENARIO: leak on a crash and a labelling gap. i.cap is opened at line 178 inside carrier(), which runs outside the try/finally; a failed need at line 189 (or any exception at 180-190) leaves the raw socket, the promiscuous bridge and the reader thread until the process ends, and the dropped-frames count is never read. The ntfy box takes two anonymous volumes (-v /var/cache/ntfy, -v /var/lib/ntfy) that carry no 111lab=<run> label (design.md isolation rule 2); they go only because remove() uses docker rm -f -v (world.py:527), so a container removed any other way leaves them unfindable by label.",
+   "fix": "Move carrier() inside the try, or open the capture in Island and stop it in a finally that covers it. Use --tmpfs for the two directories (kept() reads through /proc/<pid>/root either way) or create labelled volumes."
+  },
+  {
+   "severity": "low",
+   "where": "7-relay/carriers/ntfy/server.yml:37-41; 4-interface/api/openapi.yaml (RelayStatus carrier schema, lines 2113-2120)",
+   "defect": "PRODUCT: plausible, partly traced (claimed defect 6). server.yml tells the owner to grant access per topic name; the carrier schema in openapi.yaml exposes kind, server, mode, token, topic_secret and consent_hash, and no topic. I did not search the UI sources or the CLI, so \"nothing shows them\" is confirmed for the API contract only.",
+   "fix": "Show the two topic names of a carrier pair to the owner (they are already visible to the server's operator), or change server.yml to recommend the coarse grant."
+  }
+ ],
+ "sound": [
+  "Wire reading: the carrier's agents keep no idle connection (ntfy.rs:1092-1093), so asked(since), which sees only connections whose SYN is in the slice, does see every new POST and GET; 'nothing more goes out' under the cap is not fooled by a reused connection.",
+  "Exactly-once and order: exactly() compares the far member's full list of received texts with the sender's book, so a duplicate, a gap or a reordering fails; an API error yields an empty list and fails, never passes.",
+  "Third party: a control proves all six foreign posts were fetched by the hubs before 'no word from anybody else' and exactly() are trusted; the replayed genuine batch is included.",
+  "Privacy search has a positive control (the word in clear, in a batch, and a1's id are found in the third party's rows), searches reassembled streams, raw frames and unbatched frames, and the batch codec has a unit test with negative cases.",
+  "The quiet minute counts every IPv4 packet between the three addresses, and is followed by a control that a request is seen again.",
+  "Metered cap: the flag, the wire count, the 409 metered_cap answer to 'Flush now' and eight seconds without a request are each checked.",
+  "Checks.until and stays turn an exception or a timeout into a FAIL, never a pass; the revoked-token phase is last, so its damage cannot colour another phase.",
+  "Isolation: all three networks are created --internal through World; nothing is published; the server's config is mounted read-only; cut cables and partitions are re-applied after a power-on (links.apply).",
+  "http:// is refused for a public server and the scenario says that the lab's server is on a private address and that the token is readable there; the https path is not tested and the note says the server is http://.",
+  "gateway states are only gateway_none, carrier_ok and carrier_pending (gateway.rs:94-95), so waits() would pass on a corrected product."
+ ]
+}
